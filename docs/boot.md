@@ -38,13 +38,13 @@ The bad block table sits in the last blocks of the device. The vendor firmware u
 
 ## Flash content of a factory-fresh unit
 
-Nothing on the flash is encrypted. Images are signed.
+Nothing on the flash is encrypted. Images are signed. The structures are detailed in [flash-format.md](flash-format.md).
 
 | Partition | Content |
 | --- | --- |
-| `ssb` | 3 MiB used. Holds BL2 and U-Boot, stored twice 0xE0000 bytes apart. The BL1 banner is absent, which places BL1 in the SoC boot ROM. |
+| `ssb` | 3 MiB used. A GUID partition table with two entries, each holding the same Trusted Firmware-A firmware image package: BL2, U-Boot and a certificate chain. The BL1 banner is absent, which places BL1 in the SoC boot ROM. |
 | `uboot-env` | Blank. U-Boot only uses its built-in environment. |
-| `image0` | Image tag at the start of the bank, device tree at offset 0x1000, kernel uImage at offset 0x4000. |
+| `image0` | Signed image tag at the start of the bank, device tree at offset 0x1000, kernel uImage at offset 0x4000. |
 | `image1` | Blank. |
 | `userdata` | Blank. |
 | `fbxserial` | A small signed structure holding the unit serial data. |
@@ -53,12 +53,12 @@ Nothing on the flash is encrypted. Images are signed.
 
 - Built-in environment: `bootcmd=fbxboot`, `bootdelay=1`, static network settings, `active_port=3`.
 - The binary contains the usual autoboot prompt, a command prompt and the hush shell, although no countdown is printed on the console.
-- Two image tag formats are supported: one protected by a CRC only, one carrying an RSA signature.
+- The boot command checks the signed image tag. Messages for an unsigned variant, protected by a CRC only, are present in the binary, but no code checking that variant has been found.
 - The serial data partition is also checked against a signature.
 - A test bed mode exists. What enables it is not determined yet.
 
 ### Kernel image
 
-- The device tree is identified as `cortina,saturn-sfu`.
+- The root node of the device tree is `rtk,sheipa`. The SoC node is `cortina,saturn-sfu`.
 - Kernel arguments come from the device tree: the root filesystem is a RAM disk started with `rdinit=/sbin/init`.
-- A gzip stream is embedded in the kernel image.
+- Two gzip streams are embedded in the kernel image: the kernel build configuration and the initramfs.
