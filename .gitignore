@@ -1,0 +1,9 @@
+build/
+*.o
+*.ko
+*.mod
+*.mod.c
+*.dtb
+*.bin
+*.img
+.DS_Store
