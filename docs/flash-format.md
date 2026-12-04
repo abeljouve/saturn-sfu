@@ -93,7 +93,10 @@ A packed structure, all integers big-endian.
 | 0x1f | 6 | First MAC address |
 | 0x25 | 1 | Number of MAC addresses |
 | 0x26 | 32 | Random data, all zero on the reference unit |
+| 0x5a | 16 | Bundle, an ASCII string |
 
 This CRC uses the same polynomial with a zero preset and no final inversion.
 
-The structure is 2190 bytes long on the reference unit. The part that follows the random data is not decoded. The bootloader checks a signature over the serial data; its location in the structure is not determined.
+The bootloader prints these fields on the console as `Serial: <type>-<version>-<manufacturer>-(20)<year>-<week>-<number> / <flags>`, then `Bundle: <bundle>`.
+
+The structure is 2190 bytes long on the reference unit. Apart from the bundle, the part that follows the random data is not decoded. The bootloader checks a signature over the serial data; its location in the structure is not determined.
