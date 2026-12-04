@@ -1,0 +1,9 @@
+[package]
+name = "sfu-flash"
+version = "0.1.0"
+edition = "2024"
+description = "Inspect and unpack flash dumps of Saturn SFU boards running the vendor firmware"
+publish = false
+
+[dependencies]
+flate2 = "1"
