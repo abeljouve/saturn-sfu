@@ -22,7 +22,14 @@ Each entry holds a Trusted Firmware-A firmware image package (FIP): a 16-byte he
 | SoC firmware key certificate, SoC firmware content certificate | Present although the package has no BL31 payload |
 | Non-trusted firmware key certificate, non-trusted firmware content certificate | Cover BL33 |
 
-The certificates are self-signed X.509, RSA 2048 with SHA-256, as produced by the Trusted Firmware-A certificate tool. Whether BL1 and BL2 enforce this chain is not determined.
+The certificates are X.509, RSA 2048 with SHA-256, as produced by the Trusted Firmware-A certificate tool. Each one is signed with its own subject key, and the chain is consistent with the payloads:
+
+- the trusted key certificate and the trusted boot firmware certificate are signed with the same root key;
+- the trusted key certificate carries the two keys that sign the key certificates, and each key certificate carries the key of its content certificate;
+- the trusted boot firmware certificate holds the SHA-256 digest of BL2, and the non-trusted firmware content certificate holds the one of BL33;
+- the non-volatile counter of every certificate is zero.
+
+BL2 embeds an X.509 parser, and has messages for an authentication failure, for a rejected non-volatile counter and for a root key that is not deployed. None of them is printed during a normal boot. Enforcement itself has not been tested: no modified BL2 or U-Boot has been booted.
 
 BL2 and U-Boot are little-endian MIPS32 code.
 

@@ -15,7 +15,7 @@ Notes:
 
 - BL1 does not recognise the W25N01GV and falls back to a default serial NAND profile (64-byte OOB, 2048-byte pages, 128 KiB blocks).
 - U-Boot runs with its built-in environment and prints no autoboot prompt.
-- There are two image banks. An empty bank is rejected with `invalid imagetagrsa magic`, which suggests that the image tag carries an RSA signature. Which stages verify the next one is not determined yet.
+- There are two image banks. An empty bank is rejected with `invalid imagetagrsa magic`, which suggests that the image tag carries an RSA signature. The bootloader area carries a certificate chain covering BL2 and U-Boot (see [flash-format.md](flash-format.md)); that each stage enforces it is likely but not tested.
 - The image tag check is done by a `fbxboot` command. It validates a magic number, then a CRC. When no bank is valid, the boot command returns an error and the board restarts: there is no fallback to a command prompt.
 - BL1 runs from the boot ROM address range (exception program counter in 0x9fc0xxxx). When it cannot identify the flash it stops on an exception and prints a few SoC registers: `GLOBAL_STRAP`, `GLOBAL_SYSTEM_INTERRUPT`, `GLOBAL_JTAG_TAP_CONTROL`, `GLOBAL_SOFTWARE`, `GLOBAL_SOFTWARE2`, `FLASH_STATUS`, `FLASH_FLASH_INTERRUPT`.
 - The kernel is an uncompressed legacy uImage loaded at 0x80010000, booted with a separate flattened device tree.
