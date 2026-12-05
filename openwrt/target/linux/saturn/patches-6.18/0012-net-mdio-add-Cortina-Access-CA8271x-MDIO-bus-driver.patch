@@ -1,0 +1,195 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 5 Dec 2026 04:51:19 +0100
+Subject: [PATCH 12/15] net: mdio: add Cortina Access CA8271x MDIO bus driver
+
+The built-in gigabit PHYs of the CA8271x are reached through a memory-mapped
+register window, the other addresses through the MDIO master of the
+peripheral block. Expose both as one MDIO bus.
+---
+ drivers/net/mdio/Kconfig        |   9 ++
+ drivers/net/mdio/Makefile       |   1 +
+ drivers/net/mdio/mdio-cortina.c | 149 ++++++++++++++++++++++++++++++++
+ 3 files changed, 159 insertions(+)
+ create mode 100644 drivers/net/mdio/mdio-cortina.c
+
+--- a/drivers/net/mdio/Kconfig
++++ b/drivers/net/mdio/Kconfig
+@@ -84,6 +84,15 @@ config MDIO_BCM_UNIMAC
+ 	  controllers as well as some Broadcom Ethernet switches such as the
+ 	  Starfighter 2 switches.
+ 
++config MDIO_CORTINA
++	tristate "Cortina Access CA8271x MDIO bus"
++	depends on MACH_CORTINA_SATURN || COMPILE_TEST
++	depends on HAS_IOMEM && OF_MDIO
++	help
++	  MDIO bus of the Cortina Access CA8271x: the memory-mapped window of
++	  the built-in gigabit PHYs and the MDIO master of the peripheral
++	  block behind one bus.
++
+ config MDIO_CAVIUM
+ 	tristate
+ 
+--- a/drivers/net/mdio/Makefile
++++ b/drivers/net/mdio/Makefile
+@@ -11,6 +11,7 @@ obj-$(CONFIG_MDIO_BCM_IPROC)		+= mdio-bc
+ obj-$(CONFIG_MDIO_BCM_UNIMAC)		+= mdio-bcm-unimac.o
+ obj-$(CONFIG_MDIO_BITBANG)		+= mdio-bitbang.o
+ obj-$(CONFIG_MDIO_CAVIUM)		+= mdio-cavium.o
++obj-$(CONFIG_MDIO_CORTINA)		+= mdio-cortina.o
+ obj-$(CONFIG_MDIO_GPIO)			+= mdio-gpio.o
+ obj-$(CONFIG_MDIO_HISI_FEMAC)		+= mdio-hisi-femac.o
+ obj-$(CONFIG_MDIO_I2C)			+= mdio-i2c.o
+--- /dev/null
++++ b/drivers/net/mdio/mdio-cortina.c
+@@ -0,0 +1,149 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Cortina Access CA8271x MDIO bus.
++ *
++ * Two access paths share one bus. The gigabit PHYs built into the SoC
++ * (addresses 1 to 4) have their registers mapped in memory: register r of
++ * the PHY at address a is the 32-bit word at 0x80 * a + 4 * r of the PHY
++ * window. Every other address goes through the MDIO master of the
++ * peripheral block.
++ *
++ * After the MDIO part of the Cortina Access network driver of U-Boot
++ * (drivers/net/cortina_ni.c).
++ */
++
++#include <linux/bits.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_mdio.h>
++#include <linux/phy.h>
++#include <linux/platform_device.h>
++
++#define CA_MDIO_CFG		0x00
++#define CA_MDIO_CFG_PRESCALE	0x00280000
++#define CA_MDIO_ADDR		0x04
++#define CA_MDIO_ADDR_READ	BIT(15)
++#define CA_MDIO_WRDATA		0x08
++#define CA_MDIO_RDDATA		0x0c
++#define CA_MDIO_CTRL		0x10
++#define CA_MDIO_CTRL_DONE	BIT(0)
++#define CA_MDIO_CTRL_START	BIT(7)
++
++#define CA_GPHY_FIRST		1
++#define CA_GPHY_LAST		4
++#define CA_GPHY_STRIDE		0x80
++
++struct ca_mdio {
++	void __iomem *base;	/* MDIO master */
++	void __iomem *gphy;	/* window of the built-in PHYs, may be NULL */
++};
++
++static bool ca_mdio_is_gphy(struct ca_mdio *priv, int addr)
++{
++	return priv->gphy && addr >= CA_GPHY_FIRST && addr <= CA_GPHY_LAST;
++}
++
++static int ca_mdio_run(struct ca_mdio *priv, int addr, int regnum, u32 flags)
++{
++	u32 ctrl;
++	int ret;
++
++	writel((addr & 0x1f) | ((regnum & 0x1f) << 8) | flags,
++	       priv->base + CA_MDIO_ADDR);
++	writel(CA_MDIO_CTRL_START, priv->base + CA_MDIO_CTRL);
++	ret = readl_poll_timeout(priv->base + CA_MDIO_CTRL, ctrl,
++				 ctrl & CA_MDIO_CTRL_DONE, 10, 10000);
++	if (ret)
++		return ret;
++
++	/* Acknowledge the done bit by writing it back. */
++	writel(ctrl, priv->base + CA_MDIO_CTRL);
++	return 0;
++}
++
++static int ca_mdio_read(struct mii_bus *bus, int addr, int regnum)
++{
++	struct ca_mdio *priv = bus->priv;
++	int ret;
++
++	if (ca_mdio_is_gphy(priv, addr))
++		return readl(priv->gphy + CA_GPHY_STRIDE * addr + 4 * regnum) &
++		       0xffff;
++
++	ret = ca_mdio_run(priv, addr, regnum, CA_MDIO_ADDR_READ);
++	if (ret)
++		return ret;
++
++	return readl(priv->base + CA_MDIO_RDDATA) & 0xffff;
++}
++
++static int ca_mdio_write(struct mii_bus *bus, int addr, int regnum, u16 val)
++{
++	struct ca_mdio *priv = bus->priv;
++
++	if (ca_mdio_is_gphy(priv, addr)) {
++		writel(val, priv->gphy + CA_GPHY_STRIDE * addr + 4 * regnum);
++		/* The PHY needs time to take a mapped write. */
++		usleep_range(1000, 1100);
++		return 0;
++	}
++
++	writel(val, priv->base + CA_MDIO_WRDATA);
++	return ca_mdio_run(priv, addr, regnum, 0);
++}
++
++static int ca_mdio_probe(struct platform_device *pdev)
++{
++	struct ca_mdio *priv;
++	struct mii_bus *bus;
++	struct resource *res;
++
++	bus = devm_mdiobus_alloc_size(&pdev->dev, sizeof(*priv));
++	if (!bus)
++		return -ENOMEM;
++
++	priv = bus->priv;
++	priv->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(priv->base))
++		return PTR_ERR(priv->base);
++
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
++	if (res) {
++		priv->gphy = devm_ioremap(&pdev->dev, res->start,
++					  resource_size(res));
++		if (!priv->gphy)
++			return -ENOMEM;
++	}
++
++	writel(readl(priv->base + CA_MDIO_CFG) | CA_MDIO_CFG_PRESCALE,
++	       priv->base + CA_MDIO_CFG);
++
++	bus->name = "Cortina Access MDIO";
++	bus->read = ca_mdio_read;
++	bus->write = ca_mdio_write;
++	bus->parent = &pdev->dev;
++	snprintf(bus->id, MII_BUS_ID_SIZE, "%s", dev_name(&pdev->dev));
++
++	return devm_of_mdiobus_register(&pdev->dev, bus, pdev->dev.of_node);
++}
++
++static const struct of_device_id ca_mdio_of_match[] = {
++	{ .compatible = "cortina,ca8271a-mdio" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, ca_mdio_of_match);
++
++static struct platform_driver ca_mdio_driver = {
++	.probe = ca_mdio_probe,
++	.driver = {
++		.name = "mdio-cortina",
++		.of_match_table = ca_mdio_of_match,
++	},
++};
++module_platform_driver(ca_mdio_driver);
++
++MODULE_DESCRIPTION("Cortina Access CA8271x MDIO bus");
++MODULE_LICENSE("GPL");

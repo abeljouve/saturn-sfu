@@ -1,0 +1,190 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 5 Dec 2026 04:51:18 +0100
+Subject: [PATCH 07/15] soc: cortina: add Saturn SFU SoC identification (C and
+ Rust)
+
+Add a minimal platform driver that reports the CA8271x chip identification at
+boot. Two interchangeable implementations are provided: a C one and a Rust one
+built on the platform and io abstractions; a Kconfig option selects which is
+built.
+---
+ drivers/soc/Kconfig                  |  1 +
+ drivers/soc/Makefile                 |  1 +
+ drivers/soc/cortina/Kconfig          | 16 +++++++
+ drivers/soc/cortina/Makefile         |  6 +++
+ drivers/soc/cortina/ca-saturn-soc.c  | 47 ++++++++++++++++++++
+ drivers/soc/cortina/ca_saturn_soc.rs | 66 ++++++++++++++++++++++++++++
+ 6 files changed, 137 insertions(+)
+ create mode 100644 drivers/soc/cortina/Kconfig
+ create mode 100644 drivers/soc/cortina/Makefile
+ create mode 100644 drivers/soc/cortina/ca-saturn-soc.c
+ create mode 100644 drivers/soc/cortina/ca_saturn_soc.rs
+
+--- a/drivers/soc/Kconfig
++++ b/drivers/soc/Kconfig
+@@ -7,6 +7,7 @@ source "drivers/soc/aspeed/Kconfig"
+ source "drivers/soc/atmel/Kconfig"
+ source "drivers/soc/bcm/Kconfig"
+ source "drivers/soc/canaan/Kconfig"
++source "drivers/soc/cortina/Kconfig"
+ source "drivers/soc/cirrus/Kconfig"
+ source "drivers/soc/fsl/Kconfig"
+ source "drivers/soc/fujitsu/Kconfig"
+--- a/drivers/soc/Makefile
++++ b/drivers/soc/Makefile
+@@ -8,6 +8,7 @@ obj-y				+= aspeed/
+ obj-$(CONFIG_ARCH_AT91)		+= atmel/
+ obj-y				+= bcm/
+ obj-$(CONFIG_ARCH_CANAAN)	+= canaan/
++obj-$(CONFIG_MACH_CORTINA_SATURN)	+= cortina/
+ obj-$(CONFIG_EP93XX_SOC)        += cirrus/
+ obj-$(CONFIG_ARCH_DOVE)		+= dove/
+ obj-$(CONFIG_MACH_DOVE)		+= dove/
+--- /dev/null
++++ b/drivers/soc/cortina/Kconfig
+@@ -0,0 +1,16 @@
++# SPDX-License-Identifier: GPL-2.0
++config SOC_CORTINA_SATURN
++	bool "Cortina Access Saturn SFU SoC identification"
++	depends on MACH_CORTINA_SATURN || COMPILE_TEST
++	default MACH_CORTINA_SATURN
++	help
++	  Minimal driver that reports the CA8271x chip identification at boot.
++	  There is an equivalent Rust implementation (ca_saturn_soc.rs); build
++	  one or the other.
++
++config SOC_CORTINA_SATURN_RUST
++	bool "Use the Rust implementation of the Saturn SoC driver"
++	depends on SOC_CORTINA_SATURN && RUST
++	help
++	  Build the Rust version of the Saturn SoC identification driver
++	  instead of the C one. Requires a Rust-enabled kernel.
+--- /dev/null
++++ b/drivers/soc/cortina/Makefile
+@@ -0,0 +1,6 @@
++# SPDX-License-Identifier: GPL-2.0
++ifdef CONFIG_SOC_CORTINA_SATURN_RUST
++obj-$(CONFIG_SOC_CORTINA_SATURN)	+= ca_saturn_soc.o
++else
++obj-$(CONFIG_SOC_CORTINA_SATURN)	+= ca-saturn-soc.o
++endif
+--- /dev/null
++++ b/drivers/soc/cortina/ca-saturn-soc.c
+@@ -0,0 +1,47 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * SoC identification for the Cortina Access Saturn SFU (CA8271x).
++ *
++ * Minimal platform driver: maps the SoC control block and reports the chip
++ * identification register (vendor and chip id). This is the C counterpart of
++ * the Rust driver in ca_saturn_soc.rs; only one of them is built.
++ */
++#include <linux/io.h>
++#include <linux/mod_devicetable.h>
++#include <linux/platform_device.h>
++
++#define SOC_JTAG_ID	0x00
++#define  JTAG_VENDOR(x)	((x) & 0xfff)
++#define  JTAG_CHIP(x)	(((x) >> 12) & 0xffff)
++
++static int ca_saturn_soc_probe(struct platform_device *pdev)
++{
++	void __iomem *base;
++	u32 id;
++
++	base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(base))
++		return PTR_ERR(base);
++
++	id = readl(base + SOC_JTAG_ID);
++	dev_info(&pdev->dev,
++		 "Cortina Access Saturn SFU: vendor 0x%03x, chip 0x%04x\n",
++		 JTAG_VENDOR(id), JTAG_CHIP(id));
++
++	return 0;
++}
++
++static const struct of_device_id ca_saturn_soc_match[] = {
++	{ .compatible = "cortina,ca8271a-soc" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ca_saturn_soc_match);
++
++static struct platform_driver ca_saturn_soc_driver = {
++	.probe	= ca_saturn_soc_probe,
++	.driver	= {
++		.name		= "ca-saturn-soc",
++		.of_match_table	= ca_saturn_soc_match,
++	},
++};
++builtin_platform_driver(ca_saturn_soc_driver);
+--- /dev/null
++++ b/drivers/soc/cortina/ca_saturn_soc.rs
+@@ -0,0 +1,66 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! SoC identification for the Cortina Access Saturn SFU (CA8271x).
++//!
++//! Rust counterpart of `ca-saturn-soc.c`: a minimal platform driver that maps
++//! the SoC control block and reports the chip identification register. It uses
++//! only abstractions already present in the kernel (`platform`, `io::mem`,
++//! `of`), which is the point of the exercise: show that a simple
++//! platform + MMIO driver for this board can be written in Rust today, and
++//! sit next to its C sibling (only one is built).
++
++use kernel::{
++    device::Core,
++    io::Io,
++    of,
++    platform,
++    prelude::*,
++    sync::aref::ARef,
++};
++
++/// Chip identification register of the SoC control block.
++const SOC_JTAG_ID: usize = 0x00;
++
++struct CaSaturnSoc {
++    _pdev: ARef<platform::Device>,
++}
++
++kernel::of_device_table!(
++    OF_TABLE,
++    <CaSaturnSoc as platform::Driver>::IdInfo,
++    [(of::DeviceId::new(c"cortina,ca8271a-soc"), ())]
++);
++
++impl platform::Driver for CaSaturnSoc {
++    type IdInfo = ();
++    type Data<'bound> = Self;
++    const OF_ID_TABLE: Option<of::IdTable<Self::IdInfo>> = Some(&OF_TABLE);
++
++    fn probe<'bound>(
++        pdev: &'bound platform::Device<Core<'_>>,
++        _info: Option<&'bound Self::IdInfo>,
++    ) -> impl PinInit<Self, Error> + 'bound {
++        let dev = pdev.as_ref();
++
++        // Map the SoC control block (device-tree reg 0) and read the chip id.
++        let request = pdev.io_request_by_index(0).ok_or(ENODEV)?;
++        let iomem = request.iomap_sized::<0x10>()?;
++        let id = (&iomem).read32(SOC_JTAG_ID);
++
++        dev_info!(
++            dev,
++            "Cortina Access Saturn SFU: vendor {:#05x}, chip {:#06x} (Rust)\n",
++            id & 0xfff,
++            (id >> 12) & 0xffff
++        );
++
++        Ok(Self { _pdev: pdev.into() })
++    }
++}
++
++kernel::module_platform_driver! {
++    type: CaSaturnSoc,
++    name: "ca_saturn_soc",
++    description: "Cortina Access Saturn SFU SoC identification (Rust)",
++    license: "GPL v2",
++}

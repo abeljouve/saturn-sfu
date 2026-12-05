@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 5 Dec 2026 04:51:18 +0100
+Subject: [PATCH 08/15] reset: simple: add the Cortina Access CA8271x reset
+ registers
+
+The block resets of the CA8271x are plain bits of a register of the SoC
+control block, set to hold a block in reset. The reset of the built-in
+gigabit PHYs is a register of its own with the opposite polarity.
+---
+ drivers/reset/reset-simple.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+--- a/drivers/reset/reset-simple.c
++++ b/drivers/reset/reset-simple.c
+@@ -148,6 +148,9 @@ static const struct of_device_id reset_s
+ 		.data = &reset_simple_active_low },
+ 	{ .compatible = "brcm,bcm4908-misc-pcie-reset",
+ 		.data = &reset_simple_active_low },
++	{ .compatible = "cortina,ca8271a-reset" },
++	{ .compatible = "cortina,ca8271a-gphy-reset",
++		.data = &reset_simple_active_low },
+ 	{ .compatible = "snps,dw-high-reset" },
+ 	{ .compatible = "snps,dw-low-reset",
+ 		.data = &reset_simple_active_low },

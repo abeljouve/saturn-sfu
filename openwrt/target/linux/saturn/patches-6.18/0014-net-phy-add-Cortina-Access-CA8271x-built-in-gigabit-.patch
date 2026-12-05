@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 5 Dec 2026 04:14:03 +0000
+Subject: [PATCH 14/15] net: phy: add Cortina Access CA8271x built-in gigabit
+ PHY driver (C)
+
+C version of the Rust driver ca8271_gphy.rs, for kernels built without
+Rust: the same bring-up sequence in the soft_reset hook (unlock, analog
+tuning, clock fault acknowledge), generic clause 22 link management.
+---
+ drivers/net/phy/Kconfig       |   7 ++
+ drivers/net/phy/Makefile      |   1 +
+ drivers/net/phy/ca8271_gphy.c | 120 ++++++++++++++++++++++++++++++++++
+ 3 files changed, 128 insertions(+)
+ create mode 100644 drivers/net/phy/ca8271_gphy.c
+
+--- a/drivers/net/phy/Kconfig
++++ b/drivers/net/phy/Kconfig
+@@ -227,6 +227,13 @@ config AX88796B_RUST_PHY
+ 	  The features are equivalent. It supports the Asix Electronics PHY
+ 	  found in the X-Surf 100 AX88796B package.
+ 
++config CA8271_GPHY
++	tristate "Cortina Access CA8271x built-in gigabit PHY"
++	help
++	  Driver for the gigabit PHY built into the Cortina Access CA8271x
++	  SoCs. It runs the bring-up sequence the PHY needs after its reset
++	  line is released.
++
+ config BROADCOM_PHY
+ 	tristate "Broadcom 54XX PHYs"
+ 	select BCM_NET_PHYLIB
+--- a/drivers/net/phy/Makefile
++++ b/drivers/net/phy/Makefile
+@@ -59,6 +59,7 @@ obj-$(CONFIG_BCM87XX_PHY)	+= bcm87xx.o
+ obj-$(CONFIG_BCM_CYGNUS_PHY)	+= bcm-cygnus.o
+ obj-$(CONFIG_BCM_NET_PHYLIB)	+= bcm-phy-lib.o
+ obj-$(CONFIG_BCM_NET_PHYPTP)	+= bcm-phy-ptp.o
++obj-$(CONFIG_CA8271_GPHY)	+= ca8271_gphy.o
+ obj-$(CONFIG_BROADCOM_PHY)	+= broadcom.o
+ obj-$(CONFIG_CICADA_PHY)	+= cicada.o
+ obj-$(CONFIG_CORTINA_PHY)	+= cortina.o
+--- /dev/null
++++ b/drivers/net/phy/ca8271_gphy.c
+@@ -0,0 +1,120 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Gigabit PHY built into the Cortina Access CA8271x.
++ *
++ * The PHY (identifier 0x001cc900) sits behind a memory-mapped window of the
++ * SoC and has its own reset line. Once the line is released it needs an
++ * unlock write and a short tuning sequence before it negotiates; the
++ * bootloader does this when it uses the network, a kernel entered without
++ * that has to do it itself. The standard software reset of register 0 must
++ * not be used on this PHY, so the reset hook of the driver runs the bring-up
++ * sequence instead. Link management is the generic clause 22 one.
++ *
++ * Register 31 selects the register page. This is the C version of the Rust
++ * driver ca8271_gphy.rs, for kernels built without Rust.
++ */
++
++#include <linux/delay.h>
++#include <linux/module.h>
++#include <linux/phy.h>
++
++#define CA8271_GPHY_ID		0x001cc900
++#define CA8271_GPHY_ID_MASK	0xfffffff0
++
++#define REG_PAGE_SELECT		31
++
++#define PAGE_DEFAULT		0x0a40
++#define PAGE_UNLOCK		0x0a46
++#define PAGE_TUNING		0x0bc6
++#define PAGE_A42		0x0a42
++#define PAGE_A43		0x0a43
++#define PAGE_CLOCK_STATUS	0x0c40
++#define PAGE_CLOCK_FAULT	0x0b90
++
++/* Auto-negotiation enabled, full duplex, 1000 Mbit/s. */
++#define BMCR_INIT		0x1140
++
++static int ca8271_select_page(struct phy_device *phydev, u16 page)
++{
++	return phy_write(phydev, REG_PAGE_SELECT, page);
++}
++
++static int ca8271_soft_reset(struct phy_device *phydev)
++{
++	int ret, val;
++
++	/* Unlock the PHY after its reset line has been released. */
++	ret = ca8271_select_page(phydev, PAGE_UNLOCK);
++	if (ret)
++		return ret;
++	fsleep(50 * USEC_PER_MSEC);
++	ret = phy_write(phydev, 20, 1);
++	if (ret)
++		return ret;
++	fsleep(100 * USEC_PER_MSEC);
++
++	/* Analog tuning. */
++	ret = ca8271_select_page(phydev, PAGE_TUNING);
++	if (!ret)
++		ret = phy_write(phydev, 16, 0x0053);
++	if (!ret)
++		ret = phy_write(phydev, 18, 0x4003);
++	if (!ret)
++		ret = phy_write(phydev, 22, 0x7e01);
++	if (ret)
++		return ret;
++
++	ret = ca8271_select_page(phydev, PAGE_A42);
++	if (!ret)
++		ret = ca8271_select_page(phydev, PAGE_A43);
++	if (ret)
++		return ret;
++	val = phy_read(phydev, 24);
++	if (val < 0)
++		return val;
++	ret = phy_write(phydev, 24, val & ~0x0004);
++	if (ret)
++		return ret;
++
++	ret = phy_write(phydev, MII_BMCR, BMCR_INIT);
++	if (ret)
++		return ret;
++	fsleep(100 * USEC_PER_MSEC);
++
++	/* Reading the fault register acknowledges a pending clock fault. */
++	ret = ca8271_select_page(phydev, PAGE_CLOCK_STATUS);
++	if (ret)
++		return ret;
++	val = phy_read(phydev, 18);
++	if (val < 0)
++		return val;
++	if (val & 0x0001) {
++		ret = ca8271_select_page(phydev, PAGE_CLOCK_FAULT);
++		if (ret)
++			return ret;
++		val = phy_read(phydev, 19);
++		if (val < 0)
++			return val;
++	}
++
++	return ca8271_select_page(phydev, PAGE_DEFAULT);
++}
++
++static struct phy_driver ca8271_gphy_driver[] = {
++	{
++		PHY_ID_MATCH_MODEL(CA8271_GPHY_ID),
++		.name		= "Cortina Access CA8271x gigabit PHY",
++		.flags		= PHY_IS_INTERNAL,
++		.soft_reset	= ca8271_soft_reset,
++	},
++};
++module_phy_driver(ca8271_gphy_driver);
++
++static const struct mdio_device_id __maybe_unused ca8271_gphy_tbl[] = {
++	{ CA8271_GPHY_ID, CA8271_GPHY_ID_MASK },
++	{ }
++};
++MODULE_DEVICE_TABLE(mdio, ca8271_gphy_tbl);
++
++MODULE_DESCRIPTION("Cortina Access CA8271x built-in gigabit PHY");
++MODULE_LICENSE("GPL");

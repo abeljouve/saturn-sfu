@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 5 Dec 2026 04:51:18 +0100
+Subject: [PATCH 10/15] mtd: spinand: read an on-flash bad block table when
+ asked to
+
+Firmware built on the raw NAND layer keeps a bad block table in the last
+blocks of the device (signatures "Bbt0" and "1tbB", no OOB) and trusts it
+over the bad block markers. When a serial NAND is shared with such firmware,
+the blocks it lists must be skipped even if they carry no marker, and the
+blocks holding the tables must be left alone.
+
+With the "nand-on-flash-bbt" property, seed the in-memory table from the
+flash copy and reserve the last four blocks. The table is never written.
+---
+ drivers/mtd/nand/spi/core.c | 98 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 98 insertions(+)
+
+--- a/drivers/mtd/nand/spi/core.c
++++ b/drivers/mtd/nand/spi/core.c
+@@ -1721,6 +1721,100 @@ static void spinand_cleanup(struct spina
+ 	kfree(spinand->scratchbuf);
+ }
+ 
++/*
++ * Optional on-flash bad block table, in the layout raw NAND drivers write
++ * with NAND_BBT_USE_FLASH | NAND_BBT_NO_OOB: the first page of one of the
++ * last blocks of the device starts with the four-byte signature "Bbt0"
++ * (main table) or "1tbB" (mirror), followed by a version byte and two bits
++ * per block: 11 good, 00 bad from the factory, anything else worn or
++ * reserved.
++ *
++ * Firmware that keeps such a table trusts it over the bad block markers, so
++ * a block it lists may carry no marker at all. When the device tree asks for
++ * it ("nand-on-flash-bbt"), seed the in-memory table from the flash copy and
++ * keep the blocks holding the tables out of reach. The table is only read:
++ * blocks marked bad later get the usual marker, not a table update.
++ */
++#define SPINAND_FLASH_BBT_BLOCKS	4
++
++static int spinand_load_flash_bbt(struct spinand_device *spinand)
++{
++	static const u8 sig_main[4] = { 'B', 'b', 't', '0' };
++	static const u8 sig_mirror[4] = { '1', 't', 'b', 'B' };
++	struct nand_device *nand = spinand_to_nand(spinand);
++	struct mtd_info *mtd = spinand_to_mtd(spinand);
++	unsigned int nblocks = nanddev_neraseblocks(nand);
++	unsigned int tbl_len = DIV_ROUND_UP(nblocks, 4);
++	unsigned int i, blk, found = 0;
++	int best_ver = -1;
++	u8 *buf, *best;
++	size_t retlen;
++	int ret = 0;
++
++	if (!of_property_read_bool(mtd->dev.of_node, "nand-on-flash-bbt"))
++		return 0;
++
++	if (!nanddev_bbt_is_initialized(nand) ||
++	    nblocks <= SPINAND_FLASH_BBT_BLOCKS ||
++	    tbl_len + 5 > mtd->writesize)
++		return 0;
++
++	buf = kmalloc_array(2, mtd->writesize, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++	best = buf + mtd->writesize;
++
++	for (i = 0; i < SPINAND_FLASH_BBT_BLOCKS; i++) {
++		blk = nblocks - 1 - i;
++
++		/* Whatever they hold, these blocks are not for the users. */
++		nanddev_bbt_set_block_status(nand, blk,
++					     NAND_BBT_BLOCK_RESERVED);
++
++		ret = mtd_read(mtd, (loff_t)blk * mtd->erasesize,
++			       mtd->writesize, &retlen, buf);
++		if ((ret && !mtd_is_bitflip(ret)) || retlen != mtd->writesize)
++			continue;
++
++		if (memcmp(buf, sig_main, 4) && memcmp(buf, sig_mirror, 4))
++			continue;
++
++		dev_info(&spinand->spimem->spi->dev,
++			 "Bad block table found at page %u, version 0x%02x\n",
++			 blk * (mtd->erasesize / mtd->writesize), buf[4]);
++		found++;
++		if (buf[4] > best_ver) {
++			best_ver = buf[4];
++			memcpy(best, buf, mtd->writesize);
++		}
++	}
++	ret = 0;
++
++	if (!found) {
++		dev_warn(&spinand->spimem->spi->dev,
++			 "No bad block table found, using the block markers\n");
++		goto out;
++	}
++
++	for (blk = 0; blk < nblocks - SPINAND_FLASH_BBT_BLOCKS; blk++) {
++		u8 code = (best[5 + blk / 4] >> ((blk % 4) * 2)) & 0x3;
++
++		if (code == 0x3)
++			continue;
++
++		dev_info(&spinand->spimem->spi->dev,
++			 "Bad block table: block %u is %s\n", blk,
++			 code ? "worn" : "bad from the factory");
++		nanddev_bbt_set_block_status(nand, blk, code ?
++					     NAND_BBT_BLOCK_WORN :
++					     NAND_BBT_BLOCK_FACTORY_BAD);
++	}
++
++out:
++	kfree(buf);
++	return ret;
++}
++
+ static int spinand_probe(struct spi_mem *mem)
+ {
+ 	struct spinand_device *spinand;
+@@ -1743,6 +1837,10 @@ static int spinand_probe(struct spi_mem
+ 	if (ret)
+ 		return ret;
+ 
++	ret = spinand_load_flash_bbt(spinand);
++	if (ret)
++		goto err_spinand_cleanup;
++
+ 	ret = mtd_device_register(mtd, NULL, 0);
+ 	if (ret)
+ 		goto err_spinand_cleanup;

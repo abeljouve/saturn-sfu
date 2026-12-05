@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 5 Dec 2026 04:14:03 +0000
+Subject: [PATCH 15/15] soc: cortina: saturn: do not claim the shared control
+ block
+
+The SoC control block (GLOBAL) is also a syscon and holds the registers of
+the two reset controllers. Claiming the whole window from the C driver made
+both reset controllers fail to probe (-EBUSY), and with them the Ethernet
+port. Map the identification register without requesting the region.
+---
+ drivers/soc/cortina/ca-saturn-soc.c | 14 +++++++++++---
+ 1 file changed, 11 insertions(+), 3 deletions(-)
+
+--- a/drivers/soc/cortina/ca-saturn-soc.c
++++ b/drivers/soc/cortina/ca-saturn-soc.c
+@@ -16,12 +16,20 @@
+ 
+ static int ca_saturn_soc_probe(struct platform_device *pdev)
+ {
++	struct resource *res;
+ 	void __iomem *base;
+ 	u32 id;
+ 
+-	base = devm_platform_ioremap_resource(pdev, 0);
+-	if (IS_ERR(base))
+-		return PTR_ERR(base);
++	/*
++	 * The control block is shared (syscon, reset controllers): map the
++	 * identification register without claiming the region.
++	 */
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!res)
++		return -EINVAL;
++	base = devm_ioremap(&pdev->dev, res->start, SOC_JTAG_ID + 4);
++	if (!base)
++		return -ENOMEM;
+ 
+ 	id = readl(base + SOC_JTAG_ID);
+ 	dev_info(&pdev->dev,
