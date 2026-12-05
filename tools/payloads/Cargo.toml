@@ -1,0 +1,7 @@
+[workspace]
+resolver = "3"
+members = ["common", "host", "sim"]
+exclude = ["onboard"]
+
+[profile.release]
+opt-level = 3

@@ -1,0 +1,79 @@
+isaprobe, run in the simulator (Taroko model)
+executed instructions: 873705
+  MIPS I     addiu          116637
+  MIPS I     addu           3491
+  MIPS I     and            28
+  MIPS I     andi           105132
+  MIPS I     b              137
+  MIPS I     beq            1366
+  MIPS I     bne            211298
+  MIPS I     break          2
+  MIPS I     divu           8
+  MIPS I     j              76
+  MIPS I     jal            418
+  MIPS I     jalr           45
+  MIPS I     jr             496
+  MIPS I     lbu            4028
+  MIPS I     lui            1767
+  MIPS I     lw             106918
+  MIPS I     lwl            1
+  MIPS I     lwr            1
+  MIPS I     mfhi           10
+  MIPS I     mflo           10
+  MIPS I     mthi           4
+  MIPS I     mtlo           4
+  MIPS I     mult           2
+  MIPS I     multu          2
+  MIPS I     nop            110432
+  MIPS I     or             99734
+  MIPS I     ori            1868
+  MIPS I     sb             912
+  MIPS I     sll            112
+  MIPS I     sllv           10
+  MIPS I     slt            20
+  MIPS I     sltiu          90
+  MIPS I     sltu           99539
+  MIPS I     srl            45
+  MIPS I     srlv           904
+  MIPS I     subu           26
+  MIPS I     sw             6718
+  MIPS I     syscall        1
+  MIPS I     xor            56
+  MIPS II    beql           1
+  MIPS II    bnel           1
+  MIPS II    ll             1
+  MIPS II    sc             1
+  MIPS II    sync           1
+  MIPS II    teq            1
+  MIPS II    teqi           1
+  MIPS II    tne            1
+  MIPS IV/32 movn           43
+  MIPS IV/32 movz           67
+  MIPS IV/32 pref           1
+  MIPS32     cache          1
+  MIPS32     clo            1
+  MIPS32     clz            1
+  MIPS32     madd           1
+  MIPS32     maddu          1
+  MIPS32     msub           1
+  MIPS32     msubu          1
+  MIPS32     mul            1
+  MIPS32r2   di             1
+  MIPS32r2   ext            1
+  MIPS32r2   ins            1
+  MIPS32r2   jr.hb          1
+  MIPS32r2   rotr           1
+  MIPS32r2   rotrv          1
+  MIPS32r2   seb            1
+  MIPS32r2   seh            1
+  MIPS32r2   synci          1
+  MIPS32r2   wsbh           1
+  CP0        mfc0           136
+  CP0        mtc0           77
+  CP0        rfe            1
+  Lexra      mflxc0         1001
+  Lexra      radiax.absr    1
+  Lexra      radiax.cls     1
+  Lexra      radiax.max     1
+  Lexra      radiax.min     1
+  FPU        cop1           1

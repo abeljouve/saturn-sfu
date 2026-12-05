@@ -1,0 +1,77 @@
+[package]
+name = "sfu-onboard"
+version = "0.1.0"
+edition = "2024"
+description = "Programs run on the board: bare-metal payloads for the U-Boot `go` command, and a static Linux probe."
+build = "build.rs"
+
+# Built for its own target with `build.sh`, outside the host workspace.
+[workspace]
+
+[features]
+bare = []
+user = []
+
+[dependencies]
+sfu-payload-common = { path = "../common" }
+
+[build-dependencies]
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = "symbols"
+
+[profile.dev]
+panic = "abort"
+opt-level = "s"
+
+[[bin]]
+name = "hello"
+path = "src/bin/hello.rs"
+required-features = ["bare"]
+test = false
+bench = false
+
+[[bin]]
+name = "cpuinfo"
+path = "src/bin/cpuinfo.rs"
+required-features = ["bare"]
+test = false
+bench = false
+
+[[bin]]
+name = "isaprobe"
+path = "src/bin/isaprobe.rs"
+required-features = ["bare"]
+test = false
+bench = false
+
+[[bin]]
+name = "dump"
+path = "src/bin/dump.rs"
+required-features = ["bare"]
+test = false
+bench = false
+
+[[bin]]
+name = "wdt"
+path = "src/bin/wdt.rs"
+required-features = ["bare"]
+test = false
+bench = false
+
+[[bin]]
+name = "sfu-probe"
+path = "src/bin/sfu-probe.rs"
+required-features = ["user"]
+test = false
+bench = false
+
+[lib]
+test = false
+bench = false

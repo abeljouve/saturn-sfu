@@ -1,0 +1,31 @@
+hello, run in the simulator (Taroko model)
+executed instructions: 22371
+  MIPS I     addiu          2999
+  MIPS I     addu           147
+  MIPS I     and            4
+  MIPS I     andi           2603
+  MIPS I     b              137
+  MIPS I     beq            216
+  MIPS I     bne            5138
+  MIPS I     divu           3
+  MIPS I     j              14
+  MIPS I     jal            20
+  MIPS I     jr             21
+  MIPS I     lbu            142
+  MIPS I     lui            56
+  MIPS I     lw             2616
+  MIPS I     mfhi           3
+  MIPS I     mflo           3
+  MIPS I     nop            2777
+  MIPS I     or             2511
+  MIPS I     ori            58
+  MIPS I     sb             19
+  MIPS I     sll            14
+  MIPS I     sllv           6
+  MIPS I     sltiu          27
+  MIPS I     sltu           2477
+  MIPS I     srlv           16
+  MIPS I     subu           10
+  MIPS I     sw             329
+  MIPS IV/32 movz           3
+  CP0        mfc0           2

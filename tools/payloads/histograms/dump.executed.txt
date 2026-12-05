@@ -1,0 +1,40 @@
+dump, run in the simulator (Taroko model)
+executed instructions: 17279305
+  MIPS I     addiu          2900456
+  MIPS I     addu           1090312
+  MIPS I     and            4156
+  MIPS I     andi           1474421
+  MIPS I     b              137
+  MIPS I     beq            442251
+  MIPS I     bne            2375085
+  MIPS I     divu           7
+  MIPS I     j              12413
+  MIPS I     jal            86747
+  MIPS I     jr             86748
+  MIPS I     lbu            1251279
+  MIPS I     lui            82637
+  MIPS I     lw             1573870
+  MIPS I     mfhi           7
+  MIPS I     mflo           7
+  MIPS I     nop            1317819
+  MIPS I     nor            4134
+  MIPS I     or             669199
+  MIPS I     ori            45
+  MIPS I     sb             351040
+  MIPS I     sh             4
+  MIPS I     sll            445991
+  MIPS I     sllv           8264
+  MIPS I     slt            20
+  MIPS I     sltiu          235490
+  MIPS I     sltu           553522
+  MIPS I     srl            569780
+  MIPS I     srlv           66176
+  MIPS I     subu           20678
+  MIPS I     sw             698656
+  MIPS I     swl            33024
+  MIPS I     swr            33024
+  MIPS I     xor            875368
+  MIPS IV/32 movn           4128
+  MIPS IV/32 movz           8279
+  CP0        mfc0           1
+  CP0        mtc0           4130

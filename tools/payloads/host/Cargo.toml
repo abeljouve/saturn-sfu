@@ -1,0 +1,16 @@
+[package]
+name = "sfu-payload-host"
+version = "0.1.0"
+edition = "2024"
+description = "Host side of the payloads: dump decoder, XMODEM sender, serial capture, network flash backup receiver, instruction-set checker."
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "sfu-payload"
+path = "src/main.rs"
+
+[dependencies]
+sfu-payload-common = { path = "../common" }
+serialport = { version = "4", default-features = false }

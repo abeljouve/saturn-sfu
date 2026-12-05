@@ -1,0 +1,8 @@
+[package]
+name = "sfu-payload-common"
+version = "0.1.0"
+edition = "2024"
+description = "Wire formats shared by the on-board payloads and the host tool: dump lines, network flash backup frames, CRC-32, SHA-256."
+
+[lib]
+path = "src/lib.rs"

@@ -1,0 +1,47 @@
+hello
+code (instruction set of the vendor firmware required): 1061 words
+  MIPS I     1049
+  MIPS IV/32 9
+  CP0        3
+    MIPS I     addiu          175
+    MIPS I     addu           47
+    MIPS I     and            18
+    MIPS I     andi           37
+    MIPS I     b              2
+    MIPS I     beq            33
+    MIPS I     bltz           3
+    MIPS I     bne            65
+    MIPS I     divu           7
+    MIPS I     j              14
+    MIPS I     jal            20
+    MIPS I     jr             13
+    MIPS I     lbu            21
+    MIPS I     lui            68
+    MIPS I     lw             63
+    MIPS I     mfhi           8
+    MIPS I     mflo           8
+    MIPS I     mthi           1
+    MIPS I     mtlo           1
+    MIPS I     nop            71
+    MIPS I     nor            4
+    MIPS I     or             84
+    MIPS I     ori            61
+    MIPS I     sb             4
+    MIPS I     sll            24
+    MIPS I     sllv           7
+    MIPS I     sltiu          6
+    MIPS I     sltu           38
+    MIPS I     srl            50
+    MIPS I     srlv           3
+    MIPS I     subu           19
+    MIPS I     sw             68
+    MIPS I     xor            4
+    MIPS I     xori           2
+    MIPS IV/32 movn           4
+    MIPS IV/32 movz           5
+    CP0        mfc0           2
+    CP0        mtc0           1
+instruction-set check: PASS
+store census: 17 stores through a constant address, 55 through a computed one
+I/O addresses formed by the code (loads, arguments of the checked write helpers): b2224158 b2224160
+store census: PASS

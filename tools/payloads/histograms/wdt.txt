@@ -1,0 +1,51 @@
+wdt
+code (instruction set of the vendor firmware required): 3006 words
+  MIPS I     2968
+  MIPS IV/32 21
+  CP0        17
+    MIPS I     addiu          575
+    MIPS I     addu           105
+    MIPS I     and            31
+    MIPS I     andi           118
+    MIPS I     b              3
+    MIPS I     beq            81
+    MIPS I     bltz           3
+    MIPS I     bne            213
+    MIPS I     divu           8
+    MIPS I     j              30
+    MIPS I     jal            68
+    MIPS I     jr             26
+    MIPS I     lbu            69
+    MIPS I     lui            264
+    MIPS I     lw             190
+    MIPS I     lwl            5
+    MIPS I     lwr            5
+    MIPS I     mfhi           11
+    MIPS I     mflo           11
+    MIPS I     mthi           1
+    MIPS I     mtlo           1
+    MIPS I     multu          3
+    MIPS I     nop            202
+    MIPS I     nor            4
+    MIPS I     or             218
+    MIPS I     ori            250
+    MIPS I     sb             4
+    MIPS I     sll            44
+    MIPS I     sllv           7
+    MIPS I     slt            1
+    MIPS I     sltiu          15
+    MIPS I     sltu           96
+    MIPS I     srl            61
+    MIPS I     srlv           3
+    MIPS I     subu           30
+    MIPS I     sw             196
+    MIPS I     xor            7
+    MIPS I     xori           9
+    MIPS IV/32 movn           15
+    MIPS IV/32 movz           6
+    CP0        mfc0           13
+    CP0        mtc0           4
+instruction-set check: PASS
+store census: 39 stores through a constant address, 161 through a computed one
+I/O addresses formed by the code (loads, arguments of the checked write helpers): b222401c b2224148 b2224158 b222415c b2224160 b2224280 b2224284 bc100058
+store census: PASS
