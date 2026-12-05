@@ -1,0 +1,11 @@
+[package]
+name = "regs-check"
+version = "0.1.0"
+edition = "2024"
+description = "Validator for the machine-readable register descriptions in regs/"
+publish = false
+
+[dependencies]
+serde_json = "1"
+
+[workspace]

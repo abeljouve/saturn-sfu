@@ -1,6 +1,6 @@
-# CA8271A as seen by the vendor kernel
+# CA8271A
 
-Everything below is taken from the vendor kernel console. Addresses are given as printed and still have to be cross-checked against the device tree.
+Overview of the SoC as the vendor firmware sets it up. Addresses, registers, interrupts and confidence levels live in [`regs/`](../regs/README.md); this page only points to them.
 
 ## CPU
 
@@ -29,29 +29,32 @@ The kernel first identifies the machine as `Sheipa Platform`, then as `Cortina A
 | I/O | 100 MHz |
 | OTP | 62 MHz |
 
-The UART base baud rate is 7812500, which is the peripheral clock divided by 16.
+The CPU clock comes from the straps unless the CPU PLL override is set; see `STRAP` and `CPU_PLL` in [`regs/ca8271a/global.json`](../regs/ca8271a/global.json). The UART base baud rate is 7812500, which is the peripheral clock divided by 16.
 
-## Peripherals
+## Address map
 
-| Block | Address | IRQ | Vendor driver |
-| --- | --- | --- | --- |
-| SoC control | 0xbc100000 |  | `ca_soc` |
-| Reset controllers | 0xbc100028, 0xbc100048 |  | `ca77xx-reset` |
-| Thermal sensor | 0xbc10017c |  | `cortina_thermal` |
-| Serial NAND controller | 0xb2223000 |  | `ca_spi_nand` |
-| SPI | 0xb2224098 | 28 | `spi-ca77xx` |
-| I2C | 0xb2224120 | 41 | `ca77xx-i2c` |
-| UART0 (console) | 0xb2224148 | 24 |  |
-| UART1 | 0xb2224178 | 25 |  |
-| GPIO, 4 banks | 0xb2224280 |  | `ca77xx-gpio` |
-| Network engine | 0xd0000000 to 0xd0009fff |  | `ca_ne` |
-| DMA LSO | 0xd000a000 |  | `ca_ne` |
-| Integrated gigabit PHY | 0xd000b000 |  | `ca_ne` |
-| XFI | 0xd000c000 |  | `ca_ne` |
-| PTP | 0xd000e000 |  | `ca_ne` |
-| PON MAC |  | 10 | `ca-pon` |
-| Hardware timer |  | 26 |  |
-| Inter-processor communication |  | 29 |  |
+The vendor software uses three forms of the same address: physical, KSEG1 virtual (physical + 0xa0000000, used throughout the vendor device tree) and an SDK bus view shared with the ARM-based members of the family. The rules and the translation windows are in [`regs/README.md`](../regs/README.md#address-views). A device tree for a current kernel uses physical addresses.
+
+| Area | Content | Description |
+| --- | --- | --- |
+| DRAM | DDR3, 256 MiB on the reference board | [`address-map.json`](../regs/ca8271a/address-map.json) |
+| PER | Serial NAND and flash controllers, watchdog, timer, SPI, MDIO, I2C, two UARTs, GPIO | [`per.json`](../regs/ca8271a/per.json) |
+| GLOBAL | Chip ID, straps, resets, pin multiplexing, clocks, eFuse, thermal sensor | [`global.json`](../regs/ca8271a/global.json) |
+| GLOBAL | Interrupt aggregators | [`interrupts.json`](../regs/ca8271a/interrupts.json) |
+| GLOBAL | Hardware semaphores, packet engine IPC | [`pe.json`](../regs/ca8271a/pe.json) |
+| Network engine | NI and forwarding engines, DMA, integrated gigabit PHY, XFI, PTP, SRAM, XRAM | [`address-map.json`](../regs/ca8271a/address-map.json) |
+
+Board wiring (GPIO roles, I2C devices) is in [`regs/boards/f-mdonu05a.json`](../regs/boards/f-mdonu05a.json).
+
+## Interrupts
+
+Three levels feed the CPU:
+
+- the eight standard MIPS interrupt lines (IP0 to IP7, IP7 being the CP0 timer), through CP0 Status and Cause;
+- eight vectored lines held in extended coprocessor 0 registers, used by the PON MAC, the network engine and the packet engine IPC;
+- two-register aggregators (status, mask) in GLOBAL and PER, each chained to one line of the levels above.
+
+The tree is in [`regs/ca8271a/interrupts.json`](../regs/ca8271a/interrupts.json).
 
 ## Packet engine
 

@@ -1,0 +1,354 @@
+{
+  "meta": {
+    "soc": "CA8271A",
+    "title": "Peripheral block (PER): flash controllers, watchdog, SPI, MDIO, I2C, UART, GPIO",
+    "format_version": 1
+  },
+  "blocks": [
+    {
+      "id": 400,
+      "name": "flash_ctrl",
+      "title": "Flash controller status registers",
+      "subsystem": "flash",
+      "access_type": "mmio",
+      "parent": "per",
+      "phys": "0x12220000", "kseg1": "0xb2220000", "bus": "0x52220000",
+      "confidence": "observed",
+      "sources": ["boot-firmware"],
+      "registers": [
+        {"offset": "0x0", "name": "REG_000", "width": 32, "access": "RW", "description": "Read and written by the boot firmware flash code."},
+        {"offset": "0x4", "name": "REG_004", "width": 32, "access": "RW", "description": "Read and written by the boot firmware flash code."},
+        {"offset": "0x8", "name": "REG_008", "width": 32, "access": "W", "description": "Written by the boot firmware flash code."},
+        {"offset": "0x10", "name": "REG_010", "width": 32, "access": "W", "description": "Written by the boot firmware flash code."},
+        {"offset": "0x14", "name": "REG_014", "width": 32, "access": "R", "description": "Read by the boot firmware flash code."},
+        {"offset": "0x18", "name": "REG_018", "width": 32, "access": "R", "description": "Read by the boot firmware flash code."}
+      ],
+      "notes": ["Role inferred from the code that uses it (serial flash boot path). Size and function of the block not known."]
+    },
+    {
+      "id": 401,
+      "name": "spi_nand",
+      "title": "Serial NAND controller",
+      "subsystem": "flash",
+      "access_type": "mmio",
+      "parent": "per",
+      "compatible": ["cortina,spi-nand"],
+      "phys": "0x12223000", "kseg1": "0xb2223000", "bus": "0x52223000", "size": "0x40",
+      "confidence": "confirmed",
+      "sources": ["vendor-device-tree", "vendor-kernel", "boot-firmware", "console"],
+      "registers": [
+        {"offset": "0x0", "name": "REG_000", "width": 32, "access": "UNK", "description": "Accessed by the boot firmware.", "confidence": "observed", "sources": ["boot-firmware"]},
+        {"offset": "0xc", "name": "REG_00C", "width": 32, "access": "RW", "description": "Used by both the boot firmware and the vendor kernel.", "confidence": "confirmed", "sources": ["boot-firmware", "vendor-kernel"]},
+        {"offset": "0x10", "name": "ACCESS_START", "width": 32, "access": "RW", "description": "Starts a flash access.", "confidence": "observed", "sources": ["vendor-kernel"]},
+        {"offset": "0x14", "name": "REG_014", "width": 32, "access": "RW", "description": "Used in the READ ID sequence.", "confidence": "observed", "sources": ["vendor-kernel"]},
+        {"offset": "0x30", "name": "CMD_030", "width": 32, "access": "RW", "description": "Command setup; together with CMD_034 it carries the flash opcode (0x9f for READ ID).", "confidence": "observed", "sources": ["vendor-kernel"]},
+        {"offset": "0x34", "name": "CMD_034", "width": 32, "access": "RW", "description": "Command setup, see CMD_030.", "confidence": "observed", "sources": ["vendor-kernel"]},
+        {"offset": "0x38", "name": "DATA_038", "width": 32, "access": "RW", "description": "Data.", "confidence": "observed", "sources": ["vendor-kernel"]},
+        {"offset": "0x3c", "name": "DATA_03C", "width": 32, "access": "RW", "description": "Data.", "confidence": "observed", "sources": ["vendor-kernel"]}
+      ],
+      "notes": [
+        "The flash on the reference board is a 1 Gbit SPI NAND, 2 KiB pages, 64-byte OOB, 128 KiB blocks.",
+        "Quad I/O needs pinctrl PMUX_0.SFLASH_MULTI_IO.",
+        "The related SoC has a serial flash controller with a different size (0x50); the two layouts have not been compared."
+      ]
+    },
+    {
+      "id": 402,
+      "name": "per_wdt",
+      "title": "Peripheral watchdog",
+      "subsystem": "timer",
+      "access_type": "mmio",
+      "parent": "per",
+      "compatible": ["cortina,wdt"],
+      "phys": "0x1222401c", "kseg1": "0xb222401c", "bus": "0x5222401c", "size": "0x24",
+      "confidence": "confirmed",
+      "sources": ["vendor-kernel", "related-soc-u-boot"],
+      "registers": [
+        {
+          "offset": "0x0", "name": "CTRL", "width": 32, "access": "RW",
+          "confidence": "confirmed", "sources": ["vendor-kernel", "related-soc-u-boot"],
+          "fields": [
+            {"name": "EN", "hi": 0, "lo": 0},
+            {"name": "RSTEN", "hi": 1, "lo": 1, "description": "Reset the chip on expiry."},
+            {"name": "CLK_SEL", "hi": 2, "lo": 2}
+          ]
+        },
+        {"offset": "0x4", "name": "PS", "width": 32, "access": "RW", "description": "Prescaler.", "confidence": "inferred", "sources": ["related-soc-u-boot"]},
+        {"offset": "0x8", "name": "DIV", "width": 32, "access": "RW", "description": "Divider.", "confidence": "inferred", "sources": ["related-soc-u-boot"]},
+        {"offset": "0xc", "name": "LD", "width": 32, "access": "RW", "description": "Load value (timeout).", "confidence": "confirmed", "sources": ["vendor-kernel", "related-soc-u-boot"]},
+        {
+          "offset": "0x10", "name": "LOADE", "width": 32, "access": "W",
+          "confidence": "confirmed", "sources": ["vendor-kernel", "related-soc-u-boot"],
+          "fields": [
+            {"name": "UPD", "hi": 0, "lo": 0, "description": "Reload the counter from LD."},
+            {"name": "UPD_PS", "hi": 1, "lo": 1, "description": "Reload the prescaler."}
+          ]
+        },
+        {"offset": "0x14", "name": "CNT", "width": 32, "access": "R", "description": "Current count.", "confidence": "inferred", "sources": ["related-soc-u-boot"]},
+        {"offset": "0x18", "name": "IE", "width": 32, "access": "RW", "description": "Interrupt enable.", "confidence": "inferred", "sources": ["related-soc-u-boot"]},
+        {"offset": "0x1c", "name": "INT", "width": 32, "access": "W1C", "description": "Interrupt.", "confidence": "inferred", "sources": ["related-soc-u-boot"]},
+        {"offset": "0x20", "name": "STAT", "width": 32, "access": "R", "description": "Status.", "confidence": "inferred", "sources": ["related-soc-u-boot"]}
+      ],
+      "notes": [
+        "To restart the chip the vendor kernel writes LD = 1, LOADE = 3, CTRL = 7, after setting the watchdog reset scope in soc_ctrl RESET1. The related SoC watchdog driver uses the same sequence to expire at once.",
+        "The vendor kernel has a driver for this watchdog but the vendor device tree does not enable it."
+      ]
+    },
+    {
+      "id": 403,
+      "name": "per_timer",
+      "title": "Peripheral timers (TMR1)",
+      "subsystem": "timer",
+      "access_type": "mmio",
+      "parent": "per",
+      "compatible": ["cortina,ca-peri"],
+      "phys": "0x12224018", "kseg1": "0xb2224018", "bus": "0x52224018",
+      "irq": [{"controller": "per_ictl", "line": 2}],
+      "confidence": "observed",
+      "sources": ["vendor-device-tree", "console"],
+      "registers": [],
+      "notes": [
+        "The vendor device tree declares a 0x1000-byte window from here (overlapping the whole peripheral block) for the vendor platform driver, which runs a hardware timer called TMR1 on this interrupt. Timer register offsets are not described."
+      ]
+    },
+    {
+      "id": 404,
+      "name": "spi",
+      "title": "SPI controller",
+      "subsystem": "spi",
+      "access_type": "mmio",
+      "parent": "per",
+      "compatible": ["cortina,ca77xx-spi"],
+      "phys": "0x12224098", "kseg1": "0xb2224098", "bus": "0x52224098", "size": "0x40",
+      "irq": [{"controller": "per_ictl", "line": 5}],
+      "clock": "peripheral",
+      "confidence": "confirmed",
+      "sources": ["vendor-device-tree", "console"],
+      "registers": [],
+      "notes": ["Register layout not described yet. The vendor device tree attaches a SLIC (telephony) device on chip select 0, absent from the reference board."]
+    },
+    {
+      "id": 405,
+      "name": "mdio",
+      "title": "MDIO master",
+      "subsystem": "network",
+      "access_type": "mmio",
+      "parent": "per",
+      "phys": "0x122240d8", "kseg1": "0xb22240d8", "bus": "0x522240d8", "size": "0x48",
+      "confidence": "confirmed",
+      "sources": ["vendor-device-tree", "console", "related-soc-u-boot"],
+      "registers": [],
+      "notes": ["Used by the network engine driver. Register layout not described yet. Same offset in the peripheral block of the related SoC."]
+    },
+    {
+      "id": 406,
+      "name": "i2c",
+      "title": "I2C master",
+      "subsystem": "i2c",
+      "access_type": "mmio",
+      "parent": "per",
+      "compatible": ["cortina,ca77xx-i2c"],
+      "phys": "0x12224120", "kseg1": "0xb2224120", "bus": "0x52224120", "size": "0x28",
+      "irq": [{"controller": "per_ictl", "line": 11}],
+      "clock": "peripheral",
+      "confidence": "confirmed",
+      "sources": ["vendor-device-tree", "console"],
+      "registers": [
+        {
+          "offset": "0x0", "name": "CFG", "width": 32, "access": "RW",
+          "confidence": "inferred", "sources": ["related-soc-u-boot"],
+          "fields": [
+            {"name": "CORE_EN", "hi": 0, "lo": 0},
+            {"name": "SOFT_RESET", "hi": 1, "lo": 1},
+            {"name": "BUSYWAIT_EN", "hi": 2, "lo": 2},
+            {"name": "STRETCH_EN", "hi": 3, "lo": 3},
+            {"name": "ARB_EN", "hi": 4, "lo": 4},
+            {"name": "CLKSYNC_EN", "hi": 5, "lo": 5},
+            {"name": "SPIKE_CNT", "hi": 11, "lo": 8},
+            {"name": "PRER", "hi": 31, "lo": 16, "description": "Clock prescaler."}
+          ]
+        },
+        {
+          "offset": "0x4", "name": "CTRL", "width": 32, "access": "RW",
+          "confidence": "inferred", "sources": ["related-soc-u-boot"],
+          "fields": [
+            {"name": "DONE", "hi": 0, "lo": 0},
+            {"name": "ACK_IN", "hi": 3, "lo": 3},
+            {"name": "WRITE", "hi": 4, "lo": 4},
+            {"name": "READ", "hi": 5, "lo": 5},
+            {"name": "STOP", "hi": 6, "lo": 6},
+            {"name": "START", "hi": 7, "lo": 7}
+          ]
+        },
+        {"offset": "0x8", "name": "TXR", "width": 32, "access": "W", "description": "Transmit byte.", "confidence": "inferred", "sources": ["related-soc-u-boot"]},
+        {"offset": "0xc", "name": "RXR", "width": 32, "access": "R", "description": "Received byte.", "confidence": "inferred", "sources": ["related-soc-u-boot"]},
+        {
+          "offset": "0x10", "name": "ACK", "width": 32, "access": "R",
+          "confidence": "inferred", "sources": ["related-soc-u-boot"],
+          "fields": [
+            {"name": "AL", "hi": 0, "lo": 0, "description": "Arbitration lost."},
+            {"name": "BUSY", "hi": 1, "lo": 1},
+            {"name": "ACK_OUT", "hi": 2, "lo": 2}
+          ]
+        },
+        {"offset": "0x14", "name": "IE0", "width": 32, "access": "RW", "confidence": "inferred", "sources": ["related-soc-u-boot"]},
+        {"offset": "0x18", "name": "INT0", "width": 32, "access": "W1C", "confidence": "inferred", "sources": ["related-soc-u-boot"]},
+        {"offset": "0x1c", "name": "IE1", "width": 32, "access": "RW", "confidence": "inferred", "sources": ["related-soc-u-boot"]},
+        {"offset": "0x20", "name": "INT1", "width": 32, "access": "W1C", "confidence": "inferred", "sources": ["related-soc-u-boot"]},
+        {"offset": "0x24", "name": "STAT", "width": 32, "access": "R", "confidence": "inferred", "sources": ["related-soc-u-boot"]}
+      ],
+      "notes": [
+        "Register list taken from the related SoC, whose I2C block has the same offset in the peripheral block and the same size (ten registers). Not checked against this chip.",
+        "Bus speed 100 kHz in the vendor device tree."
+      ]
+    },
+    {
+      "id": 407,
+      "name": "uart",
+      "title": "UART",
+      "subsystem": "uart",
+      "access_type": "mmio",
+      "parent": "per",
+      "compatible": ["cortina,serial"],
+      "size": "0x30",
+      "clock": "peripheral",
+      "confidence": "confirmed",
+      "sources": ["vendor-device-tree", "vendor-kernel", "console", "related-soc-u-boot"],
+      "instances": [
+        {"name": "uart0", "phys": "0x12224148", "kseg1": "0xb2224148", "bus": "0x52224148",
+         "irq": [{"controller": "system_ictl", "line": 4}],
+         "notes": ["Console, 115200 8N1."]},
+        {"name": "uart1", "phys": "0x12224178", "kseg1": "0xb2224178", "bus": "0x52224178",
+         "irq": [{"controller": "system_ictl", "line": 5}]}
+      ],
+      "registers": [
+        {
+          "offset": "0x0", "name": "CFG", "width": 32, "access": "RW",
+          "description": "BAUD_COUNT = peripheral clock / baud rate. The vendor kernel early console writes (125 MHz / 115200) << 8 | 0xe3.",
+          "confidence": "confirmed", "sources": ["vendor-kernel", "related-soc-u-boot"],
+          "fields": [
+            {"name": "CHAR_LEN", "hi": 1, "lo": 0, "values": {"0": "5 bits", "1": "6 bits", "2": "7 bits", "3": "8 bits"}},
+            {"name": "STOP2", "hi": 2, "lo": 2, "description": "Two stop bits."},
+            {"name": "PARITY_SEL", "hi": 3, "lo": 3},
+            {"name": "PARITY_EN", "hi": 4, "lo": 4},
+            {"name": "TX_EN", "hi": 5, "lo": 5},
+            {"name": "RX_EN", "hi": 6, "lo": 6},
+            {"name": "EN", "hi": 7, "lo": 7},
+            {"name": "BAUD_COUNT", "hi": 31, "lo": 8}
+          ]
+        },
+        {"offset": "0x4", "name": "FC", "width": 32, "access": "RW", "description": "Flow control.", "confidence": "inferred", "sources": ["related-soc-u-boot"]},
+        {"offset": "0x8", "name": "RX_SAMPLE", "width": 32, "access": "RW", "description": "Receive sampling point, BAUD_COUNT / 2 (at least 7).", "confidence": "confirmed", "sources": ["vendor-kernel", "related-soc-u-boot"]},
+        {"offset": "0xc", "name": "RT_TUNE", "width": 32, "access": "RW", "description": "Fine tuning of the UART clock.", "confidence": "inferred", "sources": ["related-soc-u-boot"]},
+        {"offset": "0x10", "name": "TX_DATA", "width": 32, "access": "W", "confidence": "confirmed", "sources": ["vendor-kernel", "related-soc-u-boot"]},
+        {"offset": "0x14", "name": "RX_DATA", "width": 32, "access": "R", "confidence": "confirmed", "sources": ["vendor-kernel", "related-soc-u-boot"]},
+        {
+          "offset": "0x18", "name": "INFO", "width": 32, "access": "R",
+          "confidence": "confirmed", "sources": ["vendor-kernel", "related-soc-u-boot"],
+          "fields": [
+            {"name": "RX_FIFO_FULL", "hi": 0, "lo": 0, "confidence": "inferred", "sources": ["related-soc-u-boot"]},
+            {"name": "RX_FIFO_EMPTY", "hi": 1, "lo": 1, "confidence": "inferred", "sources": ["related-soc-u-boot"]},
+            {"name": "TX_FIFO_FULL", "hi": 2, "lo": 2, "confidence": "inferred", "sources": ["related-soc-u-boot"]},
+            {"name": "TX_FIFO_EMPTY", "hi": 3, "lo": 3, "description": "Polled by the vendor kernel early console before each character."}
+          ]
+        },
+        {
+          "offset": "0x1c", "name": "INT_EN0", "width": 32, "access": "RW",
+          "description": "Interrupt enable, same bit layout as INT0. The vendor driver enables 0x60 (RX_NON_EMPTY, TX_EMPTY).",
+          "confidence": "confirmed", "sources": ["vendor-kernel", "related-soc-u-boot"]
+        },
+        {"offset": "0x20", "name": "INT_EN1", "width": 32, "access": "RW", "confidence": "inferred", "sources": ["related-soc-u-boot"]},
+        {
+          "offset": "0x24", "name": "INT0", "width": 32, "access": "W1C",
+          "confidence": "confirmed", "sources": ["vendor-kernel", "related-soc-u-boot"],
+          "fields": [
+            {"name": "TX_OVERRUN", "hi": 0, "lo": 0, "confidence": "inferred", "sources": ["related-soc-u-boot"]},
+            {"name": "RX_STOP_ERR", "hi": 1, "lo": 1, "confidence": "inferred", "sources": ["related-soc-u-boot"]},
+            {"name": "RX_PARITY_ERR", "hi": 2, "lo": 2, "confidence": "inferred", "sources": ["related-soc-u-boot"]},
+            {"name": "RX_OVERRUN", "hi": 3, "lo": 3, "confidence": "inferred", "sources": ["related-soc-u-boot"]},
+            {"name": "RX_UNDERRUN", "hi": 4, "lo": 4, "confidence": "inferred", "sources": ["related-soc-u-boot"]},
+            {"name": "TX_EMPTY", "hi": 5, "lo": 5},
+            {"name": "RX_NON_EMPTY", "hi": 6, "lo": 6}
+          ]
+        },
+        {"offset": "0x28", "name": "INT1", "width": 32, "access": "W1C", "confidence": "inferred", "sources": ["related-soc-u-boot"]},
+        {"offset": "0x2c", "name": "INT_STAT", "width": 32, "access": "R", "confidence": "inferred", "sources": ["related-soc-u-boot"]}
+      ],
+      "notes": [
+        "Not an 8250-compatible UART.",
+        "base_baud reported by the vendor kernel: 7812500 (peripheral clock / 16)."
+      ]
+    },
+    {
+      "id": 408,
+      "name": "gpio",
+      "title": "GPIO, four banks of 32 lines",
+      "subsystem": "gpio",
+      "access_type": "mmio",
+      "parent": "per",
+      "compatible": ["cortina,ca77xx-gpio"],
+      "phys": "0x12224280", "kseg1": "0xb2224280", "bus": "0x52224280", "size": "0x90",
+      "stride": {"var": "bank", "bytes": 36, "count": 4},
+      "irq": [
+        {"controller": "per_ictl", "line": 6, "instance": "bank 0"},
+        {"controller": "per_ictl", "line": 7, "instance": "bank 1"},
+        {"controller": "per_ictl", "line": 8, "instance": "bank 2"},
+        {"controller": "per_ictl", "line": 9, "instance": "bank 3"}
+      ],
+      "confidence": "confirmed",
+      "sources": ["vendor-device-tree", "vendor-kernel", "vendor-u-boot", "boot-firmware", "console", "related-soc-u-boot"],
+      "registers": [
+        {
+          "offset": "0x0", "name": "CFG", "width": 32, "access": "RMW",
+          "description": "Direction, bit n for line n: 1 = input, 0 = output.",
+          "confidence": "confirmed", "sources": ["vendor-kernel", "vendor-u-boot", "related-soc-u-boot"]
+        },
+        {
+          "offset": "0x4", "name": "OUT", "width": 32, "access": "RMW",
+          "description": "Output level.",
+          "confidence": "confirmed", "sources": ["vendor-kernel", "related-soc-u-boot"]
+        },
+        {
+          "offset": "0x8", "name": "IN", "width": 32, "access": "R",
+          "description": "Input level of the lines configured as inputs.",
+          "confidence": "confirmed", "sources": ["vendor-kernel", "vendor-u-boot", "related-soc-u-boot"]
+        },
+        {
+          "offset": "0xc", "name": "LVL", "width": 32, "access": "RMW",
+          "description": "Interrupt trigger type, level or edge. Which bit value selects which is not determined.",
+          "confidence": "observed", "sources": ["vendor-kernel"]
+        },
+        {
+          "offset": "0x10", "name": "EDGE", "width": 32, "access": "RMW",
+          "description": "Interrupt polarity: set for rising edge and for high level.",
+          "confidence": "observed", "sources": ["vendor-kernel"]
+        },
+        {
+          "offset": "0x14", "name": "BOTHEDGE", "width": 32, "access": "RMW",
+          "description": "Set to trigger on both edges.",
+          "confidence": "observed", "sources": ["vendor-kernel"]
+        },
+        {
+          "offset": "0x18", "name": "IE", "width": 32, "access": "RMW",
+          "description": "Interrupt enable mask.",
+          "confidence": "confirmed", "sources": ["vendor-kernel", "related-soc-u-boot"]
+        },
+        {
+          "offset": "0x1c", "name": "INT", "width": 32, "access": "W1C",
+          "description": "Interrupt status; cleared by writing back the bits read.",
+          "confidence": "confirmed", "sources": ["vendor-kernel", "related-soc-u-boot"]
+        },
+        {
+          "offset": "0x20", "name": "STAT", "width": 32, "access": "R",
+          "description": "Defined by the related SoC, not used by the vendor drivers.",
+          "confidence": "inferred", "sources": ["related-soc-u-boot"]
+        }
+      ],
+      "notes": [
+        "Bank n starts at 0x12224280 + 0x24 x n. Line number = 32 x bank + bit.",
+        "A line must be given to the GPIO controller in pinctrl GPIO_MUX_n before use.",
+        "Register names follow the related SoC U-Boot driver."
+      ]
+    }
+  ]
+}

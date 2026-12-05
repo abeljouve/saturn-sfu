@@ -1,0 +1,211 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "saturn-sfu-regs",
+  "title": "Saturn SFU register description",
+  "description": "One file of regs/: SoC address map and blocks, or a board file. Cross-file rules (unique names, address windows, interrupt references) are checked by regs/check.",
+  "type": "object",
+  "required": ["meta"],
+  "additionalProperties": false,
+  "properties": {
+    "meta": {
+      "type": "object",
+      "required": ["soc", "title", "format_version"],
+      "additionalProperties": false,
+      "properties": {
+        "soc": {"type": "string"},
+        "board": {"type": "string"},
+        "title": {"type": "string"},
+        "format_version": {"const": 1}
+      }
+    },
+    "windows": {"type": "array", "items": {"$ref": "#/$defs/window"}},
+    "regions": {"type": "array", "items": {"$ref": "#/$defs/region"}},
+    "blocks": {"type": "array", "items": {"$ref": "#/$defs/block"}},
+    "gpios": {"type": "array", "items": {"$ref": "#/$defs/gpio"}},
+    "i2c": {"type": "array", "items": {"$ref": "#/$defs/i2c_device"}},
+    "notes": {"$ref": "#/$defs/notes"}
+  },
+  "$defs": {
+    "hex": {"type": "string", "pattern": "^0x[0-9a-f]+$"},
+    "lower_name": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+    "upper_name": {"type": "string", "pattern": "^[A-Z][A-Z0-9_]*$"},
+    "notes": {"type": "array", "items": {"type": "string", "minLength": 1}},
+    "confidence": {
+      "enum": ["confirmed", "observed", "inferred"],
+      "description": "confirmed: two or more independent sources agree. observed: seen in one source. inferred: deduced from naming, symmetry or a related SoC."
+    },
+    "sources": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "enum": [
+          "vendor-device-tree", "vendor-kernel", "vendor-u-boot", "vendor-userspace",
+          "boot-firmware", "console", "related-soc-u-boot", "related-soc-linux"
+        ]
+      }
+    },
+    "access": {
+      "enum": ["R", "W", "RW", "RMW", "W1C", "UNK"],
+      "description": "RMW: read-modify-write by software. W1C: write 1 to clear. UNK: accessed, direction not determined."
+    },
+    "irq": {
+      "type": "object",
+      "required": ["controller", "line"],
+      "additionalProperties": false,
+      "properties": {
+        "controller": {"type": "string", "description": "Name of an interrupt controller block or instance."},
+        "line": {"type": "integer", "minimum": 0},
+        "instance": {"type": "string", "description": "Which repeated unit of the block raises this line."}
+      }
+    },
+    "window": {
+      "type": "object",
+      "required": ["bus", "size", "kseg1", "confidence", "sources"],
+      "additionalProperties": false,
+      "properties": {
+        "bus": {"$ref": "#/$defs/hex"},
+        "size": {"$ref": "#/$defs/hex"},
+        "kseg1": {"$ref": "#/$defs/hex"},
+        "confidence": {"$ref": "#/$defs/confidence"},
+        "sources": {"$ref": "#/$defs/sources"},
+        "notes": {"$ref": "#/$defs/notes"}
+      }
+    },
+    "region": {
+      "type": "object",
+      "required": ["name", "title", "confidence", "sources"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {"$ref": "#/$defs/lower_name"},
+        "title": {"type": "string"},
+        "parent": {"type": "string"},
+        "phys": {"$ref": "#/$defs/hex"},
+        "kseg1": {"$ref": "#/$defs/hex"},
+        "bus": {"$ref": "#/$defs/hex"},
+        "size": {"$ref": "#/$defs/hex"},
+        "confidence": {"$ref": "#/$defs/confidence"},
+        "sources": {"$ref": "#/$defs/sources"},
+        "notes": {"$ref": "#/$defs/notes"}
+      }
+    },
+    "instance": {
+      "type": "object",
+      "required": ["name"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {"$ref": "#/$defs/lower_name"},
+        "parent": {"type": "string"},
+        "phys": {"$ref": "#/$defs/hex"},
+        "kseg1": {"$ref": "#/$defs/hex"},
+        "bus": {"$ref": "#/$defs/hex"},
+        "irq": {"type": "array", "items": {"$ref": "#/$defs/irq"}},
+        "notes": {"$ref": "#/$defs/notes"}
+      }
+    },
+    "block": {
+      "type": "object",
+      "required": ["id", "name", "title", "subsystem", "access_type", "confidence", "sources", "registers"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type": "integer", "minimum": 0},
+        "name": {"$ref": "#/$defs/lower_name"},
+        "title": {"type": "string"},
+        "subsystem": {"type": "string"},
+        "access_type": {
+          "enum": ["mmio", "cp0"],
+          "description": "mmio: offsets are byte offsets from the block base. cp0: offsets are coprocessor 0 register numbers."
+        },
+        "parent": {"type": "string"},
+        "compatible": {"type": "array", "items": {"type": "string"}},
+        "phys": {"$ref": "#/$defs/hex"},
+        "kseg1": {"$ref": "#/$defs/hex"},
+        "bus": {"$ref": "#/$defs/hex"},
+        "size": {"$ref": "#/$defs/hex"},
+        "stride": {
+          "type": "object",
+          "required": ["var", "bytes", "count"],
+          "additionalProperties": false,
+          "properties": {
+            "var": {"type": "string"},
+            "bytes": {"type": "integer", "minimum": 1},
+            "count": {"type": "integer", "minimum": 1}
+          }
+        },
+        "instances": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/instance"}},
+        "irq": {"type": "array", "items": {"$ref": "#/$defs/irq"}},
+        "clock": {"type": "string"},
+        "interrupt_controller": {"type": "boolean"},
+        "lines": {"type": "integer", "minimum": 1},
+        "confidence": {"$ref": "#/$defs/confidence"},
+        "sources": {"$ref": "#/$defs/sources"},
+        "registers": {"type": "array", "items": {"$ref": "#/$defs/register"}},
+        "notes": {"$ref": "#/$defs/notes"}
+      }
+    },
+    "register": {
+      "type": "object",
+      "required": ["offset", "name", "width", "access"],
+      "additionalProperties": false,
+      "properties": {
+        "offset": {"$ref": "#/$defs/hex"},
+        "name": {"$ref": "#/$defs/upper_name"},
+        "width": {"enum": [8, 16, 32]},
+        "access": {"$ref": "#/$defs/access"},
+        "count": {"type": "integer", "minimum": 1, "description": "Array of identical consecutive registers."},
+        "description": {"type": "string"},
+        "confidence": {"$ref": "#/$defs/confidence"},
+        "sources": {"$ref": "#/$defs/sources"},
+        "fields": {"type": "array", "items": {"$ref": "#/$defs/field"}}
+      }
+    },
+    "field": {
+      "type": "object",
+      "required": ["name", "hi", "lo"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {"$ref": "#/$defs/upper_name"},
+        "hi": {"type": "integer", "minimum": 0},
+        "lo": {"type": "integer", "minimum": 0},
+        "access": {"$ref": "#/$defs/access"},
+        "description": {"type": "string"},
+        "values": {
+          "type": "object",
+          "propertyNames": {"pattern": "^[0-9]+$"},
+          "additionalProperties": {"type": "string"}
+        },
+        "confidence": {"$ref": "#/$defs/confidence"},
+        "sources": {"$ref": "#/$defs/sources"}
+      }
+    },
+    "gpio": {
+      "type": "object",
+      "required": ["gpio", "bank", "bit", "name", "direction", "description", "confidence", "sources"],
+      "additionalProperties": false,
+      "properties": {
+        "gpio": {"type": "integer", "minimum": 0},
+        "bank": {"type": "integer", "minimum": 0},
+        "bit": {"type": "integer", "minimum": 0, "maximum": 31},
+        "name": {"$ref": "#/$defs/upper_name"},
+        "direction": {"enum": ["in", "out", "inout"]},
+        "active": {"enum": ["low", "high"]},
+        "description": {"type": "string"},
+        "confidence": {"$ref": "#/$defs/confidence"},
+        "sources": {"$ref": "#/$defs/sources"},
+        "notes": {"$ref": "#/$defs/notes"}
+      }
+    },
+    "i2c_device": {
+      "type": "object",
+      "required": ["bus", "address", "device", "confidence", "sources"],
+      "additionalProperties": false,
+      "properties": {
+        "bus": {"type": "string"},
+        "address": {"$ref": "#/$defs/hex"},
+        "device": {"type": "string"},
+        "confidence": {"$ref": "#/$defs/confidence"},
+        "sources": {"$ref": "#/$defs/sources"},
+        "notes": {"$ref": "#/$defs/notes"}
+      }
+    }
+  }
+}

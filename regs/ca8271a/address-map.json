@@ -1,0 +1,142 @@
+{
+  "meta": {
+    "soc": "CA8271A",
+    "title": "Address views and top-level regions",
+    "format_version": 1
+  },
+  "windows": [
+    {
+      "bus": "0x42040000", "size": "0x20000", "kseg1": "0xb2040000",
+      "confidence": "observed", "sources": ["vendor-kernel"]
+    },
+    {
+      "bus": "0x50000000", "size": "0x4000000", "kseg1": "0xb0000000",
+      "confidence": "observed", "sources": ["vendor-kernel"]
+    },
+    {
+      "bus": "0xd0000000", "size": "0x200000", "kseg1": "0xb4000000",
+      "confidence": "observed", "sources": ["vendor-kernel"]
+    },
+    {
+      "bus": "0xc0000000", "size": "0x200000", "kseg1": "0xb4200000",
+      "confidence": "observed", "sources": ["vendor-kernel"]
+    },
+    {
+      "bus": "0x60000000", "size": "0x2000000", "kseg1": "0xbe000000",
+      "confidence": "observed", "sources": ["vendor-kernel"],
+      "notes": ["Tested before the 0x40000000 window, so bus 0x46000000-0x47ffffff and 0x60000000-0x61ffffff both land on 0xbe000000. Whether the hardware decodes both is not known."]
+    },
+    {
+      "bus": "0x40000000", "size": "0x8000000", "kseg1": "0xb8000000",
+      "confidence": "observed", "sources": ["vendor-kernel"]
+    },
+    {
+      "bus": "0xfffffff8", "size": "0x8", "kseg1": "0xbffffff8",
+      "confidence": "observed", "sources": ["vendor-kernel"]
+    }
+  ],
+  "regions": [
+    {
+      "name": "ddr",
+      "title": "DDR3 SDRAM",
+      "phys": "0x0", "kseg1": "0xa0000000", "size": "0x10000000",
+      "confidence": "confirmed", "sources": ["vendor-device-tree", "console", "boot-firmware"],
+      "notes": ["256 MiB on the reference board. Also reachable cached through KSEG0 at 0x80000000."]
+    },
+    {
+      "name": "per",
+      "title": "Peripheral block (PER): flash controllers, UART, I2C, SPI, GPIO, MDIO, watchdog",
+      "phys": "0x12220000", "kseg1": "0xb2220000", "bus": "0x52220000", "size": "0x10000",
+      "confidence": "observed", "sources": ["vendor-kernel"],
+      "notes": ["Extent is the range the vendor kernel maps one to one; the decoded size of the block is not known."]
+    },
+    {
+      "name": "chip_rev",
+      "title": "Chip revision byte",
+      "phys": "0x1205fffc", "kseg1": "0xb205fffc", "bus": "0x4205fffc", "size": "0x4",
+      "confidence": "observed", "sources": ["vendor-kernel"],
+      "notes": ["The vendor kernel calls this the SSB area. It reads one byte here to tell the chip revision, and falls back to matching boot ROM version strings. It maps the bus address through the TLB; the KSEG1 alias is derived from the address windows and not tested."]
+    },
+    {
+      "name": "ne",
+      "title": "Network engine",
+      "phys": "0x14000000", "kseg1": "0xb4000000", "bus": "0xd0000000", "size": "0x40000",
+      "confidence": "confirmed", "sources": ["vendor-device-tree", "vendor-kernel", "console"],
+      "notes": ["Extent is the range the vendor kernel maps one to one. Sub-blocks below are register windows of the vendor network driver; their contents are not described yet."]
+    },
+    {
+      "name": "ne_core",
+      "title": "NI, L2/L3 forwarding engines, queue manager",
+      "parent": "ne",
+      "phys": "0x14000000", "kseg1": "0xb4000000", "bus": "0xd0000000", "size": "0xa000",
+      "confidence": "confirmed", "sources": ["vendor-device-tree", "console"]
+    },
+    {
+      "name": "ne_dma_lso",
+      "title": "DMA and large send offload",
+      "parent": "ne",
+      "phys": "0x1400a000", "kseg1": "0xb400a000", "bus": "0xd000a000", "size": "0x900",
+      "confidence": "confirmed", "sources": ["vendor-device-tree", "console"],
+      "notes": ["The disabled audio (SSP) nodes of the vendor device tree point inside and next to this window: 0x1400a064, 0x1400aa80, 0x1400ab80, and an interrupt controller at 0x1400ae08."]
+    },
+    {
+      "name": "ne_gphy",
+      "title": "Integrated gigabit PHY",
+      "parent": "ne",
+      "phys": "0x1400b000", "kseg1": "0xb400b000", "bus": "0xd000b000", "size": "0x1000",
+      "confidence": "confirmed", "sources": ["vendor-device-tree", "console"]
+    },
+    {
+      "name": "ne_xfi",
+      "title": "XFI (two 10G ports)",
+      "parent": "ne",
+      "phys": "0x1400c000", "kseg1": "0xb400c000", "bus": "0xd000c000", "size": "0x2124",
+      "confidence": "confirmed", "sources": ["vendor-device-tree", "console"],
+      "notes": ["Overlaps the PTP window by 0x124 bytes, as declared by the vendor device tree."]
+    },
+    {
+      "name": "ne_ptp",
+      "title": "Precision time protocol",
+      "parent": "ne",
+      "phys": "0x1400e000", "kseg1": "0xb400e000", "bus": "0xd000e000", "size": "0x40",
+      "confidence": "confirmed", "sources": ["vendor-device-tree", "console"]
+    },
+    {
+      "name": "ne_sram",
+      "title": "Network engine SRAM",
+      "phys": "0x18000000", "kseg1": "0xb8000000", "bus": "0x40000000", "size": "0x40000",
+      "confidence": "confirmed", "sources": ["vendor-device-tree", "console"]
+    },
+    {
+      "name": "boot_sram",
+      "title": "On-chip RAM used by the second boot stage",
+      "phys": "0x18054e00", "kseg1": "0xb8054e00",
+      "confidence": "observed", "sources": ["boot-firmware"],
+      "notes": ["The second boot stage is linked at KSEG0 0x98054e00 and uses memory up to 0x98074c50 before DRAM is initialised. The extent of this RAM is not known."]
+    },
+    {
+      "name": "global",
+      "title": "SoC control (GLOBAL): identification, straps, resets, pin multiplexing, interrupt controllers, eFuse, clocks",
+      "phys": "0x1c100000", "kseg1": "0xbc100000", "bus": "0x44100000", "size": "0x10000",
+      "confidence": "confirmed", "sources": ["vendor-device-tree", "vendor-kernel", "boot-firmware"],
+      "notes": [
+        "Extent is the range the vendor kernel maps one to one.",
+        "The boot firmware accesses many registers in 0x1c108000-0x1c108864 and a few in 0x1c10c000-0x1c10c00c during DRAM initialisation; their role is not described (inferred: DRAM controller or pad control)."
+      ]
+    },
+    {
+      "name": "global_pe",
+      "title": "Hardware semaphores and packet engine IPC",
+      "phys": "0x1c110000", "kseg1": "0xbc110000", "bus": "0x44110000", "size": "0x110",
+      "confidence": "observed", "sources": ["vendor-device-tree", "vendor-kernel"],
+      "notes": ["The vendor kernel maps the bus address through the TLB, not the KSEG1 alias; the KSEG1 alias is derived from the address windows and not tested."]
+    },
+    {
+      "name": "xram",
+      "title": "Network engine XRAM",
+      "bus": "0xf4500000", "size": "0x2000",
+      "confidence": "confirmed", "sources": ["vendor-device-tree", "console"],
+      "notes": ["The vendor kernel maps the bus address 0xf4500000 directly through the TLB. The address windows would send it to physical 0x14500000; which of the two the hardware decodes is not known, so no physical address is given."]
+    }
+  ]
+}

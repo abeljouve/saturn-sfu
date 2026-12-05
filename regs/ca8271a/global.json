@@ -1,0 +1,263 @@
+{
+  "meta": {
+    "soc": "CA8271A",
+    "title": "SoC control (GLOBAL): identification, straps, resets, pin multiplexing, clocks, eFuse, thermal sensor",
+    "format_version": 1
+  },
+  "blocks": [
+    {
+      "id": 100,
+      "name": "soc_ctrl",
+      "title": "SoC control registers",
+      "subsystem": "global",
+      "access_type": "mmio",
+      "parent": "global",
+      "compatible": ["cortina,saturn-sfu", "cortina,rst-mgr"],
+      "phys": "0x1c100000", "kseg1": "0xbc100000", "bus": "0x44100000",
+      "confidence": "confirmed",
+      "sources": ["vendor-device-tree", "vendor-kernel", "boot-firmware", "console"],
+      "registers": [
+        {
+          "offset": "0x0", "name": "JTAG_ID", "width": 32, "access": "R",
+          "description": "Chip identification.",
+          "confidence": "confirmed", "sources": ["vendor-device-tree", "vendor-kernel", "console"],
+          "fields": [
+            {"name": "VENDOR_ID", "hi": 11, "lo": 0, "description": "0x8f3 on the reference board."},
+            {"name": "CHIP_ID", "hi": 27, "lo": 12, "description": "0xa17c on the reference board. The vendor kernel also accepts 0xa17d and 0x10d for this platform."}
+          ]
+        },
+        {
+          "offset": "0x4", "name": "REG_004", "width": 32, "access": "UNK",
+          "description": "Accessed by the boot firmware. Role not known.",
+          "confidence": "observed", "sources": ["boot-firmware"]
+        },
+        {
+          "offset": "0x8", "name": "REG_008", "width": 32, "access": "UNK",
+          "description": "Accessed by the boot firmware. Role not known.",
+          "confidence": "observed", "sources": ["boot-firmware"]
+        },
+        {
+          "offset": "0xc", "name": "REG_00C", "width": 32, "access": "UNK",
+          "description": "Accessed by the boot firmware. Role not known.",
+          "confidence": "observed", "sources": ["boot-firmware"]
+        },
+        {
+          "offset": "0x28", "name": "RESET0", "width": 32, "access": "RMW",
+          "description": "Block reset controls, one bit per block. A set bit holds the block in reset.",
+          "confidence": "confirmed", "sources": ["vendor-device-tree", "vendor-kernel", "boot-firmware", "console"],
+          "fields": [
+            {"name": "NI_RESET", "hi": 0, "lo": 0, "confidence": "observed", "sources": ["vendor-device-tree"]},
+            {"name": "L2FE_RESET", "hi": 1, "lo": 1, "confidence": "observed", "sources": ["vendor-device-tree"]},
+            {"name": "L2TM_RESET", "hi": 2, "lo": 2, "confidence": "observed", "sources": ["vendor-device-tree"]},
+            {"name": "L3FE_RESET", "hi": 3, "lo": 3, "confidence": "observed", "sources": ["vendor-device-tree"]},
+            {"name": "SDRAM_RESET", "hi": 4, "lo": 4, "description": "Network engine buffer memory, named sdram_reset by the vendor device tree.", "confidence": "observed", "sources": ["vendor-device-tree"]},
+            {"name": "TQM_RESET", "hi": 5, "lo": 5, "confidence": "observed", "sources": ["vendor-device-tree"]},
+            {"name": "DMA_RESET", "hi": 16, "lo": 16, "confidence": "confirmed", "sources": ["vendor-device-tree", "console"]},
+            {"name": "PE_RESET", "hi": 19, "lo": 19, "description": "Packet engine core.", "confidence": "observed", "sources": ["vendor-device-tree"]},
+            {"name": "RCPU_RESET", "hi": 21, "lo": 21, "description": "Set by the vendor kernel on restart.", "confidence": "observed", "sources": ["vendor-device-tree", "vendor-kernel"]},
+            {"name": "PE_ATU_RESET", "hi": 24, "lo": 24, "confidence": "observed", "sources": ["vendor-device-tree"]},
+            {"name": "FBM_RESET", "hi": 26, "lo": 26, "confidence": "observed", "sources": ["vendor-device-tree"]}
+          ]
+        },
+        {
+          "offset": "0x34", "name": "STRAP", "width": 32, "access": "R",
+          "description": "Boot straps, printed as GLOBAL_STRAP by the boot ROM. Reads 0x8888 on the reference board. The boot firmware derives the boot device and serial NAND options from it; that decoding is not described here.",
+          "confidence": "confirmed", "sources": ["vendor-device-tree", "vendor-kernel", "boot-firmware", "console"],
+          "fields": [
+            {
+              "name": "CPU_CLK_SEL", "hi": 2, "lo": 1,
+              "description": "Default CPU clock when the CPU PLL override is off. The reference board value 0 matches the 666 MHz clock printed at boot.",
+              "values": {"0": "666.67 MHz", "1": "500 MHz", "2": "200 MHz", "3": "200 MHz"},
+              "confidence": "confirmed", "sources": ["vendor-kernel", "console"]
+            }
+          ]
+        },
+        {
+          "offset": "0x40", "name": "REG_040", "width": 32, "access": "UNK",
+          "description": "Accessed by the boot firmware. Role not known.",
+          "confidence": "observed", "sources": ["boot-firmware"]
+        },
+        {
+          "offset": "0x48", "name": "RESET1", "width": 32, "access": "RMW",
+          "description": "Second reset register. The vendor kernel writes 0x3d0 here, then fires the peripheral watchdog, to restart the chip.",
+          "confidence": "confirmed", "sources": ["vendor-device-tree", "vendor-kernel", "console"],
+          "fields": [
+            {"name": "WDT_RESET_SUB", "hi": 4, "lo": 4, "description": "Name from the related SoC watchdog driver, which sets the same bit pattern before a watchdog reset.", "confidence": "inferred", "sources": ["related-soc-u-boot", "vendor-kernel"]},
+            {"name": "WDT_RESET_ALL_BLOCK", "hi": 6, "lo": 6, "confidence": "inferred", "sources": ["related-soc-u-boot", "vendor-kernel"]},
+            {"name": "WDT_RESET_REMAP", "hi": 7, "lo": 7, "confidence": "inferred", "sources": ["related-soc-u-boot", "vendor-kernel"]},
+            {"name": "WDT_RESET_8", "hi": 8, "lo": 8, "description": "Set on restart. Named WDT_EXT_RESET on the related SoC, where the external reset is bit 8; here the device tree puts the external reset at bit 9.", "confidence": "inferred", "sources": ["related-soc-u-boot", "vendor-kernel"]},
+            {"name": "EXT_RESET", "hi": 9, "lo": 9, "description": "External reset output, used by the network engine driver.", "confidence": "observed", "sources": ["vendor-device-tree", "vendor-kernel"]}
+          ]
+        },
+        {
+          "offset": "0x68", "name": "REG_068", "width": 32, "access": "UNK",
+          "description": "Accessed by the boot firmware, just after the pin multiplexing registers. Role not known.",
+          "confidence": "observed", "sources": ["boot-firmware"]
+        },
+        {
+          "offset": "0xcc", "name": "REG_0CC", "width": 32, "access": "W",
+          "description": "The vendor userspace writes 0x4000 here before loading firmware into the packet engine core. Role not known.",
+          "confidence": "observed", "sources": ["vendor-userspace"]
+        },
+        {
+          "offset": "0xf8", "name": "REG_0F8", "width": 32, "access": "RMW",
+          "description": "The vendor kernel sets bit 9 on restart. Role not known.",
+          "confidence": "observed", "sources": ["vendor-kernel"]
+        },
+        {
+          "offset": "0xfc", "name": "REG_0FC", "width": 32, "access": "UNK",
+          "description": "Accessed by the boot firmware. Role not known.",
+          "confidence": "observed", "sources": ["boot-firmware"]
+        },
+        {
+          "offset": "0x10c", "name": "REG_10C", "width": 32, "access": "UNK",
+          "description": "Accessed by the boot firmware. Role not known; a JTAG TAP control register is a candidate, not verified.",
+          "confidence": "observed", "sources": ["boot-firmware"]
+        },
+        {
+          "offset": "0x158", "name": "REG_158", "width": 32, "access": "UNK",
+          "description": "Accessed by the boot firmware. Role not known.",
+          "confidence": "observed", "sources": ["boot-firmware"]
+        }
+      ],
+      "notes": [
+        "The boot ROM prints a GLOBAL_JTAG_TAP_CONTROL register in its exception dump; its offset is not known.",
+        "No pull-up or pull-down control register has been identified."
+      ]
+    },
+    {
+      "id": 101,
+      "name": "pinctrl",
+      "title": "Pin multiplexing",
+      "subsystem": "global",
+      "access_type": "mmio",
+      "parent": "global",
+      "compatible": ["cortina,saturn-pinctrl"],
+      "phys": "0x1c100050", "kseg1": "0xbc100050", "bus": "0x44100050", "size": "0x18",
+      "confidence": "confirmed", "sources": ["vendor-device-tree", "vendor-kernel", "boot-firmware", "console"],
+      "registers": [
+        {
+          "offset": "0x0", "name": "PMUX_0", "width": 32, "access": "RMW",
+          "description": "Function select bits for shared pins.",
+          "confidence": "observed", "sources": ["vendor-device-tree", "console"],
+          "fields": [
+            {"name": "SFLASH_MULTI_IO", "hi": 18, "lo": 18, "description": "Set to route the extra data lines of the serial flash (quad I/O). Pin group PMUX_024 in the vendor device tree."}
+          ]
+        },
+        {
+          "offset": "0x8", "name": "GPIO_MUX_0", "width": 32, "access": "RMW",
+          "description": "GPIO bank 0: a set bit gives the pin to the GPIO controller, bit n is pin n of the bank.",
+          "confidence": "confirmed", "sources": ["vendor-device-tree", "vendor-kernel", "console"]
+        },
+        {
+          "offset": "0xc", "name": "GPIO_MUX_1", "width": 32, "access": "RMW",
+          "description": "GPIO bank 1, same layout as GPIO_MUX_0.",
+          "confidence": "observed", "sources": ["vendor-device-tree", "vendor-kernel"]
+        },
+        {
+          "offset": "0x10", "name": "GPIO_MUX_2", "width": 32, "access": "RMW",
+          "description": "GPIO bank 2, same layout as GPIO_MUX_0.",
+          "confidence": "observed", "sources": ["vendor-device-tree", "vendor-kernel"]
+        },
+        {
+          "offset": "0x14", "name": "GPIO_MUX_3", "width": 32, "access": "RMW",
+          "description": "GPIO bank 3, same layout as GPIO_MUX_0.",
+          "confidence": "observed", "sources": ["vendor-device-tree", "vendor-kernel"]
+        }
+      ],
+      "notes": [
+        "No ball names are known: the vendor firmware carries no pin name table.",
+        "The register at offset 0x4 is not described."
+      ]
+    },
+    {
+      "id": 102,
+      "name": "thermal",
+      "title": "Thermal sensor",
+      "subsystem": "global",
+      "access_type": "mmio",
+      "parent": "global",
+      "compatible": ["cortina,thermal-sensor"],
+      "phys": "0x1c10017c", "kseg1": "0xbc10017c", "bus": "0x4410017c", "size": "0x10",
+      "confidence": "confirmed", "sources": ["vendor-device-tree", "console"],
+      "registers": [],
+      "notes": ["Register layout not described yet. The vendor kernel prints the die temperature in degrees Celsius."]
+    },
+    {
+      "id": 103,
+      "name": "efuse",
+      "title": "eFuse (OTP) controller",
+      "subsystem": "global",
+      "access_type": "mmio",
+      "parent": "global",
+      "compatible": ["cortina,cortina-efuse"],
+      "phys": "0x1c100190", "kseg1": "0xbc100190", "bus": "0x44100190", "size": "0x14",
+      "confidence": "observed", "sources": ["vendor-device-tree"],
+      "registers": [],
+      "notes": [
+        "Register layout not described yet.",
+        "The vendor device tree declares 32 groups with redundancy, and these logical cells (byte offset, size): uuid 0x0 (4), hvsid 0x4 (4), param 0xc (4), patch 0x10 (16), calib 0x20 (32). The network engine driver consumes param and calib.",
+        "The boot firmware reads a boot image index from the OTP; the access path is not described.",
+        "The boot ROM reports an OTP clock of 62 MHz."
+      ]
+    },
+    {
+      "id": 104,
+      "name": "clock",
+      "title": "Clock generation",
+      "subsystem": "global",
+      "access_type": "mmio",
+      "parent": "global",
+      "compatible": ["cortina,saturn-sfu"],
+      "phys": "0x1c109000", "kseg1": "0xbc109000", "bus": "0x44109000", "size": "0x40",
+      "confidence": "confirmed", "sources": ["vendor-device-tree", "vendor-kernel", "boot-firmware"],
+      "registers": [
+        {
+          "offset": "0x8", "name": "CPLL", "width": 32, "access": "R",
+          "description": "Core PLL setting. With PLL_MODE set, F = (PLL_MULT + 3) x 25 MHz; otherwise F = 25 MHz / (PLL_PREDIV + 2) x (PLL_MULT + 3). 2000 MHz on the reference board. 25 MHz is the reference clock assumed by the vendor kernel.",
+          "confidence": "observed", "sources": ["vendor-kernel", "console"],
+          "fields": [
+            {"name": "PLL_MULT", "hi": 7, "lo": 0},
+            {"name": "PLL_PREDIV", "hi": 11, "lo": 10},
+            {"name": "PLL_MODE", "hi": 12, "lo": 12}
+          ]
+        },
+        {
+          "offset": "0x10", "name": "CLK_DIV0", "width": 32, "access": "R",
+          "description": "Dividers of the CPU and core clocks. Field positions not described.",
+          "confidence": "confirmed", "sources": ["vendor-kernel", "boot-firmware"]
+        },
+        {
+          "offset": "0x14", "name": "CLK_DIV1", "width": 32, "access": "R",
+          "description": "Dividers of the EAXI, I/O and Ethernet reference clocks. Field positions not described.",
+          "confidence": "confirmed", "sources": ["vendor-kernel", "boot-firmware"]
+        },
+        {
+          "offset": "0x28", "name": "CPU_PLL", "width": 32, "access": "RW",
+          "description": "CPU clock override. With CPU_PLL_EN set, F_cpu = F_base / (2 x CPU_PLL_DIV) x CPU_PLL_MULT, F_base being 2000 MHz or 1000 MHz depending on STRAP.CPU_CLK_SEL. With CPU_PLL_EN clear, F_cpu comes from STRAP.CPU_CLK_SEL alone.",
+          "confidence": "confirmed", "sources": ["vendor-kernel", "boot-firmware"],
+          "fields": [
+            {"name": "CPU_PLL_DIV", "hi": 6, "lo": 0, "confidence": "observed", "sources": ["vendor-kernel"]},
+            {"name": "CPU_PLL_MULT", "hi": 14, "lo": 8, "confidence": "observed", "sources": ["vendor-kernel"]},
+            {"name": "CPU_PLL_EN", "hi": 30, "lo": 30, "confidence": "observed", "sources": ["vendor-kernel"]}
+          ]
+        },
+        {
+          "offset": "0x2c", "name": "REG_02C", "width": 32, "access": "UNK",
+          "description": "Accessed by the boot firmware. Role not known.",
+          "confidence": "observed", "sources": ["boot-firmware"]
+        },
+        {
+          "offset": "0x30", "name": "REG_030", "width": 32, "access": "UNK",
+          "description": "Accessed by the boot firmware. Role not known.",
+          "confidence": "observed", "sources": ["boot-firmware"]
+        }
+      ],
+      "notes": [
+        "Clocks on the reference board, as printed at boot: CPLL 2000 MHz, CPU 666.66 MHz, core 333.33 MHz, EAXI 200 MHz, fabric 250 MHz, Ethernet reference 2 250 MHz, peripheral 125 MHz, I/O 100 MHz, OTP 62 MHz.",
+        "The peripheral clock (125 MHz) does not depend on the straps. It feeds the UART, I2C and SPI.",
+        "The CP0 counter runs at the CPU clock."
+      ]
+    }
+  ]
+}

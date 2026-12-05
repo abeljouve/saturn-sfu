@@ -1,0 +1,46 @@
+{
+  "meta": {
+    "soc": "CA8271A",
+    "title": "Packet engine interface: hardware semaphores and IPC",
+    "format_version": 1
+  },
+  "blocks": [
+    {
+      "id": 600,
+      "name": "hwsem",
+      "title": "Hardware semaphores",
+      "subsystem": "pe",
+      "access_type": "mmio",
+      "parent": "global_pe",
+      "compatible": ["cortina,sem"],
+      "phys": "0x1c110000", "kseg1": "0xbc110000", "bus": "0x44110000", "size": "0xc8",
+      "confidence": "observed",
+      "sources": ["vendor-device-tree", "vendor-kernel"],
+      "registers": [
+        {
+          "offset": "0x0", "name": "SEM", "width": 32, "access": "RW", "count": 50,
+          "description": "One word per semaphore. A read that returns non-zero means the semaphore was taken by the reader. Release mechanism not described."
+        }
+      ],
+      "notes": ["The count of 50 assumes the whole 0xc8-byte window holds semaphores."]
+    },
+    {
+      "id": 601,
+      "name": "pe_ipc",
+      "title": "Inter-processor communication with the packet engine",
+      "subsystem": "pe",
+      "access_type": "mmio",
+      "parent": "global_pe",
+      "compatible": ["cortina,ipc"],
+      "phys": "0x1c1100c8", "kseg1": "0xbc1100c8", "bus": "0x441100c8", "size": "0x48",
+      "irq": [{"controller": "ipc0_ictl", "line": 2}],
+      "confidence": "observed",
+      "sources": ["vendor-device-tree", "vendor-kernel", "console"],
+      "registers": [],
+      "notes": [
+        "Register layout not described yet. Messages travel through a shared memory list in DRAM whose location is chosen by software.",
+        "The packet engine core reset is soc_ctrl RESET0.PE_RESET."
+      ]
+    }
+  ]
+}

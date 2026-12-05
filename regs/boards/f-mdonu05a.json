@@ -1,0 +1,93 @@
+{
+  "meta": {
+    "board": "F-MDONU05A",
+    "soc": "CA8271A",
+    "title": "Free F-MDONU05A: GPIO lines and I2C devices",
+    "format_version": 1
+  },
+  "gpios": [
+    {
+      "gpio": 1, "bank": 0, "bit": 1, "name": "DYING_GASP",
+      "direction": "in", "active": "low",
+      "description": "Power loss warning, consumed by the PON driver.",
+      "confidence": "confirmed", "sources": ["vendor-device-tree", "console"]
+    },
+    {
+      "gpio": 2, "bank": 0, "bit": 2, "name": "UNI_SFP_POWER",
+      "direction": "out", "active": "high",
+      "description": "Power to the SFP+ cage of the user port (XFI0). 1 = powered.",
+      "confidence": "confirmed", "sources": ["vendor-userspace", "console"]
+    },
+    {
+      "gpio": 3, "bank": 0, "bit": 3, "name": "WDT_KICK",
+      "direction": "out", "active": "low",
+      "description": "External watchdog input, toggled every 100 ms from early boot by the vendor kernel. If the external watchdog is armed at power-up, a kernel that does not toggle this line early gets reset; not verified.",
+      "confidence": "confirmed", "sources": ["vendor-device-tree", "console"],
+      "notes": ["The vendor device tree also names this line as the reset of a SLIC on the SPI bus, a device absent from the board."]
+    },
+    {
+      "gpio": 4, "bank": 0, "bit": 4, "name": "UNI_SFP_TX_DISABLE",
+      "direction": "out", "active": "high",
+      "description": "TX_DISABLE of the user port SFP+ module (XFI0). 1 = laser off.",
+      "confidence": "confirmed", "sources": ["vendor-userspace", "console"],
+      "notes": ["A vendor SDK table for its own reference design calls this line pon_tx_disable; the board scripts use it for the user port cage."]
+    },
+    {
+      "gpio": 6, "bank": 0, "bit": 6, "name": "MODE_TEST",
+      "direction": "in", "active": "low",
+      "description": "Boot mode input sampled by the bootloader and by the init scripts. Low selects the factory test mode, which boots image bank 0.",
+      "confidence": "confirmed", "sources": ["vendor-u-boot", "vendor-userspace", "console"],
+      "notes": ["No pull is configured by software; an external resistor is expected."]
+    },
+    {
+      "gpio": 7, "bank": 0, "bit": 7, "name": "RESCUE_BANK0",
+      "direction": "in", "active": "low",
+      "description": "Low forces the bootloader to boot image bank 0 without trying bank 1.",
+      "confidence": "confirmed", "sources": ["vendor-u-boot", "vendor-userspace", "console"],
+      "notes": ["No pull is configured by software; an external resistor is expected."]
+    },
+    {
+      "gpio": 9, "bank": 0, "bit": 9, "name": "UNI_SFP_PRESENT",
+      "direction": "in", "active": "low",
+      "description": "Module present in the user port SFP+ cage (XFI0).",
+      "confidence": "confirmed", "sources": ["vendor-userspace", "console"]
+    },
+    {
+      "gpio": 10, "bank": 0, "bit": 10, "name": "PON_POWER",
+      "direction": "out", "active": "high",
+      "description": "Power to the PON optical module. Set to 1 at boot.",
+      "confidence": "confirmed", "sources": ["vendor-userspace", "console"]
+    },
+    {
+      "gpio": 11, "bank": 0, "bit": 11, "name": "WATCHDOG_ENABLE",
+      "direction": "out",
+      "description": "Requested by the vendor PON software under the name watchDog_enable. Effect on this board not verified.",
+      "confidence": "inferred", "sources": ["vendor-userspace", "console"]
+    },
+    {
+      "gpio": 12, "bank": 0, "bit": 12, "name": "PON_PRESENT",
+      "direction": "in", "active": "low",
+      "description": "PON optical module present.",
+      "confidence": "confirmed", "sources": ["vendor-userspace", "console"]
+    },
+    {
+      "gpio": 13, "bank": 0, "bit": 13, "name": "PON_RX_LOS",
+      "direction": "in",
+      "description": "Loss of optical signal on the PON receiver, used as a rising-edge interrupt.",
+      "confidence": "observed", "sources": ["vendor-userspace", "console"]
+    }
+  ],
+  "i2c": [
+    {"bus": "i2c", "address": "0x70", "device": "PCA9544 4-channel I2C multiplexer", "confidence": "confirmed", "sources": ["vendor-userspace", "console"]},
+    {"bus": "mux channel 0", "address": "0x50", "device": "PON module EEPROM, identification page", "confidence": "confirmed", "sources": ["vendor-userspace", "console"]},
+    {"bus": "mux channel 0", "address": "0x51", "device": "PON module EEPROM, diagnostics page", "confidence": "confirmed", "sources": ["vendor-userspace", "console"]},
+    {"bus": "mux channel 2", "address": "0x50", "device": "User port SFP+ module EEPROM, identification page", "confidence": "observed", "sources": ["vendor-userspace"]},
+    {"bus": "mux channel 2", "address": "0x51", "device": "User port SFP+ module EEPROM, diagnostics page", "confidence": "observed", "sources": ["vendor-userspace"]},
+    {"bus": "mux channel 3", "address": "0x59", "device": "LED controller: user port red and green, PON red and green, RJ45 green", "confidence": "observed", "sources": ["vendor-userspace"]}
+  ],
+  "notes": [
+    "GPIO numbers are those of the vendor kernel: 32 x bank + bit, single controller.",
+    "GPIO lines not listed are not used by the vendor software.",
+    "Ball positions of these lines on the CA8271A package are not known."
+  ]
+}
