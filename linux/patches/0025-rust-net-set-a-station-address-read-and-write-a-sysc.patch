@@ -1,0 +1,53 @@
+From 24a50407f695244a3bf8fb4f392ee02c4b49ec14 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 5 Dec 2026 08:34:39 +0100
+Subject: [PATCH 25/27] rust: net: set a station address, read and write a
+ syscon register
+
+Two small additions to the network device abstractions: a device can be
+given a station address that its driver computed or shares with another
+device, and the handle to a system controller register map can read and
+write a register besides updating bits.
+
+---
+ rust/kernel/net/dev.rs | 20 ++++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/rust/kernel/net/dev.rs b/rust/kernel/net/dev.rs
+index d8d1d4a1c..dd53141b8 100644
+--- a/rust/kernel/net/dev.rs
++++ b/rust/kernel/net/dev.rs
+@@ -105,6 +105,12 @@ pub fn uc_count(&self) -> i32 {
+         a
+     }
+ 
++    /// Sets the station address.
++    pub fn set_addr(&self, addr: &[u8; 6]) {
++        // SAFETY: valid device, six readable bytes.
++        unsafe { bindings::eth_hw_addr_set(self.as_raw(), addr.as_ptr()) };
++    }
++
+     /// Sets a random station address.
+     pub fn set_random_addr(&self) {
+         // SAFETY: valid device.
+@@ -351,6 +357,20 @@ pub fn update_bits(&self, reg: u32, mask: u32, val: u32) -> Result {
+         // SAFETY: valid register map by the invariant.
+         to_result(unsafe { bindings::regmap_update_bits(self.0.as_ptr(), reg, mask, val) })
+     }
++
++    /// Reads register `reg`.
++    pub fn read(&self, reg: u32) -> Result<u32> {
++        let mut val = 0;
++        // SAFETY: valid register map by the invariant, valid pointer to the result.
++        to_result(unsafe { bindings::regmap_read(self.0.as_ptr(), reg, &mut val) })?;
++        Ok(val)
++    }
++
++    /// Writes register `reg`.
++    pub fn write(&self, reg: u32, val: u32) -> Result {
++        // SAFETY: valid register map by the invariant.
++        to_result(unsafe { bindings::regmap_write(self.0.as_ptr(), reg, val) })
++    }
+ }
+ 
+ /// An interrupt line requested with [`Device::request_irq`].

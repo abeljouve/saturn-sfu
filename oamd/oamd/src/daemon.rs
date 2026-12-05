@@ -12,9 +12,11 @@
 //!    that a restart of the unit always comes back dark.
 
 use crate::config::{PlatformKind, Settings};
+use crate::epon::Transport;
+use crate::epon::socket::Netlink;
 use crate::log::{Logger, dump};
 use crate::packet::FrameIo;
-use crate::platform::{Bench, Detached, Hardware};
+use crate::platform::{Bench, Detached, Hardware, Kernel};
 use dpoe_oam::MacAddr;
 use onu_oam::{Onu, Output, Permissions};
 use std::io;
@@ -49,8 +51,8 @@ pub fn permissions(settings: &Settings, options: Options) -> Result<Permissions,
         return Ok(Permissions::LISTEN_ONLY);
     }
     if settings.platform == PlatformKind::None {
-        return Err("--transmit needs a platform: no driver binding exists yet, \
-                    and [platform] kind = \"bench\" is for a bench without optics"
+        return Err("--transmit needs a platform: [platform] kind = \"kernel\" for the EPON MAC \
+                    of the unit, \"bench\" for a bench without optics"
             .into());
     }
     if !options.arm_laser {
@@ -63,15 +65,22 @@ pub fn permissions(settings: &Settings, options: Options) -> Result<Permissions,
     if settings.platform == PlatformKind::Bench {
         return Err("--arm-laser: the bench platform has no transmitter to arm".into());
     }
+    // On the kernel platform this is not the last word: the driver has its
+    // own conditions, checked when the control session is opened.
     Ok(Permissions::transmit_and_laser())
 }
 
-/// The hardware the configuration names.
-pub fn hardware(kind: PlatformKind) -> Hardware {
-    match kind {
+/// The hardware the configuration names, bound with the rights of
+/// `permissions`.
+pub fn hardware(settings: &Settings, permissions: Permissions) -> Result<Hardware, String> {
+    Ok(match settings.platform {
         PlatformKind::None => Hardware::Detached(Detached),
         PlatformKind::Bench => Hardware::Bench(Bench::default()),
-    }
+        PlatformKind::Kernel => {
+            let socket: Box<dyn Transport> = Box::new(Netlink::open().map_err(|e| format!("netlink: {e}"))?);
+            Hardware::Kernel(Kernel::open(socket, permissions, settings.onu.mac.0)?)
+        }
+    })
 }
 
 /// The last check before the socket: closed unless the daemon was started
@@ -182,8 +191,9 @@ pub fn run(settings: &Settings, options: Options) -> Result<(), String> {
     }
     log.info(&format!("listening on {} as {}", settings.interface, settings.onu.mac));
     signals::install();
+    let hardware = hardware(settings, permissions)?;
     let onu = Onu::new(settings.onu.clone(), permissions);
-    let mut daemon = Daemon::new(onu, hardware(settings.platform), socket, TxGate::new(options), log);
+    let mut daemon = Daemon::new(onu, hardware, socket, TxGate::new(options), log);
     let clock = move || log.now_ms();
     daemon.start(clock());
     let mut outcome = Ok(());
@@ -266,7 +276,7 @@ kind = \"bench\"
         let wire = Wire { olt, now: now.clone(), queue: VecDeque::new(), sent: Vec::new() };
         let log = Logger::new(Level::Warning, false);
         let onu = Onu::new(settings.onu.clone(), permissions);
-        (Daemon::new(onu, hardware(settings.platform), wire, TxGate::new(options), log), now)
+        (Daemon::new(onu, hardware(&settings, permissions).unwrap(), wire, TxGate::new(options), log), now)
     }
 
     fn run_for(daemon: &mut Daemon<Wire>, now: &Rc<Cell<u64>>, ms: u64) {
@@ -359,6 +369,163 @@ kind = \"bench\"
         assert!(permissions(&settings, laser).unwrap_err().contains("no transmitter"));
         std::fs::write(&path, "00:00:5e:00:53:02\n").unwrap();
         assert!(permissions(&settings, laser).unwrap_err().contains("another unit"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // ---- The kernel platform, against a simulated kernel ----
+
+    use crate::epon::{Refusal, cmd, sim};
+    use std::cell::RefCell;
+
+    type Shared = Rc<RefCell<sim::State>>;
+    type KernelBench = (Daemon<Wire>, Rc<Cell<u64>>, Shared);
+
+    fn kernel_config() -> String {
+        format!("{}[policy]\nacknowledge_unapplied = true\n", CONFIG.replace("kind = \"bench\"", "kind = \"kernel\""))
+    }
+
+    fn tx_kernel() -> sim::State {
+        sim::State { tx_built: true, tx_allowed: true, ..sim::State::default() }
+    }
+
+    fn kernel_daemon(state: sim::State, options: Options, permissions: Permissions) -> Result<KernelBench, String> {
+        let settings = Settings::from_text(&kernel_config()).unwrap();
+        let kernel = sim::Kernel::new(state);
+        let shared = kernel.state.clone();
+        let transport: Box<dyn Transport> = Box::new(kernel);
+        let hardware = Hardware::Kernel(Kernel::open(transport, permissions, settings.onu.mac.0)?);
+        let now = Rc::new(Cell::new(0));
+        let mut olt = Olt::new(OltConfig::new(OLT_MAC, Some(Oui([0x00, 0x00, 0x5E]))));
+        olt.start(0);
+        let wire = Wire { olt, now: now.clone(), queue: VecDeque::new(), sent: Vec::new() };
+        let log = Logger::new(Level::Warning, false);
+        let onu = Onu::new(settings.onu.clone(), permissions);
+        Ok((Daemon::new(onu, hardware, wire, TxGate::new(options), log), now, shared))
+    }
+
+    /// Runs the loop until `until`, the kernel's clock following the
+    /// daemon's.
+    fn run_kernel(d: &mut Daemon<Wire>, now: &Rc<Cell<u64>>, shared: &Shared, until: u64) {
+        let clock = {
+            let now = now.clone();
+            move || now.get()
+        };
+        let mut last = now.get();
+        while now.get() < until {
+            d.turn(&clock).unwrap();
+            shared.borrow_mut().advance(now.get() - last);
+            last = now.get();
+        }
+    }
+
+    const ARMED: Options = Options { transmit: true, arm_laser: true };
+
+    #[test]
+    fn the_kernel_platform_brings_a_link_into_service_under_an_unlocked_session() {
+        let (mut d, now, shared) = kernel_daemon(tx_kernel(), ARMED, Permissions::transmit_and_laser()).unwrap();
+        d.start(0);
+        run_kernel(&mut d, &now, &shared, 3_000);
+        assert_eq!(*d.io.olt.verdict(), Verdict::InService);
+        assert!(d.onu.in_service());
+        {
+            let k = shared.borrow();
+            assert!(k.armed && k.laser && k.registered);
+            assert!(matches!(k.session, Some((_, _, _, true))));
+            assert_eq!((k.traffic, k.encrypted), (1, 1));
+            // The key the OLT was sent is the one the kernel was given.
+            let number = d.io.olt.active_key().unwrap();
+            let loaded = k.keys.iter().find(|key| key.1 == number).unwrap();
+            assert_eq!(d.io.olt.key(number).unwrap(), &loaded.2[..]);
+        }
+        // Stopping the daemon takes everything back, in the kernel too.
+        d.stop();
+        assert!(shared.borrow().dark());
+        assert!(!shared.borrow().keys.iter().any(|_| true));
+    }
+
+    #[test]
+    fn a_listening_daemon_sends_the_kernel_no_command() {
+        let (mut d, now, shared) = kernel_daemon(tx_kernel(), Options::default(), Permissions::LISTEN_ONLY).unwrap();
+        d.start(0);
+        run_kernel(&mut d, &now, &shared, 5_000);
+        d.stop();
+        let k = shared.borrow();
+        assert!(k.journal.is_empty(), "{:?}", k.journal);
+        assert!(k.session.is_none() && k.dark() && !k.lit);
+        assert!(d.io.sent.is_empty());
+    }
+
+    #[test]
+    fn a_daemon_without_the_laser_right_never_arms_the_kernel() {
+        let transmit = Options { transmit: true, arm_laser: false };
+        let (mut d, now, shared) = kernel_daemon(tx_kernel(), transmit, Permissions::transmit()).unwrap();
+        d.start(0);
+        run_kernel(&mut d, &now, &shared, 5_000);
+        let k = shared.borrow();
+        assert!(matches!(k.session, Some((_, _, _, false))));
+        assert!(k.dark() && !k.lit);
+        // It forced the dark state at start, and asked for nothing else
+        // that could open a gate.
+        assert_eq!(
+            k.journal[..3],
+            [(cmd::SESSION_OPEN, Ok(())), (cmd::SET_REGISTRATION, Ok(())), (cmd::SET_LASER, Ok(()))]
+        );
+        assert!(k.journal.iter().all(|(_, result)| result.is_ok()));
+        assert!(!d.onu.in_service());
+    }
+
+    #[test]
+    fn a_kernel_that_will_not_transmit_stops_the_daemon_at_start() {
+        let open =
+            |state: sim::State| kernel_daemon(state, ARMED, Permissions::transmit_and_laser()).map(|_| ()).unwrap_err();
+        assert!(open(sim::State::default()).contains("built without transmit support"));
+        assert!(open(sim::State { tx_built: true, ..sim::State::default() }).contains("device tree"));
+        assert!(open(sim::State { mac: [2, 0, 0, 0, 0, 9], ..tx_kernel() }).contains("another unit"));
+        assert!(open(sim::State { tripped: 1, ..tx_kernel() }).contains("locked until reboot"));
+        assert!(open(sim::State { foreign_session: true, ..tx_kernel() }).contains("another process"));
+        assert!(open(sim::State { present: false, ..tx_kernel() }).contains("EPON driver"));
+    }
+
+    #[test]
+    fn a_daemon_that_hangs_loses_its_session_and_does_not_get_it_back() {
+        let (mut d, now, shared) = kernel_daemon(tx_kernel(), ARMED, Permissions::transmit_and_laser()).unwrap();
+        d.start(0);
+        run_kernel(&mut d, &now, &shared, 3_000);
+        assert!(d.onu.in_service() && shared.borrow().registered);
+        // The loop stops turning for longer than the session allows.
+        shared.borrow_mut().advance(u64::from(crate::platform::SESSION_TIMEOUT_MS) + 1);
+        assert!(shared.borrow().dark() && shared.borrow().session.is_none());
+        // It wakes up: the link is gone, and nothing it asks is granted.
+        let before = shared.borrow().journal.len();
+        run_kernel(&mut d, &now, &shared, 10_000);
+        assert!(!d.onu.in_service());
+        let k = shared.borrow();
+        assert!(k.dark() && k.session.is_none());
+        assert_eq!(k.journal[before], (cmd::KEEPALIVE, Err(Refusal::NoSession)));
+        assert!(k.journal[before..].iter().all(|(_, result)| result.is_err()));
+    }
+
+    #[test]
+    fn a_daemon_that_dies_leaves_the_kernel_dark() {
+        let (mut d, now, shared) = kernel_daemon(tx_kernel(), ARMED, Permissions::transmit_and_laser()).unwrap();
+        d.start(0);
+        run_kernel(&mut d, &now, &shared, 3_000);
+        assert!(shared.borrow().registered && shared.borrow().traffic == 1);
+        // No stop(): the process is gone and its socket with it.
+        drop(d);
+        let k = shared.borrow();
+        assert!(k.dark() && k.session.is_none() && k.keys.is_empty());
+    }
+
+    #[test]
+    fn the_kernel_platform_is_accepted_with_the_laser_flags() {
+        let dir = std::env::temp_dir().join(format!("oamd-kernel-permit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("laser-permit");
+        std::fs::write(&path, "00:00:5E:00:53:01\n").unwrap();
+        let text = format!("{}[safety]\nlaser_permit = \"{}\"\n", kernel_config(), path.display());
+        let settings = Settings::from_text(&text).unwrap();
+        assert_eq!(permissions(&settings, ARMED), Ok(Permissions::transmit_and_laser()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

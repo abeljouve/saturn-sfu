@@ -14,9 +14,10 @@ does over the OAM channel of a 10G-EPON line managed with DPoE:
 
 MPCP (discovery, registration, GATE and REPORT) is not here: it belongs to the
 EPON MAC and its driver. The daemon reaches the hardware through one trait,
-[`Platform`](crates/onu-oam/src/platform.rs). No implementation of that trait
-on a real MAC exists yet: today the daemon listens on a real line, and runs
-the whole dialogue on a bench.
+[`Platform`](crates/onu-oam/src/platform.rs). One implementation binds it to
+the EPON MAC driver of a kernel (`[platform] kind = "kernel"`, the control
+interface `saturn-epon`); the others are stand-ins, to listen or to run the
+whole dialogue on a bench.
 
 ## Safety
 
@@ -33,6 +34,16 @@ A missing condition is an error at start, never a silent downgrade. On exit
 the daemon disarms registration, turns the transmitter off and closes the data
 path.
 
+On the kernel platform these guards are the outer ones. The driver keeps the
+transmitter gated on its own, and has conditions of its own to let go: a
+kernel built for transmission, a device tree that allows it, and a control
+session opened with the MAC address of the unit. The daemon opens no session
+to listen, a plain one with `--transmit`, and asks for the unlock only with
+`--arm-laser`; a driver that refuses stops the daemon at start. The session
+is kept alive from the main loop and ends with the process: a daemon that
+hangs or dies loses it, and the driver gates the transmitter and undoes what
+the daemon had set up.
+
 Whatever the configuration, a file pushed by the OLT is never stored: there is
 no policy that accepts one. A reset request is refused by default.
 
@@ -47,7 +58,8 @@ first.
 | `crates/dpoe-oam` | Wire formats and state machines: OAMPDU header, Information TLVs, discovery, DPoE containers, object contexts, variable dictionary, Port Ingress Rules, queue configuration, key exchange, file transfer, operator OAM, optical module read. `no_std` with `alloc`, no I/O, both directions of every message. |
 | `crates/onu-oam` | The ONU state machine over the `Platform` trait, its permissions and policy, and a simulated hardware. `no_std` with `alloc`, no I/O. |
 | `crates/olt-sim` | A minimal OLT for tests: discovery, the provisioning sequence, and the reactions of an OLT to wrong answers. |
-| `oamd` | The Linux daemon: packet socket, configuration file, logging, guards, replay of recorded frames. |
+| `oamd` | The Linux daemon: packet socket, configuration file, logging, guards, replay of recorded frames, the client of the kernel's EPON control interface and a kernel in memory to test against. |
+| `oamd/examples/ponctl.rs` | The control interface by hand: status, counters, and scripted sessions. |
 | `oamd.example.toml` | A commented configuration. |
 
 `dpoe-oam` knows nothing of the hardware or of the daemon and can be used on
@@ -65,7 +77,11 @@ The tests need no hardware and no privilege. They cover the codecs against
 frame layouts, the full provisioning sequence replayed by the simulated OLT
 (including the answers that make an OLT deregister an ONU and the key
 rotation), the guards, and malformed input (truncations and corruption of
-every frame of a registration).
+every frame of a registration). The kernel platform is tested against a
+kernel in memory that follows the rules of the driver's control interface:
+a link brought into service under an unlocked session, a listening daemon
+that sends the kernel nothing, a kernel that refuses to transmit, and a
+daemon that hangs or dies.
 
 The only external dependency is `libc`, for the packet socket. The code builds
 on any host; the daemon itself runs on Linux. Built for a little-endian MIPS II
@@ -89,10 +105,23 @@ a unit comes from the configuration: the MAC address, the Local Information
 TLV, and each attribute value an OLT reads. Nothing is compiled in, and the
 example holds placeholders only.
 
-Listen on a line and log what the OLT broadcasts:
+Listen on a line and log what the OLT broadcasts. With the kernel platform
+the broadcast channel is the interface `pon-bc`, the link is `pon`:
 
 ```sh
 oamd -c oamd.toml
+```
+
+The kernel platform implements the registration state, arming, the
+transmitter, the downstream keys, encryption and user traffic. Queues, report
+thresholds, classification rules and the user port's state are answered
+"unsupported": the parts of the driver they belong to do not exist yet.
+
+`ponctl` shows what the driver reports and runs sessions by hand:
+
+```sh
+cargo run --release -p oamd --example ponctl -- status
+cargo run --release -p oamd --example ponctl -- run open key=0 close
 ```
 
 Check what an OLT's frames would be answered, without sending anything. The

@@ -1,7 +1,7 @@
-From b0f0ce8f3c0a9b6bf49553c53b25c8384da13365 Mon Sep 17 00:00:00 2001
+From 891b9c236e1c2a8b19bbf949ea9c7f7ef18113ad Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Sat, 5 Dec 2026 07:26:38 +0100
-Subject: [PATCH 02/22] MIPS: add Cortina Access Saturn SFU platform
+Date: Sat, 5 Dec 2026 08:34:34 +0100
+Subject: [PATCH 02/27] MIPS: add Cortina Access Saturn SFU platform
 
 Add the MACH_CORTINA_SATURN platform for the Cortina Access "Saturn SFU"
 (CA8271x). The board is described by a device tree, passed by the bootloader

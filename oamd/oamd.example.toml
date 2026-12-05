@@ -85,6 +85,10 @@ laser_permit = "/run/oamd/laser-permit"
 # "none": no hardware binding, the daemon can only listen.
 # "bench": no hardware either, every request succeeds and the link counts
 #          as registered. For a bench where the peer is on plain Ethernet.
+# "kernel": the EPON MAC of the unit, through its kernel driver. The driver
+#          keeps the transmitter gated unless the kernel was built for
+#          transmission, the device tree allows it and --arm-laser is given;
+#          it gates it again when the daemon stops or hangs.
 kind = "none"
 
 [log]

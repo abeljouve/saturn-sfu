@@ -1,6 +1,6 @@
 # Linux on the Cortina Access Saturn SFU (CA8271x)
 
-A port of a current mainline Linux kernel to the Realtek RLX528x "Taroko" core and the Cortina Access "Saturn SFU" platform: console, interrupts, serial NAND, I2C, GPIO watchdog, Ethernet on the built-in gigabit PHY and on the 10G user port behind the forwarding engine, with a shell on an initramfs. The code is built from source only; no vendor binary is used or redistributed.
+A port of a current mainline Linux kernel to the Realtek RLX528x "Taroko" core and the Cortina Access "Saturn SFU" platform: console, interrupts, serial NAND, I2C, GPIO watchdog, Ethernet on the built-in gigabit PHY and on the 10G user port behind the forwarding engine, the 10G-EPON port as a receiver whose transmitter stays gated, with a shell on an initramfs. The code is built from source only; no vendor binary is used or redistributed.
 
 ## What this is
 
@@ -45,6 +45,11 @@ Apply `patches/*.patch` in order onto mainline (`git am patches/*.patch`).
 | Network engine | `cortina,ca8271a-ne`: forwarding engine, traffic manager, CPU queue manager, CPU transmit DMA and the XFI ports (10G MAC, PCS, serdes), one network device per front port |
 | Device trees | `ca8271a.dtsi` and the `f-mdonu05a` board in three variants (see [Device trees](#device-trees)) |
 | defconfig | `cortina_saturn_defconfig` |
+| Rust generic netlink commands | A generic netlink family that receives commands: attribute policy, handlers, replies, and a notifier of released sockets |
+| Rust GPIO output line, reboot notifier | The consumer side of one output line described in a firmware node; a callback when the machine goes down |
+| Rust network device abstractions, third part | A station address set by the driver; reads and writes of a system controller register |
+| PON port | The EPON MAC, its controllers and its serdes in the network engine driver, receive only, with the control interface `saturn-epon` (see [PON port](#pon-port)) |
+| Device trees, PON | The register range of the EPON MAC, and the `f-mdonu05a-pon` board variant |
 
 ## Build
 
@@ -77,7 +82,10 @@ docker run --rm -v <kernel tree>:/linux -v <output>:/out -v "$PWD":/saturn \
 | `f-mdonu05a.dtb` | Device tree, management port (the default built-in one) |
 | `f-mdonu05a-uni.dtb` | Device tree, 10G user port following the module in its SFP cage |
 | `f-mdonu05a-uni-10g.dtb` | Device tree, user port forced to 10GBASE-R |
+| `f-mdonu05a-pon.dtb` | Device tree, user port and listening PON port |
 | `isacheck.txt` | Instruction set report |
+
+`CONFIG_FRAGMENT=<file>` in the environment of `build-images.sh` merges a configuration fragment over the defconfig.
 
 ### Instruction set
 
@@ -99,7 +107,9 @@ The flash controller driver sends single, dual and quad accesses. Bare opcodes, 
 
 **Ethernet.** `eth0` is gigabit port 3, whose PHY is built into the SoC. Frames go through the CPU packet memory of the network interface block: no forwarding engine, queue manager or DMA engine is involved, every frame is copied through uncached memory and one frame is transmitted at a time. It is a management interface. The driver takes the block out of reset, routes the port to the CPU and lets phylib manage the link; the PHY driver releases the PHY from reset and runs its bring-up sequence, so nothing depends on the bootloader having used the network. With `interrupts` in the device tree the driver is interrupt driven and a slow timer counts what the interrupts miss (`ethtool -S`, `irq_missed`); without, it polls.
 
-**User port (10G).** The XFI ports and the PON MAC have no path to the CPU packet memory: their frames go through the forwarding engine, a traffic manager and a queue manager that stores them in memory buffers of a CPU port, and the CPU transmits through a DMA engine with an 8-byte tag naming the egress port. The network engine driver (`saturn_ne`) brings all of this up from reset and gives each front port of the device tree a network device. See [User port](#user-port) below. The PON MAC is not supported.
+**User port (10G).** The XFI ports and the PON MAC have no path to the CPU packet memory: their frames go through the forwarding engine, a traffic manager and a queue manager that stores them in memory buffers of a CPU port, and the CPU transmits through a DMA engine with an 8-byte tag naming the egress port. The network engine driver (`saturn_ne`) brings all of this up from reset and gives each front port of the device tree a network device. See [User port](#user-port) below.
+
+**PON port.** The 10G-EPON MAC is brought up as a receiver. Its transmitter is gated at several independent levels and the driver contains no code that opens a gate unless it is built for it. See [PON port](#pon-port) below.
 
 **I2C.** One bus with a PCA9544 multiplexer: channel 0 carries the EEPROM of the PON optical module, channel 2 the one of the SFP+ cage of the user port (`at24`, read-only), channel 3 an LED controller without driver.
 
@@ -159,6 +169,76 @@ done < xfi0.txt > ca8271a-xfi0-10gbase-r.bin
 
 Whether a read-back list, written in ascending order, is as good as the order a vendor driver uses is not known.
 
+## PON port
+
+A PON is shared with other subscribers: an ONU that transmits outside the windows its OLT grants disturbs all of them. On this board no GPIO drives the transmit-disable pin of the PON optical module, and no switch independent of the SoC is known to hold its laser off. The restraint is made of registers, so the driver is organised around one rule: the port comes up dark, stays dark and falls back to dark.
+
+### What "dark" is
+
+A table of transmit gates, in three levels. Each level is enough on its own to keep the fibre silent, and each gate is written to its closed value and read back.
+
+| Level | Gates |
+| --- | --- |
+| Laser and MAC | Laser control register: transmission forbidden, optical transmitter power cut, burst mode off. Continuous laser off. Burst enable of the PON serdes off. 1G and 10G MAC transmitters disabled, no loopback of the receiver into the transmitter. Ethernet mode of the PON serdes off |
+| MPCP | Registration start never written. Registration not permitted, grants refused. Every LLID index offline. An ONU that is not registered is never granted a window |
+| Module pin | `tx-disable-gpios` of the port node, where a board routes the pin to a GPIO: held asserted. This board has none |
+
+Around them:
+
+- the supply of the optical module (`module-power-gpios`) is only switched on once the first two levels are closed and read back, and it is cut if a gate is ever found open without cause;
+- the serdes stays in reset until the MAC is dark, and the polarity of its burst-enable output is the one of the device tree (`cortina,burst-polarity`, required), whatever the analog settings say: a wrong polarity would hold the laser on;
+- the logical PON ports of the forwarding engine are routed to its sink, and are only paired with a CPU port in the receive direction;
+- the network devices of the PON drop what the stack sends (`tx_dropped_gated` in `ethtool -S`) unless their LLID index is registered with the transmitter released;
+- the port is closed when the driver is unbound and when the machine restarts, halts or powers off;
+- every 100 ms the driver reads the gates back, the registration map and a transmit counter of the MAC. A gate that is open without cause, a registration nobody asked for or a transmit counter that moves while gated *trips* the port: gates closed, module supply cut, port down, transmission locked until the next boot.
+
+If the probe gives up on the PON for any reason (a missing property, a malformed list of serdes settings, an indirect access that does not complete, clocks that do not come), the gates are closed first and the module has no supply. A MAC that was never taken out of reset is left in reset.
+
+### Receiving
+
+The MAC runs in 10G down / 1G up mode (`cortina,pon-mode`), with only its 10G receiver enabled, the downstream FEC decoder on and no decryption. The downstream controller gives each LLID index its own logical port in the forwarding engine, `0x20` + index. Two network devices exist: `pon`, the link (LLID index 0, which receives nothing until the ONU is registered), and `pon-bc`, the broadcast channel (the index the broadcast LLIDs are attached to, `cortina,broadcast-llid-index`). The carrier of both follows the synchronisation of the receiver. A listener on `pon-bc` sees what the OLT broadcasts, such as an operator's OAM.
+
+The serdes needs analog settings, as for the user port: `cortina,serdes-epon` in the port node, or the firmware file `cortina/ca8271a-pon-epon-10g-1g.bin`, as pairs of offset (below `0x200` in the register page of the PON serdes) and value. The calibration a vendor driver runs after loading its settings is not reproduced: a list read back from a unit whose PON link is up contains its results.
+
+### Control interface
+
+The generic netlink family `saturn-epon` (`include/uapi/linux/saturn_epon.h`):
+
+- status and counters, for anyone: link, signal, the gates open now, the gates that tripped the port, the session, registration and LLID;
+- everything else needs `CAP_NET_ADMIN` and a *session*. A session belongs to the netlink socket that opened it, and its owner must send a command, the keep-alive if nothing else, within the timeout it chose (0.5 to 10 s). When it does not, or when its socket is released, the port goes dark and what the session had set up is undone: registration, keys, user traffic. This is the dead man's switch for the daemon that drives the port;
+- commands: arm or take back the MPCP registration of LLID index 0, hold the transmitter off or let it burst, load a downstream decryption key in slot 0 or 1 of an LLID index, enable or disable its decryption, open or close its user traffic in the forwarding engine;
+- every command is logged with the netlink port of its sender and its outcome; those that can lead to a transmission are logged at warning level whether granted or refused. Keys are never logged.
+
+### Transmitting
+
+Without `CONFIG_CORTINA_SATURN_EPON_TX` (off in the defconfig, and only offered under `CONFIG_EXPERT`), the functions that open a gate are not compiled: arming registration, releasing the transmitter, opening user traffic and unlocking a session all fail with "operation not supported".
+
+With it, they still need, all at once:
+
+1. `cortina,pon-tx-allowed` in the PON port node, with the station address of the unit in `local-mac-address`. No device tree of this repository has it;
+2. a live session that was opened with that station address as its unlock. A session whose unlock cannot be granted is not opened at all;
+3. a port that never tripped since boot;
+4. for arming, a synchronised receiver.
+
+The transmit side is there to exercise these rules. It writes no transmit parameter of the MAC beyond the gates, and the upstream path (queues, report thresholds, FEC) is not programmed: it is not enough to hold a registration on a line.
+
+### Host tests
+
+The gates, the receive-only bring-up and the control state machine are in `drivers/net/ethernet/cortina/saturn_ne/epon_core.rs`, which depends on nothing but `core`. Its tests run on the build machine against a simulated register file:
+
+```sh
+cd drivers/net/ethernet/cortina/saturn_ne
+rustc --edition 2021 --test -A dead_code -A unexpected_cfgs epon_core.rs -o /tmp/epon && /tmp/epon
+rustc --edition 2021 --test -A dead_code -A unexpected_cfgs --cfg CONFIG_CORTINA_SATURN_EPON_TX \
+    epon_core.rs -o /tmp/epon-tx && /tmp/epon-tx
+```
+
+The simulation judges on its own, after every single write, whether the laser could fire. It can come out of reset with the gates open, hang any indirect access and hold any gate open. The tests hang each access of the bring-up and of a session in turn, try every command in random order from several callers, and check that light is only ever possible under a live, unlocked and armed session, and that every way out of one ends dark.
+
+### Before a fibre
+
+None of this has run on hardware, and what the gates do to the optical module is inferred from the vendor software, not measured. Before the unit is connected to a PON, measure with an optical power meter on the transmit side of the module that no light leaves it: with the vendor boot loader alone, during the boot of this kernel, with the port listening, and after each failure this driver can be made to take. Only then connect it, with the default kernel and `f-mdonu05a-pon`, to listen.
+
 ### Device trees
 
 | File | Network |
@@ -166,10 +246,11 @@ Whether a read-back list, written in ascending order, is as good as the order a 
 | `f-mdonu05a.dts` | Management port only (gigabit port 3 through the CPU packet memory). The default built-in one: it touches the least hardware |
 | `f-mdonu05a-uni.dts` | Network engine with the user port, `uni`; line rate from the module in the SFP cage |
 | `f-mdonu05a-uni-10g.dts` | Network engine with the user port forced to 10GBASE-R; cage not managed |
+| `f-mdonu05a-pon.dts` | Network engine with the user port and the PON port, listening |
 
 The management port and the network engine use the same network interface block and reset it: a device tree enables one of the two.
 
-The three device trees are linked into the kernel, and the one named by `CONFIG_CORTINA_SATURN_BUILTIN_DTB_NAME` is used when the bootloader passes none, which is the case with `go`. To use another one, pass it to the kernel (UHI), or build with it as the built-in:
+The device trees are linked into the kernel, and the one named by `CONFIG_CORTINA_SATURN_BUILTIN_DTB_NAME` is used when the bootloader passes none, which is the case with `go`. To use another one, pass it to the kernel (UHI), or build with it as the built-in:
 
 ```sh
 docker run --rm -e BUILTIN_DTB=f-mdonu05a-uni-10g -v <kernel tree>:/linux -v <output>:/out \
@@ -226,10 +307,11 @@ The user port needs a QEMU that models the CPU queue manager and the CPU transmi
 
 ## Status
 
-Runs under emulation: the kernel boots to the shell with every driver above probed, reads the flash, finds the vendor bad block table, reads the EEPROMs behind the multiplexer and exchanges traffic on `eth0`. With the user port device trees it exchanges traffic on `uni` through the queue manager and the transmit DMA, interrupt driven; against a model of the XFI PCS and of an SFP module it follows the module (10GBASE-R, 1000BASE-X), keeps the carrier down with an empty cage or a far end at another rate, and holds 10GBASE-R when forced to. Nothing has been run on hardware yet. To check on a board first:
+Runs under emulation: the kernel boots to the shell with every driver above probed, reads the flash, finds the vendor bad block table, reads the EEPROMs behind the multiplexer and exchanges traffic on `eth0`. With the user port device trees it exchanges traffic on `uni` through the queue manager and the transmit DMA, interrupt driven; against a model of the XFI PCS and of an SFP module it follows the module (10GBASE-R, 1000BASE-X), keeps the carrier down with an empty cage or a far end at another rate, and holds 10GBASE-R when forced to. With `f-mdonu05a-pon` and a model of the EPON MAC it brings the PON up as a receiver, delivers broadcast frames on `pon-bc`, refuses every command that would open a transmit gate, and ends dark with the module supply cut in each failure the model can inject. Nothing has been run on hardware yet. To check on a board first:
 
 - the acknowledge polarity of the I2C controller and the interrupt semantics of the network interface block (the driver has a polling mode);
 - the encoding of a flash access without address (first identification attempt of the serial NAND layer) and of the block erase;
 - whether the core implements `wait` (the kernel does not use it for idle) and `sync`;
 - the `rdhwr` behaviour and the CCTL cache semantics, which follow the analysis of the vendor kernel;
-- for the user port, everything the emulation cannot tell: that the tables of the forwarding engine read zero after reset, that a port pair isolated by the member maps floods to its CPU port with learning off, that the traffic manager forwards with its policers and thresholds left off, whether the path from the traffic manager to the CPU queue manager needs the layer-3 engine configured, whether the receive length counts the FCS, the byte order of the station address registers of the 10G MAC, whether the 1.25 GBd mode of the PCS is 1000BASE-X with clause 37 negotiation, and the serdes settings themselves. The counters of `ethtool -S` are there to tell these apart.
+- for the user port, everything the emulation cannot tell: that the tables of the forwarding engine read zero after reset, that a port pair isolated by the member maps floods to its CPU port with learning off, that the traffic manager forwards with its policers and thresholds left off, whether the path from the traffic manager to the CPU queue manager needs the layer-3 engine configured, whether the receive length counts the FCS, the byte order of the station address registers of the 10G MAC, whether the 1.25 GBd mode of the PCS is 1000BASE-X with clause 37 negotiation, and the serdes settings themselves. The counters of `ethtool -S` are there to tell these apart;
+- for the PON port, before any fibre: that no light leaves the module with the gates closed, which pin of the module the burst-enable output of the serdes drives and with which polarity, that the block resets leave the laser off, and that every gate reads back as written (a gate that does not keeps the port down, and the log names it).

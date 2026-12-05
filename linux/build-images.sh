@@ -12,6 +12,7 @@
 # the device tree built into the kernel (default f-mdonu05a; for instance
 # -e BUILTIN_DTB=f-mdonu05a-uni-10g): it is the one used when the kernel is
 # entered with "go".
+# CONFIG_FRAGMENT names a configuration fragment merged over the defconfig.
 #
 # Output, in the output directory:
 #   vmlinux             ELF kernel, for an emulator or a debugger
@@ -20,6 +21,7 @@
 #   f-mdonu05a.dtb      device tree of the board, management path
 #   f-mdonu05a-uni.dtb  the same with the 10G user port and its SFP cage
 #   f-mdonu05a-uni-10g.dtb  the user port forced to 10GBASE-R
+#   f-mdonu05a-pon.dtb  the user port and the PON port, listening
 #   isacheck.txt        instruction set report of the kernel
 set -eu
 
@@ -37,6 +39,9 @@ if [ -n "$initramfs" ]; then
 fi
 if [ -n "${BUILTIN_DTB:-}" ]; then
 	./scripts/config --set-str CORTINA_SATURN_BUILTIN_DTB_NAME "$BUILTIN_DTB"
+fi
+if [ -n "${CONFIG_FRAGMENT:-}" ]; then
+	./scripts/kconfig/merge_config.sh -m .config "$CONFIG_FRAGMENT"
 fi
 make olddefconfig
 make -j"$(nproc)" vmlinux dtbs

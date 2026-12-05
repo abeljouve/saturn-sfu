@@ -1,0 +1,349 @@
+From ec812da4b8a746a1dd74e70ce64d1d7c98a600d8 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 5 Dec 2026 08:34:38 +0100
+Subject: [PATCH 23/27] rust: net: netlink: add commands, replies and a release
+ notifier
+
+The generic netlink support only lets a family send multicast messages. Let
+a family receive commands as well.
+
+A family is still a static built in const context, now with a table of
+commands and an attribute policy. Each command names the type that handles
+it; the handler gets the request, with its attributes already checked against
+the policy, and can answer the sender. Commands of such a family are
+serialised by the core. A command can require CAP_NET_ADMIN.
+
+A family that ties a state to the socket that asked for it must know when
+that socket goes away: add a notifier of released generic netlink sockets.
+
+---
+ rust/helpers/net/genetlink.c |   6 +
+ rust/kernel/net/netlink.rs   | 300 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 306 insertions(+)
+
+diff --git a/rust/helpers/net/genetlink.c b/rust/helpers/net/genetlink.c
+index 3530b69f6..3d11b0a9b 100644
+--- a/rust/helpers/net/genetlink.c
++++ b/rust/helpers/net/genetlink.c
+@@ -43,4 +43,10 @@ int rust_helper_genl_has_listeners(const struct genl_family *family,
+ 	return genl_has_listeners(family, net, group);
+ }
+ 
++__rust_helper int rust_helper_genlmsg_reply(struct sk_buff *skb,
++					    struct genl_info *info)
++{
++	return genlmsg_reply(skb, info);
++}
++
+ #endif
+diff --git a/rust/kernel/net/netlink.rs b/rust/kernel/net/netlink.rs
+index 36f2e39c3..89bf98e0d 100644
+--- a/rust/kernel/net/netlink.rs
++++ b/rust/kernel/net/netlink.rs
+@@ -319,6 +319,306 @@ fn drop(&mut self) {
+     }
+ }
+ 
++impl GenlMsg {
++    /// Puts a `u8` attribute into the message.
++    #[inline]
++    pub fn put_u8(&mut self, attrtype: c_int, value: u8) -> Result {
++        self.put(attrtype, &value)
++    }
++
++    /// Puts a `u16` attribute into the message.
++    #[inline]
++    pub fn put_u16(&mut self, attrtype: c_int, value: u16) -> Result {
++        self.put(attrtype, &value)
++    }
++
++    /// Puts a binary attribute into the message.
++    #[inline]
++    pub fn put_bytes(&mut self, attrtype: c_int, value: &[u8]) -> Result {
++        self.put(attrtype, value)
++    }
++
++    /// Sends the message to the socket a request came from.
++    #[inline]
++    pub fn reply(self, req: &Request<'_>) -> Result {
++        let me = ManuallyDrop::new(self);
++        // SAFETY: The `skb` and `info` pointers are valid. We pass ownership of the `skb` to
++        // `genlmsg_reply` by not dropping `self`.
++        unsafe {
++            bindings::genlmsg_end(me.skb.skb.as_ptr(), me.hdr.as_ptr());
++            to_result(bindings::genlmsg_reply(
++                me.skb.skb.as_ptr(),
++                core::ptr::from_ref(req.info).cast_mut(),
++            ))
++        }
++    }
++}
++
++/// The policy of one attribute type of a family: what the attribute must look like for a request
++/// to reach its handler.
++#[repr(transparent)]
++pub struct Policy(bindings::nla_policy);
++
++// SAFETY: Pure data so thread safe.
++unsafe impl Sync for Policy {}
++
++impl Policy {
++    const fn typed(type_: u32, len: u16) -> Self {
++        let mut p: bindings::nla_policy = pin_init::zeroed();
++        p.type_ = type_ as u8;
++        p.len = len;
++        Policy(p)
++    }
++
++    /// An attribute type that is not used: requests carrying it are refused.
++    pub const fn unused() -> Self {
++        Self::typed(bindings::NLA_REJECT, 0)
++    }
++
++    /// An 8-bit integer.
++    pub const fn u8() -> Self {
++        Self::typed(bindings::NLA_U8, 0)
++    }
++
++    /// A 16-bit integer.
++    pub const fn u16() -> Self {
++        Self::typed(bindings::NLA_U16, 0)
++    }
++
++    /// A 32-bit integer.
++    pub const fn u32() -> Self {
++        Self::typed(bindings::NLA_U32, 0)
++    }
++
++    /// A flag: present or absent.
++    pub const fn flag() -> Self {
++        Self::typed(bindings::NLA_FLAG, 0)
++    }
++
++    /// Bytes, `max_len` at most.
++    pub const fn binary(max_len: u16) -> Self {
++        Self::typed(bindings::NLA_BINARY, max_len)
++    }
++}
++
++/// A request received by a [`Handler`].
++pub struct Request<'a> {
++    info: &'a bindings::genl_info,
++    maxattr: usize,
++}
++
++impl Request<'_> {
++    /// The command of the request.
++    pub fn cmd(&self) -> u8 {
++        // SAFETY: The header pointer of a request being handled is valid.
++        unsafe { (*self.info.genlhdr).cmd }
++    }
++
++    /// The netlink port of the sender, which identifies its socket.
++    pub fn portid(&self) -> u32 {
++        self.info.snd_portid
++    }
++
++    /// The payload of attribute `attrtype`, if the request carries it.
++    pub fn bytes(&self, attrtype: usize) -> Option<&[u8]> {
++        if attrtype == 0 || attrtype > self.maxattr {
++            return None;
++        }
++        // SAFETY: The attribute table of a request being handled has `maxattr + 1` entries, each
++        // null or pointing to an attribute that the policy of the family validated and that
++        // lives as long as the request.
++        unsafe {
++            let nla = *self.info.attrs.add(attrtype);
++            if nla.is_null() {
++                return None;
++            }
++            let hdr = size_of::<bindings::nlattr>();
++            let len = usize::from((*nla).nla_len).checked_sub(hdr)?;
++            Some(core::slice::from_raw_parts(nla.cast::<u8>().add(hdr), len))
++        }
++    }
++
++    /// Whether the request carries attribute `attrtype`.
++    pub fn flag(&self, attrtype: usize) -> bool {
++        self.bytes(attrtype).is_some()
++    }
++
++    /// The value of an 8-bit attribute.
++    pub fn u8(&self, attrtype: usize) -> Option<u8> {
++        Some(*self.bytes(attrtype)?.first()?)
++    }
++
++    /// The value of a 16-bit attribute.
++    pub fn u16(&self, attrtype: usize) -> Option<u16> {
++        Some(u16::from_ne_bytes(self.bytes(attrtype)?.try_into().ok()?))
++    }
++
++    /// The value of a 32-bit attribute.
++    pub fn u32(&self, attrtype: usize) -> Option<u32> {
++        Some(u32::from_ne_bytes(self.bytes(attrtype)?.try_into().ok()?))
++    }
++
++    /// Starts the answer to this request: a message of `family` with the command and the
++    /// sequence number of the request.
++    pub fn answer(&self, family: &'static Family, size: usize) -> Result<GenlMsg> {
++        let skb = NetlinkSkBuff::new(size, GFP_KERNEL)?;
++        Ok(skb.genlmsg_put(self.info.snd_portid, self.info.snd_seq, family, self.cmd())?)
++    }
++}
++
++/// The commands of a family.
++pub trait Handler {
++    /// Handles one request. The attributes were checked against the policy of the family; an
++    /// error is returned to the sender as the status of its request.
++    fn doit(req: &Request<'_>) -> Result;
++}
++
++/// A command of a family.
++#[repr(transparent)]
++pub struct Command(bindings::genl_small_ops);
++
++// SAFETY: Pure data so thread safe.
++unsafe impl Sync for Command {}
++
++impl Command {
++    /// Command `cmd`, handled by `H`. With `admin`, the sender needs `CAP_NET_ADMIN`.
++    pub const fn new<H: Handler>(cmd: u8, admin: bool) -> Self {
++        let mut op: bindings::genl_small_ops = pin_init::zeroed();
++        op.doit = Some(Self::doit::<H>);
++        op.cmd = cmd;
++        if admin {
++            op.flags = bindings::GENL_ADMIN_PERM as u8;
++        }
++        Command(op)
++    }
++
++    unsafe extern "C" fn doit<H: Handler>(
++        _skb: *mut bindings::sk_buff,
++        info: *mut bindings::genl_info,
++    ) -> c_int {
++        // SAFETY: The core passes a valid `genl_info`, with its family, for the duration of the
++        // call.
++        let req = unsafe {
++            Request {
++                info: &*info,
++                maxattr: (*(*info).family).maxattr as usize,
++            }
++        };
++        match H::doit(&req) {
++            Ok(()) => 0,
++            Err(e) => e.to_errno(),
++        }
++    }
++}
++
++impl Family {
++    /// Creates a new `Family` instance with commands.
++    ///
++    /// `policy[n]` is the policy of attribute type `n`; entry 0 is not used. Commands are
++    /// serialised by the generic netlink core.
++    ///
++    /// Intended to be used from const context only. Will panic if provided with invalid arguments.
++    pub const fn const_new_with_commands(
++        module: &ThisModule,
++        name: &[u8],
++        version: u32,
++        mcgrps: &'static [MulticastGroup],
++        commands: &'static [Command],
++        policy: &'static [Policy],
++    ) -> Family {
++        let family = Self::const_new(module, name, version, mcgrps);
++        let n_small_ops = commands.len() as u8;
++        if n_small_ops as usize != commands.len() {
++            panic!("too many commands");
++        }
++        if policy.is_empty() {
++            panic!("empty policy");
++        }
++        // SAFETY: `Opaque<T>` has the layout of `T`, and the family was fully initialised.
++        let mut genl_family = unsafe {
++            core::mem::transmute::<Opaque<bindings::genl_family>, bindings::genl_family>(
++                family.inner,
++            )
++        };
++        genl_family._bitfield_1 = FamilyFlags {
++            netnsok: false,
++            parallel_ops: false,
++        }
++        .into_bitfield();
++        genl_family.small_ops = commands.as_ptr().cast();
++        genl_family.n_small_ops = n_small_ops;
++        genl_family.policy = policy.as_ptr().cast();
++        genl_family.maxattr = (policy.len() - 1) as u32;
++        Family {
++            inner: Opaque::new(genl_family),
++        }
++    }
++}
++
++/// What to do when a netlink socket goes away.
++pub trait Released {
++    /// The generic netlink socket bound to port `portid` was released. May sleep.
++    fn released(portid: u32);
++}
++
++/// A notifier of released netlink sockets, for the families that tie a state to the socket that
++/// asked for it.
++#[repr(transparent)]
++pub struct ReleaseNotifier {
++    block: Opaque<bindings::notifier_block>,
++}
++
++// SAFETY: The notifier chain serialises its own use of the block.
++unsafe impl Sync for ReleaseNotifier {}
++
++impl ReleaseNotifier {
++    /// Creates a notifier that calls `T::released`.
++    ///
++    /// Intended to be used from const context only.
++    pub const fn const_new<T: Released>() -> Self {
++        let mut block: bindings::notifier_block = pin_init::zeroed();
++        block.notifier_call = Some(Self::call::<T>);
++        Self {
++            block: Opaque::new(block),
++        }
++    }
++
++    unsafe extern "C" fn call<T: Released>(
++        _block: *mut bindings::notifier_block,
++        event: c_ulong,
++        data: *mut c_void,
++    ) -> c_int {
++        if event == bindings::NETLINK_URELEASE as c_ulong {
++            // SAFETY: For this event the chain passes a valid `netlink_notify`.
++            let n = unsafe { &*data.cast::<bindings::netlink_notify>() };
++            if n.protocol == bindings::NETLINK_GENERIC as c_int {
++                T::released(n.portid);
++            }
++        }
++        bindings::NOTIFY_DONE as c_int
++    }
++
++    /// Registers the notifier.
++    pub fn register(&'static self) -> Result<ReleaseRegistration> {
++        // SAFETY: The block is static and holds a valid callback.
++        to_result(unsafe { bindings::netlink_register_notifier(self.block.get()) })?;
++        Ok(ReleaseRegistration { notifier: self })
++    }
++}
++
++/// A registered [`ReleaseNotifier`]. Dropping it unregisters the notifier, waiting for a running
++/// call.
++pub struct ReleaseRegistration {
++    notifier: &'static ReleaseNotifier,
++}
++
++impl Drop for ReleaseRegistration {
++    fn drop(&mut self) {
++        // SAFETY: The block was registered by `ReleaseNotifier::register`.
++        unsafe { bindings::netlink_unregister_notifier(self.notifier.block.get()) };
++    }
++}
++
+ #[macros::kunit_tests(rust_netlink)]
+ mod tests {
+     use super::*;

@@ -1,0 +1,163 @@
+//! `ponctl`: the control interface of the kernel's EPON MAC driver, by hand.
+//!
+//! ```text
+//! ponctl status                 the state of the port and of its gates
+//! ponctl stats                  the counters
+//! ponctl dark                   exit 0 if every transmit gate is closed
+//! ponctl run <step>...          one control session, the steps in order
+//! ```
+//!
+//! Steps of `run`: `open[=<timeout ms>]`, `unlock=<MAC>[/<timeout ms>]` (open
+//! with the transmit unlock), `keepalive`, `arm`, `disarm`, `laser=on|off`,
+//! `key=<0|1>`, `encrypt=on|off`, `traffic=on|off`, `close`, `status`,
+//! `sleep=<ms>` (keeping the session alive), `hang=<ms>` (without),
+//! `abort` (die without closing). A refused step is reported and the run
+//! goes on, so that what the driver refuses can be shown; the exit status
+//! is the number of refusals.
+//!
+//! A session ends with the process: whatever a run leaves open, the driver
+//! closes when it exits.
+
+use oamd::epon::socket::Netlink;
+use oamd::epon::{Client, Error, GATE_NAMES, STAT_NAMES, Status};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+fn mac(text: &str) -> Option<[u8; 6]> {
+    let mut out = [0u8; 6];
+    let mut parts = text.split(':');
+    for byte in &mut out {
+        *byte = u8::from_str_radix(parts.next()?, 16).ok()?;
+    }
+    parts.next().is_none().then_some(out)
+}
+
+fn on(text: &str) -> Option<bool> {
+    match text {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn gates(word: u32) -> String {
+    if word == 0 {
+        return "none".to_string();
+    }
+    GATE_NAMES.iter().filter(|g| word & (1 << g.0) != 0).map(|g| g.1).collect::<Vec<_>>().join(", ")
+}
+
+fn print_status(st: &Status) {
+    println!("port: {}", if st.up { "up, receiving" } else { "DOWN" });
+    println!("signal: {}, link: {}, serdes status {:#06x}", st.signal, st.link, st.serdes);
+    println!("transmit gates open: {} ({:#x})", gates(st.audit), st.audit);
+    println!("gates found open without cause: {} ({:#x})", gates(st.tripped), st.tripped);
+    println!("transmit support: kernel {}, device tree {}", st.tx_built, st.tx_allowed);
+    println!("session: {}, unlocked: {}", st.session, st.unlocked);
+    println!("armed: {}, transmitter released: {}, registered: {}", st.armed, st.laser, st.registered);
+    if st.registered {
+        println!("LLID {:#06x}", st.llid);
+    }
+    println!("decryption {:#x}, user traffic {:#x}", st.encrypted, st.traffic);
+    println!("dark: {}", st.dark());
+}
+
+fn step(client: &mut Client<Netlink>, text: &str) -> Result<(), String> {
+    let (name, value) = text.split_once('=').unwrap_or((text, ""));
+    let bad = || format!("bad step {text}");
+    let result: Result<(), Error> = match name {
+        "open" => client.open(if value.is_empty() { None } else { Some(value.parse().map_err(|_| bad())?) }, None),
+        "unlock" => {
+            let (address, timeout) = match value.split_once('/') {
+                Some((a, t)) => (a, Some(t.parse().map_err(|_| bad())?)),
+                None => (value, None),
+            };
+            client.open(timeout, Some(mac(address).ok_or_else(bad)?))
+        }
+        "keepalive" => client.keepalive(),
+        "arm" => client.set_registration(0, true),
+        "disarm" => client.set_registration(0, false),
+        "laser" => client.set_laser(on(value).ok_or_else(bad)?),
+        "key" => client.set_key(0, value.parse().map_err(|_| bad())?, &[0x5a; 16]),
+        "encrypt" => client.set_encryption(0, on(value).ok_or_else(bad)?),
+        "traffic" => client.set_traffic(0, on(value).ok_or_else(bad)?),
+        "close" => client.close(),
+        "status" => client.status().map(|st| print_status(&st)),
+        "sleep" => {
+            let until = Instant::now() + Duration::from_millis(value.parse().map_err(|_| bad())?);
+            let mut result = Ok(());
+            while Instant::now() < until && result.is_ok() {
+                std::thread::sleep(Duration::from_millis(200));
+                result = client.keepalive();
+            }
+            result
+        }
+        "hang" => {
+            std::thread::sleep(Duration::from_millis(value.parse().map_err(|_| bad())?));
+            Ok(())
+        }
+        "abort" => std::process::abort(),
+        _ => return Err(bad()),
+    };
+    result.map_err(|e| e.to_string())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut client = match Netlink::open().map_err(Error::Io).and_then(Client::connect) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("ponctl: {e}");
+            return ExitCode::from(100);
+        }
+    };
+    match args.first().map(String::as_str) {
+        Some("status") => match client.status() {
+            Ok(st) => print_status(&st),
+            Err(e) => {
+                eprintln!("ponctl: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        Some("dark") => match client.status() {
+            Ok(st) if st.dark() => println!("dark"),
+            Ok(st) => {
+                println!("NOT DARK: gates open: {}", gates(st.audit));
+                return ExitCode::FAILURE;
+            }
+            Err(e) => {
+                eprintln!("ponctl: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        Some("stats") => match client.stats() {
+            Ok(words) => {
+                for (name, word) in STAT_NAMES.iter().zip(words) {
+                    println!("{name}: {word} ({word:#x})");
+                }
+            }
+            Err(e) => {
+                eprintln!("ponctl: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        Some("run") => {
+            let mut refused = 0u8;
+            for text in &args[1..] {
+                match step(&mut client, text) {
+                    Ok(()) => println!("{text}: ok"),
+                    Err(e) => {
+                        println!("{text}: REFUSED: {e}");
+                        refused += 1;
+                    }
+                }
+            }
+            return ExitCode::from(refused);
+        }
+        _ => {
+            eprintln!("usage: ponctl status | stats | dark | run <step>...");
+            return ExitCode::from(100);
+        }
+    }
+    ExitCode::SUCCESS
+}

@@ -1,7 +1,7 @@
-From e66cd0c2802b8bd79ed072ede9615883d840817c Mon Sep 17 00:00:00 2001
+From 21edbc3ab6d43c2a4a69112bb99d565e515201b2 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Sat, 5 Dec 2026 07:26:39 +0100
-Subject: [PATCH 08/22] soc: cortina: add Saturn SFU SoC identification (C and
+Date: Sat, 5 Dec 2026 08:34:35 +0100
+Subject: [PATCH 08/27] soc: cortina: add Saturn SFU SoC identification (C and
  Rust)
 
 Add a minimal platform driver that reports the CA8271x chip identification at

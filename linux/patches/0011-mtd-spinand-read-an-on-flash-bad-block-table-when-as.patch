@@ -1,7 +1,7 @@
-From 3d00e980de635616c8b5892085ce2061fb5d5053 Mon Sep 17 00:00:00 2001
+From e19e70f1ae37fa68f9e9797f8bd4c79bc79e0f27 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Sat, 5 Dec 2026 07:26:39 +0100
-Subject: [PATCH 11/22] mtd: spinand: read an on-flash bad block table when
+Date: Sat, 5 Dec 2026 08:34:36 +0100
+Subject: [PATCH 11/27] mtd: spinand: read an on-flash bad block table when
  asked to
 
 Firmware built on the raw NAND layer keeps a bad block table in the last

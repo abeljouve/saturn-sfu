@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Free F-MDONU05A, user port and PON port. The PON port listens: its
+ * transmitter is gated by the driver and nothing in this file allows it to
+ * be released.
+ *
+ * A PON is shared with other subscribers. Before this unit is connected to
+ * one, measure on a bench that no light leaves its optical module with this
+ * device tree.
+ *
+ * The serdes of the PON needs analog settings, which are tuning data of the
+ * board and are not part of this file: give them in the port node as
+ *
+ *	cortina,serdes-epon = <offset value  offset value ...>;
+ *
+ * (offsets in the register page of the PON serdes, below 0x200, written in
+ * order), or as the firmware file cortina/ca8271a-pon-epon-10g-1g.bin
+ * holding the same pairs as little-endian 32-bit words.
+ */
+/dts-v1/;
+
+#include "f-mdonu05a-uni.dtsi"
+
+/ {
+	sfp_uni: sfp-uni {
+		compatible = "sff,sfp";
+		i2c-bus = <&i2c_uni>;
+		mod-def0-gpios = <&gpio 9 GPIO_ACTIVE_LOW>;
+		tx-disable-gpios = <&gpio 4 GPIO_ACTIVE_HIGH>;
+	};
+};
+
+&uni {
+	sfp = <&sfp_uni>;
+};
+
+&ne {
+	ethernet-ports {
+		/*
+		 * Two network devices: "pon", the link (LLID index 0), and
+		 * "pon-bc", the broadcast channel.
+		 */
+		pon: port@7 {
+			reg = <7>;
+			label = "pon";
+			phy-mode = "10gbase-r";
+			managed = "in-band-status";
+
+			/* 10G downstream, 1G upstream */
+			cortina,pon-mode = "10g-1g";
+			cortina,broadcast-llid-index = <31>;
+
+			/*
+			 * Polarity of the burst-enable output of the serdes,
+			 * which is wired to the optical module: the value the
+			 * vendor configuration of this board uses. A wrong
+			 * polarity would hold the laser on.
+			 */
+			cortina,burst-polarity = <1>;
+
+			/*
+			 * Supply of the optical module. The driver only
+			 * switches it on once the transmit gates are closed
+			 * and read back, and cuts it if one is ever found
+			 * open.
+			 */
+			module-power-gpios = <&gpio 10 GPIO_ACTIVE_HIGH>;
+
+			/*
+			 * The TX_DISABLE pin of the module is not routed to a
+			 * GPIO on this board. Where it is:
+			 *
+			 *	tx-disable-gpios = <&gpio N GPIO_ACTIVE_HIGH>;
+			 *
+			 * Station address of the ONU, as the OLT knows it:
+			 *
+			 *	local-mac-address = [00 00 5e 00 53 01];
+			 *
+			 * Transmission also needs a kernel built for it and
+			 *
+			 *	cortina,pon-tx-allowed;
+			 */
+		};
+	};
+};

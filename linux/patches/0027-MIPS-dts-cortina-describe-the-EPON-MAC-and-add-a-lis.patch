@@ -1,0 +1,157 @@
+From 568d61f0edfd89266174089b07f696008e002a13 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 5 Dec 2026 08:34:39 +0100
+Subject: [PATCH 27/27] MIPS: dts: cortina: describe the EPON MAC and add a
+ listening PON port
+
+Give the network engine node the register range of the EPON MAC and the
+system controller it needs, and add f-mdonu05a-pon: the user port and the
+PON port of the Free F-MDONU05A. The PON port listens: the device tree does
+not allow its transmitter to be released, and the supply of the optical
+module is left to the driver.
+
+---
+ arch/mips/boot/dts/cortina/Makefile           |  3 +-
+ arch/mips/boot/dts/cortina/ca8271a.dtsi       | 14 +--
+ arch/mips/boot/dts/cortina/f-mdonu05a-pon.dts | 85 +++++++++++++++++++
+ 3 files changed, 96 insertions(+), 6 deletions(-)
+ create mode 100644 arch/mips/boot/dts/cortina/f-mdonu05a-pon.dts
+
+diff --git a/arch/mips/boot/dts/cortina/Makefile b/arch/mips/boot/dts/cortina/Makefile
+index 39e777055..de1c7d3da 100644
+--- a/arch/mips/boot/dts/cortina/Makefile
++++ b/arch/mips/boot/dts/cortina/Makefile
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: GPL-2.0
+-saturn-dtbs	:= f-mdonu05a.dtb f-mdonu05a-uni.dtb f-mdonu05a-uni-10g.dtb
++saturn-dtbs	:= f-mdonu05a.dtb f-mdonu05a-uni.dtb f-mdonu05a-uni-10g.dtb \
++		   f-mdonu05a-pon.dtb
+ 
+ # Every device tree is linked into the kernel, which takes the first one when
+ # the bootloader passes none: the selected one goes first.
+diff --git a/arch/mips/boot/dts/cortina/ca8271a.dtsi b/arch/mips/boot/dts/cortina/ca8271a.dtsi
+index 38e82ee4d..05ff12774 100644
+--- a/arch/mips/boot/dts/cortina/ca8271a.dtsi
++++ b/arch/mips/boot/dts/cortina/ca8271a.dtsi
+@@ -7,7 +7,8 @@
+  * The network engine is described twice: as the management path of its
+  * network interface block (gigabit port 3, no forwarding engine), and as a
+  * whole for the ports that need the forwarding engine. A board enables one or
+- * the other. The PON MAC is not described.
++ * the other. The second register range of the network engine is the EPON
++ * MAC with its upstream and downstream controllers and the PON serdes.
+  */
+ 
+ / {
+@@ -180,13 +181,16 @@ ethernet: ethernet@14004000 {
+ 		 * block with the 10G MACs and their PCS, CPU queue manager,
+ 		 * CPU transmit DMA and XFI serdes. Front ports are children
+ 		 * of ethernet-ports, numbered as the forwarding engine
+-		 * numbers them: 5 and 6 are the XFI ports. Each gets one CPU
+-		 * port of the queue manager, and its interrupt, in node
+-		 * order.
++		 * numbers them: 5 and 6 are the XFI ports, 7 is the PON. Each
++		 * gets one CPU port of the queue manager, and its interrupt,
++		 * in node order; the PON takes two, for its link and for the
++		 * broadcast channel.
+ 		 */
+ 		ne: network-engine@14000000 {
+ 			compatible = "cortina,ca8271a-ne";
+-			reg = <0x14000000 0x10000>;
++			reg = <0x14000000 0x10000>, <0x14030000 0xb000>;
++			reg-names = "engine", "epon";
++			cortina,syscon = <&soc_ctrl>;
+ 			resets = <&rst 0>, <&rst 1>, <&rst 2>, <&rst 3>,
+ 				 <&rst 5>, <&rst 16>, <&rst 26>;
+ 			reset-names = "ni", "l2fe", "l2tm", "l3fe",
+diff --git a/arch/mips/boot/dts/cortina/f-mdonu05a-pon.dts b/arch/mips/boot/dts/cortina/f-mdonu05a-pon.dts
+new file mode 100644
+index 000000000..351fdddae
+--- /dev/null
++++ b/arch/mips/boot/dts/cortina/f-mdonu05a-pon.dts
+@@ -0,0 +1,85 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Free F-MDONU05A, user port and PON port. The PON port listens: its
++ * transmitter is gated by the driver and nothing in this file allows it to
++ * be released.
++ *
++ * A PON is shared with other subscribers. Before this unit is connected to
++ * one, measure on a bench that no light leaves its optical module with this
++ * device tree.
++ *
++ * The serdes of the PON needs analog settings, which are tuning data of the
++ * board and are not part of this file: give them in the port node as
++ *
++ *	cortina,serdes-epon = <offset value  offset value ...>;
++ *
++ * (offsets in the register page of the PON serdes, below 0x200, written in
++ * order), or as the firmware file cortina/ca8271a-pon-epon-10g-1g.bin
++ * holding the same pairs as little-endian 32-bit words.
++ */
++/dts-v1/;
++
++#include "f-mdonu05a-uni.dtsi"
++
++/ {
++	sfp_uni: sfp-uni {
++		compatible = "sff,sfp";
++		i2c-bus = <&i2c_uni>;
++		mod-def0-gpios = <&gpio 9 GPIO_ACTIVE_LOW>;
++		tx-disable-gpios = <&gpio 4 GPIO_ACTIVE_HIGH>;
++	};
++};
++
++&uni {
++	sfp = <&sfp_uni>;
++};
++
++&ne {
++	ethernet-ports {
++		/*
++		 * Two network devices: "pon", the link (LLID index 0), and
++		 * "pon-bc", the broadcast channel.
++		 */
++		pon: port@7 {
++			reg = <7>;
++			label = "pon";
++			phy-mode = "10gbase-r";
++			managed = "in-band-status";
++
++			/* 10G downstream, 1G upstream */
++			cortina,pon-mode = "10g-1g";
++			cortina,broadcast-llid-index = <31>;
++
++			/*
++			 * Polarity of the burst-enable output of the serdes,
++			 * which is wired to the optical module: the value the
++			 * vendor configuration of this board uses. A wrong
++			 * polarity would hold the laser on.
++			 */
++			cortina,burst-polarity = <1>;
++
++			/*
++			 * Supply of the optical module. The driver only
++			 * switches it on once the transmit gates are closed
++			 * and read back, and cuts it if one is ever found
++			 * open.
++			 */
++			module-power-gpios = <&gpio 10 GPIO_ACTIVE_HIGH>;
++
++			/*
++			 * The TX_DISABLE pin of the module is not routed to a
++			 * GPIO on this board. Where it is:
++			 *
++			 *	tx-disable-gpios = <&gpio N GPIO_ACTIVE_HIGH>;
++			 *
++			 * Station address of the ONU, as the OLT knows it:
++			 *
++			 *	local-mac-address = [00 00 5e 00 53 01];
++			 *
++			 * Transmission also needs a kernel built for it and
++			 *
++			 *	cortina,pon-tx-allowed;
++			 */
++		};
++	};
++};

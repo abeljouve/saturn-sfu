@@ -1,0 +1,222 @@
+From 68899b658d0d20e84bbff7e0c4619d618c51b32a Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 5 Dec 2026 08:34:39 +0100
+Subject: [PATCH 24/27] rust: add an output GPIO line and a reboot notifier
+
+Two small abstractions for drivers that must keep a piece of hardware in a
+known state.
+
+gpio::Output is the minimum a driver needs to own an output line described
+in the firmware node of one of its ports: look it up, optional, in a known
+state; drive its logical value; release it when dropped.
+
+reboot::Notifier calls a driver when the machine restarts, halts or powers
+off, which happens without the driver being unbound.
+
+---
+ rust/bindings/bindings_helper.h |  3 ++
+ rust/kernel/gpio.rs             | 75 +++++++++++++++++++++++++++++++++
+ rust/kernel/lib.rs              |  3 ++
+ rust/kernel/reboot.rs           | 68 ++++++++++++++++++++++++++++++
+ 4 files changed, 149 insertions(+)
+ create mode 100644 rust/kernel/gpio.rs
+ create mode 100644 rust/kernel/reboot.rs
+
+diff --git a/rust/bindings/bindings_helper.h b/rust/bindings/bindings_helper.h
+index 714805a8c..56c10db07 100644
+--- a/rust/bindings/bindings_helper.h
++++ b/rust/bindings/bindings_helper.h
+@@ -63,6 +63,7 @@
+ #include <linux/file.h>
+ #include <linux/firmware.h>
+ #include <linux/fwctl.h>
++#include <linux/gpio/consumer.h>
+ #include <linux/fs.h>
+ #include <linux/i2c.h>
+ #include <linux/interrupt.h>
+@@ -89,7 +90,9 @@
+ #include <linux/property.h>
+ #include <linux/pwm.h>
+ #include <linux/random.h>
++#include <linux/reboot.h>
+ #include <linux/refcount.h>
++#include <linux/notifier.h>
+ #include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/reset.h>
+diff --git a/rust/kernel/gpio.rs b/rust/kernel/gpio.rs
+new file mode 100644
+index 000000000..a924d5033
+--- /dev/null
++++ b/rust/kernel/gpio.rs
+@@ -0,0 +1,75 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! GPIO lines, consumer side.
++//!
++//! The minimum a driver needs to own an output line described in the
++//! firmware node of one of its ports: get it in a known state, drive it,
++//! release it.
++//!
++//! C header: [`include/linux/gpio/consumer.h`](srctree/include/linux/gpio/consumer.h)
++
++use crate::device::property::FwNode;
++use crate::error::{from_err_ptr, code::ENOENT};
++use crate::prelude::*;
++use core::ptr::NonNull;
++
++/// An output line. Dropping it releases the line.
++///
++/// # Invariants
++///
++/// `self.0` is a valid descriptor obtained from `fwnode_gpiod_get_index()`.
++pub struct Output(NonNull<bindings::gpio_desc>);
++
++// SAFETY: a descriptor may be used and released from any thread; the GPIO
++// core serialises accesses to the line.
++unsafe impl Send for Output {}
++// SAFETY: as above.
++unsafe impl Sync for Output {}
++
++impl Output {
++    /// Looks up the line `<con_id>-gpios` of `node` and drives it to
++    /// `asserted`, as the logical value: the polarity of the firmware
++    /// description applies. Returns `Ok(None)` when the node has no such
++    /// line.
++    pub fn get_optional(
++        node: &FwNode,
++        con_id: &CStr,
++        asserted: bool,
++        label: &CStr,
++    ) -> Result<Option<Self>> {
++        let flags = if asserted {
++            bindings::gpiod_flags_GPIOD_OUT_HIGH
++        } else {
++            bindings::gpiod_flags_GPIOD_OUT_LOW
++        };
++        // SAFETY: valid node and NUL-terminated strings; the result is a
++        // descriptor or an error pointer.
++        let desc = unsafe {
++            bindings::fwnode_gpiod_get_index(
++                node.as_raw(),
++                con_id.as_char_ptr(),
++                0,
++                flags,
++                label.as_char_ptr(),
++            )
++        };
++        match from_err_ptr(desc) {
++            Ok(desc) => Ok(NonNull::new(desc).map(Output)),
++            Err(e) if e == ENOENT => Ok(None),
++            Err(e) => Err(e),
++        }
++    }
++
++    /// Drives the line to its logical value `asserted`. May sleep.
++    pub fn set(&self, asserted: bool) {
++        // SAFETY: valid descriptor by the invariant.
++        unsafe { bindings::gpiod_set_value_cansleep(self.0.as_ptr(), i32::from(asserted)) };
++    }
++}
++
++impl Drop for Output {
++    fn drop(&mut self) {
++        // SAFETY: valid descriptor by the invariant, released once.
++        unsafe { bindings::gpiod_put(self.0.as_ptr()) };
++    }
++}
+diff --git a/rust/kernel/lib.rs b/rust/kernel/lib.rs
+index 8dd674fa9..96fe8426b 100644
+--- a/rust/kernel/lib.rs
++++ b/rust/kernel/lib.rs
+@@ -83,6 +83,8 @@
+ pub mod fs;
+ #[cfg(CONFIG_RUST_FWCTL_ABSTRACTIONS)]
+ pub mod fwctl;
++#[cfg(CONFIG_GPIOLIB)]
++pub mod gpio;
+ #[cfg(CONFIG_GPU_BUDDY = "y")]
+ pub mod gpu;
+ #[cfg(CONFIG_I2C = "y")]
+@@ -127,6 +129,7 @@
+ pub mod pwm;
+ pub mod ratelimit;
+ pub mod rbtree;
++pub mod reboot;
+ pub mod regulator;
+ #[cfg(CONFIG_RESET_CONTROLLER)]
+ pub mod reset;
+diff --git a/rust/kernel/reboot.rs b/rust/kernel/reboot.rs
+new file mode 100644
+index 000000000..38587b0cd
+--- /dev/null
++++ b/rust/kernel/reboot.rs
+@@ -0,0 +1,68 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! Notification of a restart, halt or power-off of the machine.
++//!
++//! For the drivers that must leave their hardware in a known state when the
++//! system goes down without unbinding them.
++//!
++//! C header: [`include/linux/reboot.h`](srctree/include/linux/reboot.h)
++
++use crate::error::to_result;
++use crate::prelude::*;
++use crate::types::Opaque;
++
++/// What to do when the machine goes down.
++pub trait Handler {
++    /// The system is about to restart, halt or power off. May sleep.
++    fn going_down();
++}
++
++/// A reboot notifier.
++#[repr(transparent)]
++pub struct Notifier {
++    block: Opaque<bindings::notifier_block>,
++}
++
++// SAFETY: the notifier chain serialises its own use of the block.
++unsafe impl Sync for Notifier {}
++
++impl Notifier {
++    /// Creates a notifier that calls `T::going_down`.
++    ///
++    /// Intended to be used from const context only.
++    pub const fn const_new<T: Handler>() -> Self {
++        let mut block: bindings::notifier_block = pin_init::zeroed();
++        block.notifier_call = Some(Self::call::<T>);
++        Self {
++            block: Opaque::new(block),
++        }
++    }
++
++    unsafe extern "C" fn call<T: Handler>(
++        _block: *mut bindings::notifier_block,
++        _event: c_ulong,
++        _data: *mut c_void,
++    ) -> c_int {
++        T::going_down();
++        bindings::NOTIFY_DONE as c_int
++    }
++
++    /// Registers the notifier.
++    pub fn register(&'static self) -> Result<Registration> {
++        // SAFETY: the block is static and holds a valid callback.
++        to_result(unsafe { bindings::register_reboot_notifier(self.block.get()) })?;
++        Ok(Registration { notifier: self })
++    }
++}
++
++/// A registered [`Notifier`]. Dropping it unregisters the notifier.
++pub struct Registration {
++    notifier: &'static Notifier,
++}
++
++impl Drop for Registration {
++    fn drop(&mut self) {
++        // SAFETY: the block was registered by `Notifier::register`.
++        unsafe { bindings::unregister_reboot_notifier(self.notifier.block.get()) };
++    }
++}

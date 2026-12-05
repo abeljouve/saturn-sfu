@@ -7,7 +7,8 @@
  * The network engine is described twice: as the management path of its
  * network interface block (gigabit port 3, no forwarding engine), and as a
  * whole for the ports that need the forwarding engine. A board enables one or
- * the other. The PON MAC is not described.
+ * the other. The second register range of the network engine is the EPON
+ * MAC with its upstream and downstream controllers and the PON serdes.
  */
 
 / {
@@ -180,13 +181,16 @@
 		 * block with the 10G MACs and their PCS, CPU queue manager,
 		 * CPU transmit DMA and XFI serdes. Front ports are children
 		 * of ethernet-ports, numbered as the forwarding engine
-		 * numbers them: 5 and 6 are the XFI ports. Each gets one CPU
-		 * port of the queue manager, and its interrupt, in node
-		 * order.
+		 * numbers them: 5 and 6 are the XFI ports, 7 is the PON. Each
+		 * gets one CPU port of the queue manager, and its interrupt,
+		 * in node order; the PON takes two, for its link and for the
+		 * broadcast channel.
 		 */
 		ne: network-engine@14000000 {
 			compatible = "cortina,ca8271a-ne";
-			reg = <0x14000000 0x10000>;
+			reg = <0x14000000 0x10000>, <0x14030000 0xb000>;
+			reg-names = "engine", "epon";
+			cortina,syscon = <&soc_ctrl>;
 			resets = <&rst 0>, <&rst 1>, <&rst 2>, <&rst 3>,
 				 <&rst 5>, <&rst 16>, <&rst 26>;
 			reset-names = "ni", "l2fe", "l2tm", "l3fe",

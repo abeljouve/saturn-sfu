@@ -1,7 +1,7 @@
-From d5d652f93f6e7cfde22057e43461b81b6a93b211 Mon Sep 17 00:00:00 2001
+From 3070209e948c79e3ce4b430a00bd500afddd45e1 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Sat, 5 Dec 2026 07:26:41 +0100
-Subject: [PATCH 19/22] rust: net: add a phylink abstraction
+Date: Sat, 5 Dec 2026 08:34:38 +0100
+Subject: [PATCH 19/27] rust: net: add a phylink abstraction
 
 Let a Rust MAC driver hand its link to phylink: a serdes port facing an SFP
 cage, a fixed link, a link whose interface mode changes with the module.

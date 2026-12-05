@@ -189,6 +189,9 @@ pub enum PlatformKind {
     /// No hardware either, but every request succeeds and the link counts
     /// as registered: a bench where the peer is reached over plain Ethernet.
     Bench,
+    /// The EPON MAC of the unit, through the control interface of its
+    /// kernel driver.
+    Kernel,
 }
 
 /// Everything the daemon is told.
@@ -353,7 +356,14 @@ impl Settings {
                 }
                 ("safety", "laser_permit") => laser_permit = Some(PathBuf::from(string(e)?)),
                 ("platform", "kind") => {
-                    platform = one_of(e, &[("none", PlatformKind::None), ("bench", PlatformKind::Bench)])?;
+                    platform = one_of(
+                        e,
+                        &[
+                            ("none", PlatformKind::None),
+                            ("bench", PlatformKind::Bench),
+                            ("kernel", PlatformKind::Kernel),
+                        ],
+                    )?;
                 }
                 ("log", "level") => {
                     log_level =
@@ -597,7 +607,7 @@ frames = true
         assert!(with("[operator]\noui = \"00-07\"").contains("OUI"));
         assert!(with("[information]\nx = \"00-10-00\"").contains("information TLV"));
         assert!(with("[discovery]\nmax_pdu = 4096").contains("at most"));
-        assert!(with("[platform]\nkind = \"sdk\"").contains("one of: none, bench"));
+        assert!(with("[platform]\nkind = \"sdk\"").contains("one of: none, bench, kernel"));
     }
 
     #[test]

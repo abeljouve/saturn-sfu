@@ -7,12 +7,16 @@
 //! - [`config`] reads the configuration file;
 //! - [`daemon`] holds the guards and the main loop;
 //! - [`packet`] is the packet socket, and the signals that stop the daemon;
-//! - [`platform`] has the hardware stand-ins;
+//! - [`platform`] binds the state machine to the kernel's EPON MAC driver,
+//!   or to a stand-in;
+//! - [`epon`] is the control interface of that driver, over [`genl`];
 //! - [`replay`] replays recorded frames;
 //! - [`log`] writes the log.
 
 pub mod config;
 pub mod daemon;
+pub mod epon;
+pub mod genl;
 pub mod log;
 pub mod packet;
 pub mod platform;
