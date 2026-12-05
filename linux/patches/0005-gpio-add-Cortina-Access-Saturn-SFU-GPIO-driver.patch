@@ -1,0 +1,194 @@
+From d341ec99151fd95063ec5bc05c0a3f4c432fb7d6 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 5 Dec 2026 03:32:04 +0100
+Subject: [PATCH 5/9] gpio: add Cortina Access Saturn SFU GPIO driver
+
+Add a GPIO driver for the Cortina Access Saturn SFU (CA8271x): four banks of
+32 lines, direction and value. Enough to drive the external watchdog from
+early boot.
+---
+ drivers/gpio/Kconfig               |   9 ++
+ drivers/gpio/Makefile              |   1 +
+ drivers/gpio/gpio-cortina-saturn.c | 141 +++++++++++++++++++++++++++++
+ 3 files changed, 151 insertions(+)
+ create mode 100644 drivers/gpio/gpio-cortina-saturn.c
+
+diff --git a/drivers/gpio/Kconfig b/drivers/gpio/Kconfig
+index 55e428002..da938fa38 100644
+--- a/drivers/gpio/Kconfig
++++ b/drivers/gpio/Kconfig
+@@ -262,6 +262,15 @@ config GPIO_BLZP1600
+ 	  The controller is based on the Verisilicon Microelectronics GPIO APB v0.2
+ 	  IP block.
+ 
++config GPIO_CORTINA_SATURN
++	tristate "Cortina Access Saturn SFU GPIO support"
++	depends on MACH_CORTINA_SATURN || COMPILE_TEST
++	depends on OF
++	default MACH_CORTINA_SATURN
++	help
++	  GPIO driver for the Cortina Access Saturn SFU (CA8271x): four banks
++	  of 32 lines. Direction and value only, no interrupts.
++
+ config GPIO_BRCMSTB
+ 	tristate "BRCMSTB GPIO support"
+ 	default y if (ARCH_BRCMSTB || BMIPS_GENERIC)
+diff --git a/drivers/gpio/Makefile b/drivers/gpio/Makefile
+index 88f748846..9348fdea4 100644
+--- a/drivers/gpio/Makefile
++++ b/drivers/gpio/Makefile
+@@ -51,6 +51,7 @@ obj-$(CONFIG_GPIO_BD73800)		+= gpio-bd73800.o
+ obj-$(CONFIG_GPIO_BD9571MWV)		+= gpio-bd9571mwv.o
+ obj-$(CONFIG_GPIO_BLZP1600)		+= gpio-blzp1600.o
+ obj-$(CONFIG_GPIO_BRCMSTB)		+= gpio-brcmstb.o
++obj-$(CONFIG_GPIO_CORTINA_SATURN)	+= gpio-cortina-saturn.o
+ obj-$(CONFIG_GPIO_BT8XX)		+= gpio-bt8xx.o
+ obj-$(CONFIG_GPIO_BY_PINCTRL)		+= gpio-by-pinctrl.o
+ obj-$(CONFIG_GPIO_CADENCE)		+= gpio-cadence.o
+diff --git a/drivers/gpio/gpio-cortina-saturn.c b/drivers/gpio/gpio-cortina-saturn.c
+new file mode 100644
+index 000000000..9c40a3765
+--- /dev/null
++++ b/drivers/gpio/gpio-cortina-saturn.c
+@@ -0,0 +1,141 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * GPIO driver for the Cortina Access Saturn SFU (CA8271x).
++ *
++ * Four banks of 32 lines, each bank a set of registers at bank*0x24:
++ * CFG (direction, 1 = input), OUT (output level), IN (input level). This
++ * minimal driver provides direction and value, enough to drive the external
++ * watchdog on GPIO3 from early boot. Interrupt support is not implemented.
++ * Written from the register descriptions.
++ */
++#include <linux/gpio/driver.h>
++#include <linux/io.h>
++#include <linux/mod_devicetable.h>
++#include <linux/platform_device.h>
++#include <linux/spinlock.h>
++
++#define GPIO_BANK_STRIDE	0x24
++#define GPIO_CFG		0x00	/* 1 = input, 0 = output */
++#define GPIO_OUT		0x04
++#define GPIO_IN			0x08
++#define GPIO_NR_BANKS		4
++#define GPIO_PER_BANK		32
++
++struct saturn_gpio {
++	struct gpio_chip	gc;
++	void __iomem		*base;
++	spinlock_t		lock;
++};
++
++static void __iomem *bank_reg(struct saturn_gpio *g, unsigned int off,
++			      unsigned int reg)
++{
++	return g->base + (off / GPIO_PER_BANK) * GPIO_BANK_STRIDE + reg;
++}
++
++static int saturn_gpio_get_dir(struct gpio_chip *gc, unsigned int off)
++{
++	struct saturn_gpio *g = gpiochip_get_data(gc);
++
++	return (readl(bank_reg(g, off, GPIO_CFG)) & BIT(off % GPIO_PER_BANK)) ?
++		GPIO_LINE_DIRECTION_IN : GPIO_LINE_DIRECTION_OUT;
++}
++
++static int saturn_gpio_get(struct gpio_chip *gc, unsigned int off)
++{
++	struct saturn_gpio *g = gpiochip_get_data(gc);
++	unsigned int bit = BIT(off % GPIO_PER_BANK);
++	u32 cfg = readl(bank_reg(g, off, GPIO_CFG));
++	u32 reg = (cfg & bit) ? GPIO_IN : GPIO_OUT;
++
++	return !!(readl(bank_reg(g, off, reg)) & bit);
++}
++
++static int saturn_gpio_set(struct gpio_chip *gc, unsigned int off, int val)
++{
++	struct saturn_gpio *g = gpiochip_get_data(gc);
++	unsigned int bit = BIT(off % GPIO_PER_BANK);
++	void __iomem *out = bank_reg(g, off, GPIO_OUT);
++	unsigned long flags;
++	u32 v;
++
++	spin_lock_irqsave(&g->lock, flags);
++	v = readl(out);
++	if (val)
++		v |= bit;
++	else
++		v &= ~bit;
++	writel(v, out);
++	spin_unlock_irqrestore(&g->lock, flags);
++	return 0;
++}
++
++static int saturn_gpio_dir_in(struct gpio_chip *gc, unsigned int off)
++{
++	struct saturn_gpio *g = gpiochip_get_data(gc);
++	unsigned int bit = BIT(off % GPIO_PER_BANK);
++	void __iomem *cfg = bank_reg(g, off, GPIO_CFG);
++	unsigned long flags;
++
++	spin_lock_irqsave(&g->lock, flags);
++	writel(readl(cfg) | bit, cfg);
++	spin_unlock_irqrestore(&g->lock, flags);
++	return 0;
++}
++
++static int saturn_gpio_dir_out(struct gpio_chip *gc, unsigned int off, int val)
++{
++	struct saturn_gpio *g = gpiochip_get_data(gc);
++	unsigned int bit = BIT(off % GPIO_PER_BANK);
++	void __iomem *cfg = bank_reg(g, off, GPIO_CFG);
++	unsigned long flags;
++
++	saturn_gpio_set(gc, off, val);
++	spin_lock_irqsave(&g->lock, flags);
++	writel(readl(cfg) & ~bit, cfg);
++	spin_unlock_irqrestore(&g->lock, flags);
++	return 0;
++}
++
++static int saturn_gpio_probe(struct platform_device *pdev)
++{
++	struct saturn_gpio *g;
++
++	g = devm_kzalloc(&pdev->dev, sizeof(*g), GFP_KERNEL);
++	if (!g)
++		return -ENOMEM;
++
++	g->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(g->base))
++		return PTR_ERR(g->base);
++
++	spin_lock_init(&g->lock);
++
++	g->gc.label		= dev_name(&pdev->dev);
++	g->gc.parent		= &pdev->dev;
++	g->gc.owner		= THIS_MODULE;
++	g->gc.base		= -1;
++	g->gc.ngpio		= GPIO_NR_BANKS * GPIO_PER_BANK;
++	g->gc.get_direction	= saturn_gpio_get_dir;
++	g->gc.direction_input	= saturn_gpio_dir_in;
++	g->gc.direction_output	= saturn_gpio_dir_out;
++	g->gc.get		= saturn_gpio_get;
++	g->gc.set		= saturn_gpio_set;
++
++	return devm_gpiochip_add_data(&pdev->dev, &g->gc, g);
++}
++
++static const struct of_device_id saturn_gpio_match[] = {
++	{ .compatible = "cortina,ca8271a-gpio" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, saturn_gpio_match);
++
++static struct platform_driver saturn_gpio_driver = {
++	.probe	= saturn_gpio_probe,
++	.driver	= {
++		.name		= "gpio-cortina-saturn",
++		.of_match_table	= saturn_gpio_match,
++	},
++};
++builtin_platform_driver(saturn_gpio_driver);

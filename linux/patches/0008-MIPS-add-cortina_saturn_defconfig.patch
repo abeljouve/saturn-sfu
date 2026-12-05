@@ -1,0 +1,56 @@
+From dcacf97b2dec73907cab2f4f36f94de43fbe2a7e Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 5 Dec 2026 03:32:05 +0100
+Subject: [PATCH 8/9] MIPS: add cortina_saturn_defconfig
+
+A minimal configuration for the Cortina Access Saturn SFU that boots to a
+shell on an initramfs: Taroko CPU, the UART console with earlycon, the
+interrupt aggregator, GPIO, the GPIO watchdog and devtmpfs.
+---
+ arch/mips/configs/cortina_saturn_defconfig | 37 ++++++++++++++++++++++
+ 1 file changed, 37 insertions(+)
+ create mode 100644 arch/mips/configs/cortina_saturn_defconfig
+
+diff --git a/arch/mips/configs/cortina_saturn_defconfig b/arch/mips/configs/cortina_saturn_defconfig
+new file mode 100644
+index 000000000..b9e616bba
+--- /dev/null
++++ b/arch/mips/configs/cortina_saturn_defconfig
+@@ -0,0 +1,37 @@
++CONFIG_MACH_CORTINA_SATURN=y
++CONFIG_CPU_TAROKO=y
++CONFIG_HIGH_RES_TIMERS=y
++CONFIG_PREEMPT_NONE=y
++CONFIG_BLK_DEV_INITRD=y
++CONFIG_EXPERT=y
++CONFIG_PANIC_ON_OOPS=y
++# CONFIG_SECCOMP is not set
++# CONFIG_SUSPEND is not set
++CONFIG_OF=y
++# CONFIG_BLOCK is not set
++# CONFIG_NET is not set
++CONFIG_DEVTMPFS=y
++CONFIG_DEVTMPFS_MOUNT=y
++# CONFIG_FW_LOADER is not set
++# CONFIG_ALLOW_DEV_COREDUMP is not set
++CONFIG_SERIAL_CORTINA_SATURN=y
++CONFIG_SERIAL_CORTINA_SATURN_CONSOLE=y
++CONFIG_SERIAL_EARLYCON=y
++# CONFIG_SERIAL_8250 is not set
++CONFIG_CORTINA_SATURN_ICTL=y
++CONFIG_SOC_CORTINA_SATURN=y
++CONFIG_GPIO_CORTINA_SATURN=y
++CONFIG_WATCHDOG=y
++CONFIG_WATCHDOG_NOWAYOUT=y
++CONFIG_GPIO_WATCHDOG=y
++CONFIG_GPIO_WATCHDOG_ARCH_INITCALL=y
++# CONFIG_HWMON is not set
++# CONFIG_USB_SUPPORT is not set
++# CONFIG_VGA_CONSOLE is not set
++CONFIG_TMPFS=y
++CONFIG_PROC_KCORE=y
++# CONFIG_MISC_FILESYSTEMS is not set
++CONFIG_PRINTK_TIME=y
++CONFIG_DEBUG_FS=y
++CONFIG_EARLY_PRINTK=y
++# CONFIG_CRYPTO_HW is not set

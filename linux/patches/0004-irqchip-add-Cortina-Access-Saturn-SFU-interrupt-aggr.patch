@@ -1,0 +1,185 @@
+From d4d5b8589cfcdea9555ac774aa7c3aea6613c072 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 5 Dec 2026 03:32:04 +0100
+Subject: [PATCH 4/9] irqchip: add Cortina Access Saturn SFU interrupt
+ aggregator
+
+Add the two-register (status, mask) interrupt aggregator (cortina,per-ictl)
+used by the Cortina Access Saturn SFU, chained to a parent line. Several
+instances exist; this covers the console path and the peripheral block.
+---
+ drivers/irqchip/Kconfig                   |   9 ++
+ drivers/irqchip/Makefile                  |   1 +
+ drivers/irqchip/irq-cortina-saturn-ictl.c | 131 ++++++++++++++++++++++
+ 3 files changed, 141 insertions(+)
+ create mode 100644 drivers/irqchip/irq-cortina-saturn-ictl.c
+
+diff --git a/drivers/irqchip/Kconfig b/drivers/irqchip/Kconfig
+index ca915fca0..3184d1634 100644
+--- a/drivers/irqchip/Kconfig
++++ b/drivers/irqchip/Kconfig
+@@ -240,6 +240,15 @@ config IRQ_MIPS_CPU
+ 	select IRQ_DOMAIN
+ 	select GENERIC_IRQ_EFFECTIVE_AFF_MASK if SMP
+ 
++config CORTINA_SATURN_ICTL
++	bool "Cortina Access Saturn interrupt aggregator"
++	depends on MACH_CORTINA_SATURN || COMPILE_TEST
++	default MACH_CORTINA_SATURN
++	select IRQ_DOMAIN
++	help
++	  Support for the two-register interrupt aggregators (cortina,per-ictl)
++	  on the Cortina Access Saturn SFU (CA8271x).
++
+ config CLPS711X_IRQCHIP
+ 	bool
+ 	depends on ARCH_CLPS711X
+diff --git a/drivers/irqchip/Makefile b/drivers/irqchip/Makefile
+index 16a5fd126..a328be85b 100644
+--- a/drivers/irqchip/Makefile
++++ b/drivers/irqchip/Makefile
+@@ -45,6 +45,7 @@ obj-$(CONFIG_ATMEL_AIC_IRQ)		+= irq-atmel-aic-common.o irq-atmel-aic.o
+ obj-$(CONFIG_ATMEL_AIC5_IRQ)	+= irq-atmel-aic-common.o irq-atmel-aic5.o
+ obj-$(CONFIG_I8259)			+= irq-i8259.o
+ obj-$(CONFIG_IRQ_MIPS_CPU)		+= irq-mips-cpu.o
++obj-$(CONFIG_CORTINA_SATURN_ICTL)	+= irq-cortina-saturn-ictl.o
+ obj-$(CONFIG_IXP4XX_IRQ)		+= irq-ixp4xx.o
+ obj-$(CONFIG_JCORE_AIC)			+= irq-jcore-aic.o
+ obj-$(CONFIG_RDA_INTC)			+= irq-rda-intc.o
+diff --git a/drivers/irqchip/irq-cortina-saturn-ictl.c b/drivers/irqchip/irq-cortina-saturn-ictl.c
+new file mode 100644
+index 000000000..fd575b148
+--- /dev/null
++++ b/drivers/irqchip/irq-cortina-saturn-ictl.c
+@@ -0,0 +1,131 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Cortina Access "per-ictl" interrupt aggregator (Saturn SFU, CA8271x).
++ *
++ * A two-register block: a write-1-to-clear pending status word and an enable
++ * mask, 32 level-triggered sources, chained to one parent line. Several
++ * instances exist (system_ictl, per_ictl, ...). Written from the register
++ * descriptions.
++ */
++#include <linux/io.h>
++#include <linux/irq.h>
++#include <linux/irqchip.h>
++#include <linux/irqchip/chained_irq.h>
++#include <linux/irqdomain.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/of_irq.h>
++#include <linux/slab.h>
++
++#define ICTL_STATUS	0x00	/* pending, write 1 to clear */
++#define ICTL_MASK	0x04	/* enable mask, 1 = enabled */
++#define ICTL_NR_IRQS	32
++
++struct saturn_ictl {
++	void __iomem		*base;
++	struct irq_domain	*domain;
++};
++
++static void saturn_ictl_mask(struct irq_data *d)
++{
++	struct saturn_ictl *ic = irq_data_get_irq_chip_data(d);
++	u32 m = readl(ic->base + ICTL_MASK);
++
++	writel(m & ~BIT(d->hwirq), ic->base + ICTL_MASK);
++}
++
++static void saturn_ictl_unmask(struct irq_data *d)
++{
++	struct saturn_ictl *ic = irq_data_get_irq_chip_data(d);
++	u32 m = readl(ic->base + ICTL_MASK);
++
++	writel(m | BIT(d->hwirq), ic->base + ICTL_MASK);
++}
++
++static void saturn_ictl_ack(struct irq_data *d)
++{
++	struct saturn_ictl *ic = irq_data_get_irq_chip_data(d);
++
++	writel(BIT(d->hwirq), ic->base + ICTL_STATUS);
++}
++
++static struct irq_chip saturn_ictl_chip = {
++	.name		= "per-ictl",
++	.irq_mask	= saturn_ictl_mask,
++	.irq_unmask	= saturn_ictl_unmask,
++	.irq_ack	= saturn_ictl_ack,
++};
++
++static void saturn_ictl_handle(struct irq_desc *desc)
++{
++	struct saturn_ictl *ic = irq_desc_get_handler_data(desc);
++	struct irq_chip *chip = irq_desc_get_chip(desc);
++	u32 pending;
++
++	chained_irq_enter(chip, desc);
++	pending = readl(ic->base + ICTL_STATUS) & readl(ic->base + ICTL_MASK);
++	while (pending) {
++		int hw = __ffs(pending);
++
++		generic_handle_domain_irq(ic->domain, hw);
++		pending &= ~BIT(hw);
++	}
++	chained_irq_exit(chip, desc);
++}
++
++static int saturn_ictl_map(struct irq_domain *d, unsigned int virq,
++			   irq_hw_number_t hw)
++{
++	struct saturn_ictl *ic = d->host_data;
++
++	irq_set_chip_and_handler(virq, &saturn_ictl_chip, handle_level_irq);
++	irq_set_chip_data(virq, ic);
++	return 0;
++}
++
++static const struct irq_domain_ops saturn_ictl_ops = {
++	.map	= saturn_ictl_map,
++	.xlate	= irq_domain_xlate_onecell,
++};
++
++static int __init saturn_ictl_of_init(struct device_node *node,
++				      struct device_node *parent)
++{
++	struct saturn_ictl *ic;
++	int parent_irq;
++
++	ic = kzalloc(sizeof(*ic), GFP_KERNEL);
++	if (!ic)
++		return -ENOMEM;
++
++	ic->base = of_iomap(node, 0);
++	if (!ic->base) {
++		kfree(ic);
++		return -ENOMEM;
++	}
++
++	/* Mask everything, clear all pending. */
++	writel(0, ic->base + ICTL_MASK);
++	writel(~0u, ic->base + ICTL_STATUS);
++
++	parent_irq = irq_of_parse_and_map(node, 0);
++	if (!parent_irq) {
++		pr_err("%pOF: failed to map parent interrupt\n", node);
++		iounmap(ic->base);
++		kfree(ic);
++		return -EINVAL;
++	}
++
++	ic->domain = irq_domain_create_linear(of_fwnode_handle(node),
++					      ICTL_NR_IRQS, &saturn_ictl_ops, ic);
++	if (!ic->domain) {
++		iounmap(ic->base);
++		kfree(ic);
++		return -ENOMEM;
++	}
++
++	irq_set_chained_handler_and_data(parent_irq, saturn_ictl_handle, ic);
++	return 0;
++}
++
++IRQCHIP_DECLARE(cortina_saturn_ictl, "cortina,per-ictl", saturn_ictl_of_init);

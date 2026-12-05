@@ -1,0 +1,316 @@
+From 2e61e6cf37b6df34d2a1217294916d4e96dc34cd Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 5 Dec 2026 03:32:04 +0100
+Subject: [PATCH 2/9] MIPS: add Cortina Access Saturn SFU platform
+
+Add the MACH_CORTINA_SATURN platform for the Cortina Access "Saturn SFU"
+(CA8271x). The board is described entirely by a device tree passed by the
+bootloader with the UHI convention (a0 = -2, a1 = device tree). Provide the
+device-tree memory and interrupt setup, a CP0 (r4k) clock event and source
+running at the CPU clock with the compare interrupt on IP7, an early console to
+UART0, the write-buffer drain, and a restart through the peripheral watchdog.
+---
+ arch/mips/Kbuild.platforms              |  1 +
+ arch/mips/cortina-saturn/Makefile       |  6 +++
+ arch/mips/cortina-saturn/Platform       | 10 +++++
+ arch/mips/cortina-saturn/early_printk.c | 24 ++++++++++++
+ arch/mips/cortina-saturn/init.c         | 44 ++++++++++++++++++++++
+ arch/mips/cortina-saturn/irq.c          | 33 +++++++++++++++++
+ arch/mips/cortina-saturn/reset.c        | 49 +++++++++++++++++++++++++
+ arch/mips/cortina-saturn/time.c         | 37 +++++++++++++++++++
+ arch/mips/cortina-saturn/wbflush.c      | 22 +++++++++++
+ 9 files changed, 226 insertions(+)
+ create mode 100644 arch/mips/cortina-saturn/Makefile
+ create mode 100644 arch/mips/cortina-saturn/Platform
+ create mode 100644 arch/mips/cortina-saturn/early_printk.c
+ create mode 100644 arch/mips/cortina-saturn/init.c
+ create mode 100644 arch/mips/cortina-saturn/irq.c
+ create mode 100644 arch/mips/cortina-saturn/reset.c
+ create mode 100644 arch/mips/cortina-saturn/time.c
+ create mode 100644 arch/mips/cortina-saturn/wbflush.c
+
+diff --git a/arch/mips/Kbuild.platforms b/arch/mips/Kbuild.platforms
+index 41a00fa86..8ba0870c3 100644
+--- a/arch/mips/Kbuild.platforms
++++ b/arch/mips/Kbuild.platforms
+@@ -9,6 +9,7 @@ platform-$(CONFIG_BCM63XX)		+= bcm63xx/
+ platform-$(CONFIG_BMIPS_GENERIC)	+= bmips/
+ platform-$(CONFIG_CAVIUM_OCTEON_SOC)	+= cavium-octeon/
+ platform-$(CONFIG_EYEQ)			+= mobileye/
++platform-$(CONFIG_MACH_CORTINA_SATURN)	+= cortina-saturn/
+ platform-$(CONFIG_MIPS_COBALT)		+= cobalt/
+ platform-$(CONFIG_MACH_DECSTATION)	+= dec/
+ platform-$(CONFIG_ECONET)		+= econet/
+diff --git a/arch/mips/cortina-saturn/Makefile b/arch/mips/cortina-saturn/Makefile
+new file mode 100644
+index 000000000..7ae944d4e
+--- /dev/null
++++ b/arch/mips/cortina-saturn/Makefile
+@@ -0,0 +1,6 @@
++# SPDX-License-Identifier: GPL-2.0
++#
++# Makefile for the Cortina Access Saturn SFU platform.
++#
++obj-y += init.o irq.o time.o reset.o wbflush.o
++obj-$(CONFIG_EARLY_PRINTK) += early_printk.o
+diff --git a/arch/mips/cortina-saturn/Platform b/arch/mips/cortina-saturn/Platform
+new file mode 100644
+index 000000000..db8709a93
+--- /dev/null
++++ b/arch/mips/cortina-saturn/Platform
+@@ -0,0 +1,10 @@
++#
++# Cortina Access Saturn SFU (CA8271x)
++#
++# The vendor kernel is loaded as a raw image at physical 0x00010000 and entered
++# in KSEG0, so keep the same load address for compatibility with the stock
++# bootloader's "bootm" at 0x80010000.
++#
++cflags-$(CONFIG_MACH_CORTINA_SATURN) += \
++		-I$(srctree)/arch/mips/include/asm/mach-cortina-saturn
++load-$(CONFIG_MACH_CORTINA_SATURN) += 0xffffffff80010000
+diff --git a/arch/mips/cortina-saturn/early_printk.c b/arch/mips/cortina-saturn/early_printk.c
+new file mode 100644
+index 000000000..7c5412dfe
+--- /dev/null
++++ b/arch/mips/cortina-saturn/early_printk.c
+@@ -0,0 +1,24 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Early console for the Cortina Access Saturn SFU, before the device tree is
++ * parsed. Writes straight to UART0 at its fixed address. The bootloader has
++ * already configured the baud rate.
++ */
++#include <linux/io.h>
++
++#include <asm/addrspace.h>
++#include <asm/setup.h>
++
++#define UART0_BASE		0x12224148
++#define UART_TX_DATA		0x10
++#define UART_INFO		0x18
++#define  INFO_TX_FIFO_FULL	0x4
++
++void prom_putchar(char c)
++{
++	void __iomem *uart = (void __iomem *)CKSEG1ADDR(UART0_BASE);
++
++	while (__raw_readl(uart + UART_INFO) & INFO_TX_FIFO_FULL)
++		;
++	__raw_writel((unsigned char)c, uart + UART_TX_DATA);
++}
+diff --git a/arch/mips/cortina-saturn/init.c b/arch/mips/cortina-saturn/init.c
+new file mode 100644
+index 000000000..783932e32
+--- /dev/null
++++ b/arch/mips/cortina-saturn/init.c
+@@ -0,0 +1,44 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Cortina Access Saturn SFU (CA8271x) platform setup.
++ *
++ * The bootloader enters the kernel with the UHI convention: a0 = -2 and
++ * a1 = physical address of the device tree. Everything else (memory, clocks,
++ * peripherals) is described by the device tree.
++ */
++#include <linux/init.h>
++#include <linux/of_fdt.h>
++
++#include <asm/bootinfo.h>
++#include <asm/addrspace.h>
++#include <asm/prom.h>
++
++const char *get_system_type(void)
++{
++	return "Cortina Access Saturn SFU";
++}
++
++void __init prom_init(void)
++{
++	void *fdt = get_fdt();
++
++	/*
++	 * get_fdt() returns the UHI-passed tree (a0 == -2, a1 == dtb) or a
++	 * builtin one. Without a device tree there is nothing to describe the
++	 * board, so refuse to continue.
++	 */
++	if (!fdt || fdt_check_header(fdt))
++		panic("No device tree found");
++}
++
++void __init plat_mem_setup(void)
++{
++	set_io_port_base(KSEG1);
++
++	__dt_setup_arch(get_fdt());
++}
++
++void __init device_tree_init(void)
++{
++	unflatten_and_copy_device_tree();
++}
+diff --git a/arch/mips/cortina-saturn/irq.c b/arch/mips/cortina-saturn/irq.c
+new file mode 100644
+index 000000000..acdccb020
+--- /dev/null
++++ b/arch/mips/cortina-saturn/irq.c
+@@ -0,0 +1,33 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Interrupt setup for the Cortina Access Saturn SFU.
++ *
++ * The root controller is the standard MIPS CP0 Status/Cause controller. The
++ * aggregators (cortina,per-ictl) and the Lexra vectored controller register
++ * themselves through the device tree via irqchip_init(). The CP0 timer is on
++ * IP7.
++ */
++#include <linux/init.h>
++#include <linux/irqchip.h>
++#include <linux/of.h>
++
++#include <asm/irq_cpu.h>
++#include <asm/time.h>
++
++unsigned int get_c0_compare_int(void)
++{
++	return CP0_LEGACY_COMPARE_IRQ;
++}
++
++void __init arch_init_irq(void)
++{
++	struct device_node *intc;
++
++	intc = of_find_compatible_node(NULL, NULL,
++				       "mti,cpu-interrupt-controller");
++	if (!intc)
++		mips_cpu_irq_init();
++	of_node_put(intc);
++
++	irqchip_init();
++}
+diff --git a/arch/mips/cortina-saturn/reset.c b/arch/mips/cortina-saturn/reset.c
+new file mode 100644
+index 000000000..02e84a855
+--- /dev/null
++++ b/arch/mips/cortina-saturn/reset.c
+@@ -0,0 +1,49 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Reset for the Cortina Access Saturn SFU.
++ *
++ * The chip is restarted by setting the watchdog reset scope in the SoC control
++ * block (RESET1) and then firing the peripheral watchdog with a zero timeout,
++ * which is the sequence the vendor kernel uses. Addresses come from the
++ * register descriptions; the values match the related-SoC watchdog driver.
++ */
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/pm.h>
++
++#include <asm/addrspace.h>
++#include <asm/reboot.h>
++
++/* SoC control (GLOBAL) second reset register. */
++#define SATURN_SOC_RESET1	0x1c100048
++#define  RESET1_RESTART		0x3d0
++
++/* Peripheral watchdog. */
++#define SATURN_WDT_BASE		0x1222401c
++#define  WDT_CTRL		0x00	/* EN | RSTEN | CLK_SEL = 7 */
++#define  WDT_LD			0x0c	/* load value (timeout) */
++#define  WDT_LOADE		0x10	/* reload counter and prescaler */
++
++static void saturn_restart(char *command)
++{
++	void __iomem *reset1 = (void __iomem *)CKSEG1ADDR(SATURN_SOC_RESET1);
++	void __iomem *wdt = (void __iomem *)CKSEG1ADDR(SATURN_WDT_BASE);
++
++	local_irq_disable();
++
++	__raw_writel(RESET1_RESTART, reset1);
++	__raw_writel(1, wdt + WDT_LD);
++	__raw_writel(3, wdt + WDT_LOADE);
++	__raw_writel(7, wdt + WDT_CTRL);
++
++	while (1)
++		cpu_relax();
++}
++
++static int __init saturn_reboot_setup(void)
++{
++	_machine_restart = saturn_restart;
++
++	return 0;
++}
++arch_initcall(saturn_reboot_setup);
+diff --git a/arch/mips/cortina-saturn/time.c b/arch/mips/cortina-saturn/time.c
+new file mode 100644
+index 000000000..674367504
+--- /dev/null
++++ b/arch/mips/cortina-saturn/time.c
+@@ -0,0 +1,37 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Clocks and timers for the Cortina Access Saturn SFU.
++ *
++ * The CP0 counter runs at the full CPU clock (not half, unlike most MIPS
++ * cores) and the compare interrupt is the standard IP7. The CPU clock rate is
++ * taken from the device tree.
++ */
++#include <linux/clk.h>
++#include <linux/of_clk.h>
++#include <linux/clocksource.h>
++#include <linux/init.h>
++
++#include <asm/time.h>
++
++void __init plat_time_init(void)
++{
++	struct device_node *np;
++	struct clk *clk;
++
++	of_clk_init(NULL);
++
++	np = of_get_cpu_node(0, NULL);
++	if (np) {
++		clk = of_clk_get(np, 0);
++		if (!IS_ERR(clk)) {
++			mips_hpt_frequency = clk_get_rate(clk);
++			clk_put(clk);
++		}
++		of_node_put(np);
++	}
++
++	if (!mips_hpt_frequency)
++		pr_warn("Failed to get CPU clock rate from the device tree\n");
++
++	timer_probe();
++}
+diff --git a/arch/mips/cortina-saturn/wbflush.c b/arch/mips/cortina-saturn/wbflush.c
+new file mode 100644
+index 000000000..590f7e417
+--- /dev/null
++++ b/arch/mips/cortina-saturn/wbflush.c
+@@ -0,0 +1,22 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Write-buffer flush for the Cortina Access Saturn SFU.
++ *
++ * The Taroko core has a write buffer and no usable "sync"; the vendor kernel
++ * drains it with an uncached read. The core model selects CPU_HAS_WB, so the
++ * generic wbflush() calls through this pointer.
++ */
++#include <linux/export.h>
++#include <linux/types.h>
++
++#include <asm/addrspace.h>
++#include <asm/wbflush.h>
++
++static void saturn_wbflush(void)
++{
++	/* An uncached read forces posted writes out of the store buffer. */
++	(void)*(volatile u32 *)CKSEG1;
++}
++
++void (*__wbflush)(void) = saturn_wbflush;
++EXPORT_SYMBOL(__wbflush);

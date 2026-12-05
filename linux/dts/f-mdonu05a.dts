@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Free F-MDONU05A: external EPON ONU built on the CA8271A.
+ *
+ * 256 MiB of DDR3, serial console on UART0, GPIO3 driving an external
+ * watchdog that must be toggled from early boot. Board wiring (GPIO roles,
+ * I2C devices) is documented in the register descriptions.
+ */
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include "ca8271a.dtsi"
+
+/ {
+	model = "Free F-MDONU05A";
+	compatible = "freebox,f-mdonu05a", "cortina,ca8271a";
+
+	aliases {
+		serial0 = &uart0;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+		bootargs = "console=ttyS0,115200 earlycon";
+	};
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0x00000000 0x10000000>;	/* 256 MiB */
+	};
+
+	watchdog {
+		compatible = "linux,wdt-gpio";
+		gpios = <&gpio 3 GPIO_ACTIVE_LOW>;
+		hw_algo = "toggle";
+		hw_margin_ms = <100>;
+		always-running;
+	};
+};
+
+&uart0 {
+	status = "okay";
+};

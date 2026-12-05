@@ -1,0 +1,18 @@
+#!/bin/sh
+# Minimal init for the Taroko bring-up initramfs.
+# Prints a banner, mounts the pseudo-filesystems and drops to a shell on the
+# console. No service, no network: this only proves the kernel reached user
+# space on the Cortina Saturn board.
+
+/bin/busybox mount -t proc none /proc 2>/dev/null
+/bin/busybox mount -t sysfs none /sys 2>/dev/null
+/bin/busybox mount -t devtmpfs none /dev 2>/dev/null
+
+echo
+echo "========================================"
+echo " Saturn SFU: user space reached."
+echo " $(/bin/busybox uname -a)"
+echo "========================================"
+echo
+
+exec /bin/busybox sh

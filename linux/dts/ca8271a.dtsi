@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Cortina Access CA8271A ("Saturn SFU") SoC.
+ *
+ * Realtek RLX528x "Taroko" core with Cortina peripherals. Addresses are
+ * physical (the vendor firmware uses the KSEG1 aliases: physical + 0xa0000000).
+ * Only the blocks needed to reach a console and a shell are described here;
+ * the network engine, packet engine and vectored interrupt controller are
+ * added separately.
+ */
+
+/ {
+	#address-cells = <1>;
+	#size-cells = <1>;
+	compatible = "cortina,ca8271a";
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		cpu@0 {
+			device_type = "cpu";
+			compatible = "realtek,taroko";
+			reg = <0>;
+			clocks = <&cpu_clk>;
+		};
+	};
+
+	cpu_clk: cpu-clock {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <666666666>;
+	};
+
+	peri_clk: peri-clock {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <125000000>;
+	};
+
+	cpuintc: interrupt-controller {
+		compatible = "mti,cpu-interrupt-controller";
+		#address-cells = <0>;
+		#interrupt-cells = <1>;
+		interrupt-controller;
+	};
+
+	soc {
+		compatible = "simple-bus";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		system_ictl: interrupt-controller@1c100070 {
+			compatible = "cortina,per-ictl";
+			reg = <0x1c100070 0x8>;
+			interrupt-controller;
+			#interrupt-cells = <1>;
+			interrupt-parent = <&cpuintc>;
+			interrupts = <2>;
+		};
+
+		per_ictl: interrupt-controller@12224004 {
+			compatible = "cortina,per-ictl";
+			reg = <0x12224004 0x8>;
+			interrupt-controller;
+			#interrupt-cells = <1>;
+			interrupt-parent = <&cpuintc>;
+			interrupts = <3>;
+		};
+
+		soc_ctrl: soc-controller@1c100000 {
+			compatible = "cortina,ca8271a-soc";
+			reg = <0x1c100000 0x10000>;
+		};
+
+		gpio: gpio@12224280 {
+			compatible = "cortina,ca8271a-gpio";
+			reg = <0x12224280 0x90>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			ngpios = <128>;
+		};
+
+		uart0: serial@12224148 {
+			compatible = "cortina,saturn-uart";
+			reg = <0x12224148 0x30>;
+			interrupt-parent = <&system_ictl>;
+			interrupts = <4>;
+			clocks = <&peri_clk>;
+			status = "disabled";
+		};
+
+		uart1: serial@12224178 {
+			compatible = "cortina,saturn-uart";
+			reg = <0x12224178 0x30>;
+			interrupt-parent = <&system_ictl>;
+			interrupts = <5>;
+			clocks = <&peri_clk>;
+			status = "disabled";
+		};
+	};
+};
