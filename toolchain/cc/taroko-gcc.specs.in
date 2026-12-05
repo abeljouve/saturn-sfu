@@ -1,0 +1,23 @@
+%rename cpp_options old_cpp_options
+
+*cpp_options:
+-nostdinc -isystem @SYSROOT@/include -isystem include%s %(old_cpp_options)
+
+*cc1:
+%(cc1_cpu) -nostdinc -isystem @SYSROOT@/include -isystem include%s
+
+*link_libgcc:
+-L@SYSROOT@/lib
+
+*libgcc:
+@SYSROOT@/lib/libclang_rt.builtins.a
+
+*startfile:
+@SYSROOT@/lib/crt1.o @SYSROOT@/lib/crti.o @SYSROOT@/lib/clang_rt.crtbegin.o
+
+*endfile:
+@SYSROOT@/lib/clang_rt.crtend.o @SYSROOT@/lib/crtn.o
+
+*link:
+%{G*} %{EB} %{EL} %{mips*} -nostdlib -static --eh-frame-hdr %{rdynamic:-export-dynamic}
+

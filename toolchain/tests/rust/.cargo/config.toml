@@ -1,0 +1,9 @@
+[build]
+target = "/opt/taroko/rust/targets/mipsel-taroko-linux-musl.json"
+
+[unstable]
+build-std = ["std", "panic_unwind"]
+json-target-spec = true
+
+[target.mipsel-taroko-linux-musl]
+runner = "qemu-mipsel"

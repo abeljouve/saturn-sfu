@@ -1,0 +1,12 @@
+[package]
+name = "rtest"
+version = "0.1.0"
+edition = "2024"
+description = "Runtime tests of the Rust standard library on the Taroko target"
+publish = false
+
+[dependencies]
+
+[profile.release]
+panic = "unwind"
+debug = false

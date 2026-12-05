@@ -1,0 +1,12 @@
+[build]
+target = "/opt/taroko/rust/targets/mipsel-taroko-linux-musl.json"
+# No panic machinery at all: a panic stops the program at once.
+rustflags = ["-Zunstable-options", "-Cpanic=immediate-abort"]
+
+[unstable]
+build-std = ["std", "panic_abort"]
+build-std-features = ["optimize_for_size"]
+json-target-spec = true
+
+[target.mipsel-taroko-linux-musl]
+runner = "qemu-mipsel"

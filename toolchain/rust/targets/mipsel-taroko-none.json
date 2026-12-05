@@ -1,0 +1,23 @@
+{
+  "arch": "mips",
+  "cpu": "mips2",
+  "features": "+mips2,+mips4_32,+soft-float,+noabicalls",
+  "llvm-target": "mipsel-unknown-none",
+  "llvm-abiname": "o32",
+  "llvm-args": ["-mno-check-zero-division"],
+  "data-layout": "e-m:m-p:32:32-i8:8:32-i16:16:32-i64:64-n32-S64",
+  "target-pointer-width": 32,
+  "max-atomic-width": 32,
+  "os": "none",
+  "relocation-model": "static",
+  "panic-strategy": "abort",
+  "linker-flavor": "gnu-lld",
+  "linker": "rust-lld",
+  "emit-debug-gdb-scripts": false,
+  "metadata": {
+    "description": "Realtek Taroko (RLX5281 family): MIPS II, movn/movz, soft float, no operating system",
+    "host_tools": false,
+    "std": false,
+    "tier": 3
+  }
+}

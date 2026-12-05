@@ -1,0 +1,35 @@
+{
+  "arch": "mips",
+  "cpu": "mips2",
+  "features": "+mips2,+mips4_32,+soft-float",
+  "llvm-target": "mipsel-unknown-linux-musl",
+  "llvm-abiname": "o32",
+  "llvm-args": ["-mno-check-zero-division"],
+  "data-layout": "e-m:m-p:32:32-i8:8:32-i16:16:32-i64:64-n32-S64",
+  "target-pointer-width": 32,
+  "max-atomic-width": 32,
+  "os": "linux",
+  "env": "musl",
+  "target-family": ["unix"],
+  "has-rpath": true,
+  "has-thread-local": false,
+  "crt-static-default": true,
+  "crt-static-respected": true,
+  "dynamic-linking": false,
+  "position-independent-executables": false,
+  "relro-level": "full",
+  "default-uwtable": true,
+  "linker-flavor": "gnu-cc",
+  "linker": "mipsel-taroko-linux-musl-clang",
+  "pre-link-args": {
+    "gnu-cc": ["-Wno-unused-command-line-argument"]
+  },
+  "target-mcount": "_mcount",
+  "supported-split-debuginfo": ["packed", "unpacked", "off"],
+  "metadata": {
+    "description": "Realtek Taroko (RLX5281 family): MIPS II, movn/movz, soft float, Linux, static musl",
+    "host_tools": false,
+    "std": true,
+    "tier": 3
+  }
+}

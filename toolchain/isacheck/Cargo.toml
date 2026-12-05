@@ -1,0 +1,11 @@
+[package]
+name = "isacheck"
+version = "0.1.0"
+edition = "2024"
+description = "Instruction set histogram and gate for little-endian MIPS32 ELF files, Lexra aware"
+publish = false
+
+[dependencies]
+
+[profile.release]
+opt-level = 3

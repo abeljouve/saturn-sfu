@@ -1,0 +1,21 @@
+[package]
+name = "bare"
+version = "0.1.0"
+edition = "2024"
+description = "no_std example for the Taroko core without an operating system"
+publish = false
+
+[features]
+# Console through Linux system calls instead of the UART, to run the same
+# code under qemu-mipsel in user mode.
+linux-user = []
+
+[dependencies]
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+lto = true
+
+[profile.dev]
+panic = "abort"

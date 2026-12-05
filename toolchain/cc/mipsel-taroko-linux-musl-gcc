@@ -1,0 +1,11 @@
+#!/bin/sh
+# Reference GCC chain for the Taroko core: the Debian cross compiler with
+# MIPS II code generation, no branch likely, break instead of teq on division
+# by zero, soft float. Links statically against musl built by GCC (sysroot-gcc,
+# thread pointer through rdhwr) and the compiler-rt builtins of this toolchain:
+# the libgcc of the cross compiler targets another ISA level and a hard-float
+# ABI.
+T=${TAROKO:-/opt/taroko}
+exec mipsel-linux-gnu-gcc -specs="$T/lib/taroko-gcc.specs" \
+  -march=mips2 -mno-branch-likely -mdivide-breaks -msoft-float -mabi=32 \
+  -static "$@"

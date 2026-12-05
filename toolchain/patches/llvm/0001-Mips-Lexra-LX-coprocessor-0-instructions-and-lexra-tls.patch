@@ -1,0 +1,425 @@
+Mips: Lexra LX coprocessor 0 instructions and thread pointer in TLPTR
+
+Lexra LX cores (Realtek RLX, Taroko) keep the user thread pointer in LX
+coprocessor 0 register 8 (TLPTR), readable from user mode with mflxc0, and
+rdhwr is not available. Add:
+
+- the subtarget feature "lexra": mflxc0/mtlxc0 in the assembler and the
+  disassembler (own decoder table: rs = 3 is also mfgc0 of the
+  virtualization ASE);
+- the subtarget feature "lexra-tls": the thread pointer is read with
+  "mflxc0 $x, $8" instead of "rdhwr $3, $29";
+- clang options -mlexra, -mlexra-tls and the macro __mips_lexra_tls.
+
+Applies to llvm-project 23.1.7.
+
+diff --git a/clang/include/clang/Options/Options.td b/clang/include/clang/Options/Options.td
+index a7b9463..b052ab5 100644
+--- a/clang/include/clang/Options/Options.td
++++ b/clang/include/clang/Options/Options.td
+@@ -6304,6 +6304,14 @@ def mno_msa : Flag<["-"], "mno-msa">, Group<m_mips_Features_Group>,
+   HelpText<"Disable MSA ASE (MIPS only)">;
+ def mmt : Flag<["-"], "mmt">, Group<m_mips_Features_Group>,
+   HelpText<"Enable MT ASE (MIPS only)">;
++def mlexra : Flag<["-"], "mlexra">, Group<m_mips_Features_Group>,
++  HelpText<"Enable the Lexra LX coprocessor 0 instructions mflxc0 and mtlxc0 (MIPS only)">;
++def mno_lexra : Flag<["-"], "mno-lexra">, Group<m_mips_Features_Group>,
++  HelpText<"Disable the Lexra LX coprocessor 0 instructions (MIPS only)">;
++def mlexra_tls : Flag<["-"], "mlexra-tls">, Group<m_mips_Features_Group>,
++  HelpText<"Read the thread pointer with mflxc0 from Lexra register TLPTR instead of rdhwr (MIPS only)">;
++def mno_lexra_tls : Flag<["-"], "mno-lexra-tls">, Group<m_mips_Features_Group>,
++  HelpText<"Read the thread pointer with rdhwr (MIPS only)">;
+ def mno_mt : Flag<["-"], "mno-mt">, Group<m_mips_Features_Group>,
+   HelpText<"Disable MT ASE (MIPS only)">;
+ def mfp64 : Flag<["-"], "mfp64">, Group<m_mips_Features_Group>,
+diff --git a/clang/lib/Basic/Targets/Mips.cpp b/clang/lib/Basic/Targets/Mips.cpp
+index 76c9081..c18fe78 100644
+--- a/clang/lib/Basic/Targets/Mips.cpp
++++ b/clang/lib/Basic/Targets/Mips.cpp
+@@ -193,6 +193,9 @@ void MipsTargetInfo::getTargetDefines(const LangOptions &Opts,
+   if (HasMSA)
+     Builder.defineMacro("__mips_msa", Twine(1));
+ 
++  if (HasLexraTLS)
++    Builder.defineMacro("__mips_lexra_tls", Twine(1));
++
+   if (DisableMadd4)
+     Builder.defineMacro("__mips_no_madd4", Twine(1));
+ 
+diff --git a/clang/lib/Basic/Targets/Mips.h b/clang/lib/Basic/Targets/Mips.h
+index 2f251c7..ae636ec 100644
+--- a/clang/lib/Basic/Targets/Mips.h
++++ b/clang/lib/Basic/Targets/Mips.h
+@@ -34,6 +34,7 @@ class LLVM_LIBRARY_VISIBILITY MipsTargetInfo : public TargetInfo {
+   enum MipsFloatABI { HardFloat, SoftFloat } FloatABI;
+   enum DspRevEnum { NoDSP, DSP1, DSP2 } DspRev;
+   bool HasMSA;
++  bool HasLexraTLS;
+   bool DisableMadd4;
+   bool UseIndirectJumpHazard;
+   bool NoOddSpreg;
+@@ -47,7 +48,7 @@ public:
+       : TargetInfo(Triple), IsMips16(false), IsMicromips(false),
+         IsNan2008(false), IsAbs2008(false), IsSingleFloat(false),
+         IsNoABICalls(false), CanUseBSDABICalls(false), FloatABI(HardFloat),
+-        DspRev(NoDSP), HasMSA(false), DisableMadd4(false),
++        DspRev(NoDSP), HasMSA(false), HasLexraTLS(false), DisableMadd4(false),
+         UseIndirectJumpHazard(false), FPMode(FPXX) {
+     TheCXXABI.set(TargetCXXABI::GenericMIPS);
+ 
+@@ -331,6 +332,10 @@ public:
+         DspRev = std::max(DspRev, DSP2);
+       else if (Feature == "+msa")
+         HasMSA = true;
++      else if (Feature == "+lexra-tls")
++        HasLexraTLS = true;
++      else if (Feature == "-lexra-tls")
++        HasLexraTLS = false;
+       else if (Feature == "+nomadd4")
+         DisableMadd4 = true;
+       else if (Feature == "+fp64") {
+diff --git a/clang/lib/Driver/ToolChains/Arch/Mips.cpp b/clang/lib/Driver/ToolChains/Arch/Mips.cpp
+index b72d654..c61743a 100644
+--- a/clang/lib/Driver/ToolChains/Arch/Mips.cpp
++++ b/clang/lib/Driver/ToolChains/Arch/Mips.cpp
+@@ -390,6 +390,10 @@ void mips::getMIPSTargetFeatures(const Driver &D, const llvm::Triple &Triple,
+                    "ginv");
+   AddTargetFeature(Args, Features, options::OPT_mfix_r5900,
+                    options::OPT_mno_fix_r5900, "fix-r5900");
++  AddTargetFeature(Args, Features, options::OPT_mlexra, options::OPT_mno_lexra,
++                   "lexra");
++  AddTargetFeature(Args, Features, options::OPT_mlexra_tls,
++                   options::OPT_mno_lexra_tls, "lexra-tls");
+ 
+   if (Arg *A = Args.getLastArg(options::OPT_mindirect_jump_EQ)) {
+     StringRef Val = StringRef(A->getValue());
+diff --git a/clang/test/Driver/mips-features.c b/clang/test/Driver/mips-features.c
+index ee37005..a0df9ef 100644
+--- a/clang/test/Driver/mips-features.c
++++ b/clang/test/Driver/mips-features.c
+@@ -494,3 +494,15 @@
+ // RUN:     -mno-unaligned-access -mstrict-align \
+ // RUN:     -mno-strict-align 2>&1 \
+ // RUN:   | FileCheck --check-prefix=CHECK-NO-STRICT-ALIGN %s
++//
++// -mlexra-tls
++// RUN: %clang --target=mipsel-linux-gnu -### -c %s \
++// RUN:     -mno-lexra-tls -mlexra-tls 2>&1 \
++// RUN:   | FileCheck --check-prefix=CHECK-MLEXRA-TLS %s
++// CHECK-MLEXRA-TLS: "-target-feature" "+lexra-tls"
++//
++// -mno-lexra-tls
++// RUN: %clang --target=mipsel-linux-gnu -### -c %s \
++// RUN:     -mlexra-tls -mno-lexra-tls 2>&1 \
++// RUN:   | FileCheck --check-prefix=CHECK-NOMLEXRA-TLS %s
++// CHECK-NOMLEXRA-TLS: "-target-feature" "-lexra-tls"
+diff --git a/clang/test/Preprocessor/mips-lexra-tls.c b/clang/test/Preprocessor/mips-lexra-tls.c
+new file mode 100644
+index 0000000..687710a
+--- /dev/null
++++ b/clang/test/Preprocessor/mips-lexra-tls.c
+@@ -0,0 +1,7 @@
++// RUN: %clang --target=mipsel-linux-gnu -march=mips2 -mlexra-tls -E -dM %s -o - \
++// RUN:   | FileCheck %s --check-prefix=LEXRA
++// RUN: %clang --target=mipsel-linux-gnu -march=mips2 -E -dM %s -o - \
++// RUN:   | FileCheck %s --check-prefix=NOLEXRA
++
++// LEXRA: #define __mips_lexra_tls 1
++// NOLEXRA-NOT: __mips_lexra_tls
+diff --git a/llvm/lib/Target/Mips/Disassembler/MipsDisassembler.cpp b/llvm/lib/Target/Mips/Disassembler/MipsDisassembler.cpp
+index bbd614f..e79cc62 100644
+--- a/llvm/lib/Target/Mips/Disassembler/MipsDisassembler.cpp
++++ b/llvm/lib/Target/Mips/Disassembler/MipsDisassembler.cpp
+@@ -66,6 +66,8 @@ public:
+ 
+   bool hasCnMipsP() const { return STI.hasFeature(Mips::FeatureCnMipsP); }
+ 
++  bool hasLexra() const { return STI.hasFeature(Mips::FeatureLexra); }
++
+   bool hasCOP3() const {
+     // Only present in MIPS-I and MIPS-II
+     return !hasMips32() && !hasMips3();
+@@ -2058,6 +2060,14 @@ DecodeStatus MipsDisassembler::getInstruction(MCInst &Instr, uint64_t &Size,
+   // The only instruction size for standard encoded MIPS.
+   Size = 4;
+ 
++  if (hasLexra()) {
++    LLVM_DEBUG(dbgs() << "Trying Lexra table (32-bit opcodes):\n");
++    Result =
++        decodeInstruction(DecoderTableLexra32, Instr, Insn, Address, this, STI);
++    if (Result != MCDisassembler::Fail)
++      return Result;
++  }
++
+   if (hasCOP3()) {
+     LLVM_DEBUG(dbgs() << "Trying COP3_ table (32-bit opcodes):\n");
+     Result =
+diff --git a/llvm/lib/Target/Mips/Mips.td b/llvm/lib/Target/Mips/Mips.td
+index fd98778..820e17f 100644
+--- a/llvm/lib/Target/Mips/Mips.td
++++ b/llvm/lib/Target/Mips/Mips.td
+@@ -189,6 +189,16 @@ def FeatureCnMipsP : SubtargetFeature<"cnmipsp", "HasCnMipsP",
+ def FeatureFixR5900 : SubtargetFeature<"fix-r5900", "FixR5900", "true",
+                                        "Enable R5900 short loop erratum fix">;
+ 
++def FeatureLexra : SubtargetFeature<"lexra", "HasLexra", "true",
++                                    "Lexra LX coprocessor 0 register access "
++                                    "(mflxc0, mtlxc0)">;
++
++def FeatureLexraTLS : SubtargetFeature<"lexra-tls", "UseLexraTLS", "true",
++                                       "Read the thread pointer from Lexra "
++                                       "register TLPTR (mflxc0 $8) instead of "
++                                       "rdhwr $29",
++                                       [FeatureLexra]>;
++
+ def FeatureR5900 : SubtargetFeature<"r5900", "IsR5900", "true",
+                                     "R5900 (PS2 Emotion Engine) Support",
+                                     [FeatureMips3, FeatureSingleFloat,
+diff --git a/llvm/lib/Target/Mips/MipsInstrInfo.td b/llvm/lib/Target/Mips/MipsInstrInfo.td
+index 2b21fe7..5054888 100644
+--- a/llvm/lib/Target/Mips/MipsInstrInfo.td
++++ b/llvm/lib/Target/Mips/MipsInstrInfo.td
+@@ -226,6 +226,8 @@ def HasCnMipsP   :    Predicate<"Subtarget->hasCnMipsP()">,
+                       AssemblerPredicate<(all_of FeatureCnMipsP)>;
+ def NotCnMipsP   :    Predicate<"!Subtarget->hasCnMipsP()">,
+                       AssemblerPredicate<(all_of (not FeatureCnMipsP))>;
++def HasLexra     :    Predicate<"Subtarget->hasLexra()">,
++                      AssemblerPredicate<(all_of FeatureLexra)>;
+ def IsSym32     :     Predicate<"Subtarget->hasSym32()">,
+                       AssemblerPredicate<(all_of FeatureSym32)>;
+ def IsSym64     :     Predicate<"!Subtarget->hasSym32()">,
+@@ -476,6 +478,10 @@ class ASE_CNMIPSP {
+   list<Predicate> ASEPredicate = [HasCnMipsP];
+ }
+ 
++class ASE_LEXRA {
++  list<Predicate> ASEPredicate = [HasLexra];
++}
++
+ class NOT_ASE_CNMIPSP {
+   list<Predicate> ASEPredicate = [NotCnMipsP];
+ }
+@@ -2485,6 +2491,32 @@ let AdditionalPredicates = [NotInMicroMips] in {
+              MFC3OP_FM<0x12, 4, 0>, ISA_MIPS1;
+ }
+ 
++/// Lexra LX coprocessor 0 registers: <|010000|rs|rt|rd|00000000000|>,
++/// rs = 3 (mflxc0) or 7 (mtlxc0), no select field. The rs = 3 encoding is
++/// shared with the virtualization ASE mfgc0, hence a decoder namespace of its
++/// own that is only tried when the Lexra feature is enabled.
++class LXC0_FM<bits<5> mfmt> : StdArch {
++  bits<5> rt;
++  bits<5> rd;
++
++  bits<32> Inst;
++
++  let Inst{31-26} = 0x10;
++  let Inst{25-21} = mfmt;
++  let Inst{20-16} = rt;
++  let Inst{15-11} = rd;
++  let Inst{10-0}  = 0;
++}
++
++let DecoderNamespace = "Lexra", AdditionalPredicates = [NotInMicroMips] in {
++  def MFLXC0 : InstSE<(outs GPR32Opnd:$rt), (ins COP0Opnd:$rd),
++                      "mflxc0\t$rt, $rd", [], FrmFR, "mflxc0">,
++               LXC0_FM<3>, ISA_MIPS1, ASE_LEXRA;
++  def MTLXC0 : InstSE<(outs COP0Opnd:$rd), (ins GPR32Opnd:$rt),
++                      "mtlxc0\t$rt, $rd", [], FrmFR, "mtlxc0">,
++               LXC0_FM<7>, ISA_MIPS1, ASE_LEXRA;
++}
++
+ class Barrier<string asmstr> :
+   InstSE<(outs), (ins), asmstr, [], FrmOther, asmstr>;
+ let AdditionalPredicates = [NotInMicroMips] in {
+diff --git a/llvm/lib/Target/Mips/MipsSEISelDAGToDAG.cpp b/llvm/lib/Target/Mips/MipsSEISelDAGToDAG.cpp
+index cb87be1..8875c55 100644
+--- a/llvm/lib/Target/Mips/MipsSEISelDAGToDAG.cpp
++++ b/llvm/lib/Target/Mips/MipsSEISelDAGToDAG.cpp
+@@ -1004,6 +1004,16 @@ bool MipsSEDAGToDAGISel::trySelect(SDNode *Node) {
+     EVT PtrVT = getTargetLowering()->getPointerTy(CurDAG->getDataLayout());
+     unsigned RdhwrOpc, DestReg;
+ 
++    if (Subtarget->useLexraTLS() && PtrVT == MVT::i32) {
++      // Lexra cores keep the user thread pointer in LX CP0 register 8
++      // (TLPTR), which user mode can read. No fixed destination register is
++      // needed: unlike rdhwr, the instruction is never emulated by the kernel.
++      ReplaceNode(Node, CurDAG->getMachineNode(
++                            Mips::MFLXC0, DL, PtrVT,
++                            CurDAG->getRegister(Mips::COP08, MVT::i32)));
++      return true;
++    }
++
+     if (PtrVT == MVT::i32) {
+       RdhwrOpc = Mips::RDHWR;
+       DestReg = Mips::V1;
+diff --git a/llvm/lib/Target/Mips/MipsScheduleGeneric.td b/llvm/lib/Target/Mips/MipsScheduleGeneric.td
+index 9b9c479..8b78792 100644
+--- a/llvm/lib/Target/Mips/MipsScheduleGeneric.td
++++ b/llvm/lib/Target/Mips/MipsScheduleGeneric.td
+@@ -449,6 +449,9 @@ def : InstRW<[GenericWriteCOP0TLB], (instrs TLBINV, TLBINVF)>;
+ def : InstRW<[GenericReadCOP0], (instrs MFC0)>;
+ def : InstRW<[GenericWriteCOP0], (instrs MTC0)>;
+ 
++def : InstRW<[GenericReadCOP0], (instrs MFLXC0)>;
++def : InstRW<[GenericWriteCOP0], (instrs MTLXC0)>;
++
+ def : InstRW<[GenericWriteCOP0], (instrs EVP, DVP)>;
+ 
+ def : InstRW<[GenericWriteCOP0], (instrs DI, EI)>;
+diff --git a/llvm/lib/Target/Mips/MipsScheduleP5600.td b/llvm/lib/Target/Mips/MipsScheduleP5600.td
+index 17ddb98..a10776c 100644
+--- a/llvm/lib/Target/Mips/MipsScheduleP5600.td
++++ b/llvm/lib/Target/Mips/MipsScheduleP5600.td
+@@ -21,7 +21,7 @@ def MipsP5600Model : SchedMachineModel {
+                                          InMicroMips, InMips16Mode,
+                                          HasCnMips, HasCnMipsP,
+                                          HasDSP, HasDSPR2, HasMips3D, HasMT,
+-                                         HasCRC];
++                                         HasCRC, HasLexra];
+ }
+ 
+ let SchedModel = MipsP5600Model in {
+diff --git a/llvm/lib/Target/Mips/MipsSubtarget.cpp b/llvm/lib/Target/Mips/MipsSubtarget.cpp
+index 3726a8e..89ee644 100644
+--- a/llvm/lib/Target/Mips/MipsSubtarget.cpp
++++ b/llvm/lib/Target/Mips/MipsSubtarget.cpp
+@@ -85,7 +85,8 @@ MipsSubtarget::MipsSubtarget(const Triple &TT, StringRef CPU, StringRef FS,
+       IsSingleFloat(false), IsFPXX(false), NoABICalls(false), Abs2008(false),
+       IsFP64bit(false), UseOddSPReg(true), IsNaN2008bit(false),
+       IsGP64bit(false), HasVFPU(false), HasCnMips(false), HasCnMipsP(false),
+-      IsR5900(false), FixR5900(false), HasMips3_32(false), HasMips3_32r2(false),
++      IsR5900(false), FixR5900(false), HasLexra(false),
++      UseLexraTLS(false), HasMips3_32(false), HasMips3_32r2(false),
+       HasMips4_32(false), HasMips4_32r2(false), HasMips5_32r2(false),
+       InMips16Mode(false), InMips16HardFloat(Mips16HardFloat),
+       InMicroMipsMode(false), HasDSP(false), HasDSPR2(false), HasDSPR3(false),
+diff --git a/llvm/lib/Target/Mips/MipsSubtarget.h b/llvm/lib/Target/Mips/MipsSubtarget.h
+index 3acfaa8..f572915 100644
+--- a/llvm/lib/Target/Mips/MipsSubtarget.h
++++ b/llvm/lib/Target/Mips/MipsSubtarget.h
+@@ -129,6 +129,12 @@ class MipsSubtarget : public MipsGenSubtargetInfo {
+   // FixR5900 - Enable R5900 short loop erratum fix.
+   bool FixR5900;
+ 
++  // HasLexra - CPU has the Lexra LX coprocessor 0 registers (mflxc0/mtlxc0).
++  bool HasLexra;
++
++  // UseLexraTLS - Read the thread pointer from Lexra TLPTR (LX CP0 $8).
++  bool UseLexraTLS;
++
+   // isLinux - Target system is Linux. Is false we consider ELFOS for now.
+   bool IsLinux;
+ 
+@@ -302,6 +308,8 @@ public:
+   bool hasCnMipsP() const { return HasCnMipsP; }
+   bool isR5900() const { return IsR5900; }
+   bool fixR5900() const { return FixR5900; }
++  bool hasLexra() const { return HasLexra; }
++  bool useLexraTLS() const { return UseLexraTLS; }
+ 
+   bool isLittle() const { return IsLittle; }
+   bool isABICalls() const { return !NoABICalls; }
+diff --git a/llvm/test/CodeGen/Mips/tls-lexra.ll b/llvm/test/CodeGen/Mips/tls-lexra.ll
+new file mode 100644
+index 0000000..9d63231
+--- /dev/null
++++ b/llvm/test/CodeGen/Mips/tls-lexra.ll
+@@ -0,0 +1,67 @@
++; RUN: llc -mtriple=mipsel-linux-gnu -mcpu=mips2 -mattr=+mips4_32,+soft-float,+lexra-tls \
++; RUN:     -relocation-model=static < %s | FileCheck %s -check-prefix=LEXRA
++; RUN: llc -mtriple=mipsel-linux-gnu -mcpu=mips2 -mattr=+mips4_32,+soft-float \
++; RUN:     -relocation-model=static < %s | FileCheck %s -check-prefix=RDHWR
++; RUN: llc -mtriple=mipsel-linux-gnu -mcpu=mips2 -mattr=+lexra-tls \
++; RUN:     -relocation-model=pic < %s | FileCheck %s -check-prefix=PIC
++; RUN: llc -mtriple=mipsel-linux-gnu -mcpu=mips2 -mattr=+lexra-tls \
++; RUN:     -relocation-model=static -filetype=obj < %s \
++; RUN:   | llvm-objdump -d --mattr=+lexra - | FileCheck %s -check-prefix=OBJ
++
++@le = internal thread_local global i32 0, align 4
++@ie = external thread_local(initialexec) global i32, align 4
++
++define i32 @local_exec() nounwind {
++entry:
++  %v = load i32, ptr @le, align 4
++  ret i32 %v
++}
++
++; LEXRA-LABEL: local_exec:
++; LEXRA-NOT:   rdhwr
++; LEXRA:       lui $[[O:[0-9]+]], %tprel_hi(le)
++; LEXRA:       addiu $[[O]], $[[O]], %tprel_lo(le)
++; LEXRA:       mflxc0 $[[TP:[0-9]+]], $8
++; LEXRA:       addu $[[A:[0-9]+]], $[[TP]], $[[O]]
++; LEXRA:       lw $2, 0($[[A]])
++; RDHWR-LABEL: local_exec:
++; RDHWR:       rdhwr $3, $29
++
++define i32 @initial_exec() nounwind {
++entry:
++  %v = load i32, ptr @ie, align 4
++  ret i32 %v
++}
++
++; LEXRA-LABEL: initial_exec:
++; LEXRA-NOT:   rdhwr
++; LEXRA:       lw $[[O:[0-9]+]], %gottprel(ie)(
++; LEXRA:       mflxc0 $[[TP:[0-9]+]], $8
++; LEXRA:       addu $[[A:[0-9]+]], $[[TP]], $[[O]]
++; RDHWR-LABEL: initial_exec:
++; RDHWR:       rdhwr $3, $29
++
++declare ptr @llvm.thread.pointer.p0()
++
++define ptr @thread_pointer() nounwind {
++entry:
++  %tp = call ptr @llvm.thread.pointer.p0()
++  ret ptr %tp
++}
++
++; LEXRA-LABEL: thread_pointer:
++; LEXRA-NOT:   rdhwr
++; LEXRA:       mflxc0 $2, $8
++; RDHWR-LABEL: thread_pointer:
++; RDHWR:       rdhwr $3, $29
++
++; The general and local dynamic models call __tls_get_addr and do not read
++; the thread pointer; initial exec does.
++; PIC-LABEL: local_exec:
++; PIC:       %call16(__tls_get_addr)
++; PIC-LABEL: initial_exec:
++; PIC-NOT:   rdhwr
++; PIC:       mflxc0 ${{[0-9]+}}, $8
++
++; OBJ-NOT: rdhwr
++; OBJ:     mflxc0 ${{[0-9]+}}, $8
+diff --git a/llvm/test/MC/Disassembler/Mips/lexra/valid.txt b/llvm/test/MC/Disassembler/Mips/lexra/valid.txt
+new file mode 100644
+index 0000000..0374464
+--- /dev/null
++++ b/llvm/test/MC/Disassembler/Mips/lexra/valid.txt
+@@ -0,0 +1,7 @@
++# RUN: llvm-mc --disassemble %s -triple=mipsel-unknown-linux -mcpu=mips2 \
++# RUN:   -mattr=+lexra | FileCheck %s
++
++0x00 0x40 0x63 0x40  # CHECK: mflxc0 $3, $8
++0x00 0x00 0x62 0x40  # CHECK: mflxc0 $2, $0
++0x00 0xa0 0xe2 0x40  # CHECK: mtlxc0 $2, $20
++0x00 0x40 0xe4 0x40  # CHECK: mtlxc0 $4, $8
+diff --git a/llvm/test/MC/Mips/lexra/valid.s b/llvm/test/MC/Mips/lexra/valid.s
+new file mode 100644
+index 0000000..56661ac
+--- /dev/null
++++ b/llvm/test/MC/Mips/lexra/valid.s
+@@ -0,0 +1,11 @@
++# RUN: llvm-mc %s -triple=mipsel-unknown-linux -mcpu=mips2 -mattr=+lexra \
++# RUN:   -show-encoding | FileCheck %s
++# RUN: not llvm-mc %s -triple=mipsel-unknown-linux -mcpu=mips2 \
++# RUN:   -filetype=obj -o /dev/null 2>&1 | FileCheck %s -check-prefix=NOLX
++
++  mflxc0 $3, $8    # CHECK: mflxc0 $3, $8    # encoding: [0x00,0x40,0x63,0x40]
++  mflxc0 $2, $0    # CHECK: mflxc0 $2, $0    # encoding: [0x00,0x00,0x62,0x40]
++  mtlxc0 $2, $20   # CHECK: mtlxc0 $2, $20   # encoding: [0x00,0xa0,0xe2,0x40]
++  mtlxc0 $4, $8    # CHECK: mtlxc0 $4, $8    # encoding: [0x00,0x40,0xe4,0x40]
++
++# NOLX: error: instruction requires a CPU feature not currently enabled
