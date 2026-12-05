@@ -11,7 +11,7 @@ The partition starts with a protective MBR (`55 AA` at offset `0x1fe`) and a GUI
 | `fip0` | 0x020000 | 0x67e00 | bit 48 set: active | Firmware image package |
 | `fip1` | 0x100000 | 0x67e00 | bit 48 clear: standby | Copy of the same package, byte for byte |
 
-BL2 enters a serial monitor when the MBR signature is missing: see [secure-boot.md](secure-boot.md#bl2-serial-monitor).
+Neither the MBR nor the GPT is signed, and BL2 checks no CRC of the GPT. On the serial NAND, BL2 does not read the MBR at all: its driver supplies the `55 AA` signature itself. BL2 walks as many entries as the header announces, without a bound: see [secure-boot.md](secure-boot.md#bl2-partition-table-parser).
 
 Each entry holds a Trusted Firmware-A firmware image package (FIP), `0x67b4f` bytes long on the reference unit: a 16-byte header (name `0xaa640001`, serial number, flags), then 40-byte entries (UUID, offset from the header, size, flags) closed by an all-zero UUID. All fields are little-endian.
 

@@ -77,9 +77,15 @@ Selected by GPIO6 low at boot, with bank 0 (see [secure-boot.md](secure-boot.md#
 | Root SSH keys | Developer keys | Plus a factory key |
 | Invalid serial data | Reboot after 10 s | Ignored; a fixed fallback MAC address in the operator's range is used |
 
-The command service reads one line, requires a first `hello`, then runs a script from a test directory with the remaining words as arguments. The scripts answer `OK` or `ERR`; one of them runs any command, another downloads an archive over HTTP from the highest address in the ARP cache and unpacks it. The command name is not checked for path components. Every command is logged to the RAM syslog.
+The command service reads one line, requires a first `hello`, then runs a script from a test directory with the remaining words as arguments. The scripts answer `OK` or `ERR`; one of them runs any command, another downloads an archive over HTTP from the highest address in the ARP cache and unpacks it. The command name is not checked for path components. Lines must end with a bare line feed: a carriage return stays attached to the last word and the command is refused. Every command is logged to the RAM syslog. The service, the `inittab` reload that starts it and the path handling were run under user-mode emulation on a copy of the initramfs (**emulated**).
 
-Which physical port `eth0` reaches in factory mode is not determined: the user port cage is the only Ethernet port powered by the scripts; the integrated PHY (port 3) is also enabled.
+The DHCP client retries every five seconds, so the server may start after the unit. Its script adds the address, a default route, then pings the server address continuously. Which physical port `eth0` reaches in factory mode is not determined: the user port cage is the only Ethernet port powered by the scripts; the integrated PHY (port 3) is also enabled. The factory network configuration sets the user port to 10GBASE-R whatever the module ([network.md](network.md#speed-selection)).
+
+### What factory mode leaves active
+
+- **The PON is not switched off.** The PON module is powered unconditionally, and the factory configuration keeps the registration right after boot and the OAM. With a PON module and a fibre, the unit would register, and the update pushed by the OLT would still be written to `image1` ([pon.md](pon.md#firmware-updates-pushed-by-the-olt)). Keep the PON cage empty.
+- **Every partition is writable** from Linux: one wrong flash command erases the bootloaders. The image also carries the tools that write and lock the OTP area of the serial NAND, which is irreversible.
+- **Nothing persistent is written** by the factory mode itself: U-Boot only changes the bank and the partition permissions, and the init script writes only to RAM. The bad block table already in the flash is read, not rewritten.
 
 ## Persistence
 

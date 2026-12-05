@@ -1,22 +1,39 @@
 # PON and OAM
 
-How the vendor firmware of the F-MDONU05A behaves on a 10G-EPON line run with DPoE OAM. The hardware side (MAC, MPCP, encryption engine) is in [network.md](network.md#epon-mac).
+How the vendor firmware of the F-MDONU05A behaves on a 10G-EPON line run with DPoE OAM, and what is known of the operator's OLT. The hardware side (MAC, MPCP block, encryption core, SerDes) is in [network.md](network.md#epon-mac), the registers in [`regs/ca8271a/epon.json`](../regs/ca8271a/epon.json).
 
-The reference unit has never been connected to a fibre. Everything here is **found by static analysis of the vendor userspace and kernel modules**. Line-side behaviour and timings observed on another ONU of the same operator are described on the [hack-gpon Free/Iliad page](https://hack-gpon.org/epon/free_iliad/); where this firmware and those observations differ, it is said below.
+The reference unit has never been connected to a fibre. Two kinds of evidence are used:
+
+- **static**: found by analysis of the vendor userspace and kernel modules of this unit;
+- **line**: observed on the operator's live line with another ONU of the same operator, from the OAM frames its firmware logged (partly truncated frames; there is no capture on the fibre itself). Timings are approximate. Part of it is published on the [hack-gpon Free/Iliad page](https://hack-gpon.org/epon/free_iliad/). Where this firmware and the line differ, it is said below.
 
 ## Processes
 
-- The kernel modules run the MAC, MPCP and the decryption engine.
-- One userspace process, `ca-app`, carries all of the OAM. It captures slow-protocol frames (EtherType `0x8809`) on `eth0`, dispatches them by OUI, and sends its answers on `eth0`. It sets the registration, the encryption keys and the forwarding rules through an ioctl interface to the kernel.
+**static**
+
+- The kernel module runs the MAC, the MPCP block and the decryption engine, and arms the registration.
+- One userspace process, `ca-app`, carries all of the OAM through the vendor OAM library. It registers the OAM packet type with the kernel driver; the driver classifies every received frame (EtherType `0x8809`, destination `01:80:C2:00:00:02`, subtype 3) and passes OAM frames over netlink, with the LLID index. Answers go back through an ioctl that names the LLID index. `ca-app` also contains a packet capture on `eth0`, but it filters on internal EtherTypes of the network engine and nothing calls it.
+- `ca-app` sets the registration, the encryption keys and the forwarding rules through the same ioctl interface.
 - The configuration file generated at boot selects DPoE OAM, registration right after boot, user traffic only after the OLT enables it, AES-CTR encryption and an OLT type specific to the operator.
 
 ## ONU state machine
 
 1. **Boot.** The init script reads the serial data, writes the configuration (MAC address, PON MAC mode chosen from the PON module EEPROM) and loads the modules.
-2. **MPCP discovery and registration.** Done by the MAC on its own: discovery GATE, REGISTER_REQ, REGISTER, REGISTER_ACK. Registration is armed at boot.
-3. **OAM discovery (IEEE 802.3 clause 57).** `ca-app` exchanges Information OAMPDUs; local and remote states go from evaluating to stable. On completion it marks the link discovered and prepares encryption for the LLID. Keepalives follow. On a link loss it disables the user port and clears its state.
+2. **MPCP discovery and registration.** Done by the MPCP block once the registration is armed; see below.
+3. **OAM discovery (IEEE 802.3 clause 57).** Information OAMPDUs; local and remote states go from evaluating to stable. On completion the link is marked discovered and encryption is prepared for the LLID. Keepalives follow. On a link loss the user port is disabled and the state cleared.
 4. **DPoE provisioning.** Capability Get requests, then Set requests for encryption, queues, classification rules, report threshold and user port, and finally the **Enable User Traffic** action, which opens the data path.
 5. **Deregistration.** If the LLID of index 0 is deregistered, the ONU resets itself.
+
+## Registration
+
+**static**
+
+- At the end of its initialisation the kernel driver allows transmission and sets the MPCP register permit, but arms no LLID index.
+- The OAM library asks for the registration of index 0 through the kernel API, because the configuration says "register after boot". The request goes into a waiting list.
+- Every second, while the list is not empty and the PCS is synchronised, the driver writes the index into the MPCP block and raises its start bit. From then on the MPCP block answers the next discovery GATE by itself: this is the first moment the ONU transmits.
+- On the "registration changed" interrupt, the driver compares the registration bitmap with its copy, reads the assigned LLID from the LLID table, copies the OLT address to the PCS, and sends an event to userspace: index, LLID, state, cause.
+- On a deregistration of index 0 it also resets the 10G encryption core. Causes known to the driver: time drift, deregistration by the OLT, local deregistration, re-register flag, MPCP timeout, GATE timeout, software.
+- **The kernel re-arms on its own.** With the operator's configuration, a deregistered index goes back into the waiting list and is armed again at the next second, without any request from userspace.
 
 ## DPoE extended OAM
 
@@ -34,7 +51,7 @@ TLV format: a Get request lists `<branch> <leaf(2)>`; the answer is `<branch> <l
 
 ### Attributes and actions implemented
 
-The firmware implements a large part of the DPoE object model; the leaves below are those of the handler table, grouped by context.
+**static.** The firmware implements a large part of the DPoE object model; the leaves below are those of the handler table, grouped by context.
 
 | Group | Branch/leaf | Name | Get | Set |
 | --- | --- | --- | --- | --- |
@@ -64,13 +81,25 @@ The firmware implements a large part of the DPoE object model; the leaves below 
 | | **D9/0601**, 0602 | Enable, disable user traffic | | yes |
 | User port | 09/0005 | User port enable, handled outside the table | | yes |
 
-The leaves in bold are those the operator's OLT uses on the other ONU described on the parent page. All of them are present. The encoding of classification rules and queue configurations has not been decoded.
+The leaves in bold are those the operator's OLT uses. All of them are present. An OAM Set can also switch the laser off for an interval.
 
-An OAM Set can also switch the laser off for an interval.
+### What the OLT does on the line
+
+**line**
+
+- **Discovery.** The OLT speaks first. Its Local Information TLV announces **OAM version 2**, a 1536-byte maximum OAMPDU and active mode. Until discovery completes it adds a DPoE organisation TLV (OUI `00-10-00`); the ONU that gets service answers with one in its first Information only. The OLT's flags go `0008`, `0028`, `0030`, `0050`; the accepted ONU answers `0028`, `0028`, `0050`. An ONU that requires version 1 from its peer never reaches the stable state on this line.
+- **Provisioning order.** About 20 ms after the OLT's first `0050` Information: six capability Gets (D7/0006, 0003, 000E, 0012, 0015, then 0006 again), operator OAM type 2, a Set of D7/0402 = 2 and D7/0401 = 600 s without object context, D7/010D, 09/0005 = 1, the rules of the user port, D7/000B, the rules of the PON port, 09/0005 = 2, operator OAM type `0x10`, then D9/0601. Information OAMPDUs keep coming about once per second.
+- **Rules.** The classification rules work on C-VLANs 835 and 836, which go to queues 0 and 1 of the link upstream; downstream, VLAN 835 gets priority 7.
+- **Identity strings** are accepted at their exact length, without padding.
+- **Strictness.** Any status other than `0x80` to one of these Sets is followed by a deregistration within about 10 ms. After D9/0601 the OLT reads the link state, the user port counters and the PON port counters and optical monitoring every few seconds; answering "unsupported" (`0xa1`) to these reads leads to a deregistration about 8 s after D9/0601, while answering zeros keeps the link up for hours.
+
+The daemon in [`oamd/`](../oamd/README.md) follows this sequence. Run against a simulation of the OLT that replays these exchanges, each of its answers is identical byte for byte to the one the OLT accepted, identities aside. It has not met the real line.
 
 ## Operator-specific OAM
 
 OUI `00-07-CB`. After the OUI comes a 4-byte magic `7E 91 FA 1F`, a 4-byte type and a 2-byte length, then the body. The answer echoes the type with its top bit set.
+
+What this firmware does (**static**):
 
 | Type | Behaviour |
 | --- | --- |
@@ -80,14 +109,24 @@ OUI `00-07-CB`. After the OUI comes a 4-byte magic `7E 91 FA 1F`, a 4-byte type 
 | `0x10001` | Sends a signal to a tunnel daemon (SRv6), which the bank 0 system does not configure |
 | Any other | Generic answer, body `00 00 00 02` |
 
-The other ONU of the operator is seen answering type `0x10` with body `00 00 00 01`. This firmware tests `0x10001`, not `0x10`, and answers any unknown type with `00 00 00 02`. Which types the OLT sends to this model, and which answer it expects before enabling traffic, is not determined.
+What the OLT expects (**line**, under the identity of the operator's gateway):
+
+- Broadcasts of types 1, 4 and 5 carry zero OAM flags and are never answered.
+- Type 2 is answered by an echo.
+- Type `0x10` must be answered with the response bit, a length of 4 and the body `00 00 00 01`; D9/0601 follows 10 ms later. Every other answer tried was followed by a deregistration within 10 ms; no answer, by one after about 2 s.
+- Under the module's own identity, the OLT sends no operator OAM, but reads the memory of the optical module seven times through OUI `00-0D-B6` (opcode `0x13`, answered by `0x14`).
+
+This firmware tests `0x10001`, not `0x10`, and answers unknown types with a body the OLT refuses under the gateway identity. Which of the two behaviours the OLT applies to the identity this firmware presents is not known.
 
 ## Downstream encryption
 
+**static** unless marked.
+
 - AES-CTR, 128-bit keys, downstream only.
-- **The ONU chooses the key.** When the encryption timer expires, the firmware draws a new key from the C library `random()`, writes it into the hardware security association table with an alternating key number, then sends it upstream in a DPoE key exchange (opcode `0x08`): `<key number> 0x10 <16 key bytes>`. The timer period is the expiry time set by the OLT (D7/0401).
-- The firmware also accepts a key sent by the OLT. The operator's OLT is not known to use that direction.
-- The chosen encryption mode is kept in a file of the RAM filesystem.
+- **The ONU chooses the key.** When the encryption timer expires, the firmware draws a new key from the C library `random()`, writes it into the hardware with an alternating key number, then sends it upstream in a DPoE key exchange (opcode `0x08`): `<key number> 0x10 <16 key bytes>`. The timer period is the expiry time set by the OLT (D7/0401).
+- **Hardware interface.** One security association per LLID index in the 10G encryption core, with two key slots, chosen by the key number. The key is written into the transmit and the receive tables, although the upstream is not encrypted. The active key number is a field of the association, written in both tables; presumably the key number carried by each downstream frame selects the slot, so that both keys coexist during a change. Per-LLID counters of encrypted and unencrypted frames show whether a new key is in use without reading it.
+- The firmware also accepts a key sent by the OLT.
+- **line:** the OLT sets mode 2 with a 600 s expiry, never sends a key, accepts a renewal every 600 s or every 60 s, switches to the new key within 0.9 s, and tolerates the absence of renewal for more than three periods.
 
 ## Identity presented to the OLT
 
@@ -104,7 +143,9 @@ A replacement firmware that wants the service of the original ONU has to present
 ## Firmware updates pushed by the OLT
 
 > [!WARNING]
-> The OLT can push a new firmware image to an ONU running the vendor firmware as soon as it registers. Dump the flash before connecting an unmodified unit to a live fibre.
+> The OLT can push a new firmware image to an ONU running the vendor firmware as soon as it registers. On the line, it has been seen to rewrite the flash of another ONU running its original firmware within seconds of registration. Dump the flash before connecting an unmodified unit to a live fibre.
+
+**static**
 
 - **Transfer.** A DPoE file transfer: write request, numbered data blocks, end of file. The file name sent by the OLT is logged and never compared. The data goes to a 50 MiB RAM filesystem. The only check during the transfer is the block number.
 - **Write.** At the end of the transfer, a script verifies the image tag (structure, CRC, RSA 4096 signature with the same key as U-Boot), erases `image1`, writes it, and verifies it again from the flash.
@@ -112,21 +153,48 @@ A replacement firmware that wants the service of the original ONU has to present
 - **Result.** The script's exit status is ignored and the commit step does nothing: the OLT always receives success.
 - **Switch.** Nothing switches banks in software. On the next reset, presumably requested by the OLT, U-Boot tries bank 1 first. There is no boot counter: a signed bank 1 that fails is booted again at every start.
 - **Protection.** GPIO7 held low keeps U-Boot on bank 0. `image0`, `ssb`, `uboot-env` and `fbxserial` are read-only for Linux in normal mode, and no code of bank 0 writes them. What the service image written to bank 1 does on its first boot is not known.
+- The factory mode keeps the PON module powered and the registration armed: this path stays open in factory mode too ([firmware.md](firmware.md#factory-mode)).
 
 ## Laser and safety on a shared PON
 
 > [!CAUTION]
-> Upstream transmission on a PON is a burst within a window granted by the OLT. A burst outside its window corrupts the upstream of every subscriber on the same tree.
+> Upstream transmission on a PON is a burst within a window granted by the OLT. A burst outside its window, or continuous light, corrupts the upstream of every subscriber on the same tree.
+>
+> **No hardware switch independent of the SoC registers is known to keep the PON laser off.** Before connecting a fibre to a unit running anything but the vendor firmware, measure with an optical power meter or a photodiode, on a bench fibre and never on the line, that no light comes out in the configuration that is meant to be dark.
 
-- The vendor firmware arms MPCP registration at boot: the laser transmits as soon as a discovery GATE is received.
-- The MAC drives the burst enable of the module; the OLT can also switch the laser off through OAM.
-- The PON module is powered by a GPIO set at boot; the user port module is powered only in the service bank or in factory mode.
-- A replacement firmware should start in listen-only mode: registration not armed, laser gated, until transmission is deliberately allowed. It should also refuse the DPoE file transfer and the reset requests of the OLT while it is under development.
+### What can make the ONU transmit
+
+**static**, from the outermost switch to the innermost:
+
+| # | Switch | Transmission stopped when | Remarks |
+| --- | --- | --- | --- |
+| 1 | PON module power, GPIO 10 | low | Also stops the receiver: useless for listening |
+| 2 | TX_DISABLE pin of the module | | No GPIO drives it. The driver asks the device tree for a laser GPIO; the vendor device tree declares none and the function behind it is empty |
+| 3 | Optical power disable bit of the EPON global block | set | Presumably drives a dedicated output |
+| 4 | Transmission allowed bit of the laser control | clear | What the driver calls laser enable |
+| 5 | Laser always on bit | **must stay clear** | When set, the laser emits continuously |
+| 6 | Burst mode bit | | Exact sense not established |
+| 7 | Burst enable of the PON SerDes, in the clock block | clear | Presumably the signal that drives the module's burst input; wiring not checked |
+| 8 | MAC transmit enables (1G, 10G) | clear | |
+| 9 | MPCP start bit and permits | start never raised | Without registration no window is granted, hence no burst (inferred) |
+
+The laser control has three modes: 0 burst (normal), 1 continuous, 2 off.
+
+At the end of its initialisation the vendor driver opens switches 3 to 8. **Only the MPCP block holds transmission back** until the OAM library arms the registration, and the kernel re-arms it after every deregistration.
+
+Other sources of light: the dying gasp frame, sent on the power-fail interrupt of GPIO 1 (presumably held in the upstream queues without registration); the continuous mode; the PRBS generator of the SerDes; mode 7, Ethernet on the PON SerDes. A free driver should refuse the last three.
+
+### Listening without transmitting
+
+Derived from the code above, not measured. Close switches 3 to 8 before any other write to the EPON block; power the module and read its EEPROM; bring up the SerDes without its burst enable; open the MAC receiver only; clear the MPCP permits and never write the start bit; leave decryption off; use the interrupts for observation only, with nothing that re-arms. Then the synchronisation, the MPCP time, the broadcast GATE counters and the broadcast frames (operator OAM types 1, 4 and 5, in clear) can be observed, and every transmit counter has to stay at zero. Unicast frames of other ONUs are dropped by the LLID filter and stay encrypted.
+
+A replacement firmware should also refuse the DPoE file transfer and the reset requests of the OLT while it is under development. The daemon in [`oamd/`](../oamd/README.md) starts listen-only, needs a command-line flag to transmit OAM, and two more conditions (a flag and a permit file naming the unit) to arm the registration and the laser.
 
 ## Open questions
 
-- Operator OAM types sent to this model (`0x10` or `0x10001`) and the expected answers.
-- Encoding of the classification rules (D7/0501, D9/0502) and of the queue configuration (D7/010D).
+- Which operator OAM behaviour (gateway or module identity) the OLT applies to the identity this firmware presents.
+- Whether the MPCP block stays silent while its start bit is clear, with the permits set: to measure optically, without an OLT.
+- The DPoE organisation TLV and the flag sequence the OLT requires from a new ONU; the delay of the first key after the encryption Set.
+- Byte order of the key expected by the encryption core, and whether the downstream key number selects the slot on its own.
 - Path of branch `0x09` in the Set handler.
-- Whether the OLT tolerates a key that is never renewed.
 - Content and behaviour of the service image pushed to bank 1.

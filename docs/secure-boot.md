@@ -6,7 +6,7 @@ What each boot stage of the vendor firmware verifies, with which key, and where 
 > **Irreversible operations**
 >
 > - **One-time programmable memory.** BL2 programs OTP fuses when it accepts a root certificate whose non-volatile counter is higher than the value held in the OTP. Fuses cannot be cleared: once a counter is raised, every image signed with a lower counter, the factory one included, is rejected for good. Never boot a certificate chain whose counters are not zero.
-> - **Flash.** Keep a verified dump (two reads with identical hashes) before any write. Make experiments on a cloned flash chip, not on the original.
+> - **Flash.** Keep a verified dump (two reads with identical hashes) before any write. Make experiments on a cloned flash chip, not on the original; what a clone has to reproduce is in [serial-nand.md](serial-nand.md). Never write the one-shot boot register (see [below](#one-shot-boot-register-and-flash-rewrite-by-u-boot)): it makes U-Boot rewrite the bootloader partition.
 > - **Fibre.** Do not connect a unit running the vendor firmware to a live fibre before its flash is backed up: the OLT pushes firmware updates (see [pon.md](pon.md#firmware-updates-pushed-by-the-olt)). A unit running modified firmware must not transmit on a shared PON (see [pon.md](pon.md#laser-and-safety-on-a-shared-pon)).
 
 Unless stated otherwise, everything on this page is **found by static analysis, not exercised on hardware**. Signatures marked "recomputed" were checked by recomputing them over the factory data with the embedded public keys.
@@ -67,20 +67,57 @@ The OTP controller is at physical `0x1a000000`. The fuse array reads directly at
 
 ### Size constraint on U-Boot
 
-U-Boot is loaded and entered at `0x84000000`; BL2 accepts load addresses in `[0x80000000, 0x90000000)`. The `fip0` partition of the GPT is `0x67e00` bytes long and the factory package `0x67b4f`: a replacement package has about `0x2b0` bytes of margin, unless the unsigned GPT is changed. Whether BL2 bounds its read to the partition size is not determined.
+U-Boot is loaded and entered at `0x84000000`; BL2 accepts load addresses in `[0x80000000, 0x90000000)`. The `fip0` partition of the GPT is `0x67e00` bytes long and the factory package `0x67b4f`: a replacement package has about `0x2b0` bytes of margin, unless the unsigned GPT is changed. BL2 does not bound its reads to the partition size (see below).
+
+## BL2 partition table parser
+
+> [!CAUTION]
+> A partition table written to the flash is read by the boot ROM before BL2 ever runs, and the reaction of the boot ROM to a table with extra entries is not known. There is no recovery on the board if neither stage finds `fip0` any more: the only way back is reprogramming the flash off board from a verified dump. Experiment on a cloned flash chip only.
+
+Found by static analysis of the vendor BL2 and shown in emulation of the unmodified binary, with two independently written harnesses. Not exercised on hardware.
+
+### The defect
+
+- The MBR and the GUID partition table are not signed. BL2 checks only the 8-byte `EFI PART` signature of the header: no CRC of the header or of the entry array is computed.
+- The number of entry sectors to read is taken from a 32-bit field of the header, without any bound. The walk stops at the first entry whose first and last LBA are both zero.
+- Each entry whose type GUID is the one of the firmware package partitions is appended to a fixed table in the data area of BL2. The table has room for three entries (the table partition, `fip0`, `fip1`); the entry counter is never compared with that capacity. The entry name is copied before the type is checked.
+- Extra entries therefore overwrite the variables that follow the table, with bytes that are partly chosen: offset and length (multiples of 512), eight bytes of attributes, and the name (non-zero bytes, as BL2 keeps the low byte of each UTF-16 unit). The counter itself lies in a part of an entry that is never written, so the overflow goes on as long as the table does.
+- Among the overwritten variables is the handle of the I/O device that serves the firmware image package. BL2 dereferences it at the first image load.
+
+### What it allows, in emulation
+
+- A table of eight entries makes the first image load of BL2 call the serial monitor of BL2 (below). No byte taken from the flash is executed: BL2 jumps into its own code, so cache coherency plays no part. The data area that the overflow reaches is zeroed by BL2 itself at start, so the result does not depend on the initial memory content of the emulator.
+- Every OTP read made during authentication goes to a copy of the fuse array that BL2 makes in SRAM at start; the controller is not read again. From the monitor, before any certificate is read, the root digest can be made to look blank in that copy. In emulation, BL2 then prints `ROTPK undeployed`, accepts a package re-signed with other keys (all counters zero) and jumps to a modified U-Boot, without any OTP write. Without the crafted table, the same re-signed package is rejected, which confirms the OTP anchoring once more.
+- A shorter variant, found statically and not emulated end to end, disables the authentication function itself: no re-signing is needed, and the counter-programming path becomes unreachable whatever the counters of the certificates. Blanking the root digest leaves that path reachable, so it is only safe with zero counters.
+- Overflowing much further sets the "heap initialised" flag of the cryptographic library, after which every authentication fails: the overflow alone cannot reach the OTP copy.
+- The BL2 of every other CA8271 device examined, from several vendors and builds several years apart, contains the same function, instruction for instruction.
+
+### The boot ROM is the unknown
+
+- BL1 prints the same serial NAND messages, from the same source tree, and has to read the partition table to find `fip0`: it presumably runs the same parser. Its data layout is different, so what extra entries overwrite there is unknown. Plausible outcomes: BL1 is not affected and loads BL2, which then overflows its own table; or BL1 stops on an exception, as it does on a flash read fault. Reading the ROM, or trying tables of increasing length on a clone, will tell.
+- An OTP write caused by this overflow alone is judged very unlikely: the only OTP write path needs an accepted certificate with a higher counter, long after the table is parsed. It is not proven impossible.
+- A crafted table fits in the first erase block of the flash; the packages and the image banks stay untouched.
+
+### Image sizes
+
+The sizes in the table of the firmware image package are not bounded by the partition or by the flash. In BL2 every image, certificates included, is loaded into DDR from `0x84000000`, so a large size is harmless up to the end of the DDR; a size that wraps around 32 bits sweeps the DDR and then the peripheral register space. This is dangerous and gives nothing: never try it. In BL1, which loads BL2 into the SRAM, the same missing bound may let a package overwrite BL1 data before any authentication; this needs the ROM to be examined.
+
+### Audited without finding
+
+The ASN.1 and X.509 parsers, the bad block table (bounded to 16 entries), the package table, and the order of reads (each certificate and U-Boot are read once, then checked in memory: no window between check and use). A structure-aware fuzzing campaign of about 22 000 runs of the vendor BL2, mutating the certificates, the package table and the partition table, found no other defect, and no package whose signed content had been modified was accepted.
 
 ## BL2 serial monitor
 
-BL2 contains a debug monitor on UART0 (115200 8N1). The trigger condition and the command loop were run in emulation on the vendor binary; nothing here has been exercised on hardware.
+BL2 contains a debug monitor on UART0 (115200 8N1). The command loop was run in emulation on the vendor binary; nothing here has been exercised on hardware.
 
 ### Entry
 
-Two conditions start it:
+The monitor has two callers in BL2:
 
-1. **Missing MBR signature.** While selecting the boot medium, BL2 reads sector 0. If the read succeeds but the last two bytes of the sector are not `55 AA`, BL2 prints `WARNING: Can't find MBR protection information` and enters the monitor. All-`0xFF` and all-`0x00` sectors both qualify. A failed read only prints a warning.
+1. **Missing MBR signature.** While selecting the boot medium, BL2 checks that the 512-byte sector 0 ends with `55 AA`, prints `WARNING: Can't find MBR protection information` and calls the monitor otherwise. **On the serial NAND this check never fails**: the NAND device driver of BL2 answers a 512-byte read at offset 0 itself, without reading the flash, and writes the signature into the buffer. Neither an altered sector 0 nor a flash held silent during BL2 reaches the monitor; a silent flash makes BL2 report that it cannot find the partition table, then fail to load. Static, and shown in emulation; the other vendors' BL2 have the same special case. On the other boot media, whose drivers read sector 0, the check is presumably effective; not examined.
 2. **Built-in self-test failure** reported by GLOBAL. Not under external control.
 
-Both happen **before the DDR is initialised and before any authentication**. Only the on-chip SRAM is usable at that point.
+Both run **before the DDR is initialised and before any authentication**. Only the on-chip SRAM is usable at that point. The partition table defect above is a third way in, at the first image load, after the DDR is initialised and still before any authentication.
 
 ### Commands
 
@@ -96,14 +133,36 @@ The monitor prints `Total 8 command provided`, then a `>` prompt. Lines are echo
 | `i`, `d` | No operation; memory barrier |
 | `l` | Endless loop: never use it |
 
-There is no file transfer, no flash write and no instruction cache invalidation.
+There is no file transfer and no flash write command. BL2 has its own functions that write back the data cache and invalidate the instruction cache; `j` can call them.
+
+### Parser pitfalls
+
+**static**
+
+- `w` and `j` do not check their argument count: a missing argument is parsed from a null pointer, which presumably raises an exception.
+- After `;`, a command reuses the arguments of the previous one. One command per line is the only safe use.
+- Numbers have no length limit: a ninth digit shifts the address, fewer than eight digits can give an unaligned or user-segment address. Use exactly eight digits.
+- A line of 63 characters runs at once, without Enter.
+- In the uncached view, the SRAM (`0xb8…`) and the OTP controller (`0xba…`) differ by one digit. BL2 programs fuses with a plain byte store into the OTP data window once the command register is set: never write anywhere in `0xba…`.
 
 ### Consequences
 
 - With `w` and `j`, code runs in SRAM with the privileges of BL2, before the root of trust is consulted. Whoever reaches the prompt controls what BL2 does next, including what it authenticates and whether it programs the OTP. The first precaution in any such experiment is to make sure the counter-programming path cannot run.
-- On the missing-MBR path, BL2 skips the GPT walk. Resuming with `c` alone leaves BL2 without a partition table: it cannot find the firmware package and stops. The medium selection has to be run again, with a readable sector 0, before resuming.
-- BL1 has no such monitor. A flash made unreadable from power-on makes BL1 stop on an exception (**bench**). Whether BL1 itself checks the MBR signature is not determined; erasing it in the flash may stop BL1 before BL2 is ever loaded.
-- The external watchdog is not handled by BL2. A boot without any reset across the BL1, BL2 and U-Boot stages suggests that it is inactive until Linux drives it, but a long stay at the prompt has not been observed.
+- `c` returns to the caller. When the monitor was reached through the partition table defect, resuming needs the real device handle back first; the medium selection must not be run again, since it is the function that writes the one-shot register (below).
+- BL1 has no such monitor. A flash made unreadable from power-on makes BL1 stop on an exception (**bench**).
+- The external watchdog is not handled by BL2, which leaves GPIO3 configured as an input: the watchdog input floats (**static**). A boot without any reset across the BL1, BL2 and U-Boot stages suggests that the watchdog is inactive until Linux drives it, but a long stay at the prompt has not been observed.
+
+## One-shot boot register and flash rewrite by U-Boot
+
+> [!WARNING]
+> Never write the GLOBAL register at physical `0x1c1000fc`, from the BL2 monitor, from the U-Boot prompt or through `/dev/mem`. A mark in it makes U-Boot erase and rewrite the bootloader partition at the next start. Any console line starting with `OSB:` means that this path is running.
+
+**static**; the entry into the U-Boot path and the clearing of the register are shown in emulation of the full vendor U-Boot.
+
+- BL2 reads the register while selecting the boot medium. When its low 24 bits hold a first mark, BL2 boots once from the medium and partition encoded in the top byte, and replaces the mark with a second one. Otherwise it does not write the register.
+- At every start, before reading GPIO6, U-Boot compares the low 24 bits with the second mark. On a match it probes the serial NAND, reads the partition table, changes the attributes of the two package entries, erases and programs blocks of `ssb` to move the package (`OSB:Move overlayed fip`), then clears the register.
+- This is presumably the commit step of a bootloader update: boot the new package once from the standby partition, then make it the active one. The register presumably keeps its value across a warm reset.
+- No program of the bank 0 system writes the mark. The path is only reached if something writes the register.
 
 ## U-Boot and the image tag
 
@@ -130,7 +189,7 @@ The Linux update script verifies bank 1 images with the same key, shipped as a P
 
 ### Defects
 
-- If the root filesystem size field of the tag is not zero, the bank loader returns success without reading the body, checking the CRC or the signature, and without booting. What the caller does with this result is not determined; no unsigned code runs on this path.
+- If the root filesystem size field of the tag is not zero, the bank loader returns without reading the body, checking the CRC or the signature, and without booting. `fbxboot auto` ignores the result and moves to the next bank, so such a bank is skipped like an invalid one; `fbxboot memory` returns to the prompt. No unsigned code runs on this path.
 - Section bounds are computed as `offset + size` on 32 bits without an overflow check. The digest still covers the image up to the total size, so this does not let unsigned data in.
 
 ### Unsigned variant
@@ -150,10 +209,12 @@ GPIO6 of bank 0 read low at boot selects a factory test mode, announced by U-Boo
 
 | Side | Effect |
 | --- | --- |
-| U-Boot | Standard autoboot with a countdown, interruptible to the `Oscar# ` prompt (emulated); bank 0 booted with every partition writable from Linux; image signature still required |
+| U-Boot | Standard autoboot with a 3-second countdown, interrupted by any key, without password, to the `Oscar# ` prompt; without a key, bank 0 booted with every partition writable from Linux; if bank 0 fails, the prompt instead of a reset; image signature still required. Shown in emulation of the full vendor U-Boot with its flash, see [boot.md](boot.md#main-loop) |
 | Linux | User port SFP+ cage powered and its laser enabled; factory network configuration; DHCP client on `eth0` with vendor class `Saturn`; a command service on TCP 4242 run as root without authentication, limited to the scripts of a test directory, one of which runs an arbitrary command; an extra SSH key for root; an invalid serial data partition no longer causes a reboot |
 
-The factory mode does not lower any signature check. It gives control over the signed system, from which the flash, the kernel modules (not signed) and the physical memory (`/dev/mem`, unrestricted) are reachable. See [firmware.md](firmware.md#factory-mode).
+The factory mode does not lower any signature check. It gives control over the signed system, from which the flash, the kernel modules (not signed) and the physical memory (`/dev/mem`, unrestricted) are reachable. It does not switch the PON off. See [firmware.md](firmware.md#factory-mode).
+
+U-Boot reads GPIO6 without configuring the pin multiplexer, while Linux selects the GPIO function before reading it. Whether the input register follows the pin at the U-Boot stage depends on the reset value of the multiplexer and is not determined. If it does not, Linux enters factory mode and U-Boot does not: no countdown, and read-only partitions.
 
 GPIO7 read low forces bank 0 and keeps U-Boot from ever booting bank 1.
 
@@ -177,7 +238,6 @@ From public flash dumps and boot logs of other CA8271 ONUs:
 ## Open questions
 
 - Content of the OTP of the reference unit: root digest, counters, boot tuples.
-- What BL1 verifies, and whether it checks the MBR signature.
-- Whether BL2 bounds the package read to the GPT entry.
+- What BL1 verifies, and how it reacts to a partition table with extra entries.
 - Whether the external watchdog bites during a long stay in the BL2 monitor or at the U-Boot prompt.
-- Physical location and pull resistor of GPIO6 and GPIO7.
+- Physical location and pull resistor of GPIO6 and GPIO7, and the reset state of the multiplexer of GPIO6.

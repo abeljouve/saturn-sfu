@@ -12,7 +12,7 @@ PCB marking: `E010510-0`.
 | --- | --- | --- |
 | U1 | Cortina Access CA8271A | PON SFU SoC, see [soc.md](soc.md) |
 | U1700 | Nanya NT5CB128M16JR-FL | DDR3 SDRAM, 2 Gbit (256 MB) |
-| U1800 | Winbond W25N01GVZEIR | SPI NAND flash, 1 Gbit (128 MB), WSON-8 8x6 mm |
+| U1800 | Winbond W25N01GVZEIR | SPI NAND flash, 1 Gbit (128 MB), WSON-8 8x6 mm; the `R` suffix matters for a replacement, see [serial-nand.md](serial-nand.md#read-modes-and-the-package-variants) |
 | U700 | Texas Instruments, marking `PW544A` | 4-channel I2C multiplexer, PCA9544 compatible, address `0x70` |
 | U500 | SGMICRO SGM706, SOIC-8 | Supply supervisor and watchdog, generates the SoC reset |
 | U2100 | Marking not read, QFN | Power stage, presumably the main regulator |
@@ -50,6 +50,8 @@ The roles of the GPIO lines of bank 0 come from the vendor device tree and init 
 | 11 | Named `watchDog_enable` by the vendor software; effect on this board not determined | Output |
 
 No pull resistor is configured by software on GPIO6 and GPIO7. Their pins on the board are not determined.
+
+No GPIO drives the TX_DISABLE pin of the PON module, and the loss of signal and transmit fault pins of the user port module are not wired to GPIOs either (**static**: vendor device tree and scripts). How the laser of the PON module is held off is described in [pon.md](pon.md#laser-and-safety-on-a-shared-pon).
 
 ## Connectors and test points
 
@@ -95,9 +97,11 @@ Physical order: `TP74`, `TP71`, `TP72`, `TP69`, `TP70`, `TP73`. The two outer pa
 
 - Pin 1 of U500 is the manual reset input (`/MR`), the pin next to the silkscreen triangle. Tying it to ground keeps the SoC in reset for as long as the link stays in place; the neighbouring pin 2 is the 3.3 V supply. **Measured**
 - The vendor device tree connects GPIO3 to the watchdog input as a toggled GPIO watchdog with a 100 ms margin, driven by Linux from early boot and impossible to stop.
-- Nothing drives GPIO3 before Linux: BL2 sets it high once, U-Boot never touches it. The unmodified board boots through BL1, BL2 and U-Boot to the login prompt without any reset. **Inferred:** the watchdog is inactive while its input is left alone, as the SGM706 family allows, and only starts when Linux toggles it. A kernel that drives GPIO3 must keep toggling it.
+- Nothing toggles GPIO3 before Linux: BL2 selects the GPIO function for the pin and leaves it an input (output latch high), U-Boot never touches it (**static**). The unmodified board boots through BL1, BL2 and U-Boot to the login prompt without any reset. **Inferred:** the watchdog is inactive while its input floats, as the SGM706 family allows, and only starts when Linux toggles it. A kernel that drives GPIO3 must keep toggling it.
 
 ## Reading the flash
+
+The chip itself, its read modes, what the boot stages expect from it and what a clone has to reproduce are described in [serial-nand.md](serial-nand.md). On the board:
 
 - The flash supply pin sits directly on the 3.3 V plane: a programmer that powers the chip in circuit powers the whole rail.
 - The pads of the WSON-8 footprint barely extend beyond the package. A pogo-pin probe does not make reliable contact, and in-circuit identification was never obtained on this board, with or without the SoC held in reset.

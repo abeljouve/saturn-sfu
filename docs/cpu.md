@@ -2,7 +2,7 @@
 
 The CA8271A runs Linux on one Realtek "Taroko" core. This page describes what the vendor firmware assumes about it and what that means for a compiler and for a current kernel. Clocks and caches are summarised in [soc.md](soc.md#cpu).
 
-Evidence levels: **static** means read in the vendor binaries; **emulated** means run under QEMU user-mode emulation, not on the board. Nothing on this page has been checked by running code on the board yet.
+Evidence levels: **static** means read in the vendor binaries; **emulated** means run under emulation (QEMU in user mode, or a full-system model of the platform), not on the board. Nothing on this page has been checked by running code on the board yet.
 
 ## What the core is
 
@@ -29,7 +29,7 @@ The core has a second set of coprocessor 0 registers, accessed with the Lexra in
 | `$1` ECAUSE | Pending vectored interrupts |
 | `$2` INTVEC | Base address of the vectored interrupt stubs, 8 bytes per vector |
 | `$5`, `$19` | Watchpoint and memory protection unit |
-| `$8` TLPTR | User thread pointer, written at each context switch and by `set_thread_area`, readable from user mode |
+| `$8` TLPTR | User thread pointer, written at each context switch and by `set_thread_area` (the only writes in the vendor kernel), read from user mode by the C library |
 
 Cache maintenance goes through the CCTL register (CP0 register 20): one write invalidates the whole instruction cache, another writes back and invalidates the whole data cache. Ranges use the `cache` instruction with the Hit operations only (`0x10`, `0x11`, `0x15`). Write ordering is obtained with an uncached load, not with `sync`. DMA is not coherent.
 
@@ -78,24 +78,51 @@ The firmware has more than 40 000 places in the kernel, and more than 300 000 in
 
 ## Consequences for a compiler
 
-A safe target is **MIPS II plus `movn`/`movz`, soft-float, o32, little-endian**:
+A safe target is **MIPS II plus `movn`/`movz`, soft-float, o32, little-endian**, without branch-likely instructions and without conditional traps:
 
-- **LLVM** needs no patch: with `cpu=mips2` and the features `+mips2,+mips4_32,+soft-float`, it emits only MIPS I, `ll/sc`, `sync` and `movn/movz`. It never emits branch-likely instructions, and `-mno-check-zero-division` removes `teq`. **static** on the generated code.
-- **GCC** needs `-march=mips2 -mno-branch-likely -mdivide-breaks -msoft-float`. Without `-mno-branch-likely`, GCC emits branch-likely instructions.
-- **Rust** in userspace works with a custom target derived from `mipsel-unknown-linux-musl`: `cpu` `mips2`, features `+mips2,+mips4_32,+soft-float`, static linking, `-Z build-std` with musl and LLVM libunwind built for MIPS II. A program using threads, mutexes, atomics, thread-local storage and soft floating point runs under `qemu-mipsel`. **emulated** The built-in `mipsel-*` targets select MIPS32r2 and are not usable as they are.
-- **Thread pointer.** Compilers read it with `rdhwr $29`. On a Radiax core this encoding coincides with a Radiax store through register zero, so it is expected to fault as a page fault rather than as a reserved instruction. **Inferred** from the Lexra opcode table and from the behaviour reported on the LX5280; not tested. Two ways out: emulate `rdhwr` in the page fault path of the kernel, or keep TLPTR up to date and teach the compiler to read it with `mflxc0`.
-- Instructions still to be checked on the core: `sync`, `teq`, branch-likely, `mul`, `clz`, `rdhwr`, `mflxc0 $8` from user mode, MIPS16, and the load interlock itself.
+- **LLVM** needs no patch for that: with `cpu=mips2` and the features `+mips2,+mips4_32,+soft-float`, it emits only MIPS I, `ll/sc`, `sync` and `movn/movz`, never branch-likely instructions, and `-mno-check-zero-division` removes `teq`. **static** on the generated code.
+- **GCC** needs `-march=mips2 -mno-branch-likely -mdivide-breaks -msoft-float`. The `libgcc` of the common cross-compiler packages is built for MIPS32r2 with a hard-float ABI and cannot be linked; compiler-rt builtins replace it.
+- **Thread pointer.** Compilers read it with `rdhwr $29`. On a Radiax core this encoding coincides with a Radiax store through register zero, so it is expected to fault as a page fault rather than as a reserved instruction (**inferred** from the Lexra opcode table and from the behaviour reported on the LX5280; not tested). The vendor kernel does not emulate `rdhwr` (**inferred, strong**: its reserved instruction handler has no decoding for it and there is no fast path), so a binary that reads its thread pointer with `rdhwr` does not work on the vendor Linux. The vendor C library reads TLPTR with `mflxc0 $x, $8` instead.
+- **LLVM defect.** LLVM 23 crashes when it expands atomic minimum and maximum for MIPS II (the branch expansion pass meets an unconditional jump it cannot size). Rust code for this target must avoid `fetch_max` and `fetch_min` as long as `rustc` embeds an unpatched LLVM.
+- **System calls.** The vendor kernel 4.4 knows the o32 calls up to 4359. The only newer calls that musl and the Rust standard library make (`statx`, `clock_gettime64`) fall back to older ones.
+
+### The toolchain of this repository
+
+[`toolchain/`](../toolchain/README.md) builds, as a Docker image from pinned source archives:
+
+- clang and lld 23 with two patches: the Lexra `mflxc0`/`mtlxc0` instructions and a `-mlexra-tls` option that reads the thread pointer from TLPTR, and the fix of the atomic minimum and maximum expansion;
+- musl with its thread pointer read from TLPTR, compiler-rt, LLVM libunwind, and a reference GCC configuration;
+- Rust stable with `build-std`, with targets `mipsel-taroko-linux-musl` and `mipsel-taroko-none`. Rust needs no compiler patch: its thread-local variables go through `pthread_getspecific`, so no thread pointer instruction is emitted;
+- QEMU user mode with a `Taroko` CPU model that rejects MIPS32, MIPS32r2, `pref`, the FPU and `rdhwr`;
+- `isacheck`, which rejects any binary that steps outside the instruction set above.
+
+Every C and Rust test program of the image passes `isacheck` and runs under the `Taroko` model, also with the system call table limited to the one of the vendor kernel (**emulated**). Static test binaries are ready to run on the vendor Linux; they depend on `sync` and on `mflxc0 $8` from user mode, which a probe has to confirm first.
 
 ## Consequences for Linux
 
 - Mainline Linux does not recognise processor ID `0xdc02`: the probe ends in `BUG_ON` on an unknown CPU type.
 - Mainline keeps the R3000 support (`rfe`, `tlb-r3k.c`, `cpu-r3k-probe.c`), which is the natural base. Its cache code (`c-r3k.c`) is not usable: it isolates caches through `Status`, while this core uses CCTL and `cache`.
-- To be written: a CPU type for Taroko on the R3000 base, CCTL cache maintenance, the Lexra vectored interrupt controller, the thread pointer handling, and the `cevt-r4k` timer on line 7 at the CPU clock. An unmerged mainline RFC for the Lexra LX5280 has the same shape. See [porting.md](porting.md).
-- Rust in the kernel is not enabled for MIPS in mainline. An unmerged patch series adds `HAVE_RUST` for MIPS with a MIPS II baseline; it would apply to this core with `+mips2,+mips4_32`. The abstractions needed by the drivers of this SoC (GPIO chips, interrupt controllers, SPI memory, network devices, phylink) do not exist yet.
-- QEMU has no R3000 or Lexra CPU model: its R3000 MMU type aborts and `rfe` is not translated. `qemu-mipsel -cpu 4Kc` in user mode runs MIPS II binaries and traps on MIPS32r2 instructions, which makes it a useful check for a toolchain.
+- The R3000 TLB keeps the ASID in bits 11:6 of EntryHi; a kernel that leaves the generic ASID field breaks copy-on-write at the first `fork`.
+- The kernel has to write TLPTR at each context switch and in `set_thread_area`, as the vendor kernel does, or every binary that reads its thread pointer there loses it.
+
+The series in [`linux/`](../linux/README.md) adds the Taroko CPU on the R3000 base, CCTL cache maintenance, the Lexra vectored interrupt controller, TLPTR handling plus `rdhwr` emulation in the page fault path, the CP0 timer on line 7 at the CPU clock, and builds without `sync` (barriers drain the write buffer with an uncached read, as the vendor kernel does). An unmerged mainline RFC for the Lexra LX5280 has the same shape. Under emulation the kernel boots to a shell; nothing has run on the board.
+
+### Rust in the kernel
+
+Rust is not enabled for MIPS in mainline. The series takes up an unmerged patch set that adds `HAVE_RUST` for 32-bit little-endian MIPS with a MIPS II baseline, and adds what a current kernel needed on top: the target specification fields (`o32` ABI, `cpu = mips2`, 32-bit atomics, static relocation), the bindgen target, the C fallback for `BUG`, a helper for an inline user-copy function, and stubs for 64-bit division pulled in by `core`. With these, `CONFIG_RUST=y` builds, links and runs under emulation, and the Rust code passes the same instruction set check as the C code.
+
+Two drivers are in Rust: the SoC identification (also available in C) and the built-in gigabit PHY. The others are in C because the kernel has no Rust abstraction yet for interrupt chips, `gpio_chip`, spi-mem controllers, I2C adapters, MDIO buses or network devices. A minimal `net_device` abstraction would be the next useful piece.
+
+## Emulation
+
+- Upstream QEMU has no R3000 or Lexra CPU model: its R3000 MMU type aborts and `rfe` is not translated. `qemu-mipsel -cpu 4Kc` in user mode runs MIPS II binaries and traps on MIPS32r2 instructions; the `Taroko` model of the toolchain is stricter.
+- The project has a full-system QEMU machine for the platform, not yet published in this repository: a `rlx5281` CPU (processor ID, R3000 exception model and 64-entry TLB, `rfe`, Lexra coprocessor 0 registers and vectored interrupts) and a `saturn-sfu` machine with the UART, GPIO, interrupt aggregators, the serial NAND controller backed by a flash dump, the XRAM path of the NI with the built-in PHY, and the I2C multiplexer with its EEPROMs. It runs the vendor U-Boot through `fbxboot` into the vendor kernel, the vendor kernel to its BusyBox `init`, and the kernel of [`linux/`](../linux/README.md) to a shell with networking. It cannot run BL2 from its entry point: the DDR training needs the boot ROM and a model of the DDR PHY.
+- These emulators check software against the current understanding of the hardware, not the hardware itself.
 
 ## Open questions
 
-- Which of the instructions listed above the core decodes, and whether user mode can read TLPTR.
-- Content of `Config0` to `Config3`, presence of `EBase`.
+- Which of the instructions listed above the core decodes: `sync`, `teq`, branch-likely, `mul`, `clz`, `madd`, `wait`, `rdhwr`, MIPS16, and whether user mode can read TLPTR. The probes of [`tools/payloads/`](../tools/payloads/README.md) (`isaprobe`, `cpuinfo`) and of the toolchain answer these on the board.
+- Whether the core interlocks loads and HI/LO, as inferred above.
+- Content of `Config0` to `Config3`, presence of `EBase`, effective exception vector once `BEV` is cleared.
 - Whether `rdhwr $29` faults as a page fault.
+- The CCTL semantics, which follow the analysis of the vendor kernel.
