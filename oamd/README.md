@@ -1,0 +1,144 @@
+# oamd
+
+The OAM daemon of an EPON ONU, in Rust. It speaks the ONU side of what an OLT
+does over the OAM channel of a 10G-EPON line managed with DPoE:
+
+- OAM discovery and keep-alive (IEEE 802.3 clause 57);
+- the DPoE extended OAM: capability reads, provisioning Sets (encryption,
+  queues, classification rules, report thresholds, user port, user traffic);
+- the downstream key exchange: the ONU draws the AES-128 keys, installs them
+  and sends them upstream, at each key expiry;
+- an operator's private OAM, answered from a table in the configuration;
+- pushed firmware updates and reset requests, which it refuses.
+
+MPCP (discovery, registration, GATE and REPORT) is not here: it belongs to the
+EPON MAC and its driver. The daemon reaches the hardware through one trait,
+[`Platform`](crates/onu-oam/src/platform.rs). No implementation of that trait
+on a real MAC exists yet: today the daemon listens on a real line, and runs
+the whole dialogue on a bench.
+
+## Safety
+
+A PON is shared: an ONU that transmits outside its grants disturbs every
+subscriber on the splitter. The daemon therefore starts **listen-only** and
+needs two independent decisions to go further.
+
+| Guard | Without it |
+| --- | --- |
+| `--transmit` on the command line | No OAMPDU is sent and the hardware is not configured. The state machine is built without the right to transmit, and the socket refuses frames on its own: either check alone keeps the daemon silent. |
+| `--arm-laser` on the command line **and** a permit file holding the MAC address of the unit (`[safety] laser_permit`) | MPCP registration is never armed and the transmitter is forced off at start. Kept on a volatile file system, the permit does not survive a restart: the unit comes back dark. |
+
+A missing condition is an error at start, never a silent downgrade. On exit
+the daemon disarms registration, turns the transmitter off and closes the data
+path.
+
+Whatever the configuration, a file pushed by the OLT is never stored: there is
+no policy that accepts one. A reset request is refused by default.
+
+Only arm the laser on a line of your own subscription, and never with two
+devices of the same subscription on the fibre: unplug the operator's gateway
+first.
+
+## Layout
+
+| Path | Content |
+| --- | --- |
+| `crates/dpoe-oam` | Wire formats and state machines: OAMPDU header, Information TLVs, discovery, DPoE containers, object contexts, variable dictionary, Port Ingress Rules, queue configuration, key exchange, file transfer, operator OAM. `no_std` with `alloc`, no I/O, both directions of every message. |
+| `crates/onu-oam` | The ONU state machine over the `Platform` trait, its permissions and policy, and a simulated hardware. `no_std` with `alloc`, no I/O. |
+| `crates/olt-sim` | A minimal OLT for tests: discovery, the provisioning sequence, and the reactions of an OLT to wrong answers. |
+| `oamd` | The Linux daemon: packet socket, configuration file, logging, guards, replay of recorded frames. |
+| `oamd.example.toml` | A commented configuration. |
+
+`dpoe-oam` knows nothing of the hardware or of the daemon and can be used on
+its own, by an ONU firmware, an OLT simulator or a dissector.
+
+## Build and test
+
+```sh
+cargo test
+cargo clippy --all-targets
+cargo build --release
+```
+
+The tests need no hardware and no privilege. They cover the codecs against
+frame layouts, the full provisioning sequence replayed by the simulated OLT
+(including the answers that make an OLT deregister an ONU and the key
+rotation), the guards, and malformed input (truncations and corruption of
+every frame of a registration).
+
+The only external dependency is `libc`, for the packet socket. The code builds
+on any host; the daemon itself runs on Linux. Built for a little-endian MIPS II
+soft-float musl target with size optimization, the static binary is about
+0.6 MB.
+
+## Use
+
+```
+oamd [options]
+
+  -c, --config <file>   configuration file (default: /etc/oamd.toml)
+      --check           read the configuration, print what it amounts to, exit
+      --replay <file>   print what the daemon would answer to recorded frames
+      --transmit        allow sending OAMPDUs
+      --arm-laser       allow arming MPCP registration
+```
+
+Start from [`oamd.example.toml`](oamd.example.toml). Everything that identifies
+a unit comes from the configuration: the MAC address, the Local Information
+TLV, and each attribute value an OLT reads. Nothing is compiled in, and the
+example holds placeholders only.
+
+Listen on a line and log what the OLT broadcasts:
+
+```sh
+oamd -c oamd.toml
+```
+
+Check what an OLT's frames would be answered, without sending anything. The
+input is one frame per line in hexadecimal, from the destination address and
+without FCS; a line may start with `@<milliseconds>`:
+
+```sh
+oamd -c oamd.toml --replay frames.txt
+```
+
+Run the whole dialogue on a bench without optics, against the simulated OLT on
+the other end of an Ethernet segment (`[platform] kind = "bench"`):
+
+```sh
+oamd -c bench.toml --transmit
+cargo run --release -p oamd --example olt -- <interface>
+```
+
+## What an OLT gets
+
+| Request | Answer |
+| --- | --- |
+| Information OAMPDU | Discovery in passive mode; an Information OAMPDU at each state change and once per second. Five seconds of silence from the OLT drop the provisioning and close the data path. |
+| Get | The configured value of the variable, else what the daemon knows (ONU ID, link forwarding state, key expiry, encryption mode, report thresholds, queue configuration, optical monitoring, counters), else "unsupported". |
+| Set `D7/0402`, `D7/0401` | Encryption mode none or 10G downstream; key expiry 0 or at least 10 s. A key is installed, then sent, right after the response, and again at each expiry in the other slot. |
+| Set `D7/010D`, `D7/000B`, `D7/0501` with `D9/0502`, `D9/0501`, `D9/0503` | Parsed, handed to the platform, answered with success only if the platform applied it. |
+| Set `09/0005`, `D9/0601`, `D9/0602` | The user port's administrative state; the data path of the link opened or closed. |
+| Set `D9/0605` | The transmitter held off, always; back on only with the laser permission. |
+| Set `D9/0001` | Refused by default. |
+| Other settable variables | Acknowledged without effect, or "unsupported", by policy. |
+| Key Exchange from the OLT | Ignored: the ONU supplies the keys. |
+| File Transfer | Refused with an error acknowledgment, or ignored, by policy. |
+| Operator OAM | Answered from the table of the configuration, for requests addressed to the link only. Broadcasts are never answered. |
+
+## Not established
+
+The following choices rest on the published DPoE specifications or on
+descriptions of a live line, and are not confirmed by this daemon on a line:
+
+- the Local Information TLV an OLT expects, and whether it wants organization
+  specific TLVs in the Information OAMPDU;
+- the operator OAM answers of the example configuration, which are those an
+  OLT accepts from another ONU model;
+- the widths of attribute values (identity strings, counters, optical
+  monitoring);
+- the response code that best ends a pushed file transfer, and what an OLT
+  does after a refused reset;
+- the unit of the duration in `D9/0605`.
+
+Each of them is a setting or a table entry, not code.

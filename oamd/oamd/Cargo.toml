@@ -1,0 +1,22 @@
+[package]
+name = "oamd"
+description = "OAM daemon of an EPON ONU: answers the OLT on a packet socket. Listen-only unless told otherwise."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+dpoe-oam.workspace = true
+onu-oam.workspace = true
+
+# The only external dependency. The standard library has no packet socket:
+# AF_PACKET, its socket address and its options come from here, as do
+# poll(2) and signal(2).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+olt-sim.workspace = true
+
+[lints]
+workspace = true

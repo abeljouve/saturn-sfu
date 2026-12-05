@@ -1,0 +1,11 @@
+[package]
+name = "dpoe-oam"
+description = "Wire formats and state machines of EPON OAM: IEEE 802.3 clause 57 OAMPDUs and discovery, DPoE extended OAM, operator OAM. No I/O, no hardware access."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,0 +1,12 @@
+[package]
+name = "olt-sim"
+description = "A minimal OLT: OAM discovery and the provisioning sequence of a DPoE line, with the reactions of an OLT to wrong answers. For tests."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+dpoe-oam.workspace = true
+
+[lints]
+workspace = true

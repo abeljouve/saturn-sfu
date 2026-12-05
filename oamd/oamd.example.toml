@@ -1,0 +1,93 @@
+# Example configuration of oamd.
+#
+# Every value that identifies a unit is a placeholder: replace it with the
+# values of your own unit. Nothing is compiled in.
+
+[daemon]
+# The interface OAMPDUs (EtherType 0x8809) are received on and sent to.
+interface = "eth0"
+
+[identity]
+# The MAC address the ONU registers with.
+mac = "00:00:5E:00:53:01"
+# OUI and vendor word of the Local Information TLV (OAM discovery).
+info_oui = "00-00-5E"
+info_vendor = 0x00000000
+
+[discovery]
+# An ONU is passive: it speaks once the OLT has been heard.
+mode = "passive"
+# Largest OAMPDU accepted, in bytes.
+max_pdu = 1518
+
+# Organization specific TLVs added to every Information OAMPDU, one per
+# line: "<OUI>:<hex value>". The key is only a label.
+[information]
+# dpoe-oam-version = "00-10-00:00 20"
+
+# The operator's private OAM. Without an OUI it is not handled at all.
+[operator]
+oui = "00-07-CB"
+# The answer to a message type that has no entry below.
+default = "none"
+
+# One entry per message type: "none", "echo" (the message sent back as it
+# is), "response" (the message sent back with the response bit set), or
+# "response:<hex body>" (the response bit and this body).
+[operator.answers]
+"0x2" = "echo"
+"0x10" = "response"
+
+# The values answered to a Get, by "<branch>/<leaf>". Forms: "ascii:<text>",
+# "ascii/<n>:<text>" (padded with NUL bytes to n bytes), "hex:<bytes>".
+# A variable without a value here is answered "unsupported"; an OLT that
+# requires it deregisters the ONU.
+[attributes]
+# Manufacturer information: specific to the unit.
+"D7/0006" = "ascii:XXXXXXXXXXXXXXXX"
+# Firmware information.
+"D7/0003" = "hex:00 00 00 00 00 00 00 00 00 00 00 00"
+# Manufacturer organization name.
+"D7/000E" = "ascii:example"
+# Model number.
+"D7/0012" = "ascii:XXXXXXXX"
+# Software bundle.
+"D7/0015" = "ascii:XXXXXXXX"
+
+[policy]
+# A reset request of the OLT: "refuse" (answered with reset_status),
+# "acknowledge" (answered success, nothing done) or "honor".
+reset = "refuse"
+reset_status = 0xA1
+# A file pushed by the OLT is never stored. "refuse" acknowledges it with
+# file_transfer_code, which ends the transfer; "silent" does not answer.
+file_transfer = "refuse"
+file_transfer_code = 3
+# A Set of a variable that is settable but not acted upon: "acknowledge"
+# (success, without effect) or "unsupported".
+unhandled_set = "acknowledge"
+# Answer success to a Set the hardware failed to apply. Bring-up only.
+acknowledge_unapplied = false
+# Answer zero for a counter the platform does not provide.
+zero_missing_counters = true
+# The meaning of a container width of zero: "128" (bytes) or "empty".
+zero_width = "128"
+
+[safety]
+# --arm-laser takes effect only if this file exists and holds the MAC
+# address of [identity]. Keep it on a volatile file system: a restart of
+# the unit then always comes back with the transmitter off.
+laser_permit = "/run/oamd/laser-permit"
+
+[platform]
+# "none": no hardware binding, the daemon can only listen.
+# "bench": no hardware either, every request succeeds and the link counts
+#          as registered. For a bench where the peer is on plain Ethernet.
+kind = "none"
+
+[log]
+# "debug", "info" or "warning".
+level = "info"
+# Dump every frame received and sent, in hexadecimal. The key of a Key
+# Exchange message is never printed.
+frames = false

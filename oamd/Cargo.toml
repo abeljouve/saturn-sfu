@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = ["crates/dpoe-oam", "crates/onu-oam", "crates/olt-sim", "oamd"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+dpoe-oam = { path = "crates/dpoe-oam" }
+onu-oam = { path = "crates/onu-oam" }
+olt-sim = { path = "crates/olt-sim" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
