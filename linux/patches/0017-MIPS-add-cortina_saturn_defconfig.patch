@@ -1,24 +1,26 @@
-From dcacf97b2dec73907cab2f4f36f94de43fbe2a7e Mon Sep 17 00:00:00 2001
+From ef7f0f6067df1d7ef09b147f4ca6a411f92c470f Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Sat, 5 Dec 2026 03:32:05 +0100
-Subject: [PATCH 8/9] MIPS: add cortina_saturn_defconfig
+Date: Sat, 5 Dec 2026 04:51:19 +0100
+Subject: [PATCH 17/17] MIPS: add cortina_saturn_defconfig
 
-A minimal configuration for the Cortina Access Saturn SFU that boots to a
-shell on an initramfs: Taroko CPU, the UART console with earlycon, the
-interrupt aggregator, GPIO, the GPIO watchdog and devtmpfs.
+A configuration for the Cortina Access Saturn SFU that boots to a shell on an
+initramfs with the console, the GPIO watchdog, the serial NAND, I2C and the
+management Ethernet port, and builds the Rust drivers.
+
 ---
- arch/mips/configs/cortina_saturn_defconfig | 37 ++++++++++++++++++++++
- 1 file changed, 37 insertions(+)
+ arch/mips/configs/cortina_saturn_defconfig | 65 ++++++++++++++++++++++
+ 1 file changed, 65 insertions(+)
  create mode 100644 arch/mips/configs/cortina_saturn_defconfig
 
 diff --git a/arch/mips/configs/cortina_saturn_defconfig b/arch/mips/configs/cortina_saturn_defconfig
 new file mode 100644
-index 000000000..b9e616bba
+index 000000000..2542f181f
 --- /dev/null
 +++ b/arch/mips/configs/cortina_saturn_defconfig
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,65 @@
 +CONFIG_MACH_CORTINA_SATURN=y
 +CONFIG_CPU_TAROKO=y
++# CONFIG_MIPS_FP_SUPPORT is not set
 +CONFIG_HIGH_RES_TIMERS=y
 +CONFIG_PREEMPT_NONE=y
 +CONFIG_BLK_DEV_INITRD=y
@@ -28,15 +30,42 @@ index 000000000..b9e616bba
 +# CONFIG_SUSPEND is not set
 +CONFIG_OF=y
 +# CONFIG_BLOCK is not set
-+# CONFIG_NET is not set
++CONFIG_NET=y
++CONFIG_PACKET=y
++CONFIG_UNIX=y
++CONFIG_INET=y
++# CONFIG_IPV6 is not set
++# CONFIG_WIRELESS is not set
 +CONFIG_DEVTMPFS=y
 +CONFIG_DEVTMPFS_MOUNT=y
 +# CONFIG_FW_LOADER is not set
 +# CONFIG_ALLOW_DEV_COREDUMP is not set
++CONFIG_MTD=y
++CONFIG_MTD_SPI_NAND=y
++CONFIG_MTD_UBI=y
++CONFIG_NETDEVICES=y
++CONFIG_CORTINA_SATURN_NI=y
++CONFIG_MDIO_CORTINA=y
++CONFIG_CA8271_GPHY=y
++# CONFIG_WLAN is not set
 +CONFIG_SERIAL_CORTINA_SATURN=y
 +CONFIG_SERIAL_CORTINA_SATURN_CONSOLE=y
 +CONFIG_SERIAL_EARLYCON=y
 +# CONFIG_SERIAL_8250 is not set
++CONFIG_I2C=y
++CONFIG_I2C_CHARDEV=y
++CONFIG_I2C_MUX=y
++CONFIG_I2C_MUX_PCA954x=y
++CONFIG_I2C_CORTINA=y
++CONFIG_SPI=y
++CONFIG_SPI_MEM=y
++CONFIG_SPI_CORTINA_SFLASH=y
++CONFIG_EEPROM_AT24=y
++CONFIG_RESET_CONTROLLER=y
++CONFIG_RESET_SIMPLE=y
++CONFIG_RUST=y
++CONFIG_RUST_PHYLIB_ABSTRACTIONS=y
++CONFIG_SOC_CORTINA_SATURN_RUST=y
 +CONFIG_CORTINA_SATURN_ICTL=y
 +CONFIG_SOC_CORTINA_SATURN=y
 +CONFIG_GPIO_CORTINA_SATURN=y
@@ -52,5 +81,5 @@ index 000000000..b9e616bba
 +# CONFIG_MISC_FILESYSTEMS is not set
 +CONFIG_PRINTK_TIME=y
 +CONFIG_DEBUG_FS=y
-+CONFIG_EARLY_PRINTK=y
++# CONFIG_EARLY_PRINTK is not set
 +# CONFIG_CRYPTO_HW is not set

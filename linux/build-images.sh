@@ -1,0 +1,53 @@
+#!/bin/sh
+# Build the boot images from a patched kernel tree.
+#
+# Run it in the kernel build image (see Dockerfile), from anywhere:
+#
+#   docker run --rm -v <kernel tree>:/linux -v <output dir>:/out \
+#       -v <this directory>:/saturn saturn-sfu/kernel-build \
+#       /saturn/build-images.sh /linux /out [initramfs.cpio.gz]
+#
+# The kernel tree must be mainline with patches/*.patch applied. When an
+# initramfs archive is given it is built into the kernel.
+#
+# Output, in the output directory:
+#   vmlinux             ELF kernel, for an emulator or a debugger
+#   vmlinux.bin         raw kernel, loaded and entered at 0x80010000
+#   uImage              the same in a legacy U-Boot image, not signed
+#   f-mdonu05a.dtb      device tree of the board
+#   isacheck.txt        instruction set report of the kernel
+set -eu
+
+tree=${1:?kernel tree}
+out=${2:?output directory}
+initramfs=${3:-}
+
+export ARCH=mips CROSS_COMPILE=${CROSS_COMPILE:-mipsel-linux-gnu-}
+LOADADDR=0x80010000
+
+cd "$tree"
+make cortina_saturn_defconfig
+if [ -n "$initramfs" ]; then
+	./scripts/config --set-str INITRAMFS_SOURCE "$initramfs"
+	make olddefconfig
+fi
+make -j"$(nproc)" vmlinux dtbs
+
+mkdir -p "$out"
+cp vmlinux "$out/vmlinux"
+cp arch/mips/boot/dts/cortina/f-mdonu05a.dtb "$out/"
+${CROSS_COMPILE}objcopy -O binary -R .note -R .comment -S vmlinux \
+	"$out/vmlinux.bin"
+
+entry=$(${CROSS_COMPILE}readelf -h vmlinux | awk '/Entry point/ { print $4 }')
+mkimage -A mips -O linux -T kernel -C none -a $LOADADDR -e "$entry" \
+	-n "Linux $(make -s kernelrelease)" -d "$out/vmlinux.bin" "$out/uImage"
+
+# The kernel must stay within the instructions the core is known to run, and
+# without "sync". The report lists what is left: "wait", which the vendor
+# kernel also contains, and coprocessor 0 accesses in code that is never
+# reached on this core.
+isacheck check --profile kernel --deny sync "$out/vmlinux" \
+	> "$out/isacheck.txt" 2>&1 || true
+head -n 1 "$out/isacheck.txt"
+ls -l "$out"

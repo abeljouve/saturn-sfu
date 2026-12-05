@@ -4,9 +4,9 @@
  *
  * Realtek RLX528x "Taroko" core with Cortina peripherals. Addresses are
  * physical (the vendor firmware uses the KSEG1 aliases: physical + 0xa0000000).
- * Only the blocks needed to reach a console and a shell are described here;
- * the network engine, packet engine and vectored interrupt controller are
- * added separately.
+ * The network engine is only described as far as the management path of its
+ * network interface block goes; the forwarding engine, the 10G ports and the
+ * PON MAC are not described.
  */
 
 / {
@@ -45,6 +45,14 @@
 		interrupt-controller;
 	};
 
+	/* Lexra vectored interrupts, IP8 to IP15 */
+	vecintc: interrupt-controller-vec {
+		compatible = "lexra,vectored-intc";
+		#address-cells = <0>;
+		#interrupt-cells = <1>;
+		interrupt-controller;
+	};
+
 	soc {
 		compatible = "simple-bus";
 		#address-cells = <1>;
@@ -69,9 +77,91 @@
 			interrupts = <3>;
 		};
 
+		ne_ictl: interrupt-controller@1c10009c {
+			compatible = "cortina,per-ictl";
+			reg = <0x1c10009c 0x8>;
+			interrupt-controller;
+			#interrupt-cells = <1>;
+			interrupt-parent = <&vecintc>;
+			interrupts = <4>;
+		};
+
+		/* Interrupts of the network interface block */
+		ni_ictl: interrupt-controller@1400435c {
+			compatible = "cortina,per-ictl";
+			reg = <0x1400435c 0x8>;
+			interrupt-controller;
+			#interrupt-cells = <1>;
+			interrupt-parent = <&ne_ictl>;
+			interrupts = <0>;
+		};
+
 		soc_ctrl: soc-controller@1c100000 {
-			compatible = "cortina,ca8271a-soc";
+			compatible = "cortina,ca8271a-soc", "syscon";
 			reg = <0x1c100000 0x10000>;
+		};
+
+		/* Block resets, one bit each, set = held in reset */
+		rst: reset-controller@1c100028 {
+			compatible = "cortina,ca8271a-reset";
+			reg = <0x1c100028 0x4>;
+			#reset-cells = <1>;
+		};
+
+		/* Reset of the built-in gigabit PHYs, clear = held in reset */
+		gphy_rst: reset-controller@1c100068 {
+			compatible = "cortina,ca8271a-gphy-reset";
+			reg = <0x1c100068 0x4>;
+			#reset-cells = <1>;
+		};
+
+		sflash: spi@12223000 {
+			compatible = "cortina,ca8271a-sflash";
+			reg = <0x12223000 0x44>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		mdio: mdio@122240d8 {
+			compatible = "cortina,ca8271a-mdio";
+			reg = <0x122240d8 0x48>, <0x1400b000 0x280>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+
+			/* PHY of gigabit port 3 */
+			gphy: ethernet-phy@1 {
+				compatible = "ethernet-phy-id001c.c900";
+				reg = <1>;
+				resets = <&gphy_rst 0>;
+				reset-names = "phy";
+				reset-deassert-us = <50000>;
+			};
+		};
+
+		i2c: i2c@12224120 {
+			compatible = "cortina,ca8271a-i2c";
+			reg = <0x12224120 0x28>;
+			clocks = <&peri_clk>;
+			clock-frequency = <100000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		/* Gigabit port 3 through the CPU packet memory of the NI */
+		ethernet: ethernet@14004000 {
+			compatible = "cortina,ca8271a-ni";
+			reg = <0x14004000 0xb00>, <0x14040000 0x2000>;
+			interrupts-extended = <&ni_ictl 29>, <&ni_ictl 30>;
+			interrupt-names = "rx", "tx";
+			resets = <&rst 0>;
+			cortina,syscon = <&soc_ctrl>;
+			cortina,port = <3>;
+			phy-handle = <&gphy>;
+			phy-mode = "gmii";
+			status = "disabled";
 		};
 
 		gpio: gpio@12224280 {

@@ -1,64 +1,70 @@
 #!/bin/sh
-# Build a tiny test initramfs for the Taroko target: a static busybox (mipsel,
-# MIPS II, soft-float) plus an init that drops to a shell on the console.
+# Build a small test initramfs for the Taroko target: a static busybox and an
+# init that brings up the pseudo file systems and opens a shell on the
+# console.
 #
-# This is only meant to prove that the kernel reaches user space. The busybox
-# code and the C library are MIPS II clean; note that the integer/soft-float
-# helpers pulled from a stock mips32r2 libgcc are not (they use clz/mul/wsbh).
-# A libgcc built for MIPS II removes them; until then the helpers here override
-# the integer ones.
+# Run it in the toolchain image (see ../../toolchain), whose C compiler
+# driver produces MIPS II, soft-float, static musl executables that read the
+# thread pointer from the Lexra TLPTR register:
 #
-# Inputs (environment variables):
-#   SYSROOT   musl sysroot built for MIPS II soft-float (headers + libc.a + crt*)
-#   KHDR      exported kernel UAPI headers:
-#               make ARCH=mips INSTALL_HDR_PATH=<dir> headers_install
-#   CROSS     cross-compiler prefix (default: mipsel-linux-gnu-)
-#   OUT       output directory (default: ./out)
+#   ../../toolchain/run.sh ./build-initramfs.sh
 #
-# Requires busybox 1.37.0 sources; downloaded if not present next to this
-# script. A host C compiler is needed for busybox's build tools.
+# Environment variables:
+#   CC        C compiler driver (default: mipsel-taroko-linux-musl-clang)
+#   KHDR      exported kernel UAPI headers, if the sysroot of the compiler has
+#             none:  make ARCH=mips INSTALL_HDR_PATH=<dir> headers_install
+#   STRIP     strip tool (default: llvm-strip)
+#   OUT       output directory (default: ./out); the busybox sources are
+#             downloaded and built there
+#
+# Output: $OUT/initramfs.cpio.gz and $OUT/busybox.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
-: "${CROSS:=mipsel-linux-gnu-}"
+: "${CC:=mipsel-taroko-linux-musl-clang}"
 : "${OUT:=$here/out}"
-: "${SYSROOT:?set SYSROOT to the MIPS II musl sysroot}"
-: "${KHDR:?set KHDR to the exported kernel UAPI headers}"
+: "${STRIP:=llvm-strip}"
 mkdir -p "$OUT"
 
-CC="${CROSS}gcc --sysroot=$SYSROOT -isystem $SYSROOT/include -isystem $KHDR/include \
- -march=mips2 -mabi=32 -EL -msoft-float -mno-branch-likely -mdivide-breaks"
-
 BB=busybox-1.37.0
-[ -d "$here/$BB" ] || {
-	wget -qO "$here/$BB.tar.bz2" "https://busybox.net/downloads/$BB.tar.bz2"
-	tar xjf "$here/$BB.tar.bz2" -C "$here"
+BB_SHA256=3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4
+[ -d "$OUT/$BB" ] || {
+	curl -fsSL -o "$OUT/$BB.tar.bz2" "https://busybox.net/downloads/$BB.tar.bz2"
+	echo "$BB_SHA256  $OUT/$BB.tar.bz2" | sha256sum -c -
+	tar xjf "$OUT/$BB.tar.bz2" -C "$OUT"
 }
-cd "$here/$BB"
+
+CFLAGS_EXTRA=
+[ -n "${KHDR:-}" ] && CFLAGS_EXTRA="-isystem $KHDR/include"
+
+cd "$OUT/$BB"
 make defconfig >/dev/null
-sed -i 's/.*CONFIG_STATIC[ =].*/CONFIG_STATIC=y/' .config
-sed -i 's/.*CONFIG_TC[ =].*/# CONFIG_TC is not set/' .config
-sed -i 's/.*CONFIG_SHA1_HWACCEL.*/# CONFIG_SHA1_HWACCEL is not set/' .config
-sed -i 's/.*CONFIG_SHA256_HWACCEL.*/# CONFIG_SHA256_HWACCEL is not set/' .config
+set_cfg() {
+	sed -i "s/.*CONFIG_$1[ =].*/$2/" .config
+}
+set_cfg STATIC 'CONFIG_STATIC=y'
+set_cfg TC '# CONFIG_TC is not set'
+set_cfg SHA1_HWACCEL '# CONFIG_SHA1_HWACCEL is not set'
+set_cfg SHA256_HWACCEL '# CONFIG_SHA256_HWACCEL is not set'
 yes '' | make oldconfig >/dev/null 2>&1 || true
 
-$CC -O2 -c "$here/helpers.c" -o /tmp/helpers.o
-make -j"$(nproc)" CC="$CC" HOSTCC=gcc \
-	CONFIG_EXTRA_LDFLAGS="--sysroot=$SYSROOT -static -Wl,--allow-multiple-definition /tmp/helpers.o"
-"${CROSS}strip" busybox
+make -j"$(nproc)" CC="$CC" HOSTCC=cc STRIP="$STRIP" \
+	CONFIG_EXTRA_CFLAGS="$CFLAGS_EXTRA -Wno-unused-command-line-argument" \
+	busybox busybox.links >/dev/null
 
 ir=$(mktemp -d)
-mkdir -p "$ir/bin" "$ir/dev" "$ir/proc" "$ir/sys"
+mkdir -p "$ir/bin" "$ir/sbin" "$ir/usr/bin" "$ir/usr/sbin" \
+	"$ir/dev" "$ir/proc" "$ir/sys" "$ir/tmp" "$ir/etc"
 cp busybox "$ir/bin/busybox"
-for a in sh mount umount cat ls echo uname dmesg mkdir ps free; do
-	ln -sf busybox "$ir/bin/$a"
-done
+while read -r link; do
+	ln -sf /bin/busybox "$ir$link"
+done < busybox.links
 cp "$here/init" "$ir/init"
 chmod +x "$ir/init"
-mknod -m 600 "$ir/dev/console" c 5 1
-mknod -m 666 "$ir/dev/null" c 1 3
-mknod -m 666 "$ir/dev/ttyS0" c 4 64
 
-( cd "$ir" && find . | cpio -o -H newc --owner=0:0 2>/dev/null | gzip -9 ) > "$OUT/initramfs.cpio.gz"
-cp busybox "$OUT/busybox"
+# Device nodes are created by devtmpfs; the archive is built without root.
+( cd "$ir" && find . | cpio -o -H newc -R 0:0 2>/dev/null | gzip -9 ) \
+	> "$OUT/initramfs.cpio.gz"
+cp "$ir/bin/busybox" "$OUT/busybox"
+rm -rf "$ir"
 echo "wrote $OUT/initramfs.cpio.gz"

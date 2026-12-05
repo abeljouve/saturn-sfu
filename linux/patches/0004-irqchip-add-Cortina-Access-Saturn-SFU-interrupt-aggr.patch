@@ -1,12 +1,14 @@
-From d4d5b8589cfcdea9555ac774aa7c3aea6613c072 Mon Sep 17 00:00:00 2001
+From 03bd4469fe99534b7311db117cb04cceddd900a3 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Sat, 5 Dec 2026 03:32:04 +0100
-Subject: [PATCH 4/9] irqchip: add Cortina Access Saturn SFU interrupt
+Date: Sat, 5 Dec 2026 04:51:17 +0100
+Subject: [PATCH 04/17] irqchip: add Cortina Access Saturn SFU interrupt
  aggregator
 
 Add the two-register (status, mask) interrupt aggregator (cortina,per-ictl)
 used by the Cortina Access Saturn SFU, chained to a parent line. Several
-instances exist; this covers the console path and the peripheral block.
+instances exist: the system and peripheral blocks, the network engine and the
+network interface block.
+
 ---
  drivers/irqchip/Kconfig                   |   9 ++
  drivers/irqchip/Makefile                  |   1 +

@@ -1,7 +1,7 @@
-From 9b7edb8a0fd3c0b64712de2124472217ff3e85e7 Mon Sep 17 00:00:00 2001
+From 7080da7cc1a8d213be1cb3bf844ade764473ea8d Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Sat, 5 Dec 2026 03:32:04 +0100
-Subject: [PATCH 1/9] MIPS: add Taroko (Realtek RLX528x) CPU support
+Date: Sat, 5 Dec 2026 04:51:17 +0100
+Subject: [PATCH 01/17] MIPS: add Taroko (Realtek RLX528x) CPU support
 
 The Realtek RLX528x "Taroko" core (processor ID 0x0000dc02, found in the
 Cortina Access CA8271x) keeps the R3000 exception model and a 64-entry
@@ -10,44 +10,73 @@ through coprocessor 0 register 20 (CCTL) plus the Hit cache operations, and a
 Lexra extended coprocessor 0 register file read with mflxc0/mtlxc0.
 
 Recognise the processor ID in cpu-r3k-probe.c, add CPU_TAROKO and the helper
-symbols SYS_HAS_CPU_TAROKO and CPU_R3K_EXC (the latter now carries the R3000
-exception-return path that stackframe.h, genex.S, isadep.h and process.c used
-to gate on CONFIG_CPU_R3000). Add a cache driver (c-taroko.c) using CCTL and
-the Hit operations with a fixed 64 KiB I / 32 KiB D geometry and an
-uncached-read write-buffer drain, since the core has no Config register. Add
-asm/lexra.h for the extended register accessors. Emulate the thread-pointer
-rdhwr in the page-fault handler, because on this core that encoding decodes as
-a Radiax store through $zero and faults instead of raising RI. Build with
--march=mips2 -mno-branch-likely -mdivide-breaks and use "break" for BUG_ON.
+symbols SYS_HAS_CPU_TAROKO and CPU_R3K_EXC (the latter carries the R3000
+exception-return path that stackframe.h, genex.S, entry.S, isadep.h and
+process.c used to gate on CONFIG_CPU_R3000). Everything that depends on the
+R3000 TLB format rather than on the R3000 itself now keys on CPU_R3K_TLB: the
+ASID field of EntryHi (six bits at bit 6), the page sizes and the TLB dump.
+Without the ASID change every address space ends up with the same hardware
+ASID and copy-on-write breaks after the first fork.
+
+Add a cache driver (c-taroko.c) using CCTL and the Hit operations with a
+fixed 64 KiB I / 32 KiB D geometry, since the core has no Config register.
+Add asm/lexra.h for the extended register accessors.
+
+User space finds its thread pointer in the Lexra TLPTR register, which it
+reads with mflxc0: write it from set_thread_area() and at every context
+switch. Also emulate the thread-pointer rdhwr in the page-fault handler,
+because on this core that encoding decodes as a Radiax store through $zero
+and faults instead of raising a reserved instruction exception.
+
+Build with -march=mips2 -mno-branch-likely -mdivide-breaks and use "break"
+for BUG_ON. The software known to run on this core never executes SYNC and
+orders its device accesses with an uncached read: CPU_HAS_SYNC is therefore
+off unless CPU_TAROKO_SYNC is set, and barriers go through wbflush(). The
+EJTAG and R4000 virtual-coherency handlers are not built for cores with the
+R3000 exception model, which removes the last ERET and DERET instructions.
+
 ---
- arch/mips/Kconfig                  |  50 ++++++++
- arch/mips/Makefile                 |  10 ++
+ arch/mips/Kconfig                  |  51 +++++++-
+ arch/mips/Makefile                 |   3 +
  arch/mips/include/asm/bug.h        |   8 +-
  arch/mips/include/asm/cache.h      |   1 +
  arch/mips/include/asm/cpu-type.h   |   4 +
  arch/mips/include/asm/cpu.h        |   6 +
  arch/mips/include/asm/isadep.h     |   2 +-
- arch/mips/include/asm/lexra.h      |  63 +++++++++
+ arch/mips/include/asm/lexra.h      |  77 +++++++++++
  arch/mips/include/asm/stackframe.h |   6 +-
+ arch/mips/include/asm/switch_to.h  |   3 +
  arch/mips/include/asm/traps.h      |   5 +
  arch/mips/include/asm/vermagic.h   |   2 +
  arch/mips/kernel/cpu-r3k-probe.c   |  19 +++
- arch/mips/kernel/genex.S           |   4 +-
+ arch/mips/kernel/entry.S           |   2 +-
+ arch/mips/kernel/genex.S           |  12 +-
  arch/mips/kernel/process.c         |   2 +-
+ arch/mips/kernel/syscall.c         |   2 +
  arch/mips/kernel/traps.c           |  28 ++++
+ arch/mips/lib/Makefile             |   2 +-
  arch/mips/mm/Makefile              |   1 +
  arch/mips/mm/c-taroko.c            | 199 +++++++++++++++++++++++++++++
  arch/mips/mm/cache.c               |   4 +
  arch/mips/mm/fault.c               |  11 ++
- 19 files changed, 417 insertions(+), 8 deletions(-)
+ 23 files changed, 435 insertions(+), 15 deletions(-)
  create mode 100644 arch/mips/include/asm/lexra.h
  create mode 100644 arch/mips/mm/c-taroko.c
 
 diff --git a/arch/mips/Kconfig b/arch/mips/Kconfig
-index dac3ec512..c831b2a5f 100644
+index dac3ec512..58c7b4b98 100644
 --- a/arch/mips/Kconfig
 +++ b/arch/mips/Kconfig
-@@ -90,6 +90,11 @@ config MIPS
+@@ -83,13 +83,17 @@ config MIPS
+ 	select HAVE_MOD_ARCH_SPECIFIC
+ 	select HAVE_NMI
+ 	select HAVE_PAGE_SIZE_4KB if !CPU_LOONGSON2EF && !CPU_LOONGSON64
+-	select HAVE_PAGE_SIZE_16KB if !CPU_R3000
+-	select HAVE_PAGE_SIZE_64KB if !CPU_R3000
++	select HAVE_PAGE_SIZE_16KB if !CPU_R3K_TLB
++	select HAVE_PAGE_SIZE_64KB if !CPU_R3K_TLB
+ 	select HAVE_PERF_EVENTS
+ 	select HAVE_PERF_REGS
  	select HAVE_PERF_USER_STACK_DUMP
  	select HAVE_REGS_AND_STACK_ACCESS_API
  	select HAVE_RSEQ
@@ -55,38 +84,10 @@ index dac3ec512..c831b2a5f 100644
 +	# noabicalls, with the ISA chosen from the CPU type (see
 +	# scripts/generate_rust_target.rs). Reprises the 2024 "Initial MIPS
 +	# support" series; not wired to a defconfig yet.
-+	select HAVE_RUST if CPU_LITTLE_ENDIAN && 32BIT && !CPU_MICROMIPS
  	select HAVE_SPARSE_SYSCALL_NR
  	select HAVE_STACKPROTECTOR
  	select HAVE_SYSCALL_TRACEPOINTS
-@@ -1045,6 +1050,26 @@ config CAVIUM_OCTEON_SOC
- 		Hikari
- 	  Say Y here for most Octeon reference boards.
- 
-+config MACH_CORTINA_SATURN
-+	bool "Cortina Access Saturn SFU (CA8271x)"
-+	select BOOT_RAW
-+	select CEVT_R4K
-+	select CSRC_R4K
-+	select COMMON_CLK
-+	select DMA_NONCOHERENT
-+	select IRQ_MIPS_CPU
-+	select SYS_HAS_CPU_TAROKO
-+	select SYS_HAS_EARLY_PRINTK
-+	select SYS_SUPPORTS_32BIT_KERNEL
-+	select SYS_SUPPORTS_LITTLE_ENDIAN
-+	select USE_OF
-+	select BUILTIN_DTB if MIPS_NO_APPENDED_DTB
-+	help
-+	  Cortina Access "Saturn SFU" PON system-on-chip (CA8271x), a Realtek
-+	  RLX528x "Taroko" core with Cortina peripherals. The board is
-+	  described by a device tree passed by the bootloader (UHI: a0 = -2,
-+	  a1 = device tree address).
-+
- endchoice
- 
- source "arch/mips/alchemy/Kconfig"
-@@ -1561,6 +1586,7 @@ config CPU_R3000
+@@ -1561,6 +1565,7 @@ config CPU_R3000
  	depends on SYS_HAS_CPU_R3000
  	select CPU_HAS_WB
  	select CPU_R3K_TLB
@@ -94,13 +95,14 @@ index dac3ec512..c831b2a5f 100644
  	select CPU_SUPPORTS_32BIT_KERNEL
  	select CPU_SUPPORTS_HIGHMEM
  	help
-@@ -1571,6 +1597,19 @@ config CPU_R3000
+@@ -1571,6 +1576,20 @@ config CPU_R3000
  	  might be a safe bet.  If the resulting kernel does not work,
  	  try to recompile with R3000.
  
 +config CPU_TAROKO
 +	bool "Taroko (Realtek RLX528x)"
 +	depends on SYS_HAS_CPU_TAROKO
++	select ARCH_SUPPORTS_ATOMIC_RMW
 +	select CPU_HAS_WB
 +	select CPU_R3K_TLB
 +	select CPU_R3K_EXC
@@ -114,7 +116,7 @@ index dac3ec512..c831b2a5f 100644
  config CPU_R4300
  	bool "R4300"
  	depends on SYS_HAS_CPU_R4300
-@@ -1909,6 +1948,9 @@ config SYS_HAS_CPU_P5600
+@@ -1909,6 +1928,9 @@ config SYS_HAS_CPU_P5600
  config SYS_HAS_CPU_R3000
  	bool
  
@@ -124,7 +126,16 @@ index dac3ec512..c831b2a5f 100644
  config SYS_HAS_CPU_R4300
  	bool
  
-@@ -2187,6 +2229,14 @@ config CPU_R2300_FPU
+@@ -2162,7 +2184,7 @@ config CPU_HAS_PREFETCH
+ 
+ config CPU_GENERIC_DUMP_TLB
+ 	bool
+-	default y if !CPU_R3000
++	default y if !CPU_R3K_TLB
+ 
+ config MIPS_FP_SUPPORT
+ 	bool "Floating Point support" if EXPERT
+@@ -2187,6 +2209,14 @@ config CPU_R2300_FPU
  config CPU_R3K_TLB
  	bool
  
@@ -139,24 +150,54 @@ index dac3ec512..c831b2a5f 100644
  config CPU_R4K_FPU
  	bool
  	depends on MIPS_FP_SUPPORT
+@@ -2404,9 +2434,20 @@ config CPU_MIPSR2_IRQ_VI
+ config CPU_MIPSR2_IRQ_EI
+ 	bool
+ 
++config CPU_TAROKO_SYNC
++	bool "Use the SYNC instruction on Taroko"
++	depends on CPU_TAROKO
++	help
++	  The software known to run on this core orders its device accesses
++	  with a read through the uncached segment, which drains the write
++	  buffer, and never executes SYNC. Say N to do the same: barriers
++	  then go through wbflush() and the kernel contains no SYNC
++	  instruction. Say Y only once SYNC is known to be implemented.
++
+ config CPU_HAS_SYNC
+ 	bool
+ 	depends on !CPU_R3000
++	depends on !CPU_TAROKO || CPU_TAROKO_SYNC
+ 	default y
+ 
+ #
+@@ -2466,13 +2507,13 @@ config CPU_R4X00_BUGS64
+ 
+ config MIPS_ASID_SHIFT
+ 	int
+-	default 6 if CPU_R3000
++	default 6 if CPU_R3K_TLB
+ 	default 0
+ 
+ config MIPS_ASID_BITS
+ 	int
+ 	default 0 if MIPS_ASID_BITS_VARIABLE
+-	default 6 if CPU_R3000
++	default 6 if CPU_R3K_TLB
+ 	default 8
+ 
+ config MIPS_ASID_BITS_VARIABLE
 diff --git a/arch/mips/Makefile b/arch/mips/Makefile
-index c84e5dbcb..77fe725ad 100644
+index c84e5dbcb..61ebd9128 100644
 --- a/arch/mips/Makefile
 +++ b/arch/mips/Makefile
-@@ -145,6 +145,16 @@ cflags-y += $(call cc-option,-Wa$(comma)-mno-fix-loongson3-llsc,)
+@@ -145,6 +145,9 @@ cflags-y += $(call cc-option,-Wa$(comma)-mno-fix-loongson3-llsc,)
  # CPU-dependent compiler/assembler options for optimization.
  #
  cflags-$(CONFIG_CPU_R3000)	+= $(call cc-option,-march=r3000,-march=mips1)
 +cflags-$(CONFIG_CPU_TAROKO)	+= $(call cc-option,-march=mips2) \
 +			-mno-branch-likely $(call cc-option,-mdivide-breaks)
 +
-+ifdef CONFIG_RUST
-+# MIPS has no suitable builtin rustc target, so use the one generated by
-+# scripts/generate_rust_target.rs (like x86). rustc-option checks run before
-+# that file exists, so point them at the closest builtin target.
-+KBUILD_RUSTFLAGS += --target=$(objtree)/scripts/target.json
-+KBUILD_RUSTFLAGS_OPTION_CHKS += --target=mipsel-unknown-linux-gnu
-+endif
  cflags-$(CONFIG_CPU_R4300)	+= $(call cc-option,-march=r4300,-march=mips3) -Wa,--trap
  cflags-$(CONFIG_CPU_R4X00)	+= $(call cc-option,-march=r4600,-march=mips3) -Wa,--trap
  cflags-$(CONFIG_CPU_TX49XX)	+= $(call cc-option,-march=r4600,-march=mips3) -Wa,--trap
@@ -245,10 +286,10 @@ index 8fc1e3ae8..6d2d2f274 100644
   */
 diff --git a/arch/mips/include/asm/lexra.h b/arch/mips/include/asm/lexra.h
 new file mode 100644
-index 000000000..e7d2c30e8
+index 000000000..36f642780
 --- /dev/null
 +++ b/arch/mips/include/asm/lexra.h
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,77 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
 + * Accessors for the Lexra/RLX extended coprocessor 0 registers found on
@@ -285,7 +326,7 @@ index 000000000..e7d2c30e8
 +
 +#ifndef __ASSEMBLY__
 +
-+#define read_lxc0(rd)							\
++#define __read_lxc0(rd)							\
 +({									\
 +	unsigned int __res;						\
 +	__asm__ __volatile__(						\
@@ -298,7 +339,7 @@ index 000000000..e7d2c30e8
 +	__res;								\
 +})
 +
-+#define write_lxc0(rd, val)						\
++#define __write_lxc0(rd, val)						\
 +do {									\
 +	unsigned int __val = (val);					\
 +	__asm__ __volatile__(						\
@@ -309,6 +350,20 @@ index 000000000..e7d2c30e8
 +	"	.set	pop			\n"			\
 +	: : "r" (__val));						\
 +} while (0)
++
++/* Expand the register number before it is turned into a string. */
++#define read_lxc0(rd)		__read_lxc0(rd)
++#define write_lxc0(rd, val)	__write_lxc0(rd, val)
++
++/*
++ * TLPTR holds the user thread pointer. User mode reads it directly with
++ * mflxc0, so it has to follow set_thread_area() and every context switch.
++ */
++#ifdef CONFIG_CPU_TAROKO
++#define write_lxc0_tlptr(val)	write_lxc0(LXC0_TLPTR, val)
++#else
++#define write_lxc0_tlptr(val)	do { (void)(val); } while (0)
++#endif
 +
 +#endif /* __ASSEMBLY__ */
 +#endif /* _ASM_LEXRA_H */
@@ -343,6 +398,27 @@ index a13431379..0260f7d99 100644
  		andi	t2, t0, ST0_IEP
  		srl	t2, 2
  		or	t0, t2
+diff --git a/arch/mips/include/asm/switch_to.h b/arch/mips/include/asm/switch_to.h
+index d6ccd5344..a39d28392 100644
+--- a/arch/mips/include/asm/switch_to.h
++++ b/arch/mips/include/asm/switch_to.h
+@@ -17,6 +17,7 @@
+ #include <asm/dsp.h>
+ #include <asm/cop2.h>
+ #include <asm/fpu.h>
++#include <asm/lexra.h>
+ 
+ struct task_struct;
+ 
+@@ -135,6 +136,8 @@ do {									\
+ 	__clear_software_ll_bit();					\
+ 	if (cpu_has_userlocal)						\
+ 		write_c0_userlocal(task_thread_info(next)->tp_value);	\
++	if (IS_ENABLED(CONFIG_CPU_TAROKO))				\
++		write_lxc0_tlptr(task_thread_info(next)->tp_value);	\
+ 	__restore_watch(next);						\
+ 	(last) = resume(prev, next, task_thread_info(next));		\
+ } while (0)
 diff --git a/arch/mips/include/asm/traps.h b/arch/mips/include/asm/traps.h
 index 2a8a25873..6a8fb6cea 100644
 --- a/arch/mips/include/asm/traps.h
@@ -402,11 +478,41 @@ index edcf04de0..9a69f4210 100644
  	}
  
  	BUG_ON(!__cpu_name[cpu]);
+diff --git a/arch/mips/kernel/entry.S b/arch/mips/kernel/entry.S
+index 891393626..0c7475d86 100644
+--- a/arch/mips/kernel/entry.S
++++ b/arch/mips/kernel/entry.S
+@@ -100,7 +100,7 @@ restore_partial:		# restore partial frame
+ 	SAVE_AT
+ 	SAVE_TEMP
+ 	LONG_L	v0, PT_STATUS(sp)
+-#if defined(CONFIG_CPU_R3000)
++#if defined(CONFIG_CPU_R3K_EXC)
+ 	and	v0, ST0_IEP
+ #else
+ 	and	v0, ST0_IE
 diff --git a/arch/mips/kernel/genex.S b/arch/mips/kernel/genex.S
-index be1b049d8..bc95015da 100644
+index be1b049d8..a9464dfa9 100644
 --- a/arch/mips/kernel/genex.S
 +++ b/arch/mips/kernel/genex.S
-@@ -173,7 +173,7 @@ NESTED(handle_int, PT_SIZE, sp)
+@@ -42,6 +42,8 @@ NESTED(except_vec3_generic, 0, sp)
+ 	.set	pop
+ 	END(except_vec3_generic)
+ 
++/* No virtual coherency exceptions on cores with the R3000 exception model. */
++#ifndef CONFIG_CPU_R3K_EXC
+ /*
+  * General exception handler for CPUs with virtual coherency exception.
+  *
+@@ -101,6 +103,7 @@ handle_vcei:
+ 	eret
+ 	.set	pop
+ 	END(except_vec3_r4000)
++#endif /* !CONFIG_CPU_R3K_EXC */
+ 
+ 	__FINIT
+ 
+@@ -173,7 +176,7 @@ NESTED(handle_int, PT_SIZE, sp)
  	.set	push
  	.set	noat
  	mfc0	k0, CP0_STATUS
@@ -415,7 +521,40 @@ index be1b049d8..bc95015da 100644
  	and	k0, ST0_IEP
  	bnez	k0, 1f
  
-@@ -655,7 +655,7 @@ isrdhwr:
+@@ -256,6 +259,8 @@ NESTED(except_vec4, 0, sp)
+ 1:	j	1b			/* Dummy, will be replaced */
+ 	END(except_vec4)
+ 
++/* No EJTAG debug mode on cores with the R3000 exception model. */
++#ifndef CONFIG_CPU_R3K_EXC
+ /*
+  * EJTAG debug exception handler.
+  * The EJTAG debug exception entry point is 0xbfc00480, which
+@@ -268,6 +273,7 @@ NESTED(except_vec_ejtag_debug, 0, sp)
+ 	 nop
+ #endif
+ 	END(except_vec_ejtag_debug)
++#endif /* !CONFIG_CPU_R3K_EXC */
+ 
+ 	__FINIT
+ 
+@@ -350,6 +356,7 @@ NESTED(except_vec_vi_handler, 0, sp)
+ 	j	ret_from_irq
+ 	END(except_vec_vi_handler)
+ 
++#ifndef CONFIG_CPU_R3K_EXC
+ /*
+  * EJTAG debug exception handler.
+  */
+@@ -433,6 +440,7 @@ EXPORT(ejtag_debug_buffer_per_cpu)
+ 	.fill	LONGSIZE * NR_CPUS
+ #endif
+ 	.previous
++#endif /* !CONFIG_CPU_R3K_EXC */
+ 
+ 	__INIT
+ 
+@@ -655,7 +663,7 @@ isrdhwr:
  	get_saved_sp	/* k1 := current_thread_info */
  	.set	noreorder
  	MFC0	k0, CP0_EPC
@@ -437,6 +576,19 @@ index a3101f226..1a9123198 100644
  		status = (status & ~(ST0_KUP | ST0_IEP | ST0_IEC)) |
  			 ((status & (ST0_KUC | ST0_IEC)) << 2);
  #else
+diff --git a/arch/mips/kernel/syscall.c b/arch/mips/kernel/syscall.c
+index 1bfc34a2e..ee919ff41 100644
+--- a/arch/mips/kernel/syscall.c
++++ b/arch/mips/kernel/syscall.c
+@@ -91,6 +91,8 @@ SYSCALL_DEFINE1(set_thread_area, unsigned long, addr)
+ 	ti->tp_value = addr;
+ 	if (cpu_has_userlocal)
+ 		write_c0_userlocal(addr);
++	if (IS_ENABLED(CONFIG_CPU_TAROKO))
++		write_lxc0_tlptr(addr);
+ 
+ 	return 0;
+ }
 diff --git a/arch/mips/kernel/traps.c b/arch/mips/kernel/traps.c
 index 8ec1e185b..d9ed0080d 100644
 --- a/arch/mips/kernel/traps.c
@@ -476,6 +628,19 @@ index 8ec1e185b..d9ed0080d 100644
  static int simulate_rdhwr_normal(struct pt_regs *regs, unsigned int opcode)
  {
  	if ((opcode & OPCODE) == SPEC3 && (opcode & FUNC) == RDHWR) {
+diff --git a/arch/mips/lib/Makefile b/arch/mips/lib/Makefile
+index 5d5b993cb..dc498771a 100644
+--- a/arch/mips/lib/Makefile
++++ b/arch/mips/lib/Makefile
+@@ -12,7 +12,7 @@ obj-$(CONFIG_PCI)	+= iomap-pci.o
+ lib-$(CONFIG_GENERIC_CSUM)	:= $(filter-out csum_partial.o, $(lib-y))
+ 
+ obj-$(CONFIG_CPU_GENERIC_DUMP_TLB) += dump_tlb.o
+-obj-$(CONFIG_CPU_R3000)		+= r3k_dump_tlb.o
++obj-$(CONFIG_CPU_R3K_TLB)	+= r3k_dump_tlb.o
+ 
+ # libgcc-style stuff needed in the kernel
+ obj-y += bswapsi.o bswapdi.o multi3.o
 diff --git a/arch/mips/mm/Makefile b/arch/mips/mm/Makefile
 index 304692391..47085dd6d 100644
 --- a/arch/mips/mm/Makefile

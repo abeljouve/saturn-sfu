@@ -1,12 +1,13 @@
-From 78587312afeb47b68ca7731c6f6bd150de95d730 Mon Sep 17 00:00:00 2001
+From 00988b5f6295662f7e3b3dc08a8c79c3615ced10 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Sat, 5 Dec 2026 03:32:04 +0100
-Subject: [PATCH 3/9] tty: serial: add Cortina Access Saturn SFU UART driver
+Date: Sat, 5 Dec 2026 04:51:17 +0100
+Subject: [PATCH 03/17] tty: serial: add Cortina Access Saturn SFU UART driver
 
 Add a serial driver and earlycon for the UART in the Cortina Access Saturn SFU
 (CA8271x). It is not an 8250: it has a configuration word with the baud count,
 separate TX and RX data words, a status word and write-1-to-clear interrupt
 registers. Compatible "cortina,saturn-uart".
+
 ---
  drivers/tty/serial/Kconfig          |  19 ++
  drivers/tty/serial/Makefile         |   1 +

@@ -1,22 +1,22 @@
-From a3f700b04fdba99f15a55f00a7e8a9847f47c1ca Mon Sep 17 00:00:00 2001
+From 963bf0fbe7af2d6a689ba5cedbfd2adc74f57009 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Sat, 5 Dec 2026 03:32:05 +0100
-Subject: [PATCH 6/9] soc: cortina: add Saturn SFU SoC identification (C and
+Date: Sat, 5 Dec 2026 04:51:18 +0100
+Subject: [PATCH 08/17] soc: cortina: add Saturn SFU SoC identification (C and
  Rust)
 
 Add a minimal platform driver that reports the CA8271x chip identification at
 boot. Two interchangeable implementations are provided: a C one and a Rust one
-built on the platform, io::mem and of abstractions; a Kconfig option selects
-which is built. This is a first simple Rust driver for the platform, kept next
-to its C sibling.
+built on the platform and io abstractions; a Kconfig option selects which is
+built.
+
 ---
  drivers/soc/Kconfig                  |  1 +
  drivers/soc/Makefile                 |  1 +
  drivers/soc/cortina/Kconfig          | 16 +++++++
  drivers/soc/cortina/Makefile         |  6 +++
- drivers/soc/cortina/ca-saturn-soc.c  | 47 +++++++++++++++++++
- drivers/soc/cortina/ca_saturn_soc.rs | 67 ++++++++++++++++++++++++++++
- 6 files changed, 138 insertions(+)
+ drivers/soc/cortina/ca-saturn-soc.c  | 47 ++++++++++++++++++++
+ drivers/soc/cortina/ca_saturn_soc.rs | 66 ++++++++++++++++++++++++++++
+ 6 files changed, 137 insertions(+)
  create mode 100644 drivers/soc/cortina/Kconfig
  create mode 100644 drivers/soc/cortina/Makefile
  create mode 100644 drivers/soc/cortina/ca-saturn-soc.c
@@ -135,10 +135,10 @@ index 000000000..b6e1743d9
 +builtin_platform_driver(ca_saturn_soc_driver);
 diff --git a/drivers/soc/cortina/ca_saturn_soc.rs b/drivers/soc/cortina/ca_saturn_soc.rs
 new file mode 100644
-index 000000000..e0733ace6
+index 000000000..60f942fe3
 --- /dev/null
 +++ b/drivers/soc/cortina/ca_saturn_soc.rs
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,66 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +//! SoC identification for the Cortina Access Saturn SFU (CA8271x).
@@ -151,16 +151,15 @@ index 000000000..e0733ace6
 +//! sit next to its C sibling (only one is built).
 +
 +use kernel::{
-+    c_str,
 +    device::Core,
-+    io::mem::IoMem,
++    io::Io,
 +    of,
 +    platform,
 +    prelude::*,
 +    sync::aref::ARef,
 +};
 +
-+/// SoC control block registers.
++/// Chip identification register of the SoC control block.
 +const SOC_JTAG_ID: usize = 0x00;
 +
 +struct CaSaturnSoc {
@@ -170,33 +169,33 @@ index 000000000..e0733ace6
 +kernel::of_device_table!(
 +    OF_TABLE,
 +    <CaSaturnSoc as platform::Driver>::IdInfo,
-+    [(of::DeviceId::new(c_str!("cortina,ca8271a-soc")), ())]
++    [(of::DeviceId::new(c"cortina,ca8271a-soc"), ())]
 +);
 +
 +impl platform::Driver for CaSaturnSoc {
 +    type IdInfo = ();
++    type Data<'bound> = Self;
 +    const OF_ID_TABLE: Option<of::IdTable<Self::IdInfo>> = Some(&OF_TABLE);
 +
-+    fn probe(
-+        pdev: &platform::Device<Core>,
-+        _info: Option<&Self::IdInfo>,
-+    ) -> Result<Pin<KBox<Self>>> {
++    fn probe<'bound>(
++        pdev: &'bound platform::Device<Core<'_>>,
++        _info: Option<&'bound Self::IdInfo>,
++    ) -> impl PinInit<Self, Error> + 'bound {
 +        let dev = pdev.as_ref();
 +
 +        // Map the SoC control block (device-tree reg 0) and read the chip id.
 +        let request = pdev.io_request_by_index(0).ok_or(ENODEV)?;
-+        let iomem: IoMem<0x10> = request.iomap_sized::<0x10>()?;
-+        let id = iomem.read32(SOC_JTAG_ID);
++        let iomem = request.iomap_sized::<0x10>()?;
++        let id = (&iomem).read32(SOC_JTAG_ID);
 +
 +        dev_info!(
 +            dev,
-+            "Cortina Access Saturn SFU: vendor {:#05x}, chip {:#06x}\n",
++            "Cortina Access Saturn SFU: vendor {:#05x}, chip {:#06x} (Rust)\n",
 +            id & 0xfff,
 +            (id >> 12) & 0xffff
 +        );
 +
-+        let drv = KBox::new(CaSaturnSoc { _pdev: pdev.into() }, GFP_KERNEL)?;
-+        Ok(drv.into())
++        Ok(Self { _pdev: pdev.into() })
 +    }
 +}
 +

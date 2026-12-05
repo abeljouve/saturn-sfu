@@ -1,0 +1,422 @@
+From de93e57ab40e492404f8fbe91446bf08787001da Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 5 Dec 2026 04:51:19 +0100
+Subject: [PATCH 16/17] MIPS: dts: add CA8271A and Free F-MDONU05A device trees
+
+Add the device tree for the Cortina Access CA8271A SoC and the Free F-MDONU05A
+board, written with physical addresses. Describes the CPU, clocks, memory,
+the CPU, vectored and aggregator interrupt controllers, resets, GPIO, the
+UART console, the external GPIO watchdog, the serial NAND with the vendor
+partition layout (read-only), the I2C bus with its multiplexer and the module
+EEPROMs, the MDIO bus, the built-in PHY and the management Ethernet port.
+
+---
+ arch/mips/boot/dts/Makefile               |   1 +
+ arch/mips/boot/dts/cortina/Makefile       |   3 +
+ arch/mips/boot/dts/cortina/ca8271a.dtsi   | 193 ++++++++++++++++++++++
+ arch/mips/boot/dts/cortina/f-mdonu05a.dts | 174 +++++++++++++++++++
+ 4 files changed, 371 insertions(+)
+ create mode 100644 arch/mips/boot/dts/cortina/Makefile
+ create mode 100644 arch/mips/boot/dts/cortina/ca8271a.dtsi
+ create mode 100644 arch/mips/boot/dts/cortina/f-mdonu05a.dts
+
+diff --git a/arch/mips/boot/dts/Makefile b/arch/mips/boot/dts/Makefile
+index 36c5e4c6e..11c07814e 100644
+--- a/arch/mips/boot/dts/Makefile
++++ b/arch/mips/boot/dts/Makefile
+@@ -10,6 +10,7 @@ subdir-y	+= loongson
+ subdir-y	+= mscc
+ subdir-y	+= mti
+ subdir-y	+= ni
++subdir-y	+= cortina
+ subdir-y	+= pic32
+ subdir-y	+= qca
+ subdir-y	+= ralink
+diff --git a/arch/mips/boot/dts/cortina/Makefile b/arch/mips/boot/dts/cortina/Makefile
+new file mode 100644
+index 000000000..64d590f66
+--- /dev/null
++++ b/arch/mips/boot/dts/cortina/Makefile
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: GPL-2.0
++dtb-$(CONFIG_MACH_CORTINA_SATURN)	+= f-mdonu05a.dtb
++obj-$(CONFIG_BUILTIN_DTB)	+= $(addsuffix .o, $(dtb-y))
+diff --git a/arch/mips/boot/dts/cortina/ca8271a.dtsi b/arch/mips/boot/dts/cortina/ca8271a.dtsi
+new file mode 100644
+index 000000000..ba336aa92
+--- /dev/null
++++ b/arch/mips/boot/dts/cortina/ca8271a.dtsi
+@@ -0,0 +1,193 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Cortina Access CA8271A ("Saturn SFU") SoC.
++ *
++ * Realtek RLX528x "Taroko" core with Cortina peripherals. Addresses are
++ * physical (the vendor firmware uses the KSEG1 aliases: physical + 0xa0000000).
++ * The network engine is only described as far as the management path of its
++ * network interface block goes; the forwarding engine, the 10G ports and the
++ * PON MAC are not described.
++ */
++
++/ {
++	#address-cells = <1>;
++	#size-cells = <1>;
++	compatible = "cortina,ca8271a";
++
++	cpus {
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		cpu@0 {
++			device_type = "cpu";
++			compatible = "realtek,taroko";
++			reg = <0>;
++			clocks = <&cpu_clk>;
++		};
++	};
++
++	cpu_clk: cpu-clock {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <666666666>;
++	};
++
++	peri_clk: peri-clock {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <125000000>;
++	};
++
++	cpuintc: interrupt-controller {
++		compatible = "mti,cpu-interrupt-controller";
++		#address-cells = <0>;
++		#interrupt-cells = <1>;
++		interrupt-controller;
++	};
++
++	/* Lexra vectored interrupts, IP8 to IP15 */
++	vecintc: interrupt-controller-vec {
++		compatible = "lexra,vectored-intc";
++		#address-cells = <0>;
++		#interrupt-cells = <1>;
++		interrupt-controller;
++	};
++
++	soc {
++		compatible = "simple-bus";
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		system_ictl: interrupt-controller@1c100070 {
++			compatible = "cortina,per-ictl";
++			reg = <0x1c100070 0x8>;
++			interrupt-controller;
++			#interrupt-cells = <1>;
++			interrupt-parent = <&cpuintc>;
++			interrupts = <2>;
++		};
++
++		per_ictl: interrupt-controller@12224004 {
++			compatible = "cortina,per-ictl";
++			reg = <0x12224004 0x8>;
++			interrupt-controller;
++			#interrupt-cells = <1>;
++			interrupt-parent = <&cpuintc>;
++			interrupts = <3>;
++		};
++
++		ne_ictl: interrupt-controller@1c10009c {
++			compatible = "cortina,per-ictl";
++			reg = <0x1c10009c 0x8>;
++			interrupt-controller;
++			#interrupt-cells = <1>;
++			interrupt-parent = <&vecintc>;
++			interrupts = <4>;
++		};
++
++		/* Interrupts of the network interface block */
++		ni_ictl: interrupt-controller@1400435c {
++			compatible = "cortina,per-ictl";
++			reg = <0x1400435c 0x8>;
++			interrupt-controller;
++			#interrupt-cells = <1>;
++			interrupt-parent = <&ne_ictl>;
++			interrupts = <0>;
++		};
++
++		soc_ctrl: soc-controller@1c100000 {
++			compatible = "cortina,ca8271a-soc", "syscon";
++			reg = <0x1c100000 0x10000>;
++		};
++
++		/* Block resets, one bit each, set = held in reset */
++		rst: reset-controller@1c100028 {
++			compatible = "cortina,ca8271a-reset";
++			reg = <0x1c100028 0x4>;
++			#reset-cells = <1>;
++		};
++
++		/* Reset of the built-in gigabit PHYs, clear = held in reset */
++		gphy_rst: reset-controller@1c100068 {
++			compatible = "cortina,ca8271a-gphy-reset";
++			reg = <0x1c100068 0x4>;
++			#reset-cells = <1>;
++		};
++
++		sflash: spi@12223000 {
++			compatible = "cortina,ca8271a-sflash";
++			reg = <0x12223000 0x44>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
++		mdio: mdio@122240d8 {
++			compatible = "cortina,ca8271a-mdio";
++			reg = <0x122240d8 0x48>, <0x1400b000 0x280>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++
++			/* PHY of gigabit port 3 */
++			gphy: ethernet-phy@1 {
++				compatible = "ethernet-phy-id001c.c900";
++				reg = <1>;
++				resets = <&gphy_rst 0>;
++				reset-names = "phy";
++				reset-deassert-us = <50000>;
++			};
++		};
++
++		i2c: i2c@12224120 {
++			compatible = "cortina,ca8271a-i2c";
++			reg = <0x12224120 0x28>;
++			clocks = <&peri_clk>;
++			clock-frequency = <100000>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
++		/* Gigabit port 3 through the CPU packet memory of the NI */
++		ethernet: ethernet@14004000 {
++			compatible = "cortina,ca8271a-ni";
++			reg = <0x14004000 0xb00>, <0x14040000 0x2000>;
++			interrupts-extended = <&ni_ictl 29>, <&ni_ictl 30>;
++			interrupt-names = "rx", "tx";
++			resets = <&rst 0>;
++			cortina,syscon = <&soc_ctrl>;
++			cortina,port = <3>;
++			phy-handle = <&gphy>;
++			phy-mode = "gmii";
++			status = "disabled";
++		};
++
++		gpio: gpio@12224280 {
++			compatible = "cortina,ca8271a-gpio";
++			reg = <0x12224280 0x90>;
++			gpio-controller;
++			#gpio-cells = <2>;
++			ngpios = <128>;
++		};
++
++		uart0: serial@12224148 {
++			compatible = "cortina,saturn-uart";
++			reg = <0x12224148 0x30>;
++			interrupt-parent = <&system_ictl>;
++			interrupts = <4>;
++			clocks = <&peri_clk>;
++			status = "disabled";
++		};
++
++		uart1: serial@12224178 {
++			compatible = "cortina,saturn-uart";
++			reg = <0x12224178 0x30>;
++			interrupt-parent = <&system_ictl>;
++			interrupts = <5>;
++			clocks = <&peri_clk>;
++			status = "disabled";
++		};
++	};
++};
+diff --git a/arch/mips/boot/dts/cortina/f-mdonu05a.dts b/arch/mips/boot/dts/cortina/f-mdonu05a.dts
+new file mode 100644
+index 000000000..7a777cb39
+--- /dev/null
++++ b/arch/mips/boot/dts/cortina/f-mdonu05a.dts
+@@ -0,0 +1,174 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Free F-MDONU05A: external EPON ONU built on the CA8271A.
++ *
++ * 256 MiB of DDR3, 128 MiB of serial NAND, serial console on UART0, GPIO3
++ * driving an external watchdog that must be toggled from early boot, one I2C
++ * bus behind a four-channel multiplexer. Board wiring (GPIO roles, I2C
++ * devices) is documented in the register descriptions.
++ */
++/dts-v1/;
++
++#include <dt-bindings/gpio/gpio.h>
++#include "ca8271a.dtsi"
++
++/ {
++	model = "Free F-MDONU05A";
++	compatible = "freebox,f-mdonu05a", "cortina,ca8271a";
++
++	aliases {
++		serial0 = &uart0;
++	};
++
++	chosen {
++		stdout-path = "serial0:115200n8";
++		bootargs = "console=ttyS0,115200 earlycon";
++	};
++
++	memory@0 {
++		device_type = "memory";
++		reg = <0x00000000 0x10000000>;	/* 256 MiB */
++	};
++
++	watchdog {
++		compatible = "linux,wdt-gpio";
++		gpios = <&gpio 3 GPIO_ACTIVE_LOW>;
++		hw_algo = "toggle";
++		hw_margin_ms = <100>;
++		always-running;
++	};
++};
++
++&uart0 {
++	status = "okay";
++};
++
++/*
++ * W25N01GV. The vendor firmware keeps a bad block table in the last blocks
++ * of the device and trusts it over the block markers. Every partition is
++ * read-only here: drop the property from image1 or userdata to write them,
++ * never from ssb, image0 or fbxserial.
++ */
++&sflash {
++	status = "okay";
++
++	flash@0 {
++		compatible = "spi-nand";
++		reg = <0>;
++		spi-max-frequency = <50000000>;
++		spi-rx-bus-width = <4>;
++		spi-tx-bus-width = <4>;
++		nand-on-flash-bbt;
++
++		partitions {
++			compatible = "fixed-partitions";
++			#address-cells = <1>;
++			#size-cells = <1>;
++
++			partition@0 {
++				label = "ssb";
++				reg = <0x0000000 0x0400000>;
++				read-only;
++			};
++
++			partition@400000 {
++				label = "uboot-env";
++				reg = <0x0400000 0x0100000>;
++				read-only;
++			};
++
++			partition@500000 {
++				label = "image0";
++				reg = <0x0500000 0x2f00000>;
++				read-only;
++			};
++
++			partition@3400000 {
++				label = "image1";
++				reg = <0x3400000 0x2f00000>;
++				read-only;
++			};
++
++			partition@6300000 {
++				label = "userdata";
++				reg = <0x6300000 0x1400000>;
++				read-only;
++			};
++
++			partition@7700000 {
++				label = "fbxserial";
++				reg = <0x7700000 0x0100000>;
++				read-only;
++			};
++		};
++	};
++};
++
++&mdio {
++	status = "okay";
++};
++
++/* The PHY of port 3 has no connector on this board, only test points. */
++&ethernet {
++	status = "okay";
++};
++
++&i2c {
++	status = "okay";
++
++	i2c-mux@70 {
++		compatible = "nxp,pca9544";
++		reg = <0x70>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		/* PON optical module */
++		i2c@0 {
++			reg = <0>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			eeprom@50 {
++				compatible = "atmel,24c02";
++				reg = <0x50>;
++				label = "pon-module-id";
++				read-only;
++			};
++
++			eeprom@51 {
++				compatible = "atmel,24c02";
++				reg = <0x51>;
++				label = "pon-module-diag";
++				read-only;
++			};
++		};
++
++		/* SFP+ cage of the user port */
++		i2c@2 {
++			reg = <2>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			eeprom@50 {
++				compatible = "atmel,24c02";
++				reg = <0x50>;
++				label = "uni-sfp-id";
++				read-only;
++			};
++
++			eeprom@51 {
++				compatible = "atmel,24c02";
++				reg = <0x51>;
++				label = "uni-sfp-diag";
++				read-only;
++			};
++		};
++
++		/* LED controller at 0x59, no driver */
++		i2c@3 {
++			reg = <3>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++		};
++	};
++};

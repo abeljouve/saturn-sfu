@@ -1,25 +1,32 @@
-From 2e61e6cf37b6df34d2a1217294916d4e96dc34cd Mon Sep 17 00:00:00 2001
+From dbb4de2a9ea29d3adafc8c1272ff95814f1fcf36 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Sat, 5 Dec 2026 03:32:04 +0100
-Subject: [PATCH 2/9] MIPS: add Cortina Access Saturn SFU platform
+Date: Sat, 5 Dec 2026 04:51:17 +0100
+Subject: [PATCH 02/17] MIPS: add Cortina Access Saturn SFU platform
 
 Add the MACH_CORTINA_SATURN platform for the Cortina Access "Saturn SFU"
-(CA8271x). The board is described entirely by a device tree passed by the
-bootloader with the UHI convention (a0 = -2, a1 = device tree). Provide the
-device-tree memory and interrupt setup, a CP0 (r4k) clock event and source
-running at the CPU clock with the compare interrupt on IP7, an early console to
-UART0, the write-buffer drain, and a restart through the peripheral watchdog.
+(CA8271x). The board is described by a device tree, passed by the bootloader
+with the UHI convention (a0 = -2, a1 = device tree) or built into the kernel
+for bootloaders that can only jump to an address. Provide the device-tree
+memory and interrupt setup, a CP0 (r4k) clock event and source running at the
+CPU clock with the compare interrupt on IP7, an early console to UART0, the
+write-buffer drain, and a restart through the peripheral watchdog.
+
+The CPU feature overrides state what the only core of the platform has, which
+drops the code for the optional features of later architecture revisions.
+
 ---
- arch/mips/Kbuild.platforms              |  1 +
- arch/mips/cortina-saturn/Makefile       |  6 +++
- arch/mips/cortina-saturn/Platform       | 10 +++++
- arch/mips/cortina-saturn/early_printk.c | 24 ++++++++++++
- arch/mips/cortina-saturn/init.c         | 44 ++++++++++++++++++++++
- arch/mips/cortina-saturn/irq.c          | 33 +++++++++++++++++
- arch/mips/cortina-saturn/reset.c        | 49 +++++++++++++++++++++++++
- arch/mips/cortina-saturn/time.c         | 37 +++++++++++++++++++
- arch/mips/cortina-saturn/wbflush.c      | 22 +++++++++++
- 9 files changed, 226 insertions(+)
+ arch/mips/Kbuild.platforms                    |  1 +
+ arch/mips/Kconfig                             | 21 +++++
+ arch/mips/cortina-saturn/Makefile             |  6 ++
+ arch/mips/cortina-saturn/Platform             |  9 ++
+ arch/mips/cortina-saturn/early_printk.c       | 24 +++++
+ arch/mips/cortina-saturn/init.c               | 44 +++++++++
+ arch/mips/cortina-saturn/irq.c                | 33 +++++++
+ arch/mips/cortina-saturn/reset.c              | 49 ++++++++++
+ arch/mips/cortina-saturn/time.c               | 37 ++++++++
+ arch/mips/cortina-saturn/wbflush.c            | 22 +++++
+ .../cpu-feature-overrides.h                   | 93 +++++++++++++++++++
+ 11 files changed, 339 insertions(+)
  create mode 100644 arch/mips/cortina-saturn/Makefile
  create mode 100644 arch/mips/cortina-saturn/Platform
  create mode 100644 arch/mips/cortina-saturn/early_printk.c
@@ -28,6 +35,7 @@ UART0, the write-buffer drain, and a restart through the peripheral watchdog.
  create mode 100644 arch/mips/cortina-saturn/reset.c
  create mode 100644 arch/mips/cortina-saturn/time.c
  create mode 100644 arch/mips/cortina-saturn/wbflush.c
+ create mode 100644 arch/mips/include/asm/mach-cortina-saturn/cpu-feature-overrides.h
 
 diff --git a/arch/mips/Kbuild.platforms b/arch/mips/Kbuild.platforms
 index 41a00fa86..8ba0870c3 100644
@@ -41,6 +49,38 @@ index 41a00fa86..8ba0870c3 100644
  platform-$(CONFIG_MIPS_COBALT)		+= cobalt/
  platform-$(CONFIG_MACH_DECSTATION)	+= dec/
  platform-$(CONFIG_ECONET)		+= econet/
+diff --git a/arch/mips/Kconfig b/arch/mips/Kconfig
+index 58c7b4b98..67b74c2e9 100644
+--- a/arch/mips/Kconfig
++++ b/arch/mips/Kconfig
+@@ -1049,6 +1049,27 @@ config CAVIUM_OCTEON_SOC
+ 		Hikari
+ 	  Say Y here for most Octeon reference boards.
+ 
++config MACH_CORTINA_SATURN
++	bool "Cortina Access Saturn SFU (CA8271x)"
++	select BOOT_RAW
++	select CEVT_R4K
++	select CSRC_R4K
++	select COMMON_CLK
++	select DMA_NONCOHERENT
++	select GPIOLIB
++	select IRQ_MIPS_CPU
++	select SYS_HAS_CPU_TAROKO
++	select SYS_HAS_EARLY_PRINTK
++	select SYS_SUPPORTS_32BIT_KERNEL
++	select SYS_SUPPORTS_LITTLE_ENDIAN
++	select USE_OF
++	select BUILTIN_DTB if MIPS_NO_APPENDED_DTB
++	help
++	  Cortina Access "Saturn SFU" PON system-on-chip (CA8271x), a Realtek
++	  RLX528x "Taroko" core with Cortina peripherals. The board is
++	  described by a device tree passed by the bootloader (UHI: a0 = -2,
++	  a1 = device tree address).
++
+ endchoice
+ 
+ source "arch/mips/alchemy/Kconfig"
 diff --git a/arch/mips/cortina-saturn/Makefile b/arch/mips/cortina-saturn/Makefile
 new file mode 100644
 index 000000000..7ae944d4e
@@ -55,16 +95,15 @@ index 000000000..7ae944d4e
 +obj-$(CONFIG_EARLY_PRINTK) += early_printk.o
 diff --git a/arch/mips/cortina-saturn/Platform b/arch/mips/cortina-saturn/Platform
 new file mode 100644
-index 000000000..db8709a93
+index 000000000..9f4442d78
 --- /dev/null
 +++ b/arch/mips/cortina-saturn/Platform
-@@ -0,0 +1,10 @@
+@@ -0,0 +1,9 @@
 +#
 +# Cortina Access Saturn SFU (CA8271x)
 +#
 +# The vendor kernel is loaded as a raw image at physical 0x00010000 and entered
-+# in KSEG0, so keep the same load address for compatibility with the stock
-+# bootloader's "bootm" at 0x80010000.
++# in KSEG0; keep the same load address.
 +#
 +cflags-$(CONFIG_MACH_CORTINA_SATURN) += \
 +		-I$(srctree)/arch/mips/include/asm/mach-cortina-saturn
@@ -314,3 +353,102 @@ index 000000000..590f7e417
 +
 +void (*__wbflush)(void) = saturn_wbflush;
 +EXPORT_SYMBOL(__wbflush);
+diff --git a/arch/mips/include/asm/mach-cortina-saturn/cpu-feature-overrides.h b/arch/mips/include/asm/mach-cortina-saturn/cpu-feature-overrides.h
+new file mode 100644
+index 000000000..2670f29d4
+--- /dev/null
++++ b/arch/mips/include/asm/mach-cortina-saturn/cpu-feature-overrides.h
+@@ -0,0 +1,93 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * CPU feature overrides for the Cortina Access Saturn SFU (CA8271x).
++ *
++ * The only core on this platform is the Realtek RLX528x "Taroko": R3000
++ * exception model and TLB, MIPS II LL/SC, a CP0 counter, no FPU and none of
++ * the MIPS32 or later optional features. Stating it here removes the code
++ * for those features, and with it instructions and CP0 registers the core
++ * does not have.
++ */
++#ifndef __ASM_MACH_CORTINA_SATURN_CPU_FEATURE_OVERRIDES_H
++#define __ASM_MACH_CORTINA_SATURN_CPU_FEATURE_OVERRIDES_H
++
++#define cpu_has_tlb			1
++#define cpu_has_ftlb			0
++#define cpu_has_tlbinv			0
++#define cpu_has_segments		0
++#define cpu_has_eva			0
++#define cpu_has_htw			0
++#define cpu_has_ldpte			0
++#define cpu_has_rixi			0
++#define cpu_has_mmid			0
++#define cpu_has_maar			0
++#define cpu_has_rw_llb			0
++
++#define cpu_has_3kex			1
++#define cpu_has_4kex			0
++#define cpu_has_3k_cache		0
++#define cpu_has_4k_cache		0
++#define cpu_has_octeon_cache		0
++#define cpu_has_32fpr			0
++#define cpu_has_nofpuex			0
++#define cpu_has_counter			1
++#define cpu_has_watch			0
++#define cpu_has_divec			0
++#define cpu_has_vce			0
++#define cpu_has_cache_cdex_p		0
++#define cpu_has_cache_cdex_s		0
++#define cpu_has_prefetch		0
++#define cpu_has_mcheck			0
++#define cpu_has_ejtag			0
++#define cpu_has_llsc			1
++#define cpu_has_mips16			0
++#define cpu_has_mips16e2		0
++#define cpu_has_mdmx			0
++#define cpu_has_mips3d			0
++#define cpu_has_smartmips		0
++#define cpu_has_mmips			0
++#define cpu_has_veic			0
++#define cpu_has_vint			0
++#define cpu_has_clo_clz			0
++#define cpu_has_dsp			0
++#define cpu_has_dsp2			0
++#define cpu_has_dsp3			0
++#define cpu_has_mipsmt			0
++#define cpu_has_vp			0
++#define cpu_has_userlocal		0
++#define cpu_has_msa			0
++#define cpu_has_vz			0
++#define cpu_has_fre			0
++#define cpu_has_cdmm			0
++#define cpu_has_xpa			0
++#define cpu_has_perf			0
++#define cpu_has_perf_cntr_intr_bit	0
++#define cpu_has_ebase_wg		0
++#define cpu_has_badinstr		0
++#define cpu_has_badinstrp		0
++#define cpu_has_contextconfig		0
++#define cpu_has_nan_legacy		1
++#define cpu_has_nan_2008		0
++
++#define cpu_has_mips_2			1
++#define cpu_has_mips_3			0
++#define cpu_has_mips_4			0
++#define cpu_has_mips_5			0
++#define cpu_has_mips32r1		0
++#define cpu_has_mips32r2		0
++#define cpu_has_mips32r5		0
++#define cpu_has_mips32r6		0
++#define cpu_has_mips64r1		0
++#define cpu_has_mips64r2		0
++#define cpu_has_mips64r5		0
++#define cpu_has_mips64r6		0
++#define cpu_has_64bits			0
++#define cpu_has_64bit_zero_reg		0
++#define cpu_has_64bit_gp_regs		0
++
++#define cpu_has_inclusive_pcaches	0
++#define cpu_dcache_line_size()		32
++#define cpu_icache_line_size()		32
++#define cpu_scache_line_size()		0
++
++#endif /* __ASM_MACH_CORTINA_SATURN_CPU_FEATURE_OVERRIDES_H */

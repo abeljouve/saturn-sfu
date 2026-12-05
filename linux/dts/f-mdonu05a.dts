@@ -2,9 +2,10 @@
 /*
  * Free F-MDONU05A: external EPON ONU built on the CA8271A.
  *
- * 256 MiB of DDR3, serial console on UART0, GPIO3 driving an external
- * watchdog that must be toggled from early boot. Board wiring (GPIO roles,
- * I2C devices) is documented in the register descriptions.
+ * 256 MiB of DDR3, 128 MiB of serial NAND, serial console on UART0, GPIO3
+ * driving an external watchdog that must be toggled from early boot, one I2C
+ * bus behind a four-channel multiplexer. Board wiring (GPIO roles, I2C
+ * devices) is documented in the register descriptions.
  */
 /dts-v1/;
 
@@ -40,4 +41,134 @@
 
 &uart0 {
 	status = "okay";
+};
+
+/*
+ * W25N01GV. The vendor firmware keeps a bad block table in the last blocks
+ * of the device and trusts it over the block markers. Every partition is
+ * read-only here: drop the property from image1 or userdata to write them,
+ * never from ssb, image0 or fbxserial.
+ */
+&sflash {
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		spi-max-frequency = <50000000>;
+		spi-rx-bus-width = <4>;
+		spi-tx-bus-width = <4>;
+		nand-on-flash-bbt;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "ssb";
+				reg = <0x0000000 0x0400000>;
+				read-only;
+			};
+
+			partition@400000 {
+				label = "uboot-env";
+				reg = <0x0400000 0x0100000>;
+				read-only;
+			};
+
+			partition@500000 {
+				label = "image0";
+				reg = <0x0500000 0x2f00000>;
+				read-only;
+			};
+
+			partition@3400000 {
+				label = "image1";
+				reg = <0x3400000 0x2f00000>;
+				read-only;
+			};
+
+			partition@6300000 {
+				label = "userdata";
+				reg = <0x6300000 0x1400000>;
+				read-only;
+			};
+
+			partition@7700000 {
+				label = "fbxserial";
+				reg = <0x7700000 0x0100000>;
+				read-only;
+			};
+		};
+	};
+};
+
+&mdio {
+	status = "okay";
+};
+
+/* The PHY of port 3 has no connector on this board, only test points. */
+&ethernet {
+	status = "okay";
+};
+
+&i2c {
+	status = "okay";
+
+	i2c-mux@70 {
+		compatible = "nxp,pca9544";
+		reg = <0x70>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/* PON optical module */
+		i2c@0 {
+			reg = <0>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			eeprom@50 {
+				compatible = "atmel,24c02";
+				reg = <0x50>;
+				label = "pon-module-id";
+				read-only;
+			};
+
+			eeprom@51 {
+				compatible = "atmel,24c02";
+				reg = <0x51>;
+				label = "pon-module-diag";
+				read-only;
+			};
+		};
+
+		/* SFP+ cage of the user port */
+		i2c@2 {
+			reg = <2>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			eeprom@50 {
+				compatible = "atmel,24c02";
+				reg = <0x50>;
+				label = "uni-sfp-id";
+				read-only;
+			};
+
+			eeprom@51 {
+				compatible = "atmel,24c02";
+				reg = <0x51>;
+				label = "uni-sfp-diag";
+				read-only;
+			};
+		};
+
+		/* LED controller at 0x59, no driver */
+		i2c@3 {
+			reg = <3>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+	};
 };

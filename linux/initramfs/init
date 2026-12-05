@@ -1,18 +1,23 @@
 #!/bin/sh
-# Minimal init for the Taroko bring-up initramfs.
-# Prints a banner, mounts the pseudo-filesystems and drops to a shell on the
-# console. No service, no network: this only proves the kernel reached user
-# space on the Cortina Saturn board.
+# Minimal init for the Taroko bring-up initramfs: mount the pseudo file
+# systems, print a banner and open a shell on the console.
 
-/bin/busybox mount -t proc none /proc 2>/dev/null
-/bin/busybox mount -t sysfs none /sys 2>/dev/null
-/bin/busybox mount -t devtmpfs none /dev 2>/dev/null
+# The archive carries no device node: the console only exists once devtmpfs
+# is mounted.
+mount -t devtmpfs none /dev
+exec 0</dev/console 1>/dev/console 2>&1
+
+mount -t proc none /proc
+mount -t sysfs none /sys
+mount -t tmpfs none /tmp
 
 echo
 echo "========================================"
 echo " Saturn SFU: user space reached."
-echo " $(/bin/busybox uname -a)"
+echo " $(uname -a)"
 echo "========================================"
 echo
 
-exec /bin/busybox sh
+while :; do
+	setsid cttyhack sh
+done
