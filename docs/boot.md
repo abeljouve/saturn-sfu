@@ -1,64 +1,124 @@
 # Boot flow of the vendor firmware
 
-Observed on the serial console of the Free F-MDONU05A (115200 8N1).
+How the Free F-MDONU05A starts, from the boot ROM to the Linux userspace. What each stage verifies is in [secure-boot.md](secure-boot.md); the on-flash structures are in [flash-format.md](flash-format.md).
+
+Sources are marked as follows:
+
+- **console**: seen on the serial console of an unmodified unit (115200 8N1);
+- **bench**: measured on the board, see [measurements.md](measurements.md);
+- **static**: found by static analysis of the flash dump, not exercised on hardware;
+- **emulated**: an isolated code path run in an instruction-set emulator with the hardware inputs forced.
 
 ## Stages
 
-| Stage | Identification | Role |
+| Stage | Runs from | Identification | Role |
+| --- | --- | --- | --- |
+| BL1 | Boot ROM, physical `0x1fc00000` | `Secure Boot Firmware - Cortina Access Inc.`, v1.3 (957a6b2) | Reads the straps, sets the clocks, probes the serial NAND, loads and authenticates BL2 |
+| BL2 | On-chip SRAM, loaded and entered at `0x98055000` | v1.3 (1230a14), a Trusted Firmware-A port | Selects the boot medium, trains the DDR3, loads and authenticates U-Boot |
+| U-Boot | DDR, loaded and entered at `0x84000000`, then relocated to the top of RAM | 2015.04, board `Saturn-ASIC`, prompt `Oscar# ` | Selects an image bank, checks its signed image tag, boots the kernel |
+| Linux | DDR, loaded at `0x80010000`, entry `0x802a2050` | 4.4.198, `saturn-sfu` vendor tree | Runs from an initramfs built into the kernel image |
+
+## BL1
+
+- BL1 is not stored in the flash: its banner is on the console but not in the dump, and its exception program counter lies in the ROM range (`0x9fc0xxxx`). **console, bench**
+- The same BL1 version string and build stamp appear on ONUs of other vendors built on the CA8271A. It is the mask ROM of the family, common to all its users. **public boot logs**
+- BL1 does not recognise the W25N01GV and falls back to a default serial NAND profile (64-byte OOB, 2048-byte pages, 128 KiB blocks). **console**
+- BL1 needs a readable flash. With a flash line held faulty from power-on, it reads a null identification and a null geometry, then stops on a breakpoint exception and prints `EPC`, `CAUSE`, `GLOBAL_STRAP`, `GLOBAL_SYSTEM_INTERRUPT`, `GLOBAL_JTAG_TAP_CONTROL`, `GLOBAL_SOFTWARE`, `GLOBAL_SOFTWARE2`, `FLASH_STATUS` and `FLASH_FLASH_INTERRUPT`. It has no recovery prompt. **bench**
+- Whether BL1 checks the MBR signature of sector 0, and whether it tries `fip1` when `fip0` fails, is not determined: the ROM has not been read.
+
+## BL2
+
+BL2 is the first stage stored in the flash, in the firmware image package of the `ssb` partition.
+
+1. Initialises the UART, checks the built-in self-test result, drives GPIO3 high once (`Reduce Power for SFU`) and sets up the OTP controller. **console, static**
+2. Selects the boot medium. It reads the straps and a one-shot boot register (see below), probes the serial NAND again, then reads sector 0 of the medium. If sector 0 lacks the `55 AA` signature, BL2 prints `WARNING: Can't find MBR protection information` and enters a serial monitor ([secure-boot.md](secure-boot.md#bl2-serial-monitor)). Otherwise it walks the GUID partition table. **static, emulated**
+3. Trains and initialises the DDR3 (`DDR3 800MHz`, `DDR Size: 256MB`). **console**
+4. Prints its banner, then loads U-Boot through the certificate chain `trusted-key-cert`, `nt-fw-key-cert`, `nt-fw-cert`, and the U-Boot image. **console, static**
+5. Jumps to U-Boot at `0x84000000` with no arguments, in kernel mode, DDR and UART0 initialised. **static**
+
+On a definitive failure (`Failed to load BL33`), BL2 loops forever: it does not reset the board. **static**
+
+### Medium selection and fallback
+
+**static**
+
+- The partition is chosen by bit 48 of the GPT entry attributes: `fip0` is marked active, `fip1` standby. Both hold the same package.
+- On an authentication failure, BL2 prints `Multiboot: Auth failure detected` and walks a list of eight 4-bit boot tuples stored in the OTP (active or standby partition, medium). With no tuple programmed it prints `No more devices to try` and stops. A fallback to `fip1` therefore only exists if the OTP provides it. The content of the OTP of the reference unit is not known.
+- A one-shot boot register in GLOBAL (`0x1c1000fc`, physical) makes BL2 boot once from another medium and partition when its low 24 bits hold a magic value; BL2 then clears the magic. Medium codes seen in the code: 5 serial NAND (normal case), 6 serial NAND variant, 3 SD/eMMC, 2 serial NOR. The same authentication applies on every medium.
+- Drivers for SD/eMMC and serial NOR are present in BL2. Nothing on this board is known to use them.
+
+### Other facts
+
+- BL2 reads version strings of BL1 from the ROM to deduce the chip sub-revision (`Chip Sub-Revision D`): the ROM is readable at least while BL2 runs. **console, static**
+- BL2 contains no watchdog handling. **static**
+
+## U-Boot
+
+U-Boot is the vendor's 2015.04 port, modified by the operator. It is position independent, loaded at `0x84000000` and relocated to the top of the 256 MiB.
+
+### Environment
+
+- The built-in environment is imported unconditionally at every boot (`Using default environment`). The `uboot-env` partition is never read; `saveenv` can still write it, at offset `0x400000`, `0x20000` bytes. **console, static**
+- Notable built-in values: `bootcmd=fbxboot`, `bootdelay` (set twice, without effect, see below), `ipaddr=192.168.1.1`, `serverip=192.168.1.254`, `active_port=3`, `image_addr=0x85000000`, `bootargs=console=ttyS0,115200`. **static**
+- U-Boot initialises Ethernet but sends nothing on its own: no network console, no `preboot`, no automatic TFTP. **static**
+
+### Main loop
+
+The standard main loop is modified. U-Boot reads two GPIO lines of bank 0, GPIO6 and GPIO7, both active low, without configuring a pull resistor. **static**
+
+| GPIO6 | Path in `main_loop` | Evidence |
 | --- | --- | --- |
-| BL1 | `Secure Boot Firmware - Cortina Access Inc.`, v1.3 (957a6b2) | Reads the straps, sets the clocks, probes the serial NAND and loads BL2 |
-| BL2 | v1.3 (1230a14) | DDR3 training and initialisation, then loads U-Boot |
-| U-Boot | 2015.04, board `Saturn-ASIC` | Selects an image bank, checks its image tag, boots the kernel |
-| Linux | 4.4.198, `saturn-sfu` vendor tree | Runs from an initramfs embedded in the kernel image |
+| High (normal) | The handler of `bootcmd` is called directly: no countdown, no read of the serial line. If it returns, U-Boot prints `## Error: bootcmd returned` and resets the CPU. | static, emulated; consistent with the bench: characters sent during U-Boot have no effect, and a failed boot restarts the board at once |
+| Low (factory mode) | The standard autoboot is used: countdown `Hit any key to stop autoboot`, then `bootcmd`. A key press, or a failed boot, leads to the command prompt `Oscar# `. | static, emulated; not tested on hardware |
 
-Notes:
+### Bank selection: `fbxboot`
 
-- BL1 does not recognise the W25N01GV and falls back to a default serial NAND profile (64-byte OOB, 2048-byte pages, 128 KiB blocks).
-- U-Boot runs with its built-in environment and prints no autoboot prompt.
-- There are two image banks. An empty bank is rejected with `invalid imagetagrsa magic`, which suggests that the image tag carries an RSA signature. The bootloader area carries a certificate chain covering BL2 and U-Boot (see [flash-format.md](flash-format.md)); that each stage enforces it is likely but not tested.
-- The image tag check is done by a `fbxboot` command. It validates a magic number, then a CRC. When no bank is valid, the boot command returns an error and the board restarts: there is no fallback to a command prompt.
-- BL1 runs from the boot ROM address range (exception program counter in 0x9fc0xxxx). When it cannot identify the flash it stops on an exception and prints a few SoC registers: `GLOBAL_STRAP`, `GLOBAL_SYSTEM_INTERRUPT`, `GLOBAL_JTAG_TAP_CONTROL`, `GLOBAL_SOFTWARE`, `GLOBAL_SOFTWARE2`, `FLASH_STATUS`, `FLASH_FLASH_INTERRUPT`.
-- The kernel is an uncompressed legacy uImage loaded at 0x80010000, booted with a separate flattened device tree.
-- The userspace ends on a login prompt on the serial console. An SSH server is started.
+`fbxboot [auto|bank0|bank1|memory]`, `mem` being an alias of `memory`. **static, console**
+
+| Case | Behaviour |
+| --- | --- |
+| `auto`, GPIO6 low | Prints `Freebox Testbed mode is ON` and boots bank 0 with all partitions writable from Linux (`mtdparts` without `ro`) |
+| `auto`, GPIO6 high, GPIO7 low | Boots bank 0 only |
+| `auto`, both high | Tries bank 1, then bank 0; partitions `ssb`, `uboot-env`, `image0` and `fbxserial` read-only |
+| `memory` | Boots an image already in RAM at `image_addr`, after the same checks |
+
+For each bank: read the tag, check magic, version and section bounds, read the whole image, check the CRC, then the RSA signature, then boot. A failure prints `## <bank> boot failed` and moves to the next bank. There is no boot counter and no rollback: a signed bank 1 that crashes is booted at every start unless GPIO7 is held low. **static, console**
+
+The kernel is booted with the device tree in place (`Booting using the fdt blob at 0x85001000`). U-Boot replaces the `bootargs` of the device tree with its own, followed by `mtdparts=...`, `freebox.bank=<bank>` and `freebox.image_name=<name of the image tag>`. **console, static**
+
+The serial data partition is read and checked against its own signature. A failure only prints `Failed to read fbxserial` and skips the settings derived from it (MAC address, bank and image name variables). **static**
+
+### Commands
+
+The command table has 48 entries. Reachable only from the `Oscar# ` prompt. **static**
+
+| Group | Commands |
+| --- | --- |
+| Memory | `md`, `mw`, `mm`, `nm`, `cp`, `cmp`, `crc32`, `base`, `mtest`, `loop` |
+| Load and run | `loadb`, `loadx`, `loady`, `loads`, `tftpboot`, `go`, `fbxboot` |
+| Flash | `spi_nand` (probe, read, write, erase, update, markbad, scrub), `saveenv` |
+| Environment and scripting | `env`, `printenv`, `setenv`, `editenv`, `run`, `source`, `test`, `true`, `false`, `exit`, `echo`, `showvar`, `itest` |
+| Other | `fbxserial`, `fdt`, `gpio`, `mii`, `ping`, `imxtract`, `ldmatest`, `bdinfo`, `coninfo`, `sleep`, `msleep`, `timer`, `version`, `reset`, `help` |
+
+There is no `bootm` command, and no upload command: U-Boot alone cannot send data out of the board.
+
+## Linux
+
+- The initramfs is built into the kernel image. The kernel runs the default `/init`, a short script that mounts `devtmpfs` and starts BusyBox `init`. The `rd_start` and `rdinit` values of the device tree are left over from the SDK and are not used. **console, static**
+- The device tree is read from the address passed by U-Boot (UHI convention, `a0 = -2`, `a1` = blob). The kernel has no built-in device tree. **static**
+- The userspace ends on a login prompt, `oscar login:`. The system started from bank 0 is described in [firmware.md](firmware.md).
 
 ## Flash layout
 
 Serial NAND, 128 MiB, partitions passed on the kernel command line:
 
-| Partition | Offset | Size | Access |
-| --- | --- | --- | --- |
-| `ssb` | 0x0000000 | 4 MiB | read-only |
-| `uboot-env` | 0x0400000 | 1 MiB | read-only |
-| `image0` | 0x0500000 | 47 MiB | read-only |
-| `image1` | 0x3400000 | 47 MiB | read-write |
-| `userdata` | 0x6300000 | 20 MiB | read-write |
-| `fbxserial` | 0x7700000 | 1 MiB | read-only |
+| Partition | Offset | Size | Linux access, normal boot | Content of a factory-fresh unit |
+| --- | --- | --- | --- | --- |
+| `ssb` | 0x0000000 | 4 MiB | read-only | Bootloaders: MBR, GPT, two copies of the firmware image package |
+| `uboot-env` | 0x0400000 | 1 MiB | read-only | Blank, never read |
+| `image0` | 0x0500000 | 47 MiB | read-only | Signed bank 0 image |
+| `image1` | 0x3400000 | 47 MiB | read-write | Blank, written by the update pushed by the OLT |
+| `userdata` | 0x6300000 | 20 MiB | read-write | Blank, unused by the bank 0 system |
+| `fbxserial` | 0x7700000 | 1 MiB | read-only | Signed serial data |
 
-The bad block table sits in the last blocks of the device. The vendor firmware uses the on-die ECC of the flash.
-
-## Flash content of a factory-fresh unit
-
-Nothing on the flash is encrypted. Images are signed. The structures are detailed in [flash-format.md](flash-format.md).
-
-| Partition | Content |
-| --- | --- |
-| `ssb` | 3 MiB used. A GUID partition table with two entries, each holding the same Trusted Firmware-A firmware image package: BL2, U-Boot and a certificate chain. The BL1 banner is absent, which places BL1 in the SoC boot ROM. |
-| `uboot-env` | Blank. U-Boot only uses its built-in environment. |
-| `image0` | Signed image tag at the start of the bank, device tree at offset 0x1000, kernel uImage at offset 0x4000. |
-| `image1` | Blank. |
-| `userdata` | Blank. |
-| `fbxserial` | A small signed structure holding the unit serial data. |
-
-### U-Boot
-
-- Built-in environment: `bootcmd=fbxboot`, `bootdelay=1`, static network settings, `active_port=3`.
-- The binary contains the usual autoboot prompt, a command prompt and the hush shell, although no countdown is printed on the console.
-- The boot command checks the signed image tag. Messages for an unsigned variant, protected by a CRC only, are present in the binary, but no code checking that variant has been found.
-- The serial data partition is also checked against a signature.
-- A test bed mode exists. What enables it is not determined yet.
-
-### Kernel image
-
-- The root node of the device tree is `rtk,sheipa`. The SoC node is `cortina,saturn-sfu`.
-- Kernel arguments come from the device tree: the root filesystem is a RAM disk started with `rdinit=/sbin/init`.
-- Two gzip streams are embedded in the kernel image: the kernel build configuration and the initramfs.
+The bad block table sits in the last blocks of the device. The vendor firmware uses the on-die ECC of the flash. Nothing on the flash is encrypted.

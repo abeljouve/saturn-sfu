@@ -13,7 +13,7 @@ Overview of the SoC as the vendor firmware sets it up. Addresses, registers, int
 | Data cache | 32 kB, 32-byte lines |
 | Chip revision | D |
 
-The kernel first identifies the machine as `Sheipa Platform`, then as `Cortina Access Saturn SFU`.
+The kernel first identifies the machine as `Sheipa Platform`, then as `Cortina Access Saturn SFU`. The core is a Realtek RLX5281 derivative with an R3000 exception model: see [cpu.md](cpu.md).
 
 ## Clocks
 
@@ -58,8 +58,12 @@ The tree is in [`regs/ca8271a/interrupts.json`](../regs/ca8271a/interrupts.json)
 
 ## Packet engine
 
-The kernel talks to a separate packet engine processor through shared memory. The forwarding database and the tunnel code register on this channel. Where its firmware comes from is not determined yet.
+A second core of the same family serves as a packet engine. The vendor userspace can load its firmware, under conditions that the F-MDONU05A does not meet: on this board it is never started. See [network.md](network.md#packet-engine).
 
 ## PON
 
-The vendor driver brings the PON MAC up in 10G EPON mode, with the SerDes in asymmetric 10G/1G mode and downstream encryption enabled. It configures 16 LLIDs with 8 queues each.
+The vendor driver brings the PON MAC up in 10G EPON mode, with the SerDes in asymmetric 10G/1G mode and downstream encryption enabled. It configures 16 LLIDs with 8 queues each. MPCP runs in hardware; OAM runs in userspace. See [network.md](network.md#epon-mac) and [pon.md](pon.md).
+
+## Boot ROM and OTP
+
+The boot ROM (BL1) is mapped at physical `0x1fc00000` and is readable at least while BL2 runs. The OTP controller is at physical `0x1a000000`; the layout that BL2 uses is in [secure-boot.md](secure-boot.md#otp-layout-used-by-bl2).

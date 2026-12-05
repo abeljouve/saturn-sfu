@@ -1,8 +1,8 @@
 # Free F-MDONU05A
 
-External EPON ONU with two SFP cages: one holds the PON optical transceiver, the other carries the link to the gateway (UNI).
+External 10G-EPON ONU with two SFP cages: one holds the PON optical transceiver, the other carries the link to the gateway (UNI, the user port).
 
-Parts are identified from their markings, functions from measurements and from the vendor firmware console. Anything not yet confirmed is flagged as such.
+Parts are identified from their markings, functions from measurements ([measurements.md](measurements.md)) and from the vendor firmware. Anything not yet confirmed is flagged as such.
 
 ## Board
 
@@ -10,31 +10,66 @@ PCB marking: `E010510-0`.
 
 | Ref | Part | Function |
 | --- | --- | --- |
-| U1 | Cortina Access CA8271A | PON SFU SoC |
+| U1 | Cortina Access CA8271A | PON SFU SoC, see [soc.md](soc.md) |
 | U1700 | Nanya NT5CB128M16JR-FL | DDR3 SDRAM, 2 Gbit (256 MB) |
-| U1800 | Winbond W25N01GVZEIR | SPI NAND flash, 1 Gbit (128 MB), WSON-8 |
-| U700 | Texas Instruments, marking `PW544A` | 4-channel I2C multiplexer, PCA9544 compatible, address 0x70 |
+| U1800 | Winbond W25N01GVZEIR | SPI NAND flash, 1 Gbit (128 MB), WSON-8 8x6 mm |
+| U700 | Texas Instruments, marking `PW544A` | 4-channel I2C multiplexer, PCA9544 compatible, address `0x70` |
 | U500 | SGMICRO SGM706, SOIC-8 | Supply supervisor and watchdog, generates the SoC reset |
+| U2100 | Marking not read, QFN | Power stage, presumably the main regulator |
+| U1900 | Marking `CHT`, SOIC-8 | Not identified, next to one SFP cage |
+| U800, U801 | Markings not read | Not identified, next to the right-hand SFP cage |
+| Q301, Q302, Q303 | SOT-23 | Transistors of the power input stage |
+| C300, C301 | About 470 µF | Bulk capacitors next to the barrel jacks |
+
+A square metal part south-west of the SoC is presumably its crystal or oscillator; not checked.
+
+## I2C devices
+
+Behind the U700 multiplexer, from the vendor scripts:
+
+| Channel | Address | Device |
+| --- | --- | --- |
+| 0 | `0x50`, `0x51` | PON module EEPROM, identification and diagnostics |
+| 2 | `0x50`, `0x51` | User port module EEPROM |
+| 3 | `0x59` | LED controller: user port red and green, PON red and green, an RJ45 green channel |
+
+The machine-readable list is [`regs/boards/f-mdonu05a.json`](../regs/boards/f-mdonu05a.json).
+
+## GPIO
+
+The roles of the GPIO lines of bank 0 come from the vendor device tree and init scripts; the full list is in [`regs/boards/f-mdonu05a.json`](../regs/boards/f-mdonu05a.json). In short:
+
+| GPIO | Role | Direction |
+| --- | --- | --- |
+| 1 | Dying gasp | Input |
+| 2, 4, 9 | User port module power, TX_DISABLE, presence | Output, output, input |
+| 3 | External watchdog input (WDI of U500) | Output |
+| 6 | Boot mode: low selects the factory test mode | Input |
+| 7 | Low forces image bank 0 | Input |
+| 10, 12, 13 | PON module power, presence, loss of signal | Output, input, input |
+| 11 | Named `watchDog_enable` by the vendor software; effect on this board not determined | Output |
+
+No pull resistor is configured by software on GPIO6 and GPIO7. Their pins on the board are not determined.
 
 ## Connectors and test points
 
-- Two SFP cages.
-- Two DC barrel jacks. The role of the second one is not determined yet.
-- One push button (`SW800`).
-- One unpopulated 5-pin header (`TP64` to `TP68`) next to the flash: the serial console, see below.
-- A row of six test points next to the SoC, see below.
+- Two SFP cages. Which one is the PON cage is not determined from the board alone.
+- Two DC barrel jacks (`J3` and a second one). The role of the second one is not determined.
+- One push button, `SW800`. Its function is not determined.
+- One unpopulated 5-pin header (`TP64` to `TP68`) next to the flash: the serial console.
+- A row of six test points next to the SoC.
+- Isolated test pads, among them `TP6`, `TP7`, `TP20` and `TP35` on the top side, and a group of four, `TP31` to `TP34`, on the bottom side.
 
-## Test point row
-
-Physical order: `TP74`, `TP71`, `TP72`, `TP69`, `TP70`, `TP73`.
-
-| Test point | Finding |
-| --- | --- |
-| TP74, TP73 | Ground |
-| TP71, TP72 | Routed together to the SoC, no pull resistor, mid-rail level |
-| TP69, TP70 | Routed together to the SoC, no pull resistor, mid-rail level |
-
-The four signal pads are not a JTAG port. They look like two differential pairs. Their function is not confirmed yet.
+| Test point | State | Source |
+| --- | --- | --- |
+| TP64 | Ground | Measured |
+| TP65, TP66 | Not connected to any active part | Measured |
+| TP67, TP68 | Console RX, TX | Measured |
+| TP74, TP73 | Ground | Measured |
+| TP71, TP72, TP69, TP70 | Two pairs routed to the SoC, no pull resistor, 0.9 to 1.6 V fluctuating while running | Measured |
+| TP31 to TP34 | 0.66 V while running | Measured |
+| TP35 | 0 V while running | Measured |
+| TP6, TP7, TP20 | Not measured | |
 
 ## Serial console
 
@@ -48,18 +83,27 @@ The four signal pads are not a JTAG port. They look like two differential pairs.
 | 4 | TP67 | RX (board input) |
 | 5 | TP68 | TX (board output) |
 
-The header is not connected to the flash.
+The header is not connected to the flash. The second UART of the SoC is not known to reach the board edge.
 
-## Holding the SoC in reset
+## Test point row
 
-Pin 1 of U500 is the manual reset input (`/MR`). It is the pin next to the silkscreen triangle. Tying it to ground keeps the SoC in reset for as long as the link stays in place. The neighbouring pin 2 is the 3.3 V supply.
+Physical order: `TP74`, `TP71`, `TP72`, `TP69`, `TP70`, `TP73`. The two outer pads are ground; the four inner pads form two pairs that run to the SoC, carry no pull resistor and sit at mid-rail. They are not a JTAG port.
+
+**Hypothesis, not confirmed:** they are two of the four MDI pairs of the integrated gigabit PHY (network engine port 3, see [network.md](network.md#ports)), which would give a 100BASE-TX link for a factory test fixture. Indications: the board has no RJ45 socket while the vendor firmware initialises this PHY, U-Boot defaults to port 3, and the factory test mode enables port 3. Whether `TP31` to `TP34` belong to the same port is not determined. Checking it needs a 10/100 link through magnetics, with the board in factory mode.
+
+## Reset and watchdog
+
+- Pin 1 of U500 is the manual reset input (`/MR`), the pin next to the silkscreen triangle. Tying it to ground keeps the SoC in reset for as long as the link stays in place; the neighbouring pin 2 is the 3.3 V supply. **Measured**
+- The vendor device tree connects GPIO3 to the watchdog input as a toggled GPIO watchdog with a 100 ms margin, driven by Linux from early boot and impossible to stop.
+- Nothing drives GPIO3 before Linux: BL2 sets it high once, U-Boot never touches it. The unmodified board boots through BL1, BL2 and U-Boot to the login prompt without any reset. **Inferred:** the watchdog is inactive while its input is left alone, as the SGM706 family allows, and only starts when Linux toggles it. A kernel that drives GPIO3 must keep toggling it.
 
 ## Reading the flash
 
 - The flash supply pin sits directly on the 3.3 V plane: a programmer that powers the chip in circuit powers the whole rail.
-- The pads of the WSON-8 footprint barely extend beyond the package. A pogo-pin probe does not make reliable contact, and in-circuit identification was never obtained on this board.
+- The pads of the WSON-8 footprint barely extend beyond the package. A pogo-pin probe does not make reliable contact, and in-circuit identification was never obtained on this board, with or without the SoC held in reset.
 - Read off board, the chip needs a decoupling capacitor right at its pins and short wires. Without them the identification is intermittent.
 - The exposed centre pad does not need to be connected for reading.
+- Holding a flash line faulty makes the boot stages fail in a way that depends on the moment: see [boot.md](boot.md#bl1) and [measurements.md](measurements.md#boot-behaviour-under-a-flash-read-fault).
 
 ## Bundled modules
 
@@ -67,3 +111,12 @@ Pin 1 of U500 is the manual reset input (`/MR`). It is the pin next to the silks
 | --- | --- | --- |
 | F-SFPONU1A | WTD RTXM166-401-C13 | EPON ONU optical transceiver, Tx 1310 nm. The RTXM166-401 datasheet describes a 10G/1G asymmetric SFP+ module with a 1577 nm receiver. |
 | F-SFPDAC1G | TLE Tung-Li OF001-003C | SFP direct-attach cable, 1G |
+
+The user port speed follows the module EEPROM, see [network.md](network.md#xfi-and-the-user-port).
+
+## Open questions
+
+- Pins of GPIO6 and GPIO7. Pads to check first: `TP6`, `TP7`, `TP20`, `SW800`. A pad at 3.3 V through a pull-up is expected.
+- Which cage is the PON cage.
+- Function of the test-point row and of `TP31` to `TP34`.
+- Role of the second barrel jack and of `SW800`.
