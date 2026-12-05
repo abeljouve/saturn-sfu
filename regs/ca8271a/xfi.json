@@ -1,0 +1,313 @@
+{
+  "meta": {
+    "soc": "CA8271A",
+    "title": "XFI 10G UNI path: XGE MAC, SXGMII/XFI PCS and XFI SerDes (two ports)",
+    "format_version": 1
+  },
+  "blocks": [
+    {
+      "id": 700,
+      "name": "xfi_pcs_reset",
+      "title": "XFI PCS reset bits of the network-interface reset register",
+      "subsystem": "xfi",
+      "access_type": "mmio",
+      "parent": "ne_core",
+      "phys": "0x14004008", "kseg1": "0xb4004008", "bus": "0xd0004008", "size": "0x4",
+      "confidence": "observed",
+      "sources": ["vendor-kernel"],
+      "registers": [
+        {
+          "offset": "0x0", "name": "INTF_RST_CONFIG", "width": 32, "access": "RMW",
+          "description": "Network-interface reset register. Only the two XFI PCS reset bits are described here; the lower bits reset the per-port GE MAC paths and are part of the NI block. Cleared to 0 at NI init; a port is taken out of PCS reset by driving its bit through a 1->0 pulse during speed change.",
+          "fields": [
+            {"name": "XFI1_PCS_RST", "hi": 16, "lo": 16, "description": "Reset of the port 6 (XFI1) PCS. 1 = held in reset."},
+            {"name": "XFI0_PCS_RST", "hi": 17, "lo": 17, "description": "Reset of the port 5 (XFI0, UNI) PCS. 1 = held in reset. Read back to tell whether the XFI interface is out of reset."}
+          ]
+        }
+      ],
+      "notes": [
+        "Same register as the NI interface reset configuration. The reset bit is active high; software clears it to bring the PCS out of reset, pulses it high then low to re-arm the PCS during a speed change, and reads it to gate accesses to the XFI interface."
+      ]
+    },
+    {
+      "id": 701,
+      "name": "xfi_flowctrl",
+      "title": "XGE MAC flow-control configuration (per XFI port)",
+      "subsystem": "xfi",
+      "access_type": "mmio",
+      "parent": "ne_core",
+      "phys": "0x14004044", "kseg1": "0xb4004044", "bus": "0xd0004044", "size": "0x60",
+      "stride": {"var": "xfi", "bytes": 48, "count": 2},
+      "confidence": "observed",
+      "sources": ["vendor-kernel"],
+      "registers": [
+        {
+          "offset": "0x0", "name": "FLOWCTRL", "width": 32, "access": "RMW",
+          "description": "Ethernet flow-control configuration for one XFI port. Base is XFI0; XFI1 is one stride higher.",
+          "fields": [
+            {"name": "F0", "hi": 0, "lo": 0, "description": "Flow-control configuration bit (role not decoded)."},
+            {"name": "F1", "hi": 1, "lo": 1},
+            {"name": "F2", "hi": 2, "lo": 2},
+            {"name": "F3", "hi": 3, "lo": 3},
+            {"name": "QUANTA_OR_TIME", "hi": 15, "lo": 4, "description": "12-bit quantity set together with the flow-control bits (pause timing, inferred)."},
+            {"name": "B24", "hi": 24, "lo": 24, "description": "Cleared when requested."},
+            {"name": "B26", "hi": 26, "lo": 26},
+            {"name": "B28", "hi": 28, "lo": 28},
+            {"name": "B29", "hi": 29, "lo": 29},
+            {"name": "B30", "hi": 30, "lo": 30},
+            {"name": "B31", "hi": 31, "lo": 31}
+          ]
+        }
+      ]
+    },
+    {
+      "id": 702,
+      "name": "xfi_xge_mac",
+      "title": "10G Ethernet (XGE) MAC (per XFI port)",
+      "subsystem": "xfi",
+      "access_type": "mmio",
+      "parent": "ne_core",
+      "phys": "0x14004b80", "kseg1": "0xb4004b80", "bus": "0xd0004b80", "size": "0x200",
+      "stride": {"var": "xfi", "bytes": 256, "count": 2},
+      "confidence": "observed",
+      "sources": ["vendor-kernel"],
+      "registers": [
+        {
+          "offset": "0x0", "name": "CMN_CONFIG", "width": 32, "access": "RMW",
+          "description": "Common MAC configuration. Driven to 0xc014 while the link is being reconfigured and to 0x14 in service.",
+          "fields": [
+            {"name": "RX_DISABLE", "hi": 14, "lo": 14, "description": "Set together with TX_DISABLE to stop the port; cleared to enable it (inferred from the port-enable path)."},
+            {"name": "TX_DISABLE", "hi": 15, "lo": 15, "description": "Set together with RX_DISABLE to stop the port; cleared to enable it (inferred from the port-enable path)."},
+            {"name": "CFG_LOW", "hi": 9, "lo": 0, "description": "Configuration bits (CRC, padding, preamble and similar); individual roles not decoded. Bit 2 and bit 4 are set in service (0x14)."},
+            {"name": "CFG_13", "hi": 13, "lo": 13}
+          ]
+        },
+        {
+          "offset": "0x4", "name": "RX_CONFIG", "width": 32, "access": "RMW",
+          "description": "Receive configuration, 13 single-bit or small fields in bits 13:0 (CRC check, length check, padding strip and similar; roles not decoded). Bit 12 is also written by the frame-length path.",
+          "fields": [
+            {"name": "RX_CFG", "hi": 13, "lo": 0}
+          ]
+        },
+        {"offset": "0x8", "name": "TX_CONFIG0", "width": 32, "access": "RMW", "description": "Transmit configuration word 0, bits 7:0 (role not decoded)."},
+        {"offset": "0xc", "name": "TX_CONFIG1", "width": 32, "access": "RMW", "description": "Transmit configuration word 1: bits 12:8 and bits 4:0 are two 5-bit fields (inter-packet gap and similar, inferred)."},
+        {"offset": "0x10", "name": "TX_CONFIG2", "width": 32, "access": "RW", "description": "Transmit configuration word 2, lower 16 bits (role not decoded)."},
+        {"offset": "0x14", "name": "MAC_ADDR0", "width": 32, "access": "RW", "description": "MAC address, bytes written as three 16-bit halves across MAC_ADDR0..2."},
+        {"offset": "0x18", "name": "MAC_ADDR1", "width": 32, "access": "RW", "description": "MAC address, see MAC_ADDR0."},
+        {"offset": "0x1c", "name": "MAC_ADDR2", "width": 32, "access": "RW", "description": "MAC address, see MAC_ADDR0."},
+        {
+          "offset": "0x2c", "name": "FRAME_LEN_MIN", "width": 32, "access": "RMW",
+          "description": "Minimum frame length.",
+          "fields": [{"name": "MIN_LEN", "hi": 6, "lo": 0, "description": "Minimum length, accepted range 0x10..0x7e."}]
+        },
+        {"offset": "0x30", "name": "FRAME_LEN_MAX", "width": 32, "access": "RW", "description": "Maximum frame length (16 bits), accepted range 0x40..0x2ee0."},
+        {"offset": "0x40", "name": "PAUSE_QUANTA", "width": 32, "access": "RW", "description": "Pause quantum, lower 16 bits."},
+        {
+          "offset": "0x54", "name": "MAC_INTR_EN", "width": 32, "access": "RMW",
+          "description": "MAC interrupt enables.",
+          "fields": [
+            {"name": "EN0", "hi": 8, "lo": 8},
+            {"name": "EN1", "hi": 2, "lo": 2},
+            {"name": "EN2", "hi": 1, "lo": 1},
+            {"name": "EN3", "hi": 0, "lo": 0}
+          ]
+        },
+        {
+          "offset": "0xa8", "name": "MISC_CONFIG", "width": 32, "access": "RMW",
+          "description": "Miscellaneous configuration tied to line rate: written 0xff at 10G and 0x800000ff at 1G/2.5G during speed change.",
+          "fields": [
+            {"name": "LOWRATE", "hi": 31, "lo": 31, "description": "Set at 1.25 GBd (1000BASE-X, SGMII, 2.5G) and cleared at 10.3125 GBd (inferred from the speed-change writes)."},
+            {"name": "B30", "hi": 30, "lo": 30}
+          ]
+        }
+      ],
+      "notes": [
+        "One MAC per XFI port, stride 0x100. XFI0 (UNI, port 5) is the base; XFI1 (port 6) is one stride higher.",
+        "The port is enabled by clearing RX_DISABLE and TX_DISABLE in CMN_CONFIG."
+      ]
+    },
+    {
+      "id": 703,
+      "name": "xfi_pcs",
+      "title": "SXGMII / XFI PCS (per XFI port)",
+      "subsystem": "xfi",
+      "access_type": "mmio",
+      "parent": "ne_core",
+      "phys": "0x14005000", "kseg1": "0xb4005000", "bus": "0xd0005000", "size": "0x1000",
+      "stride": {"var": "xfi", "bytes": 2048, "count": 2},
+      "confidence": "observed",
+      "sources": ["vendor-kernel"],
+      "registers": [
+        {
+          "offset": "0x0", "name": "SPEED_CTRL", "width": 32, "access": "RMW",
+          "description": "PCS speed code. Software writes the code, waits, then sets LATCH to take it.",
+          "fields": [
+            {"name": "SPEED_CODE", "hi": 2, "lo": 0, "description": "Line-rate code.", "values": {"0": "10M", "1": "100M", "2": "1G (1.25 GBd)", "3": "10G (10.3125 GBd)", "4": "2.5G (3.125 GBd)", "5": "5G", "6": "2G"}},
+            {"name": "LATCH", "hi": 15, "lo": 15, "description": "Write 0 then 1 to latch SPEED_CODE."}
+          ]
+        },
+        {"offset": "0xc", "name": "SOFT_RESET", "width": 32, "access": "W", "description": "PCS soft reset: write 0x1800, wait, then 0x3800."},
+        {
+          "offset": "0x1c", "name": "SXG_INTR_CFG", "width": 32, "access": "RMW",
+          "description": "SXGRA interrupt configuration. Bit 31 is set as part of every speed change; the other bits are individual interrupt-enable fields.",
+          "fields": [
+            {"name": "C31", "hi": 31, "lo": 31},
+            {"name": "C30", "hi": 30, "lo": 30},
+            {"name": "C29", "hi": 29, "lo": 29},
+            {"name": "C28", "hi": 28, "lo": 28},
+            {"name": "C24", "hi": 24, "lo": 24},
+            {"name": "C20", "hi": 20, "lo": 20},
+            {"name": "C16", "hi": 16, "lo": 16},
+            {"name": "C12", "hi": 12, "lo": 12},
+            {"name": "C8", "hi": 8, "lo": 8}
+          ]
+        },
+        {
+          "offset": "0x20", "name": "SXG_STS", "width": 32, "access": "R",
+          "description": "SXGRA status.",
+          "fields": [{"name": "STS", "hi": 0, "lo": 0, "description": "Status bit (role not fully decoded)."}]
+        },
+        {
+          "offset": "0x5c", "name": "LINKSPDCTL", "width": 32, "access": "RW",
+          "description": "Link-speed / mode select. Written 0x80000000 for 10GBASE-R, 0x1 for 1G (1000BASE-X/SGMII) and 0x11 for 2.5G. During reconfiguration bit 31 is held set for about 30 ms.",
+          "fields": [
+            {"name": "MODE_1G", "hi": 0, "lo": 0, "description": "1 selects the 1G/2.5G status path (read STATUS_1G); 0 selects the 10G status path (read STATUS_10G)."},
+            {"name": "RECONFIG", "hi": 31, "lo": 31, "description": "Held set while the mode is being reconfigured."}
+          ]
+        },
+        {
+          "offset": "0x74", "name": "HWANCTL", "width": 32, "access": "RMW",
+          "description": "USXGMII hardware auto-negotiation control.",
+          "fields": [
+            {"name": "AN_EN", "hi": 0, "lo": 0, "description": "Enable USXGMII auto-negotiation."},
+            {"name": "AN_WORD", "hi": 15, "lo": 12, "description": "Advertised configuration nibble."}
+          ]
+        },
+        {
+          "offset": "0x78", "name": "SXGSPEED", "width": 32, "access": "R",
+          "description": "Current speed read back.",
+          "fields": [{"name": "SPEED_CODE", "hi": 2, "lo": 0, "description": "Same encoding as SPEED_CTRL.SPEED_CODE."}]
+        },
+        {
+          "offset": "0x204", "name": "PCS_STS_204", "width": 32, "access": "R",
+          "description": "10GBASE-R PCS status (block lock, high BER, decoder faults). Individual bits read: 1, 2, 7, 8, 9, 10, 11.",
+          "fields": [
+            {"name": "S1", "hi": 1, "lo": 1},
+            {"name": "S2", "hi": 2, "lo": 2},
+            {"name": "S7", "hi": 7, "lo": 7},
+            {"name": "S8", "hi": 8, "lo": 8},
+            {"name": "S9", "hi": 9, "lo": 9},
+            {"name": "S10", "hi": 10, "lo": 10},
+            {"name": "S11", "hi": 11, "lo": 11}
+          ]
+        },
+        {
+          "offset": "0x220", "name": "PCS_STS_220", "width": 32, "access": "R",
+          "description": "Further 10GBASE-R PCS status.",
+          "fields": [
+            {"name": "S10", "hi": 10, "lo": 10},
+            {"name": "S11", "hi": 11, "lo": 11},
+            {"name": "S15_14", "hi": 15, "lo": 14}
+          ]
+        },
+        {
+          "offset": "0x280", "name": "STATUS_10G", "width": 32, "access": "R",
+          "description": "10GBASE-R link status.",
+          "fields": [{"name": "LINK", "hi": 12, "lo": 12, "description": "1 = 10G link up."}]
+        },
+        {
+          "offset": "0x404", "name": "STATUS_1G", "width": 32, "access": "R",
+          "description": "1G / 2.5G link status.",
+          "fields": [{"name": "LINK", "hi": 2, "lo": 2, "description": "1 = 1G/2.5G link up."}]
+        },
+        {"offset": "0x454", "name": "AN_STS_454", "width": 32, "access": "R", "description": "Clause-37 auto-negotiation status, read in 1G mode."},
+        {"offset": "0x458", "name": "AN_STS_458", "width": 32, "access": "R", "description": "Clause-37 auto-negotiation status, read in 1G mode."},
+        {"offset": "0x45c", "name": "MODE_45C", "width": 32, "access": "RW", "description": "Written 0 for 1G and 10G and 0x14 for 2.5G."}
+      ],
+      "notes": [
+        "One PCS per XFI port, stride 0x800. XFI0 (UNI, port 5) is the base.",
+        "The only vendor string for this block is NI_HV_SXGMII_SXGRA_SXGHWANCTL, which names the HWANCTL register."
+      ]
+    },
+    {
+      "id": 704,
+      "name": "xfi_serdes",
+      "title": "XFI analog SerDes (per XFI port)",
+      "subsystem": "xfi",
+      "access_type": "mmio",
+      "parent": "ne_xfi",
+      "phys": "0x1400c000", "kseg1": "0xb400c000", "bus": "0xd000c000", "size": "0x2000",
+      "stride": {"var": "xfi", "bytes": 4096, "count": 2},
+      "confidence": "observed",
+      "sources": ["vendor-kernel"],
+      "registers": [
+        {
+          "offset": "0x0", "name": "RG_CFG0", "width": 32, "access": "RMW",
+          "description": "SerDes lane configuration.",
+          "fields": [
+            {"name": "SPDSEL", "hi": 15, "lo": 13, "description": "Lane rate select.", "values": {"0": "1.25 GBd", "1": "3.125 GBd", "2": "2G", "3": "10.3125 GBd"}},
+            {"name": "MAIN_AMP_EN", "hi": 7, "lo": 7, "description": "Enable the main transmit amplitude setting."},
+            {"name": "PRE_EMPH_EN", "hi": 6, "lo": 6, "description": "Enable pre-emphasis."},
+            {"name": "POST_EMPH_EN", "hi": 5, "lo": 5, "description": "Enable post-emphasis."}
+          ]
+        },
+        {
+          "offset": "0x4", "name": "RG_TXAMP", "width": 32, "access": "RMW",
+          "description": "Transmit amplitude and pre-emphasis magnitudes.",
+          "fields": [
+            {"name": "MAIN_AMP", "hi": 10, "lo": 6, "description": "Main-cursor amplitude."},
+            {"name": "PRE_EMPH", "hi": 5, "lo": 1, "description": "Pre-emphasis magnitude."}
+          ]
+        },
+        {
+          "offset": "0x8", "name": "RG_POST", "width": 32, "access": "RMW",
+          "description": "Post-emphasis magnitude.",
+          "fields": [{"name": "POST_EMPH", "hi": 15, "lo": 11, "description": "Post-cursor (post-emphasis) magnitude."}]
+        },
+        {
+          "offset": "0x28", "name": "RG_028", "width": 32, "access": "RMW",
+          "description": "Bit 15 is cleared at the end of the speed-change sequence (lane enable, inferred).",
+          "fields": [{"name": "B15", "hi": 15, "lo": 15}]
+        },
+        {
+          "offset": "0x30", "name": "RG_RXEQ0", "width": 32, "access": "RMW",
+          "description": "Receive equalizer select.",
+          "fields": [{"name": "EQ_SELREG", "hi": 8, "lo": 8, "description": "Select register-controlled receive equalization."}]
+        },
+        {
+          "offset": "0x34", "name": "RG_RXEQ1", "width": 32, "access": "RMW",
+          "description": "Receive equalizer filter setting.",
+          "fields": [{"name": "FILTER_OUT", "hi": 15, "lo": 11, "description": "Receive equalizer filter value, 0..31."}]
+        },
+        {
+          "offset": "0xc4", "name": "RG_0C4", "width": 32, "access": "RMW",
+          "description": "Bit 12 set from the configuration path (role not decoded).",
+          "fields": [{"name": "B12", "hi": 12, "lo": 12}]
+        },
+        {
+          "offset": "0x104", "name": "RG_104", "width": 32, "access": "RMW",
+          "description": "Lane calibration / enable. Bit 19 is cleared before the analog table is written and set after it; the analog table writes this register masked with 0x37ffff.",
+          "fields": [{"name": "ENABLE", "hi": 19, "lo": 19, "description": "Lane enable; cleared during programming, set when done."}]
+        },
+        {
+          "offset": "0x11c", "name": "RG_STATUS", "width": 32, "access": "R",
+          "description": "SerDes status (printed by the driver as XFI_RG4D).",
+          "fields": [
+            {"name": "CLK_RDY", "hi": 2, "lo": 2, "description": "Lane clock ready."},
+            {"name": "RXIDLE", "hi": 1, "lo": 1, "description": "Receiver idle (no signal)."},
+            {"name": "BER_NOTIFY", "hi": 0, "lo": 0, "description": "Bit-error-rate notification."}
+          ]
+        },
+        {
+          "offset": "0x134", "name": "RG_134", "width": 32, "access": "RW",
+          "description": "Recalibration control: written 0x01030c00 then 0x03030c00 at the end of the sequence (a pulse on bit 25)."
+        }
+      ],
+      "notes": [
+        "One SerDes per XFI port, stride 0x1000. XFI0 (UNI, port 5) is the base; XFI1 (port 6) at offset 0x1000.",
+        "The 10 analog register-init tables inside the kernel module hold roughly 74 register/value entries per line rate and per combination of the two ports; they are tuning data and are not reproduced here.",
+        "RG_STATUS is numbered RG4D in the vendor string although its offset is 0x11c; the 'RG' numbering is not the byte offset divided by four."
+      ]
+    }
+  ]
+}
