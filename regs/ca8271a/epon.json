@@ -1,0 +1,926 @@
+{
+  "meta": {
+    "soc": "CA8271A",
+    "title": "10G-EPON ONU: EPON MAC, MPCP engine, 10G encryption core, upstream and downstream PON controllers, PON SerDes",
+    "format_version": 1
+  },
+  "blocks": [
+    {
+      "id": 710,
+      "name": "epon_glb",
+      "title": "EPON global registers: first-level interrupts, link status, ONU MAC address, mode selects, burst delimiter, LLID table, laser control",
+      "subsystem": "epon",
+      "access_type": "mmio",
+      "parent": "ne",
+      "phys": "0x14030000", "kseg1": "0xb4030000", "bus": "0xd0030000", "size": "0x1c8",
+      "irq": [{"controller": "vec_intc", "line": 2}],
+      "confidence": "observed",
+      "sources": ["vendor-kernel"],
+      "registers": [
+        {
+          "offset": "0x0", "name": "INTERRUPT", "width": 32, "access": "R",
+          "description": "First-level interrupt summary of the EPON blocks. Each set bit points to a group whose own status register holds the sources.",
+          "fields": [
+            {"name": "XGEPN", "hi": 1, "lo": 1, "description": "10G MAC group pending (see XGEPN_INTERRUPT, which cascades to the 10G PCS receive interrupts)."},
+            {"name": "MPCP", "hi": 3, "lo": 3, "description": "MPCP engine group pending (see the epon_mpcp block)."}
+          ]
+        },
+        {
+          "offset": "0x4", "name": "INTERRUPT_ENABLE", "width": 32, "access": "RW",
+          "description": "Enable mask for INTERRUPT, same bit positions. Set to 0xa in service (10G MAC and MPCP groups). Cleared while the handler runs and restored afterwards."
+        },
+        {"offset": "0x8", "name": "EPON_INTERRUPT", "width": 32, "access": "W1C", "description": "Interrupt group 'epon'. No source is enabled in service."},
+        {"offset": "0xc", "name": "EPON_INTERRUPT_ENABLE", "width": 32, "access": "RW", "description": "Enable mask for EPON_INTERRUPT."},
+        {
+          "offset": "0x10", "name": "STATUS", "width": 32, "access": "R",
+          "description": "Link status of the EPON MAC.",
+          "fields": [
+            {"name": "SIG_LOSS", "hi": 0, "lo": 0, "description": "Loss of signal."},
+            {"name": "PCS_SYNC_XG", "hi": 1, "lo": 1, "description": "10G PCS synchronised."},
+            {"name": "PCS_SYNC_1G", "hi": 2, "lo": 2, "description": "1G PCS synchronised. Re-read on the 1G link-change interrupt."},
+            {"name": "ETHER_MODE", "hi": 3, "lo": 3},
+            {"name": "SPEED", "hi": 5, "lo": 4, "description": "Line speed code. The link is considered up when PCS_SYNC_XG is set and SPEED >= 2, or PCS_SYNC_1G is set and SPEED < 2."}
+          ]
+        },
+        {
+          "offset": "0x14", "name": "STATIC_CFG", "width": 32, "access": "RMW",
+          "fields": [
+            {"name": "LASER_ALWAYS_ON", "hi": 1, "lo": 1, "description": "1 = laser on continuously, outside any grant. Must stay 0 on a shared PON: a continuous transmitter corrupts the upstream of every ONU on the tree."},
+            {"name": "B20", "hi": 20, "lo": 20, "description": "Cleared when the downstream controller is initialised in EPON modes (role not decoded)."}
+          ]
+        },
+        {
+          "offset": "0x18", "name": "ONU_MAC_HI", "width": 32, "access": "RMW",
+          "fields": [{"name": "MAC_0_1", "hi": 15, "lo": 0, "description": "Bytes 0 (bits 15:8) and 1 (bits 7:0) of the ONU MAC address used by the MPCP engine. Bits 31:16 are preserved."}]
+        },
+        {
+          "offset": "0x1c", "name": "ONU_MAC_LO", "width": 32, "access": "RW",
+          "description": "Bytes 2 (bits 31:24) to 5 (bits 7:0) of the ONU MAC address. Software refuses an all-zero or group address. The address seen for LLID index n is this address with n added to the last byte (computed by the vendor driver; whether the hardware derives per-index addresses the same way is inferred)."
+        },
+        {
+          "offset": "0x20", "name": "CORESEC10_CFG", "width": 32, "access": "RMW",
+          "description": "Algorithm select of the 10G encryption core (epon_coresec10).",
+          "fields": [
+            {"name": "RX_MODE", "hi": 1, "lo": 0, "description": "Downstream decryption algorithm.", "values": {"0": "MACsec", "1": "AES-CTR (DPoE)", "2": "churning", "3": "decryption disabled"}},
+            {"name": "TX_MODE", "hi": 3, "lo": 2, "description": "Upstream encryption algorithm, same codes. Only written in symmetric 10G mode."},
+            {"name": "TX_IVSA_SEL", "hi": 4, "lo": 4}
+          ]
+        },
+        {
+          "offset": "0x24", "name": "XGPCS_FEC_CFG", "width": 32, "access": "RMW",
+          "fields": [
+            {"name": "TX_OFF", "hi": 0, "lo": 0, "description": "1 = 10G upstream FEC encoder off."},
+            {"name": "RX_MODE", "hi": 5, "lo": 4, "description": "10G downstream FEC decoder.", "values": {"1": "decoder off", "2": "decoder on"}}
+          ]
+        },
+        {
+          "offset": "0x28", "name": "FEC_STATUS", "width": 32, "access": "R",
+          "fields": [{"name": "RX_FEC_ABSENT", "hi": 31, "lo": 31, "description": "Set when the downstream carries no FEC (inferred from use: in symmetric 10G mode the vendor driver polls it every second and mirrors it onto the upstream FEC enable)."}]
+        },
+        {"offset": "0x2c", "name": "BURST_DELIMITER_UPDATE", "width": 32, "access": "W", "description": "Written 1 after BURST_DELIMITER_0/1 are changed (inferred: loads the new pattern)."},
+        {"offset": "0x30", "name": "BURST_DELIMITER_0", "width": 32, "access": "RW", "description": "10G upstream burst delimiter, first word. The vendor driver keeps the reset value for bursts with FEC and writes another pattern for bursts without FEC, in symmetric 10G mode only."},
+        {"offset": "0x34", "name": "BURST_DELIMITER_1", "width": 32, "access": "RW", "description": "10G upstream burst delimiter, second word."},
+        {"offset": "0x40", "name": "NI_MODULE_IRQ_STATS", "width": 32, "access": "R", "description": "Read by the MACsec-mode timers of the encryption core; bit 12 flags a transmit-side event (role not decoded)."},
+        {
+          "offset": "0x64", "name": "LLID_TABLE", "width": 32, "access": "R", "count": 63,
+          "description": "LLID table, one word per entry, read directly. The MPCP engine fills the entry of an index when it registers (software reads the assigned LLID here after the registration interrupt). Entries for the broadcast LLIDs are attached to the index in BC_LLID_CFG.",
+          "fields": [
+            {"name": "LLID", "hi": 15, "lo": 0},
+            {"name": "SUB_INDEX", "hi": 21, "lo": 16, "description": "Second 6-bit index, equal to the LLID index in every use seen (role not established)."},
+            {"name": "FLAG", "hi": 22, "lo": 22, "description": "Entries with this bit set are skipped when looking up the LLID of an index (inferred: multicast LLID entry)."},
+            {"name": "VALID", "hi": 23, "lo": 23},
+            {"name": "INDEX", "hi": 28, "lo": 24, "description": "LLID index, 0 to 31."}
+          ]
+        },
+        {"offset": "0x164", "name": "LLID_CMD_DATA", "width": 32, "access": "RW", "description": "Entry to write into the LLID table, same layout as LLID_TABLE. Software writes entries only to delete them (VALID = 0) or to add multicast LLIDs."},
+        {
+          "offset": "0x168", "name": "LLID_CMD", "width": 32, "access": "RMW",
+          "fields": [{"name": "GO", "hi": 0, "lo": 0, "description": "Write 1 to apply LLID_CMD_DATA; reads 1 until done."}]
+        },
+        {
+          "offset": "0x16c", "name": "LLID_CMD_STATUS", "width": 32, "access": "R",
+          "fields": [{"name": "RESULT", "hi": 2, "lo": 0, "description": "Result of the last command. Software compares it with 6 and 7 after an add and with 5 after a delete (meaning of the codes not established)."}]
+        },
+        {
+          "offset": "0x170", "name": "BC_LLID_CFG", "width": 32, "access": "RMW",
+          "fields": [
+            {"name": "BC_INDEX", "hi": 5, "lo": 0, "description": "Internal LLID index the broadcast LLIDs (0x7fff, 0x7ffe, 0xffff, 0xfffe) are attached to. Default 0x3f; 0x1f in the vendor configuration."},
+            {"name": "FAKE_BC_LLID_PASS", "hi": 7, "lo": 7, "description": "Set at initialisation."},
+            {"name": "BC_INDEX2", "hi": 21, "lo": 16, "description": "Written with the same value as BC_INDEX."}
+          ]
+        },
+        {
+          "offset": "0x180", "name": "MISC_CTRL", "width": 32, "access": "RMW",
+          "description": "Laser and optical module control. Several bits are active-low enables. Writing bit 4 = 1, bit 1 = 1 and STATIC_CFG.LASER_ALWAYS_ON = 0 is the 'laser off' state of the vendor driver.",
+          "fields": [
+            {"name": "TX_BURST_DIS", "hi": 0, "lo": 0, "description": "1 = burst mode disabled. Set when the laser is forced off or continuous."},
+            {"name": "TX_DIS", "hi": 1, "lo": 1, "description": "1 = transmission forbidden. Set during MAC initialisation and cleared at the end of it ('laser enable')."},
+            {"name": "DIS_OPT_POWER", "hi": 4, "lo": 4, "description": "1 = optical transmitter power cut. Set for 'laser off'."},
+            {"name": "DIS_OPT_POWER_POLARITY", "hi": 5, "lo": 5},
+            {"name": "FEC_1G_TX", "hi": 19, "lo": 19, "description": "Written together with the 1G upstream FEC encoder enable."},
+            {"name": "RSSI_PULSE_ON", "hi": 16, "lo": 16},
+            {"name": "RSSI_POLARITY", "hi": 17, "lo": 17}
+          ]
+        },
+        {
+          "offset": "0x1a0", "name": "PCS_INTERRUPT", "width": 32, "access": "W1C",
+          "description": "Interrupt group 'pcs'.",
+          "fields": [{"name": "LINK_1G_CHANGE", "hi": 6, "lo": 6, "description": "1G link change; the new state is STATUS.PCS_SYNC_1G."}]
+        },
+        {"offset": "0x1a4", "name": "PCS_INTERRUPT_ENABLE", "width": 32, "access": "RW", "description": "Enable mask for PCS_INTERRUPT; 0x40 in service."},
+        {
+          "offset": "0x1c0", "name": "XGEPN_INTERRUPT", "width": 32, "access": "W1C",
+          "description": "Interrupt group 'xgepn'.",
+          "fields": [{"name": "XGPCS", "hi": 9, "lo": 9, "description": "10G PCS receive interrupt pending (see XGPCS RX_INTERRUPT)."}]
+        },
+        {"offset": "0x1c4", "name": "XGEPN_INTERRUPT_ENABLE", "width": 32, "access": "RW", "description": "Enable mask for XGEPN_INTERRUPT; 0x200 in service."}
+      ],
+      "notes": [
+        "The PON interrupt reaches the CPU on vectored line 2. It is also gated by bit 8 of the SoC control register at GLOBAL + 0xdc, which the vendor handler clears on entry and sets on exit.",
+        "Interrupt handling: each group has a status register (write 1 to clear) and an enable register. The handler masks the group, clears the bits it handles, processes them and re-enables the group.",
+        "PON-related bits of the SoC control block (GLOBAL + 0x4): resets of the EPON MAC parts (bits 0 to 3, 5, 6, 8 to 11; bits 5 and 6 reset the 10G encryption core receive and transmit sides), ONU mode in bits 17:16 (1 = 1G/1G, 2 = 10G down / 1G up, 3 = 10G/10G) and Ethernet mode in bit 18. GLOBAL + 0x24: EPON mode (bit 0), PON SerDes resets (bits 1, 2), upstream and downstream controller resets (bits 8, 9). GLOBAL + 0x20 bits 3:0: optical module RX_LOS, MOD_ABS, TX_SD and TX_FAULT pins. GLOBAL + 0x54 bit 10: RX_LOS polarity invert. Bit 4 of the clock register at GLOBAL + 0x9004: PON SerDes burst enable.",
+        "Mode selection: 10G down / 1G up receives on the 10G MAC (epon_xmac) and transmits on the 1G MAC (epon_mac_1g); symmetric 10G uses the 10G MAC both ways; 1G/1G uses the 1G MAC both ways.",
+        "Transmit gates between software and the laser, outermost first: power of the PON optical module (board GPIO); epon_glb MISC_CTRL.DIS_OPT_POWER and TX_DIS; STATIC_CFG.LASER_ALWAYS_ON, which must stay 0; the SerDes burst enable (GLOBAL + 0x9004 bit 4); the MAC transmit enables (epon_mac_1g TX_CFG.TX_ENA, epon_xmac TX_CFG.TX_ENA); and the MPCP engine, which only answers a discovery window after REG_START. The burst-enable output of the SerDes is inferred to drive the TX_DISABLE (burst enable) pin of the optical module; which pin it reaches is board wiring, not verified.",
+        "Receive-only bring-up: cut the optical transmitter and forbid transmission (MISC_CTRL bits 4 and 1 set, LASER_ALWAYS_ON cleared), keep the SerDes burst enable and both MAC transmit enables at 0, never write REG_START, clear REGISTER_PERMIT and set GRANT_DIS, then bring up the SerDes and enable only the 10G receiver. Downstream broadcast traffic and the MPCP clock can then be observed while every transmit counter of epon_mib stays at zero."
+      ]
+    },
+    {
+      "id": 711,
+      "name": "epon_mib",
+      "title": "EPON MAC counters, indirect access",
+      "subsystem": "epon",
+      "access_type": "mmio",
+      "parent": "ne",
+      "phys": "0x14030604", "kseg1": "0xb4030604", "bus": "0xd0030604", "size": "0x34",
+      "confidence": "observed",
+      "sources": ["vendor-kernel"],
+      "registers": [
+        {
+          "offset": "0x0", "name": "MIB_MODE", "width": 32, "access": "RMW",
+          "fields": [{"name": "READ_CLEAR", "hi": 0, "lo": 0, "description": "Counter read mode; 0 at initialisation (inferred: 1 = clear on read)."}]
+        },
+        {
+          "offset": "0x4", "name": "RX_LLID_CMD", "width": 32, "access": "RW",
+          "description": "Receive counters per LLID. Write GO | (index << 5) | counter, wait for GO to clear, read RX_LLID_DATA. Index 32 (bit 10) selects the port-wide counters.",
+          "fields": [
+            {"name": "COUNTER", "hi": 4, "lo": 0},
+            {"name": "INDEX", "hi": 15, "lo": 5},
+            {"name": "GO", "hi": 31, "lo": 31}
+          ]
+        },
+        {
+          "offset": "0x8", "name": "RX_LLID_DATA", "width": 32, "access": "R",
+          "description": "Per-LLID counter 0: bits 23:16 REGISTER frames received, bits 15:0 unicast GATE frames received. Counter 1: bits 31:16 MPCP frames with an invalid opcode, bits 15:0 OAM frames received. Port-wide counters include CRC-8 errors, broadcast REGISTER and broadcast GATE frames received."
+        },
+        {"offset": "0xc", "name": "RX_LLID_CMD2", "width": 32, "access": "RW", "description": "Second command window of the per-LLID Ethernet counters, same format as RX_LLID_CMD."},
+        {"offset": "0x14", "name": "PORT_CMD", "width": 32, "access": "RW", "description": "Command window of the port Ethernet counters (bit 31 = go)."},
+        {
+          "offset": "0x1c", "name": "TX_LLID_CMD", "width": 32, "access": "RW",
+          "description": "Transmit counters per LLID, same format as RX_LLID_CMD.",
+          "fields": [
+            {"name": "COUNTER", "hi": 4, "lo": 0},
+            {"name": "INDEX", "hi": 15, "lo": 5},
+            {"name": "GO", "hi": 31, "lo": 31}
+          ]
+        },
+        {
+          "offset": "0x20", "name": "TX_LLID_DATA", "width": 32, "access": "R",
+          "description": "Per-LLID counter 0: bits 31:24 REGISTER_REQ, bits 23:16 REGISTER_ACK, bits 15:0 REPORT frames sent. Counter 1: bits 31:16 MPCP frames with an invalid opcode, bits 15:0 OAM frames sent. In a receive-only configuration all transmit counters must stay at zero."
+        },
+        {"offset": "0x24", "name": "TX_LLID_CMD2", "width": 32, "access": "RW", "description": "Second command window of the per-LLID Ethernet counters."},
+        {"offset": "0x28", "name": "LLID_ETH_DATA", "width": 32, "access": "R", "description": "Data of the per-LLID Ethernet counters (36 counters per LLID across the four command windows; the split is not decoded)."},
+        {"offset": "0x2c", "name": "PORT_CMD2", "width": 32, "access": "RW", "description": "Second command window of the port Ethernet counters."},
+        {"offset": "0x30", "name": "PORT_DATA", "width": 32, "access": "R", "description": "Data of the port Ethernet counters (42 counters)."}
+      ]
+    },
+    {
+      "id": 712,
+      "name": "epon_mac_1g",
+      "title": "1G EPON MAC: 1G transmit (upstream in 10G down / 1G up mode), 1G receive, 1G FEC",
+      "subsystem": "epon",
+      "access_type": "mmio",
+      "parent": "ne",
+      "phys": "0x14030800", "kseg1": "0xb4030800", "bus": "0xd0030800", "size": "0x90",
+      "confidence": "observed",
+      "sources": ["vendor-kernel"],
+      "registers": [
+        {
+          "offset": "0x8", "name": "FEC_TX_CFG", "width": 32, "access": "RMW",
+          "fields": [
+            {"name": "FIRST_PREAMBLE_MODE", "hi": 5, "lo": 5},
+            {"name": "TFEC_PATTERN", "hi": 8, "lo": 8},
+            {"name": "IPG_ADJUST", "hi": 14, "lo": 12},
+            {"name": "ENCODING_MODE", "hi": 15, "lo": 15}
+          ]
+        },
+        {
+          "offset": "0x10", "name": "FEC_CFG", "width": 32, "access": "RMW",
+          "fields": [
+            {"name": "RX_DECODING_ENA", "hi": 0, "lo": 0},
+            {"name": "TX_ENCODING_ENA", "hi": 1, "lo": 1, "description": "1G upstream FEC. Off at initialisation; the OLT can request it. Enabling it also requires MISC_CTRL.FEC_1G_TX and the FEC overhead bits of the upstream controller (pon_puc RPT_ADJ bit 20 and RPT_CFG.RPT_1G_FEC_ON)."},
+            {"name": "RX_PATH_CLEAR", "hi": 2, "lo": 2},
+            {"name": "TX_PATH_CLEAR", "hi": 3, "lo": 3},
+            {"name": "NON_FEC_MODE", "hi": 8, "lo": 8},
+            {"name": "RX_CTRL", "hi": 24, "lo": 14}
+          ]
+        },
+        {
+          "offset": "0x1c", "name": "FEC_CNT_CLR", "width": 32, "access": "RMW",
+          "fields": [{"name": "CNT_CLR", "hi": 1, "lo": 0}]
+        },
+        {
+          "offset": "0x34", "name": "TX_CFG", "width": 32, "access": "RMW",
+          "description": "1G transmit MAC. In 10G down / 1G up mode this is the upstream transmitter.",
+          "fields": [
+            {"name": "TX_ENA", "hi": 0, "lo": 0, "description": "Transmit enable. 0 at MAC initialisation, set when the PON MAC is enabled."},
+            {"name": "PREAMBLE_8B", "hi": 1, "lo": 1},
+            {"name": "DRAIN", "hi": 3, "lo": 3},
+            {"name": "LASER_DELAY", "hi": 17, "lo": 12, "description": "Delay of the burst-enable output, 6 bits."},
+            {"name": "BURST_POLARITY", "hi": 18, "lo": 18, "description": "Polarity of the burst-enable output."},
+            {"name": "IPG", "hi": 21, "lo": 20, "description": "Inter-packet gap code for 10 to 13 bytes; 12 bytes at initialisation."},
+            {"name": "CRC8_ORDER", "hi": 23, "lo": 22},
+            {"name": "CRC32_REGEN_DIS", "hi": 25, "lo": 25, "description": "1 = do not regenerate the CRC-32."},
+            {"name": "PSIZE_MAX_ENA", "hi": 30, "lo": 30}
+          ]
+        },
+        {
+          "offset": "0x38", "name": "FRAME_SIZE", "width": 32, "access": "RMW",
+          "fields": [
+            {"name": "TX_PSIZE_MAX", "hi": 13, "lo": 0, "description": "0x2fff at initialisation."},
+            {"name": "RX_PSIZE_MAX", "hi": 29, "lo": 16}
+          ]
+        },
+        {
+          "offset": "0x8c", "name": "RX_CFG", "width": 32, "access": "RMW",
+          "fields": [
+            {"name": "RX_ENA", "hi": 0, "lo": 0},
+            {"name": "MAX_MTU_TAG_EN", "hi": 8, "lo": 8}
+          ]
+        }
+      ]
+    },
+    {
+      "id": 713,
+      "name": "epon_time",
+      "title": "EPON time of day, 1PPS and PTP interrupts, MPCP timer comparator",
+      "subsystem": "epon",
+      "access_type": "mmio",
+      "parent": "ne",
+      "phys": "0x14030c00", "kseg1": "0xb4030c00", "bus": "0xd0030c00", "size": "0x31c",
+      "confidence": "observed",
+      "sources": ["vendor-kernel"],
+      "registers": [
+        {"offset": "0x0", "name": "PPS_INTERRUPT", "width": 32, "access": "W1C", "description": "Interrupt group '1pps'. No source enabled in service."},
+        {"offset": "0x4", "name": "PPS_INTERRUPT_ENABLE", "width": 32, "access": "RW"},
+        {
+          "offset": "0x8", "name": "PPS_TOD_CFG", "width": 32, "access": "RMW",
+          "fields": [{"name": "ENABLE", "hi": 0, "lo": 0}]
+        },
+        {"offset": "0xc", "name": "PPS_TOD_0", "width": 32, "access": "RW", "description": "Time-of-day value word (layout not decoded)."},
+        {"offset": "0x10", "name": "PPS_TOD_1", "width": 32, "access": "RMW", "description": "Time-of-day value, bits 15:0."},
+        {"offset": "0x14", "name": "PPS_TOD_2", "width": 32, "access": "RW", "description": "Time-of-day value word."},
+        {"offset": "0x100", "name": "PTP_INTERRUPT_ENABLE", "width": 32, "access": "RW", "description": "Enable register of interrupt group 'ptp' (enable before status in this group)."},
+        {"offset": "0x104", "name": "PTP_INTERRUPT", "width": 32, "access": "W1C"},
+        {"offset": "0x308", "name": "REG_308", "width": 32, "access": "RW", "description": "Written 0x00590048 at MAC initialisation (role not decoded)."},
+        {"offset": "0x30c", "name": "REG_30C", "width": 32, "access": "RW", "description": "Written 0x00180016 at MAC initialisation (role not decoded)."},
+        {"offset": "0x318", "name": "MPCP_TIMER_MATCH", "width": 32, "access": "RW", "description": "Comparator on the local MPCP time (epon_mpcp LOCAL_TIME)."}
+      ]
+    },
+    {
+      "id": 714,
+      "name": "epon_xmac",
+      "title": "10G EPON MAC (XMAC): 10G receive (downstream), 10G transmit (symmetric mode), receive filters",
+      "subsystem": "epon",
+      "access_type": "mmio",
+      "parent": "ne",
+      "phys": "0x14031004", "kseg1": "0xb4031004", "bus": "0xd0031004", "size": "0x2a4",
+      "confidence": "observed",
+      "sources": ["vendor-kernel"],
+      "registers": [
+        {
+          "offset": "0x0", "name": "TX_CFG", "width": 32, "access": "RMW",
+          "fields": [
+            {"name": "TX_MAC_RST", "hi": 1, "lo": 1},
+            {"name": "TX_ENA", "hi": 3, "lo": 3, "description": "10G transmit enable (symmetric 10G mode only)."},
+            {"name": "CRC32_REGEN_EN", "hi": 4, "lo": 4},
+            {"name": "RX2TX_LOOPBACK", "hi": 7, "lo": 7},
+            {"name": "IPG", "hi": 16, "lo": 12, "description": "Inter-packet gap in bytes; 8 or 12 accepted, 12 at initialisation."},
+            {"name": "IPG_IS_8", "hi": 17, "lo": 17, "description": "Set when IPG is 8; bit 18 is cleared with it."}
+          ]
+        },
+        {"offset": "0xc", "name": "TX_SEC_LLID", "width": 32, "access": "RMW", "description": "One bit per LLID index, cleared when upstream encryption is set up for that index (role not decoded)."},
+        {
+          "offset": "0x14", "name": "TX_PKT_TYPE", "width": 32, "access": "RMW",
+          "description": "Frames exempted from upstream encryption.",
+          "fields": [
+            {"name": "ETHERTYPE_SEC_EN", "hi": 0, "lo": 0},
+            {"name": "OAM_SEC_EN", "hi": 1, "lo": 1},
+            {"name": "MPCP_SEC_EN", "hi": 2, "lo": 2},
+            {"name": "ETHERTYPE", "hi": 31, "lo": 16}
+          ]
+        },
+        {
+          "offset": "0xb0", "name": "RX_CFG", "width": 32, "access": "RMW",
+          "fields": [
+            {"name": "RX_MAC_RST", "hi": 1, "lo": 1},
+            {"name": "MPCP_CRC32_DROP", "hi": 4, "lo": 4},
+            {"name": "RX_ENA", "hi": 7, "lo": 7, "description": "10G receive enable: the downstream receiver in 10G modes."},
+            {"name": "FLOWCTRL_EN", "hi": 9, "lo": 9},
+            {"name": "PSIZE_MAX", "hi": 30, "lo": 17, "description": "Maximum received frame size; 0x2fff at initialisation, 0x3000 once the PON is up."}
+          ]
+        },
+        {
+          "offset": "0xb4", "name": "RX_CFG2", "width": 32, "access": "RMW",
+          "fields": [{"name": "MPCP_CRC8_DROP", "hi": 4, "lo": 4}]
+        },
+        {"offset": "0xb8", "name": "REG_0B8", "width": 32, "access": "RMW", "description": "Bits 16:0 written 0x10006 at MAC initialisation (role not decoded)."},
+        {
+          "offset": "0x24c", "name": "RX_DROP", "width": 32, "access": "RMW",
+          "description": "Receive filters, 1 = drop. All enabled at initialisation except OAM_SEC_DROP.",
+          "fields": [
+            {"name": "FCS_ERR_DROP", "hi": 13, "lo": 13},
+            {"name": "UNKNOWN_OP_DROP", "hi": 14, "lo": 14},
+            {"name": "PAUSE_DROP", "hi": 15, "lo": 15},
+            {"name": "RUNTSIZE_DROP", "hi": 16, "lo": 16},
+            {"name": "OVERSIZE_DROP", "hi": 17, "lo": 17},
+            {"name": "OVERFLOW_DROP", "hi": 18, "lo": 18},
+            {"name": "MPCP_DROP", "hi": 19, "lo": 19},
+            {"name": "UNKNOWN_DS_DROP", "hi": 26, "lo": 26},
+            {"name": "INVALID_LLID_DROP", "hi": 27, "lo": 27, "description": "Drops frames whose LLID is not in the LLID table: frames for other ONUs never reach the switch."},
+            {"name": "OAM_SEC_DROP", "hi": 28, "lo": 28, "description": "Also written with the key exchange mode of the encryption core."},
+            {"name": "MPCP_EXT_DROP", "hi": 29, "lo": 29}
+          ]
+        },
+        {
+          "offset": "0x254", "name": "TX_FIFO_THRESHOLD", "width": 32, "access": "RMW",
+          "fields": [
+            {"name": "ASFIFO_WR", "hi": 3, "lo": 0},
+            {"name": "ASFIFO_RD", "hi": 7, "lo": 4},
+            {"name": "SFIFO_WR", "hi": 14, "lo": 8},
+            {"name": "SFIFO_RD", "hi": 26, "lo": 20}
+          ]
+        },
+        {"offset": "0x284", "name": "CNT_CTRL_0", "width": 32, "access": "RMW", "description": "Bit 17 set at MAC initialisation (inferred: counter enable)."},
+        {"offset": "0x288", "name": "MPCP_CTRL_FRAMES_RX", "width": 32, "access": "R", "description": "MAC control frames received."},
+        {"offset": "0x29c", "name": "CNT_CTRL_1", "width": 32, "access": "RMW", "description": "Bit 17 set at MAC initialisation (inferred: counter enable)."},
+        {"offset": "0x2a0", "name": "MPCP_CTRL_FRAMES_TX", "width": 32, "access": "R", "description": "MAC control frames transmitted."}
+      ]
+    },
+    {
+      "id": 715,
+      "name": "epon_xgpcs",
+      "title": "10G EPON PCS: transmit control and laser timing, receive interrupts and status, 10G FEC counters, OLT address",
+      "subsystem": "epon",
+      "access_type": "mmio",
+      "parent": "ne",
+      "phys": "0x1403130c", "kseg1": "0xb403130c", "bus": "0xd003130c", "size": "0xd0",
+      "confidence": "observed",
+      "sources": ["vendor-kernel"],
+      "registers": [
+        {
+          "offset": "0x0", "name": "TX_CTRL", "width": 32, "access": "RMW",
+          "description": "Written 0x03000000 at MAC initialisation.",
+          "fields": [
+            {"name": "TX_PCS_RST", "hi": 15, "lo": 15},
+            {"name": "LASER_DELAY", "hi": 20, "lo": 16, "description": "Delay of the 10G burst-enable output, 5 bits; 2 at initialisation."},
+            {"name": "BURST_POLARITY", "hi": 24, "lo": 24},
+            {"name": "TX_IDLE_OFF", "hi": 25, "lo": 25}
+          ]
+        },
+        {
+          "offset": "0x20", "name": "OLT_MAC_HI", "width": 32, "access": "RW",
+          "fields": [{"name": "MAC_0_1", "hi": 15, "lo": 0, "description": "Bytes 0 and 1 of the OLT MAC address. Copied by software from the MPCP engine after each registration."}]
+        },
+        {"offset": "0x24", "name": "OLT_MAC_LO", "width": 32, "access": "RW", "description": "Bytes 2 (bits 31:24) to 5 (bits 7:0) of the OLT MAC address."},
+        {
+          "offset": "0x64", "name": "RX_INTERRUPT", "width": 32, "access": "W1C",
+          "description": "Interrupt group 'xgpcs'.",
+          "fields": [
+            {"name": "SYNC_CHANGE", "hi": 8, "lo": 8, "description": "Synchronisation change; new state in RX_STATUS.SYNC. Not enabled in service."},
+            {"name": "LINK_DOWN", "hi": 17, "lo": 17},
+            {"name": "LINK_UP", "hi": 18, "lo": 18}
+          ]
+        },
+        {"offset": "0x68", "name": "RX_INTERRUPT_ENABLE", "width": 32, "access": "RW", "description": "Enable mask for RX_INTERRUPT; 0x60000 in service."},
+        {
+          "offset": "0x70", "name": "RX_CTRL", "width": 32, "access": "RMW",
+          "description": "Written 0x5000 at MAC initialisation.",
+          "fields": [
+            {"name": "BCMC_BLOCK", "hi": 3, "lo": 3, "description": "Set with the laser off and cleared with the laser on when the vendor configuration asks to stop forwarding downstream broadcast and multicast while unregistered (inferred from that configuration item)."},
+            {"name": "RX_PCS_RST", "hi": 15, "lo": 15}
+          ]
+        },
+        {
+          "offset": "0x74", "name": "RX_STATUS", "width": 32, "access": "R",
+          "fields": [{"name": "SYNC", "hi": 8, "lo": 8}]
+        },
+        {"offset": "0x78", "name": "FEC_RX_GOOD_PKTS", "width": 32, "access": "R"},
+        {"offset": "0x7c", "name": "FEC_RX_ERR_PKTS", "width": 32, "access": "R"},
+        {"offset": "0x80", "name": "FEC_RX_ERR_PATTERN", "width": 32, "access": "R"},
+        {"offset": "0x84", "name": "FEC_RX_ERR_BLOCKS", "width": 32, "access": "R"},
+        {"offset": "0x8c", "name": "FEC_RX_CORR_CODEWORDS", "width": 32, "access": "R"},
+        {"offset": "0x90", "name": "FEC_RX_UNCORR_CODEWORDS", "width": 32, "access": "R"},
+        {
+          "offset": "0xb0", "name": "FEC_RX_CFG", "width": 32, "access": "RMW",
+          "fields": [{"name": "RX_BYPASS_DELAY_ENA", "hi": 19, "lo": 19}]
+        },
+        {"offset": "0xc0", "name": "REG_0C0", "width": 32, "access": "RMW", "description": "Bits 13:8 set at MAC initialisation (role not decoded)."},
+        {
+          "offset": "0xc4", "name": "LINK_STATUS", "width": 32, "access": "R",
+          "fields": [{"name": "LINK", "hi": 0, "lo": 0, "description": "10G link up."}]
+        },
+        {"offset": "0xc8", "name": "FEC_RX_ERR_BER", "width": 32, "access": "R"},
+        {"offset": "0xcc", "name": "FEC_RX_TOTAL_CODEWORDS", "width": 32, "access": "R"}
+      ]
+    },
+    {
+      "id": 716,
+      "name": "epon_coresec10",
+      "title": "10G encryption core: security association tables, LLID binding and counters, receive (downstream decryption) and transmit sides",
+      "subsystem": "epon",
+      "access_type": "mmio",
+      "parent": "ne",
+      "phys": "0x14031420", "kseg1": "0xb4031420", "bus": "0xd0031420", "size": "0x244",
+      "confidence": "observed",
+      "sources": ["vendor-kernel"],
+      "registers": [
+        {"offset": "0x0", "name": "NANDI_INTERRUPT_0", "width": 32, "access": "W1C", "description": "Receive-side interrupt, bits 7:0. Enabled at boot, only acted upon in MACsec mode (packet-number reset)."},
+        {"offset": "0x8", "name": "NANDI_INTERRUPT_1", "width": 32, "access": "W1C", "description": "Receive-side interrupt, bits 7:0, as NANDI_INTERRUPT_0."},
+        {
+          "offset": "0x14", "name": "SA_READY", "width": 32, "access": "R",
+          "fields": [{"name": "READY", "hi": 0, "lo": 0, "description": "Must read 1 before the security association tables are accessed."}]
+        },
+        {
+          "offset": "0x18", "name": "RX_SA_CMD", "width": 32, "access": "RW",
+          "description": "Command of the receive security association table (64 entries). Select an entry with INDEX and GO, wait for GO to clear, read or write the data registers, then write INDEX, WRITE and GO.",
+          "fields": [
+            {"name": "GO", "hi": 0, "lo": 0, "description": "Write 1 to start; reads 1 until done (software allows 1000 reads)."},
+            {"name": "WRITE", "hi": 1, "lo": 1},
+            {"name": "INDEX", "hi": 11, "lo": 2, "description": "Association index, 0 to 63. The vendor driver uses one association per LLID, index = LLID index."}
+          ]
+        },
+        {"offset": "0x1c", "name": "RX_SA_KEY0", "width": 32, "access": "RW", "count": 4, "description": "Key slot 0, 128 bits. The first key word is at the highest address (offset 0x28). The key carrying key number 0 goes here; in AES-CTR mode the 16 key bytes are stored as is."},
+        {"offset": "0x2c", "name": "RX_SA_HASH0", "width": 32, "access": "RW", "count": 4, "description": "Hash subkey of key slot 0, same word order. Not written in AES-CTR mode (inferred: used in MACsec mode)."},
+        {"offset": "0x3c", "name": "RX_SA_KEY1", "width": 32, "access": "RW", "count": 4, "description": "Key slot 1, same layout as RX_SA_KEY0. The key carrying key number 1 goes here."},
+        {"offset": "0x4c", "name": "RX_SA_HASH1", "width": 32, "access": "RW", "count": 4, "description": "Hash subkey of key slot 1."},
+        {"offset": "0x5c", "name": "RX_SA_PN", "width": 32, "access": "RW", "description": "Packet number."},
+        {"offset": "0x60", "name": "RX_SA_NPN", "width": 32, "access": "RW", "description": "Next packet number."},
+        {
+          "offset": "0x64", "name": "RX_SA_CTRL", "width": 32, "access": "RMW",
+          "description": "Control word of the selected association.",
+          "fields": [
+            {"name": "AN", "hi": 1, "lo": 0, "description": "Association number, used as the active key number: switching keys writes this field in both the transmit and receive tables (inferred: on receive, the key number carried by each frame selects KEY0 or KEY1, so both keys stay usable during a switch)."},
+            {"name": "SCB", "hi": 2, "lo": 2},
+            {"name": "ES", "hi": 3, "lo": 3},
+            {"name": "CO", "hi": 10, "lo": 4, "description": "Confidentiality offset."},
+            {"name": "RLYEN", "hi": 11, "lo": 11},
+            {"name": "SEC_MODE", "hi": 13, "lo": 12},
+            {"name": "SC", "hi": 14, "lo": 14},
+            {"name": "V_CONFIG", "hi": 16, "lo": 15}
+          ]
+        },
+        {
+          "offset": "0x68", "name": "RX_SA_WRITE_MASK", "width": 32, "access": "RMW",
+          "description": "Selects which parts of the association the next write updates.",
+          "fields": [
+            {"name": "KEY0", "hi": 0, "lo": 0},
+            {"name": "HASH0", "hi": 1, "lo": 1},
+            {"name": "KEY1", "hi": 2, "lo": 2},
+            {"name": "HASH1", "hi": 3, "lo": 3},
+            {"name": "SC", "hi": 4, "lo": 4},
+            {"name": "PN", "hi": 5, "lo": 5},
+            {"name": "NPN", "hi": 6, "lo": 6},
+            {"name": "AN", "hi": 7, "lo": 7},
+            {"name": "SCB", "hi": 8, "lo": 8},
+            {"name": "ES", "hi": 9, "lo": 9},
+            {"name": "CO", "hi": 10, "lo": 10},
+            {"name": "RLYEN", "hi": 11, "lo": 11},
+            {"name": "SEC_MODE", "hi": 12, "lo": 12},
+            {"name": "V_CONFIG", "hi": 13, "lo": 13}
+          ]
+        },
+        {"offset": "0xa0", "name": "CORESEC_INTERRUPT_0", "width": 32, "access": "W1C"},
+        {"offset": "0xa8", "name": "CORESEC_INTERRUPT_1", "width": 32, "access": "W1C"},
+        {
+          "offset": "0xb0", "name": "RX_GLB_CFG", "width": 32, "access": "RMW",
+          "description": "General configuration of the receive side.",
+          "fields": [
+            {"name": "DISABLE_CRC8_CHK", "hi": 0, "lo": 0},
+            {"name": "KEY_EXCHANGE_MODE", "hi": 1, "lo": 1, "description": "0 in AES-CTR mode; 1 only for hardware churning. Written together with the transmit-side bit and with OAM_SEC_DROP of the 10G receive filters."},
+            {"name": "DIS_DROP_MACSEC_ERR_PKT", "hi": 2, "lo": 2},
+            {"name": "DIS_PREAMBLE_CHK", "hi": 3, "lo": 3},
+            {"name": "DIS_CRC32_CHK", "hi": 4, "lo": 4},
+            {"name": "CFG_DONT_MODIFY_CRC32", "hi": 5, "lo": 5},
+            {"name": "CFG_MASK_DEC_ERR", "hi": 6, "lo": 6},
+            {"name": "SOFT_RESET", "hi": 7, "lo": 7, "description": "Pulsed when the 10G link goes down while decryption is enabled."},
+            {"name": "EN_CO_ERROR", "hi": 8, "lo": 8},
+            {"name": "DROP_UNTAG_PKT_MODE", "hi": 10, "lo": 9},
+            {"name": "DEBUG_BUS_SEL", "hi": 13, "lo": 11},
+            {"name": "DIS_VER0_MACSEC_ERR", "hi": 14, "lo": 14}
+          ]
+        },
+        {"offset": "0xc0", "name": "RX_DROP_CFG", "width": 32, "access": "RW", "count": 3, "description": "Drop enables for EtherType 0x8902, 802.1X, MPCP, OAM and user-defined EtherTypes, and the user-defined EtherType values (positions not decoded)."},
+        {
+          "offset": "0xcc", "name": "RX_LLID_SA_CMD", "width": 32, "access": "RW",
+          "description": "Binding of an LLID index to a receive association.",
+          "fields": [
+            {"name": "INDEX", "hi": 7, "lo": 0, "description": "LLID index."},
+            {"name": "WRITE", "hi": 30, "lo": 30},
+            {"name": "GO", "hi": 31, "lo": 31, "description": "Write 1 to start; reads 1 until done."}
+          ]
+        },
+        {
+          "offset": "0xd0", "name": "RX_LLID_SA_DATA", "width": 32, "access": "RW",
+          "fields": [
+            {"name": "VALUE", "hi": 15, "lo": 0, "description": "16-bit value of the binding (inferred: the LLID)."},
+            {"name": "ENA", "hi": 16, "lo": 16, "description": "Decryption enabled for this LLID index. The vendor driver enables it only for a registered index and disables it on deregistration."},
+            {"name": "SA_INDEX", "hi": 22, "lo": 17, "description": "Association used; 0x3f = none."}
+          ]
+        },
+        {
+          "offset": "0xd4", "name": "RX_STATS_CMD", "width": 32, "access": "RW",
+          "fields": [
+            {"name": "INDEX", "hi": 7, "lo": 0, "description": "LLID index, 0 to 31."},
+            {"name": "GO", "hi": 31, "lo": 31}
+          ]
+        },
+        {"offset": "0xd8", "name": "RX_STATS", "width": 32, "access": "R", "count": 11, "description": "Receive counters of the selected LLID. Offsets 0xf4, 0xf8, 0xfc, 0x100: bytes encrypted, bytes not encrypted, frames encrypted, frames not encrypted. The MACsec view reads the whole range as 42-bit counters spread over word pairs. A growing 'frames encrypted' count with no errors shows that a key was accepted."},
+        {"offset": "0x10c", "name": "RX_ERROR_CNT", "width": 32, "access": "R", "count": 13, "description": "Receive error counters (not individually decoded)."},
+        {"offset": "0x140", "name": "TX_INTERRUPT", "width": 32, "access": "W1C", "description": "Transmit-side interrupt, bits 7:0, MACsec mode only."},
+        {"offset": "0x144", "name": "TX_INTERRUPT_ENABLE", "width": 32, "access": "RW"},
+        {"offset": "0x158", "name": "TX_SA_CMD", "width": 32, "access": "RW", "description": "Command of the transmit security association table, same layout as RX_SA_CMD. The vendor driver writes every key into both tables, even when the upstream is not encrypted."},
+        {"offset": "0x15c", "name": "TX_SA_KEY0", "width": 32, "access": "RW", "count": 4, "description": "As RX_SA_KEY0."},
+        {"offset": "0x16c", "name": "TX_SA_HASH0", "width": 32, "access": "RW", "count": 4},
+        {"offset": "0x17c", "name": "TX_SA_KEY1", "width": 32, "access": "RW", "count": 4},
+        {"offset": "0x18c", "name": "TX_SA_HASH1", "width": 32, "access": "RW", "count": 4},
+        {"offset": "0x19c", "name": "TX_SA_PN", "width": 32, "access": "RW"},
+        {"offset": "0x1a0", "name": "TX_SA_NPN", "width": 32, "access": "RW"},
+        {"offset": "0x1a4", "name": "TX_SA_CTRL", "width": 32, "access": "RMW", "description": "Same layout as RX_SA_CTRL."},
+        {"offset": "0x1a8", "name": "TX_SA_WRITE_MASK", "width": 32, "access": "RMW", "description": "Same layout as RX_SA_WRITE_MASK."},
+        {"offset": "0x1f0", "name": "TX_GLB_CFG", "width": 32, "access": "RMW", "description": "Same layout as RX_GLB_CFG."},
+        {"offset": "0x200", "name": "TX_DROP_CFG", "width": 32, "access": "RW", "count": 3},
+        {"offset": "0x20c", "name": "TX_LLID_SA_CMD", "width": 32, "access": "RW", "description": "Same layout as RX_LLID_SA_CMD."},
+        {"offset": "0x210", "name": "TX_LLID_SA_DATA", "width": 32, "access": "RW", "description": "Same layout as RX_LLID_SA_DATA. Upstream encryption is only enabled in symmetric 10G mode."},
+        {"offset": "0x214", "name": "TX_STATS_CMD", "width": 32, "access": "RW", "description": "Same layout as RX_STATS_CMD."},
+        {"offset": "0x218", "name": "TX_STATS", "width": 32, "access": "R", "count": 11, "description": "Transmit counters of the selected LLID; offsets 0x234 to 0x240 are bytes encrypted, bytes not encrypted, frames encrypted, frames not encrypted."}
+      ],
+      "notes": [
+        "The core is MACsec-like (keys, hash subkeys, packet numbers, association number). The algorithm is chosen by epon_glb CORESEC10_CFG; AES-CTR as used by DPoE downstream encryption is RX_MODE 1.",
+        "Receive and transmit register sets are 0x140 bytes apart.",
+        "Programming a downstream key: write the 16 bytes of key number n (0 or 1) into slot KEYn of the association whose index is the LLID index, select the active number with AN, bind the LLID index to the association and set ENA in RX_LLID_SA_DATA.",
+        "The receive and transmit sides are reset by bits 5 and 6 of GLOBAL + 0x4; the vendor driver pulses them when LLID index 0 deregisters."
+      ]
+    },
+    {
+      "id": 717,
+      "name": "epon_mpcp",
+      "title": "MPCP engine of the ONU: discovery and registration, GATE processing, timers, registration status",
+      "subsystem": "epon",
+      "access_type": "mmio",
+      "parent": "ne",
+      "phys": "0x14032000", "kseg1": "0xb4032000", "bus": "0xd0032000", "size": "0x108",
+      "confidence": "observed",
+      "sources": ["vendor-kernel"],
+      "registers": [
+        {
+          "offset": "0x0", "name": "IRQ_STATUS", "width": 32, "access": "W1C",
+          "description": "Interrupt group 'mpcp'. Registration and deregistration consequences are all handled on REG_CHANGE; the timer interrupts only report.",
+          "fields": [
+            {"name": "REG_CHANGE", "hi": 0, "lo": 0, "description": "Registration state of an index changed; compare REG_BITMAP with its previous value."},
+            {"name": "REMOTE_DEREG", "hi": 1, "lo": 1, "description": "Read together with REG_CHANGE: set when the OLT requested the deregistration. Not maskable in the vendor configuration."},
+            {"name": "GATE_TIMEOUT", "hi": 2, "lo": 2, "description": "No GATE received within the GATE timer threshold."},
+            {"name": "MPCP_TIMEOUT", "hi": 3, "lo": 3},
+            {"name": "TIME_DRIFT", "hi": 6, "lo": 6, "description": "Timestamp drift above the threshold."}
+          ]
+        },
+        {"offset": "0x4", "name": "IRQ_ENABLE", "width": 32, "access": "RMW", "description": "Interrupt enable mask, same bit positions as IRQ_STATUS; 0x4d in service. It is a single register for all LLIDs, although the per-LLID configuration interface of the vendor driver also writes bits 2, 3 and 6."},
+        {
+          "offset": "0x8", "name": "REG_INDEX", "width": 32, "access": "RMW",
+          "fields": [
+            {"name": "LLID_INDEX", "hi": 4, "lo": 0, "description": "LLID index to register."},
+            {"name": "MAC_INDEX", "hi": 13, "lo": 8, "description": "Index of the MAC address to register with."}
+          ]
+        },
+        {
+          "offset": "0xc", "name": "REG_START", "width": 32, "access": "RMW",
+          "fields": [{"name": "START", "hi": 0, "lo": 0, "description": "1 = register the index in REG_INDEX at the next discovery GATE. This is the only write that makes the engine answer a discovery window; the vendor driver never sets it at initialisation, only on request (whether the engine stays silent while it is 0 is inferred, not measured). Software also clears it after writing a new index (purpose not established)."}]
+        },
+        {
+          "offset": "0x10", "name": "REGISTER_FRAME", "width": 32, "access": "R",
+          "description": "Last REGISTER frame received.",
+          "fields": [
+            {"name": "LLID", "hi": 15, "lo": 0, "description": "Assigned LLID."},
+            {"name": "FLAG", "hi": 19, "lo": 16},
+            {"name": "MAC_INDEX", "hi": 24, "lo": 20},
+            {"name": "VALID", "hi": 25, "lo": 25}
+          ]
+        },
+        {"offset": "0x14", "name": "REG_BITMAP", "width": 32, "access": "R", "description": "Registration state, bit n = LLID index n registered."},
+        {"offset": "0x18", "name": "REG_STATE", "width": 32, "access": "R", "description": "Two bits per LLID index (index n at bits 2n+1:2n, 16 indexes); 3 means registered."},
+        {
+          "offset": "0x20", "name": "CFG0", "width": 32, "access": "RMW",
+          "fields": [
+            {"name": "PENDING_GRANT", "hi": 3, "lo": 0, "description": "Number of pending grants, at most 8; 4 at initialisation."},
+            {"name": "MIN_PROCESS_TIME_CHECK_DIS", "hi": 4, "lo": 4},
+            {"name": "REQUEST_FRAME_LLID", "hi": 5, "lo": 5},
+            {"name": "B2B_GRANT_EN", "hi": 6, "lo": 6},
+            {"name": "GRANT_FIFO_DEREG_CLR", "hi": 7, "lo": 7},
+            {"name": "REPORT_MODE", "hi": 10, "lo": 8, "description": "REPORT format.", "values": {"0": "2 queue sets of 8 queues", "1": "1 queue set of 8 queues", "2": "1 queue set of 1 queue", "3": "2 queue sets of 1 queue", "4": "4 queue sets of 1 queue", "5": "NTT"}},
+            {"name": "TIMEDRIFT_THRESHOLD", "hi": 18, "lo": 13, "description": "8 at initialisation."},
+            {"name": "SIEPON_B", "hi": 23, "lo": 23, "description": "Set in SIEPON-B report mode, where software also pulses REG_START ten times."},
+            {"name": "LLID_MODE", "hi": 29, "lo": 29, "description": "0 = single LLID, 1 = multiple LLIDs."},
+            {"name": "REGISTER_INITIAL_MODE", "hi": 30, "lo": 30, "description": "0 at initialisation."}
+          ]
+        },
+        {
+          "offset": "0x24", "name": "CFG1", "width": 32, "access": "RMW",
+          "description": "Shared by all LLID indexes, although the vendor driver presents several fields as per-LLID settings.",
+          "fields": [
+            {"name": "DIRECT_REGISTRATION_EN", "hi": 1, "lo": 1},
+            {"name": "PERIOD_REPORT_EN", "hi": 5, "lo": 5},
+            {"name": "MPCPTIMER_DEREG_EN", "hi": 16, "lo": 16},
+            {"name": "GATETIMER_DEREG_EN", "hi": 17, "lo": 17},
+            {"name": "TIMEDRIFT_DEREG_EN", "hi": 18, "lo": 18},
+            {"name": "GRANT_DIS", "hi": 30, "lo": 30, "description": "1 = GATEs refused."},
+            {"name": "REGISTER_PERMIT", "hi": 31, "lo": 31}
+          ]
+        },
+        {
+          "offset": "0x28", "name": "GRANT_CFG_1G", "width": 32, "access": "RMW",
+          "fields": [
+            {"name": "MIN_GRANT_SIZE_1G", "hi": 7, "lo": 0, "description": "0x2a at initialisation."},
+            {"name": "FEC_OVERHEAD_1G", "hi": 15, "lo": 8, "description": "0x0f at initialisation."}
+          ]
+        },
+        {
+          "offset": "0x2c", "name": "GRANT_CFG_10G", "width": 32, "access": "RMW",
+          "fields": [{"name": "MIN_GRANT_SIZE_10G", "hi": 15, "lo": 8, "description": "0x0c at initialisation."}]
+        },
+        {
+          "offset": "0x38", "name": "GRANT_TIMING", "width": 32, "access": "RMW",
+          "fields": [
+            {"name": "MAX_FUTURE_GRANT_TIME", "hi": 9, "lo": 0},
+            {"name": "MIN_PROCESS_TIME", "hi": 27, "lo": 16}
+          ]
+        },
+        {
+          "offset": "0x3c", "name": "LASER_TIME", "width": 32, "access": "RMW",
+          "description": "Laser on and off times announced by the ONU, in time quanta; 0x20 each by default.",
+          "fields": [
+            {"name": "LASER_ON_TIME", "hi": 7, "lo": 0},
+            {"name": "LASER_OFF_TIME", "hi": 23, "lo": 16}
+          ]
+        },
+        {
+          "offset": "0x48", "name": "REPORT_TIMER", "width": 32, "access": "RMW",
+          "fields": [{"name": "THRESHOLD", "hi": 11, "lo": 0}]
+        },
+        {
+          "offset": "0x4c", "name": "TIMER_THRESHOLDS", "width": 32, "access": "RMW",
+          "fields": [
+            {"name": "MPCPTIMER_THRESHOLD", "hi": 13, "lo": 0, "description": "5000 at initialisation; accepted range 500 to 16395."},
+            {"name": "GATETIMER_THRESHOLD", "hi": 29, "lo": 16, "description": "500 at initialisation."}
+          ]
+        },
+        {
+          "offset": "0x50", "name": "REGISTER_TIMER", "width": 32, "access": "RMW",
+          "fields": [
+            {"name": "TIMER", "hi": 19, "lo": 0, "description": "0xffff at initialisation."},
+            {"name": "TIMEOUT_EN", "hi": 31, "lo": 31}
+          ]
+        },
+        {"offset": "0x9c", "name": "LOCAL_TIME", "width": 32, "access": "R", "description": "Local MPCP time."},
+        {"offset": "0xa0", "name": "OLT_MAC_HI", "width": 32, "access": "R", "description": "Bytes 0 (bits 23:16) to 2 (bits 7:0) of the OLT MAC address learnt by the engine."},
+        {"offset": "0xa4", "name": "OLT_MAC_LO", "width": 32, "access": "R", "description": "Bytes 3 (bits 23:16) to 5 (bits 7:0) of the OLT MAC address."},
+        {
+          "offset": "0xa8", "name": "DISCOVERY_INFO", "width": 32, "access": "R",
+          "fields": [{"name": "INFO", "hi": 0, "lo": 0}]
+        },
+        {"offset": "0xac", "name": "REMOTE_INFO", "width": 32, "access": "R", "description": "Bits 15:0: information received from the OLT."},
+        {"offset": "0xbc", "name": "GRANT_DROP_0", "width": 32, "access": "R", "description": "Dropped-grant counters 0 to 3, one byte each."},
+        {"offset": "0xc0", "name": "GRANT_DROP_1", "width": 32, "access": "R", "description": "Dropped-grant counters 4 to 7, one byte each."},
+        {"offset": "0xc8", "name": "SYNC_TIME", "width": 32, "access": "R", "description": "Bits 15:0: synchronisation time announced in the REGISTER frame."},
+        {
+          "offset": "0xd0", "name": "LLID_NUM_CFG", "width": 32, "access": "RMW",
+          "fields": [{"name": "LLID_MASK", "hi": 15, "lo": 11, "description": "0x1f for a single LLID; 0x1e, 0x1c, 0x18, 0x10, 0 for up to 2, 4, 8, 16, 32 LLIDs."}]
+        },
+        {
+          "offset": "0xd4", "name": "LASER_TIME_STATUS", "width": 32, "access": "R",
+          "description": "Laser times imposed by the OLT.",
+          "fields": [
+            {"name": "LASER_ON", "hi": 7, "lo": 0},
+            {"name": "LASER_OFF", "hi": 15, "lo": 8}
+          ]
+        },
+        {"offset": "0xd8", "name": "REG_FLAG", "width": 32, "access": "R", "description": "Registration flag, one byte (position not established)."},
+        {"offset": "0xe0", "name": "OFFLINE", "width": 32, "access": "RW", "description": "Bit n = 1: LLID index n taken offline by software (deregistration cause 'software'). Cleared when registration is requested again. Whether setting a bit makes the engine send a deregistration request is not established."},
+        {"offset": "0xec", "name": "REG_COUNT", "width": 32, "access": "R", "description": "Registration count, one byte."},
+        {"offset": "0xf0", "name": "REG_RETRY", "width": 32, "access": "R", "description": "Registration attempts, 16 bits."},
+        {"offset": "0x100", "name": "RX_MPCP_PKTS", "width": 32, "access": "R", "description": "MPCP frames received."},
+        {"offset": "0x104", "name": "REG_104", "width": 32, "access": "R", "description": "Counter read with the MPCP statistics (role not decoded)."}
+      ],
+      "notes": [
+        "The engine handles discovery GATE, REGISTER_REQ, REGISTER, REGISTER_ACK, normal GATEs, the MPCP clock and the watchdogs on its own. After the registration interrupt, software reads the assigned LLID from the LLID table of epon_glb, which the engine has filled.",
+        "Registration sequence of the vendor driver: write the ONU MAC address, configure CFG0, CFG1 and the timers, set REGISTER_PERMIT; on request only, once the PCS is synchronised, write REG_INDEX and set REG_START. On REG_CHANGE, compare REG_BITMAP with its previous value, read the LLID of each new index, copy OLT_MAC_HI/LO to the 10G PCS OLT address registers.",
+        "Deregistration causes reported by the vendor driver: 1 time drift, 2 remote deregistration, 3 local deregistration, 4 re-register flag, 5 MPCP timeout, 6 GATE timeout, 7 software. Only 1, 2 (from REMOTE_DEREG) and 7 are produced by the paths found.",
+        "The vendor kernel re-arms registration by itself after a deregistration when its configuration asks for it. A driver meant to stay silent until told otherwise must not do so."
+      ]
+    },
+    {
+      "id": 718,
+      "name": "pon_puc",
+      "title": "PON upstream controller: virtual output queues per LLID, REPORT content",
+      "subsystem": "epon",
+      "access_type": "mmio",
+      "parent": "ne",
+      "phys": "0x14038000", "kseg1": "0xb4038000", "bus": "0xd0038000", "size": "0x80",
+      "confidence": "observed",
+      "sources": ["vendor-kernel", "console"],
+      "registers": [
+        {
+          "offset": "0x0", "name": "VOQ_MAP_CMD", "width": 32, "access": "RW",
+          "description": "Indirect access to the queue mapping table.",
+          "fields": [
+            {"name": "INDEX", "hi": 7, "lo": 0},
+            {"name": "WRITE", "hi": 30, "lo": 30},
+            {"name": "GO", "hi": 31, "lo": 31, "description": "Write 1 to start; reads 1 until done."}
+          ]
+        },
+        {"offset": "0x4", "name": "VOQ_MAP_DATA", "width": 32, "access": "RW", "count": 5, "description": "Data words of the selected mapping entry (layout not fully decoded: bits 7:0 of the first two words and bits 31:24 of the last two carry queue and LLID numbers)."},
+        {"offset": "0x50", "name": "RPT_ADJ", "width": 32, "access": "RMW", "description": "Bits 5:0 written 0x14 when upstream encryption is configured; bit 20 follows the 1G upstream FEC enable."},
+        {
+          "offset": "0x54", "name": "RPT_CFG", "width": 32, "access": "RMW",
+          "description": "How queue occupancy is turned into REPORT values.",
+          "fields": [
+            {"name": "NUM_QSETS", "hi": 1, "lo": 0},
+            {"name": "PREAMBLE_OVERHEAD", "hi": 9, "lo": 4, "description": "Per-frame preamble overhead counted in reports; 0x08, 0x20 or 0x28 depending on upstream encryption."},
+            {"name": "IPG_OVERHEAD", "hi": 16, "lo": 12},
+            {"name": "RPT_1G_FEC_ON", "hi": 20, "lo": 20, "description": "Count the 1G FEC overhead."},
+            {"name": "FIRST_QS_TOT", "hi": 24, "lo": 24},
+            {"name": "LAST_QS_TOT", "hi": 28, "lo": 28},
+            {"name": "PKG_A_RPT", "hi": 30, "lo": 30},
+            {"name": "AGGR_TH", "hi": 31, "lo": 31}
+          ]
+        },
+        {
+          "offset": "0x78", "name": "QSET_THRESHOLD_12", "width": 32, "access": "RW",
+          "description": "REPORT queue-set thresholds, set by the OLT through DPoE OAM.",
+          "fields": [
+            {"name": "THRESHOLD_1", "hi": 15, "lo": 0},
+            {"name": "THRESHOLD_2", "hi": 31, "lo": 16}
+          ]
+        },
+        {
+          "offset": "0x7c", "name": "QSET_THRESHOLD_34", "width": 32, "access": "RW",
+          "fields": [
+            {"name": "THRESHOLD_3", "hi": 15, "lo": 0},
+            {"name": "THRESHOLD_4", "hi": 31, "lo": 16}
+          ]
+        }
+      ],
+      "notes": [
+        "128 virtual output queues: 8 per LLID, 16 LLIDs. OAM frames sent by software go to the highest queue of their LLID (8 x index + 7).",
+        "Control frames sent by the CPU towards the PON carry a 16-byte internal header (destination address whose low 6 bits give the LLID index, internal EtherType 0xfff0); inferred to be consumed by this controller to pick the queue.",
+        "Reset by bit 8 of GLOBAL + 0x24 (pulse low then high); the vendor driver does so to flush the queues when the ONU loses registration."
+      ]
+    },
+    {
+      "id": 719,
+      "name": "pon_pdc",
+      "title": "PON downstream controller: per-LLID CPU tag template, counters",
+      "subsystem": "epon",
+      "access_type": "mmio",
+      "parent": "ne",
+      "phys": "0x14039004", "kseg1": "0xb4039004", "bus": "0xd0039004", "size": "0x28",
+      "confidence": "observed",
+      "sources": ["vendor-kernel"],
+      "registers": [
+        {"offset": "0x0", "name": "GOOD_PKTS", "width": 32, "access": "R"},
+        {"offset": "0x4", "name": "ERROR_PKTS", "width": 32, "access": "R", "description": "Bits 15:0."},
+        {
+          "offset": "0x1c", "name": "MAP_CMD", "width": 32, "access": "RW",
+          "description": "Indirect access to the 128-entry map memory. Each entry is the complete internal CPU tag (the 8-byte header the network engine attaches to every frame) given to frames received on one LLID index.",
+          "fields": [
+            {"name": "INDEX", "hi": 6, "lo": 0},
+            {"name": "GO", "hi": 31, "lo": 31, "description": "Write 1 to start; reads 1 until done."}
+          ]
+        },
+        {
+          "offset": "0x20", "name": "MAP_DATA_0", "width": 32, "access": "RW",
+          "fields": [
+            {"name": "MIRROR", "hi": 0, "lo": 0},
+            {"name": "MARK", "hi": 1, "lo": 1},
+            {"name": "POL_EN", "hi": 3, "lo": 2, "description": "1 for the LLID entries at initialisation."},
+            {"name": "POL_ID", "hi": 12, "lo": 4, "description": "Set to the LLID index at initialisation."},
+            {"name": "POL_GRP_ID", "hi": 15, "lo": 13},
+            {"name": "DEEPQ", "hi": 16, "lo": 16},
+            {"name": "CPU_FLAG", "hi": 17, "lo": 17}
+          ]
+        },
+        {
+          "offset": "0x24", "name": "MAP_DATA_1", "width": 32, "access": "RW",
+          "fields": [
+            {"name": "COS", "hi": 2, "lo": 0},
+            {"name": "LDPID", "hi": 8, "lo": 3},
+            {"name": "LSPID", "hi": 14, "lo": 9, "description": "Logical source port seen by the forwarding engine. 0x20 + LLID index for entries 0 to 31 and 64 to 95 at initialisation, 0x20 for the others: in EPON the PON appears to the switch as ports 0x20 to 0x3f, not as port 7."},
+            {"name": "FE_BYPASS", "hi": 15, "lo": 15, "description": "Bypass the forwarding engine; 0 at initialisation."},
+            {"name": "HDR_TYPE", "hi": 17, "lo": 16},
+            {"name": "MCGID", "hi": 25, "lo": 18},
+            {"name": "DROP_CODE", "hi": 28, "lo": 26},
+            {"name": "RX_PKT_TYPE", "hi": 30, "lo": 29},
+            {"name": "NO_DROP", "hi": 31, "lo": 31}
+          ]
+        }
+      ],
+      "notes": [
+        "Control settings applied at initialisation in EPON modes: CRC insertion off, map memory enabled, 16-byte header insertion enabled (positions not decoded).",
+        "Reset by bit 9 of GLOBAL + 0x24."
+      ]
+    },
+    {
+      "id": 720,
+      "name": "pon_serdes",
+      "title": "PON SerDes (PSDS): analog settings, calibration, status, bit order",
+      "subsystem": "epon",
+      "access_type": "mmio",
+      "parent": "ne",
+      "phys": "0x1403a000", "kseg1": "0xb403a000", "bus": "0xd003a000", "size": "0x21c",
+      "confidence": "observed",
+      "sources": ["vendor-kernel", "console"],
+      "registers": [
+        {
+          "offset": "0x90", "name": "TX_CFG", "width": 32, "access": "RMW",
+          "description": "Part of the analog profile.",
+          "fields": [{"name": "BURST_POLARITY", "hi": 5, "lo": 5, "description": "Polarity of the burst-enable output; 1 in the vendor configuration."}]
+        },
+        {"offset": "0x100", "name": "CAL_TARGET_0", "width": 32, "access": "RMW", "description": "Receives calibration results (bits 11:8) and bits 5:4 during bring-up."},
+        {"offset": "0x128", "name": "CAL_TARGET_1", "width": 32, "access": "RMW", "description": "Bits 7:0 receive a calibration result."},
+        {"offset": "0x12c", "name": "CAL_TARGET_2", "width": 32, "access": "RMW", "description": "Bits 12:8 receive a calibration result."},
+        {"offset": "0x130", "name": "CAL_TARGET_3", "width": 32, "access": "RMW"},
+        {"offset": "0x134", "name": "CAL_TARGET_4", "width": 32, "access": "RMW"},
+        {"offset": "0x138", "name": "CAL_DONE", "width": 32, "access": "RMW", "description": "Bits 8 to 14 set one by one at the end of calibration."},
+        {
+          "offset": "0x1b0", "name": "CAL_SELECT", "width": 32, "access": "RMW",
+          "fields": [{"name": "SELECT", "hi": 5, "lo": 0, "description": "Selects the measurement read back in pon_serdes_monitor CAL_RESULT (0x0d, 0x0e, 0x22 to 0x27 used)."}]
+        },
+        {
+          "offset": "0x208", "name": "RESTART_CTRL", "width": 32, "access": "RMW",
+          "description": "Restart of the SerDes after a link failure: bit 11 set, 1 ms, bit 15 set and bit 11 cleared, 1 ms, then RESTART in pon_serdes_monitor."
+        },
+        {
+          "offset": "0x214", "name": "STATUS", "width": 32, "access": "R",
+          "description": "Reads 0x5c01 with no fibre connected. Bring-up waits for (STATUS & 0x9c01) == 0x9c00, a restart for (STATUS & 0x8c01) == 0x8c00.",
+          "fields": [
+            {"name": "LOS", "hi": 0, "lo": 0, "description": "Loss of signal (inferred: set with no fibre; the link monitor does not count failures while it is set)."},
+            {"name": "CLK_RDY_RX", "hi": 10, "lo": 10},
+            {"name": "CLK_RDY_TX", "hi": 11, "lo": 11},
+            {"name": "CLK_RDY_MPCP", "hi": 12, "lo": 12, "description": "The EPON MAC is only initialised when the three clock-ready bits are set."},
+            {"name": "B13", "hi": 13, "lo": 13},
+            {"name": "B14", "hi": 14, "lo": 14, "description": "Set with no fibre (role not established)."},
+            {"name": "SYNC", "hi": 15, "lo": 15, "description": "Receiver synchronised (inferred: required by both waits, absent with no fibre)."}
+          ]
+        },
+        {
+          "offset": "0x218", "name": "GEARBOX", "width": 32, "access": "RMW",
+          "fields": [
+            {"name": "RX_BIT_ORDER", "hi": 5, "lo": 4, "description": "1 in 10G down / 1G up mode."},
+            {"name": "TX_BIT_ORDER", "hi": 7, "lo": 6, "description": "0 in 10G down / 1G up mode."},
+            {"name": "B15", "hi": 15, "lo": 15, "description": "Set in active Ethernet mode."}
+          ]
+        }
+      ],
+      "notes": [
+        "Bring-up: assert and release the SerDes register reset (GLOBAL + 0x24 bit 2), write the analog profile for the line rates in use (address, value, optional read-back and delay per entry, one column per rate combination), set bit 5 of GLOBAL + 0x9004, wait for STATUS, pulse the SerDes reset (GLOBAL + 0x24 bit 1), calibrate through CAL_SELECT and CAL_RESULT, set the bit order.",
+        "The meaning of the individual analog registers in 0x000 to 0x1ff is not decoded.",
+        "Bit 4 of GLOBAL + 0x9004 is the burst enable of the SerDes, i.e. one of the gates between the MAC and the laser. Keep it at 0 in a receive-only configuration.",
+        "The two-register interrupt aggregator of the PRBS checker sits at offset 0x220 (psds_prbs_ictl)."
+      ]
+    },
+    {
+      "id": 721,
+      "name": "pon_serdes_monitor",
+      "title": "PON SerDes PRBS error counter, restart and calibration read-back",
+      "subsystem": "epon",
+      "access_type": "mmio",
+      "parent": "ne",
+      "phys": "0x1403a22c", "kseg1": "0xb403a22c", "bus": "0xd003a22c", "size": "0x38",
+      "confidence": "observed",
+      "sources": ["vendor-kernel"],
+      "registers": [
+        {"offset": "0x0", "name": "PRBS_ERR_LO", "width": 32, "access": "R", "description": "PRBS error count, low 16 bits in bits 15:0."},
+        {"offset": "0x4", "name": "PRBS_ERR_HI", "width": 32, "access": "R", "description": "PRBS error count, high 16 bits in bits 15:0."},
+        {
+          "offset": "0x8", "name": "RESTART", "width": 32, "access": "RMW",
+          "fields": [{"name": "START", "hi": 0, "lo": 0, "description": "Set to restart the SerDes (see pon_serdes RESTART_CTRL)."}]
+        },
+        {
+          "offset": "0x34", "name": "CAL_RESULT", "width": 32, "access": "R",
+          "fields": [{"name": "VALUE", "hi": 12, "lo": 5, "description": "Measurement selected by pon_serdes CAL_SELECT."}]
+        }
+      ],
+      "notes": [
+        "The PRBS generator is a test-pattern transmitter: it must not run while the module faces a shared PON."
+      ]
+    }
+  ]
+}

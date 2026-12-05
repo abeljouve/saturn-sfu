@@ -11,6 +11,9 @@ Machine-readable description of the CA8271A address map and registers, and of th
 | `ca8271a/interrupts.json` | CPU interrupt lines, vectored interrupts, interrupt aggregators |
 | `ca8271a/per.json` | Peripheral block: flash controllers, watchdog, timer, SPI, MDIO, I2C, UART, GPIO |
 | `ca8271a/pe.json` | Packet engine interface: hardware semaphores, IPC |
+| `ca8271a/ne.json` | Network engine: port MACs, MDIO, CPU paths, forwarding tables |
+| `ca8271a/xfi.json` | XFI port: 10G MAC, flow control, PCS, SerDes |
+| `ca8271a/epon.json` | 10G-EPON ONU: EPON MAC (1G and 10G), MPCP engine, 10G encryption core, upstream and downstream PON controllers, PON SerDes |
 | `boards/f-mdonu05a.json` | Reference board: GPIO lines and I2C devices |
 | `schema.json` | JSON Schema of a single file |
 | `check/` | Validator (Rust) |
