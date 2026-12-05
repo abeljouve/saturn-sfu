@@ -180,6 +180,11 @@ impl FipEntry {
         self.known().map_or("unknown", |k| k.2)
     }
 
+    /// Short stem for the payload, e.g. `bl2` or `nt-fw-cert`.
+    pub fn stem(&self) -> Option<&'static str> {
+        self.known().map(|k| k.1)
+    }
+
     /// Name suited to a file holding the payload. Certificates are DER
     /// encoded X.509, everything else is an opaque binary.
     pub fn file_name(&self) -> String {
@@ -255,6 +260,51 @@ impl Fip {
     pub fn payload<'a>(&self, buf: &'a [u8], entry: &FipEntry) -> Result<&'a [u8]> {
         slice(buf, entry.offset, entry.size)
     }
+
+    /// The entry with the given stem, such as `bl2` or `trusted-key-cert`.
+    pub fn entry(&self, stem: &str) -> Option<&FipEntry> {
+        self.entries.iter().find(|e| e.stem() == Some(stem))
+    }
+
+    /// Payload bytes of the entry with the given stem.
+    pub fn payload_of<'a>(&self, buf: &'a [u8], stem: &str) -> Option<&'a [u8]> {
+        self.entry(stem).and_then(|e| self.payload(buf, e).ok())
+    }
+}
+
+/// The UUID of a known payload stem, such as `bl2` or `nt-fw-cert`.
+pub fn uuid_of(stem: &str) -> Option<[u8; 16]> {
+    KNOWN.iter().find(|k| k.1 == stem).map(|k| k.0)
+}
+
+/// Builds a package from a table of contents and payloads laid out back to
+/// back, the way the vendor tool does (no padding between entries). Each item
+/// is a UUID and its payload, kept in the given order.
+pub fn build(serial_number: u32, flags: u64, items: &[([u8; 16], &[u8])]) -> Vec<u8> {
+    let toc_len = HEADER_LEN + (items.len() + 1) * ENTRY_LEN;
+    let mut header = Vec::with_capacity(toc_len);
+    header.extend_from_slice(&TOC_HEADER_NAME.to_le_bytes());
+    header.extend_from_slice(&serial_number.to_le_bytes());
+    header.extend_from_slice(&flags.to_le_bytes());
+
+    let mut body = Vec::new();
+    let mut offset = toc_len;
+    for (uuid, payload) in items {
+        header.extend_from_slice(uuid);
+        header.extend_from_slice(&(offset as u64).to_le_bytes());
+        header.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        header.extend_from_slice(&0u64.to_le_bytes());
+        body.extend_from_slice(payload);
+        offset += payload.len();
+    }
+    // Closing entry: zero UUID, with the total size carried in its offset.
+    header.extend_from_slice(&[0u8; 16]);
+    header.extend_from_slice(&(offset as u64).to_le_bytes());
+    header.extend_from_slice(&[0u8; 16]);
+
+    debug_assert_eq!(header.len(), toc_len);
+    header.extend_from_slice(&body);
+    header
 }
 
 #[cfg(test)]
@@ -314,5 +364,23 @@ mod tests {
         let mut buf = sample();
         buf.truncate(0x89);
         assert!(Fip::parse(&buf).is_err());
+    }
+
+    #[test]
+    fn build_round_trips() {
+        let built = build(
+            0x1234_5678,
+            0,
+            &[(KNOWN[0].0, b"BL2!"), (KNOWN[4].0, b"uboot")],
+        );
+        let fip = Fip::parse(&built).unwrap().unwrap();
+        assert_eq!(fip.serial_number, 0x1234_5678);
+        assert_eq!(fip.entries.len(), 2);
+        assert_eq!(fip.payload(&built, &fip.entries[0]).unwrap(), b"BL2!");
+        assert_eq!(fip.payload(&built, &fip.entries[1]).unwrap(), b"uboot");
+        // Payloads are contiguous right after the table of contents.
+        assert_eq!(fip.entries[0].offset, HEADER_LEN + 3 * ENTRY_LEN);
+        assert_eq!(fip.entries[1].offset, fip.entries[0].offset + 4);
+        assert_eq!(fip.size, built.len());
     }
 }

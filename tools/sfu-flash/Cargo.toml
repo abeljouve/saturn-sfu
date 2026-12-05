@@ -7,3 +7,11 @@ publish = false
 
 [dependencies]
 flate2 = "1"
+# RSA primitives: verify the vendor signatures (image tag, serial data, FIP
+# certificate chain) and generate the RSA-2048 keys and signatures of a
+# re-signed FIP. Pure Rust (RustCrypto). `sha2` is the hash these schemes use;
+# `rand` is the CSPRNG that `rsa` key generation needs.
+rsa = "0.9"
+# The `oid` feature lets `rsa` build the PKCS#1 v1.5 DigestInfo for SHA-256.
+sha2 = { version = "0.10", features = ["oid"] }
+rand = "0.8"

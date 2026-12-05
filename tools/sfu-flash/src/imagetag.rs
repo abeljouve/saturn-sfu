@@ -122,6 +122,25 @@ impl ImageTag {
         Ok(crc32::uninverted(slice(bank, 4, self.total_size - 4)?))
     }
 
+    /// The bytes the tag signature is computed over: the whole image with the
+    /// CRC field read as zero and the signature field read as 0xFF.
+    pub fn signed_message(&self, bank: &[u8]) -> Result<Vec<u8>> {
+        let mut message = vec![0u8; 4];
+        message.extend_from_slice(slice(bank, 4, SIGNATURE_OFFSET - 4)?);
+        message.extend_from_slice(&[0xff; SIGNATURE_LEN]);
+        message.extend_from_slice(slice(bank, HEADER_LEN, self.total_size - HEADER_LEN)?);
+        Ok(message)
+    }
+
+    /// Verifies the RSA-4096 PKCS#1 v1.5 SHA-256 tag signature under `key`.
+    pub fn verify_signature(&self, bank: &[u8], key: &rsa::RsaPublicKey) -> Result<bool> {
+        Ok(crate::pki::verify(
+            key,
+            &self.signed_message(bank)?,
+            &self.signature,
+        ))
+    }
+
     pub fn section<'a>(&self, bank: &'a [u8], section: Section) -> Result<&'a [u8]> {
         slice(bank, section.offset, section.size)
     }
@@ -185,6 +204,29 @@ pub(crate) mod tests {
         assert_eq!(tag.section(&bank, tag.kernel).unwrap(), b"kernel-payload");
         assert!(tag.rootfs.is_empty());
         assert_eq!(tag.signature, vec![0x5a; SIGNATURE_LEN]);
+    }
+
+    #[test]
+    fn verifies_a_tag_signature() {
+        use crate::pki;
+        let key = pki::read_private_key(include_str!("testdata/key4096.pem").as_bytes()).unwrap();
+        let mut bank = build(b"device-tree", b"kernel-payload");
+        let tag = ImageTag::parse(&bank).unwrap();
+        let signature = pki::sign(&key, &tag.signed_message(&bank).unwrap()).unwrap();
+        assert_eq!(signature.len(), SIGNATURE_LEN);
+        bank[SIGNATURE_OFFSET..HEADER_LEN].copy_from_slice(&signature);
+
+        let tag = ImageTag::parse(&bank).unwrap();
+        let pubkey = key.to_public_key();
+        assert!(tag.verify_signature(&bank, &pubkey).unwrap());
+        // A different key, or a tampered body, must fail.
+        let other = pki::read_private_key(include_str!("testdata/key1.pem").as_bytes())
+            .unwrap()
+            .to_public_key();
+        assert!(!tag.verify_signature(&bank, &other).unwrap());
+        let mut tampered = bank.clone();
+        tampered[0x1000] ^= 1;
+        assert!(!tag.verify_signature(&tampered, &pubkey).unwrap());
     }
 
     #[test]

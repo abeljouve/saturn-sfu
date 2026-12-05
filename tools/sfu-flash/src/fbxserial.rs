@@ -18,8 +18,16 @@
 //! | 0x1f | 6 | first MAC address |
 //! | 0x25 | 1 | number of MAC addresses |
 //! | 0x26 | 32 | random data |
+//! | 0x46 | 4 | last-modified time |
+//! | 0x4a | 4 | extended-info count |
+//! | 0x4e | 16 x 132 | extended-info blocks |
 //!
-//! The rest of the structure is not decoded.
+//! Each extended-info block is a 4-byte big-endian type and a 128-byte body.
+//! The signature is carried by four blocks of types 2, 3, 4 and 5, whose
+//! bodies, concatenated in that order, form a 512-byte RSA-4096 signature. It
+//! is computed over the fixed header (0x4e bytes, with the CRC field read as
+//! zero) followed by every other non-empty block, each over its full 132
+//! bytes. The scheme is the one the image tag uses, with its own public key.
 
 use crate::bail;
 use crate::bytes::{be16, be32, slice};
@@ -28,7 +36,16 @@ use crate::error::Result;
 
 pub const MAGIC: u32 = 0x2d95_21ab;
 const FIXED_LEN: usize = 0x46;
-const MAX_LEN: usize = 4096;
+const MAX_LEN: usize = 8192;
+/// Header before the extended-info blocks.
+pub const EXT_HEADER_LEN: usize = 0x4e;
+/// Size of one extended-info block: a 4-byte type and a 128-byte body.
+pub const EXT_BLOCK_LEN: usize = 132;
+const EXT_BODY_LEN: usize = 128;
+/// Number of extended-info slots in the structure.
+pub const EXT_SLOTS: usize = 16;
+/// Block types whose bodies make up the signature, in order.
+const SIGNATURE_TYPES: [u32; 4] = [2, 3, 4, 5];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FbxSerial {
@@ -45,6 +62,9 @@ pub struct FbxSerial {
     pub flags: u32,
     pub mac_base: [u8; 6],
     pub mac_count: u8,
+    /// Number of populated extended-info blocks, if the structure reaches that
+    /// far.
+    pub extinfo_count: Option<u32>,
 }
 
 impl FbxSerial {
@@ -61,6 +81,9 @@ impl FbxSerial {
         let covered = slice(buf, 4, len - 4)?;
         let mut mac_base = [0u8; 6];
         mac_base.copy_from_slice(&fixed[0x1f..0x25]);
+        let extinfo_count = (len >= EXT_HEADER_LEN)
+            .then(|| be32(buf, 0x4a))
+            .transpose()?;
 
         Ok(FbxSerial {
             crc32: be32(fixed, 0)?,
@@ -76,11 +99,84 @@ impl FbxSerial {
             flags: be32(fixed, 0x1b)?,
             mac_base,
             mac_count: fixed[0x25],
+            extinfo_count,
         })
     }
 
     pub fn crc_ok(&self) -> bool {
         self.crc32 == self.computed_crc32
+    }
+
+    /// Reads the type of extended-info slot `i`, or `None` past the structure.
+    fn slot_type(&self, buf: &[u8], i: usize) -> Result<Option<u32>> {
+        let off = EXT_HEADER_LEN + i * EXT_BLOCK_LEN;
+        if off + EXT_BLOCK_LEN > self.len.min(buf.len()) {
+            return Ok(None);
+        }
+        Ok(Some(be32(buf, off)?))
+    }
+
+    /// Types of the extended-info slots the structure holds.
+    pub fn slot_types(&self, buf: &[u8]) -> Result<Vec<u32>> {
+        let mut out = Vec::new();
+        for i in 0..EXT_SLOTS {
+            match self.slot_type(buf, i)? {
+                Some(kind) => out.push(kind),
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+
+    /// Assembles the signature from the type 2..5 blocks, or `None` when any is
+    /// missing.
+    pub fn signature(&self, buf: &[u8]) -> Result<Option<Vec<u8>>> {
+        let mut signature = Vec::with_capacity(SIGNATURE_TYPES.len() * EXT_BODY_LEN);
+        for want in SIGNATURE_TYPES {
+            let mut found = false;
+            for i in 0..EXT_SLOTS {
+                if self.slot_type(buf, i)? == Some(want) {
+                    let body = slice(buf, EXT_HEADER_LEN + i * EXT_BLOCK_LEN + 4, EXT_BODY_LEN)?;
+                    signature.extend_from_slice(body);
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Ok(None);
+            }
+        }
+        Ok(Some(signature))
+    }
+
+    /// The bytes the signature is computed over.
+    pub fn signed_message(&self, buf: &[u8]) -> Result<Vec<u8>> {
+        let mut message = slice(buf, 0, EXT_HEADER_LEN)?.to_vec();
+        message[0..4].fill(0); // CRC field read as zero
+        for i in 0..EXT_SLOTS {
+            match self.slot_type(buf, i)? {
+                Some(kind) if kind != 0 && !SIGNATURE_TYPES.contains(&kind) => {
+                    let block = slice(buf, EXT_HEADER_LEN + i * EXT_BLOCK_LEN, EXT_BLOCK_LEN)?;
+                    message.extend_from_slice(block);
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        Ok(message)
+    }
+
+    /// Verifies the serial-data signature under `key`. `None` when the
+    /// structure carries no signature.
+    pub fn verify_signature(&self, buf: &[u8], key: &rsa::RsaPublicKey) -> Result<Option<bool>> {
+        match self.signature(buf)? {
+            Some(signature) => Ok(Some(crate::pki::verify(
+                key,
+                &self.signed_message(buf)?,
+                &signature,
+            ))),
+            None => Ok(None),
+        }
     }
 
     pub fn mac_text(&self) -> String {
@@ -133,5 +229,76 @@ pub(crate) mod tests {
         data[5] ^= 1;
         assert!(FbxSerial::parse(&data).is_err());
         assert!(FbxSerial::parse(&[0xffu8; 0x200]).is_err());
+    }
+
+    /// A structure with a bundle block and the four signature blocks, signed.
+    fn build_signed(key: &rsa::RsaPrivateKey) -> Vec<u8> {
+        let slots = 5usize; // type 1 bundle, then types 2..5
+        let len = EXT_HEADER_LEN + slots * EXT_BLOCK_LEN;
+        let mut s = vec![0u8; len];
+        s[4..8].copy_from_slice(&MAGIC.to_be_bytes());
+        s[8..12].copy_from_slice(&1u32.to_be_bytes());
+        s[12..16].copy_from_slice(&(len as u32).to_be_bytes());
+        s[0x4a..0x4e].copy_from_slice(&(slots as u32).to_be_bytes());
+        // Slot 0: a non-signature block of type 1 with some body.
+        s[EXT_HEADER_LEN..EXT_HEADER_LEN + 4].copy_from_slice(&1u32.to_be_bytes());
+        for (i, b) in s[EXT_HEADER_LEN + 4..EXT_HEADER_LEN + EXT_BLOCK_LEN]
+            .iter_mut()
+            .enumerate()
+        {
+            *b = i as u8;
+        }
+        // Slots 1..4: the signature block types, bodies filled below.
+        for (slot, kind) in (1..5).zip(SIGNATURE_TYPES) {
+            let off = EXT_HEADER_LEN + slot * EXT_BLOCK_LEN;
+            s[off..off + 4].copy_from_slice(&kind.to_be_bytes());
+        }
+
+        let parsed = FbxSerial::parse(&s).unwrap();
+        let signature = crate::pki::sign(key, &parsed.signed_message(&s).unwrap()).unwrap();
+        assert_eq!(signature.len(), 4 * EXT_BODY_LEN);
+        for (slot, chunk) in (1..5).zip(signature.as_chunks::<EXT_BODY_LEN>().0.iter()) {
+            let off = EXT_HEADER_LEN + slot * EXT_BLOCK_LEN + 4;
+            s[off..off + EXT_BODY_LEN].copy_from_slice(chunk);
+        }
+        let crc = crc32::raw(&s[4..len]);
+        s[..4].copy_from_slice(&crc.to_be_bytes());
+        s
+    }
+
+    #[test]
+    fn verifies_the_signature() {
+        let key =
+            crate::pki::read_private_key(include_str!("testdata/key4096.pem").as_bytes()).unwrap();
+        let data = build_signed(&key);
+        let serial = FbxSerial::parse(&data).unwrap();
+        assert!(serial.crc_ok());
+        assert_eq!(serial.extinfo_count, Some(5));
+        assert_eq!(serial.slot_types(&data).unwrap(), vec![1, 2, 3, 4, 5]);
+        assert_eq!(
+            serial
+                .verify_signature(&data, &key.to_public_key())
+                .unwrap(),
+            Some(true)
+        );
+
+        let mut tampered = data.clone();
+        tampered[EXT_HEADER_LEN + 8] ^= 1; // a byte of the bundle block
+        assert_eq!(
+            FbxSerial::parse(&tampered)
+                .unwrap()
+                .verify_signature(&tampered, &key.to_public_key())
+                .unwrap(),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn reports_absent_signature() {
+        let data = build();
+        assert_eq!(
+            FbxSerial::parse(&data).unwrap().signature(&data).unwrap(),
+            None
+        );
     }
 }

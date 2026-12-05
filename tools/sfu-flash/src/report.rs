@@ -4,6 +4,8 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
+use rsa::RsaPublicKey;
+
 use crate::bytes::{is_blank, slice, used_len};
 use crate::embedded::{self, StreamKind};
 use crate::error::Result;
@@ -13,7 +15,7 @@ use crate::fip::Fip;
 use crate::imagetag::{self, ImageTag};
 use crate::layout::Partition;
 use crate::uimage::UImage;
-use crate::{bytes, cpio, gpt};
+use crate::{bytes, certchain, cpio, gpt};
 
 /// Smallest decompressed size for an embedded stream to be reported.
 const MIN_STREAM_LEN: usize = 4096;
@@ -23,6 +25,10 @@ pub struct Options<'a> {
     pub identity: bool,
     /// Directory receiving the unpacked content, if any.
     pub out: Option<&'a Path>,
+    /// Public key that verifies the image tag signature, if given.
+    pub tag_key: Option<RsaPublicKey>,
+    /// Public key that verifies the serial-data signature, if given.
+    pub serial_key: Option<RsaPublicKey>,
 }
 
 struct Walk<'a> {
@@ -161,6 +167,38 @@ impl Walk<'_> {
                     fip.payload(area, item)?,
                 )?;
             }
+            self.chain(&fip, package)?;
+        }
+        Ok(())
+    }
+
+    /// Verifies and reports the certificate chain of trust of a package.
+    fn chain(&mut self, fip: &Fip, package: &[u8]) -> Result<()> {
+        let result = match certchain::verify(fip, package) {
+            Ok(result) => result,
+            Err(e) => {
+                line!(self, 3, "chain of trust: {e}");
+                return Ok(());
+            }
+        };
+        line!(
+            self,
+            3,
+            "chain of trust: {}",
+            if result.all_ok {
+                "consistent"
+            } else {
+                "INCONSISTENT"
+            }
+        );
+        for step in &result.steps {
+            line!(
+                self,
+                4,
+                "{} {}",
+                if step.ok { "OK  " } else { "FAIL" },
+                step.text
+            );
         }
         Ok(())
     }
@@ -186,12 +224,21 @@ impl Walk<'_> {
             tag.crc32,
             check(computed == tag.crc32)
         );
-        line!(
-            self,
-            2,
-            "signature   {} bytes, not verified",
-            tag.signature.len()
-        );
+        match &self.options.tag_key {
+            Some(key) => line!(
+                self,
+                2,
+                "signature   {} bytes, RSA PKCS#1 v1.5 SHA-256: {}",
+                tag.signature.len(),
+                check(tag.verify_signature(bank, key)?)
+            ),
+            None => line!(
+                self,
+                2,
+                "signature   {} bytes, not verified (pass --tag-key to check)",
+                tag.signature.len()
+            ),
+        }
         for (what, section) in [
             ("device tree", tag.device_tree),
             ("kernel     ", tag.kernel),
@@ -381,6 +428,35 @@ impl Walk<'_> {
         line!(self, 2, "number        {number}");
         line!(self, 2, "flags         0x{:x}", serial.flags);
         line!(self, 2, "MAC addresses {} from {mac}", serial.mac_count);
+        if let Some(count) = serial.extinfo_count {
+            let mut types = serial.slot_types(data)?;
+            if let Some(last) = types.iter().rposition(|&t| t != 0) {
+                types.truncate(last + 1);
+            } else {
+                types.clear();
+            }
+            line!(self, 2, "ext-info      {count} blocks, types {types:?}");
+        }
+        match &self.options.serial_key {
+            Some(key) => match serial.verify_signature(data, key)? {
+                Some(ok) => line!(
+                    self,
+                    2,
+                    "signature     RSA PKCS#1 v1.5 SHA-256: {}",
+                    check(ok)
+                ),
+                None => line!(self, 2, "signature     none present"),
+            },
+            None => {
+                if serial.signature(data)?.is_some() {
+                    line!(
+                        self,
+                        2,
+                        "signature     present, not verified (pass --serial-key)"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -440,6 +516,8 @@ mod tests {
             &Options {
                 identity: false,
                 out: None,
+                tag_key: None,
+                serial_key: None,
             },
         )
         .unwrap();
@@ -458,6 +536,8 @@ mod tests {
             &Options {
                 identity: true,
                 out: None,
+                tag_key: None,
+                serial_key: None,
             },
         )
         .unwrap();
@@ -476,6 +556,8 @@ mod tests {
             &Options {
                 identity: false,
                 out: None,
+                tag_key: None,
+                serial_key: None,
             },
         )
         .unwrap();
@@ -494,6 +576,8 @@ mod tests {
             &Options {
                 identity: false,
                 out: Some(&out),
+                tag_key: None,
+                serial_key: None,
             },
         )
         .unwrap();
