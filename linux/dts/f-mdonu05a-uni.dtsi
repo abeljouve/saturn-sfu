@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Free F-MDONU05A: the user port (XFI0, logical port 5 of the forwarding
+ * engine) through the network engine. Common to the board files that enable
+ * it.
+ *
+ * The serdes needs analog settings for each line rate. They are tuning data
+ * of the board and are not part of this file: give them in the port node as
+ *
+ *	cortina,serdes-10gbase-r = <offset value  offset value ...>;
+ *	cortina,serdes-1000base-x = <offset value  offset value ...>;
+ *
+ * (offsets in the serdes register page of the port, written in order), or
+ * as the firmware files cortina/ca8271a-xfi0-10gbase-r.bin and
+ * cortina/ca8271a-xfi0-1000base-x.bin holding the same pairs as
+ * little-endian 32-bit words.
+ */
+
+#include "f-mdonu05a.dtsi"
+
+/ {
+	aliases {
+		ethernet0 = &uni;
+	};
+};
+
+&gpio {
+	/* Supply of the cage of the user port */
+	uni-sfp-power-hog {
+		gpio-hog;
+		gpios = <2 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "uni-sfp-power";
+	};
+};
+
+&ne {
+	status = "okay";
+
+	ethernet-ports {
+		uni: port@5 {
+			reg = <5>;
+			label = "uni";
+			phy-mode = "10gbase-r";
+			managed = "in-band-status";
+		};
+	};
+};

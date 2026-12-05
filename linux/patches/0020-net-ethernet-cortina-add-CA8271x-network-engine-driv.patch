@@ -1,0 +1,2163 @@
+From 3dcc33c3bc57538ece0478ac7a0ae40c90b34cee Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 5 Dec 2026 07:26:41 +0100
+Subject: [PATCH 20/22] net: ethernet: cortina: add CA8271x network engine
+ driver
+
+The 10G ports of the Cortina Access CA8271x only exchange frames with the CPU
+through the forwarding engine of the SoC: a received frame is classified,
+queued by the traffic manager and stored by a queue manager in memory buffers
+of a CPU port; the CPU transmits through a DMA engine, with an 8-byte tag
+that names the egress port.
+
+Add a driver, in Rust, that brings this path up from reset and gives each
+front port of the device tree a network device:
+
+- forwarding engine: pipeline, port tables, flooding of frames of unknown
+  VLAN to a replication group, no address learning. Each front port is paired
+  with a CPU port of its own and may only reach it, so the ports are
+  independent interfaces;
+- traffic manager: internal buffers and egress scheduler;
+- CPU queue manager: two pools of 2 KiB buffers, eight descriptor FIFOs and
+  one interrupt per CPU port, NAPI;
+- CPU transmit DMA: one descriptor ring per port, frames tagged to bypass the
+  forwarding decision;
+- XFI ports: 10G MAC, PCS and serdes at 10GBASE-R or 1000BASE-X, managed by
+  phylink, with or without an SFP cage.
+
+Both directions copy the frame, into and out of coherent memory: the CPU path
+carries the traffic of the device itself, not the forwarded traffic.
+
+The serdes needs analog settings for each line rate. They are board tuning
+data and are not part of the driver, which reads them from the port node
+(cortina,serdes-10gbase-r, cortina,serdes-1000base-x) or from firmware files
+(cortina/ca8271a-xfi<n>-<mode>.bin), as pairs of offset and value.
+
+The driver shares the network interface block with the management Ethernet
+driver: a device tree enables one of the two.
+
+---
+ drivers/net/ethernet/cortina/Kconfig          |  20 +
+ drivers/net/ethernet/cortina/Makefile         |   1 +
+ .../net/ethernet/cortina/saturn_ne/Makefile   |   2 +
+ .../net/ethernet/cortina/saturn_ne/engine.rs  | 612 +++++++++++++++
+ .../net/ethernet/cortina/saturn_ne/port.rs    | 724 ++++++++++++++++++
+ .../net/ethernet/cortina/saturn_ne/regs.rs    | 292 +++++++
+ .../ethernet/cortina/saturn_ne/saturn_ne.rs   | 195 +++++
+ drivers/net/ethernet/cortina/saturn_ne/xfi.rs | 209 +++++
+ 8 files changed, 2055 insertions(+)
+ create mode 100644 drivers/net/ethernet/cortina/saturn_ne/Makefile
+ create mode 100644 drivers/net/ethernet/cortina/saturn_ne/engine.rs
+ create mode 100644 drivers/net/ethernet/cortina/saturn_ne/port.rs
+ create mode 100644 drivers/net/ethernet/cortina/saturn_ne/regs.rs
+ create mode 100644 drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+ create mode 100644 drivers/net/ethernet/cortina/saturn_ne/xfi.rs
+
+diff --git a/drivers/net/ethernet/cortina/Kconfig b/drivers/net/ethernet/cortina/Kconfig
+index d0a988b38..7a98eb3f0 100644
+--- a/drivers/net/ethernet/cortina/Kconfig
++++ b/drivers/net/ethernet/cortina/Kconfig
+@@ -57,4 +57,24 @@ config CORTINA_SATURN_NI_RUST
+ 
+ endchoice
+ 
++config CORTINA_SATURN_NE
++	bool "Cortina Access CA8271x network engine ports"
++	depends on MACH_CORTINA_SATURN || COMPILE_TEST
++	depends on OF && HAS_IOMEM && HAS_DMA
++	depends on RUST && RESET_CONTROLLER
++	select RUST_NETDEV_ABSTRACTIONS
++	select RUST_PHYLINK_ABSTRACTIONS
++	select RUST_FW_LOADER_ABSTRACTIONS
++	imply SFP
++	help
++	  Ethernet on the front ports of the Cortina Access CA8271x ("Saturn
++	  SFU") that are only reached through its forwarding engine: the 10G
++	  XFI ports. The driver initialises the forwarding engine, the traffic
++	  manager, the CPU queue manager and the CPU transmit DMA, and gives
++	  each port of the device tree a network device, managed by phylink.
++
++	  The driver and the management Ethernet driver above use the same
++	  network interface block: enable only one of the two in a device
++	  tree.
++
+ endif # NET_VENDOR_CORTINA
+diff --git a/drivers/net/ethernet/cortina/Makefile b/drivers/net/ethernet/cortina/Makefile
+index 8d99ff572..d36316597 100644
+--- a/drivers/net/ethernet/cortina/Makefile
++++ b/drivers/net/ethernet/cortina/Makefile
+@@ -4,3 +4,4 @@
+ obj-$(CONFIG_GEMINI_ETHERNET) += gemini.o
+ obj-$(CONFIG_CORTINA_SATURN_NI_C) += saturn_ni.o
+ obj-$(CONFIG_CORTINA_SATURN_NI_RUST) += saturn_ni_rust.o
++obj-$(CONFIG_CORTINA_SATURN_NE) += saturn_ne/
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/Makefile b/drivers/net/ethernet/cortina/saturn_ne/Makefile
+new file mode 100644
+index 000000000..cedefa13b
+--- /dev/null
++++ b/drivers/net/ethernet/cortina/saturn_ne/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0
++obj-$(CONFIG_CORTINA_SATURN_NE) += saturn_ne.o
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/engine.rs b/drivers/net/ethernet/cortina/saturn_ne/engine.rs
+new file mode 100644
+index 000000000..f349ccff7
+--- /dev/null
++++ b/drivers/net/ethernet/cortina/saturn_ne/engine.rs
+@@ -0,0 +1,612 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! The part of the network engine every port shares: register access, the
++//! tables of the forwarding engine, the traffic manager, the buffer pools of
++//! the CPU queue manager and the global state of the CPU transmit DMA.
++//!
++//! After reset the forwarding engine drops every frame: all its port and VLAN
++//! tables read zero and nothing is flooded. [`Engine::init`] programs the
++//! minimum that lets a frame travel between a front port and a CPU port:
++//!
++//! - the pipeline length and the receive multiplexer of the network interface
++//!   block, the output demultiplexer of the layer-3 engine;
++//! - the internal buffers and the egress scheduler of the traffic manager;
++//! - the identity map from physical to logical source port, the map from
++//!   logical destination port to traffic-manager port;
++//! - forwarding of frames whose VLAN is unknown (no VLAN is ever created), to
++//!   a flooding group;
++//! - no address learning: every frame is flooded to the members of the group
++//!   that the membership map of its source port allows.
++//!
++//! [`Engine::add_port`] then pairs one front port with one CPU port: both are
++//! put in the flooding group and each is only allowed to reach the other.
++//! Frames sent by the CPU carry a tag that names the egress port and bypass
++//! the forwarding decision.
++
++use kernel::device;
++use kernel::io::mem::DevresIoMem;
++use kernel::io::Io;
++use kernel::net::dmabuf::DmaBuf;
++use kernel::prelude::*;
++use kernel::sync::{new_mutex, new_spinlock_irq, Mutex, SpinLockIrq};
++use kernel::time::{delay::fsleep, Delta};
++
++use crate::regs::*;
++
++/// Buffers per pool. Two pools feed the CPU ports.
++pub(crate) const POOL_BUFS: usize = 256;
++/// Size of one receive buffer.
++pub(crate) const BUF_SIZE: usize = 2048;
++/// Bytes the hardware leaves unused at the start of every buffer.
++pub(crate) const HEAD_ROOM: usize = 32;
++const POOLS: usize = 2;
++/// First buffer identifier of each pool.
++const POOL_BID_START: [u32; POOLS] = [256, 1024];
++/// Receive FIFOs of one CPU port: eight queues of 128 descriptors.
++pub(crate) const FIFO_BYTES: usize = 512;
++pub(crate) const VOQS: usize = 8;
++/// Multicast group used to flood frames of unknown VLAN.
++const FLOOD_GROUP: u32 = 1;
++/// Port count of the CPU side of the queue manager.
++const CPU_PORTS: u32 = 8;
++
++fn ms(n: i64) {
++    fsleep(Delta::from_millis(n));
++}
++
++/// Two-bit selector of the layer-3 output demultiplexer for 16 logical ports
++/// starting at `first`: the CPU queue manager for the front ports and the CPU
++/// ports, the layer-2 engine for everything else.
++const fn demux_word(first: u32) -> u32 {
++    let mut w = 0;
++    let mut i = 0;
++    while i < 16 {
++        let p = first + i;
++        let to_qm = p <= 6 || (p >= 16 && p <= 23) || p == 29 || p == 31;
++        if !to_qm {
++            w |= 2 << (2 * i);
++        }
++        i += 1;
++    }
++    w
++}
++
++/// Traffic-manager port of logical destination port `ldpid`.
++const fn pdpid(ldpid: u32) -> u32 {
++    match ldpid {
++        0..=7 => ldpid,
++        8..=0xf => 0xc,
++        0x10..=0x17 => 9,
++        0x18 => 0xa,
++        0x19 => 0xd,
++        0x1a => 0xc,
++        0x1b => 0xb,
++        0x1d => 9,
++        0x1e | 0x1f => 0xf,
++        0x20..=0x3f => 7,
++        _ => 0,
++    }
++}
++
++/// Membership identifier of a logical port: its bit in the 16-bit member maps
++/// of the VLAN tables.
++const fn membership_id(port: u32) -> u32 {
++    match port {
++        0..=7 => port,
++        0x10 => 8,
++        0x11 => 9,
++        0x13 => 0xa,
++        0x14..=0x17 => port - 0x14 + 0xb,
++        0x18 | 0x19 => 0xf,
++        0x20..=0x3f => 7,
++        _ => 0,
++    }
++}
++
++/// Software view of the flooding group.
++struct L2State {
++    /// Replication entries in use, one bit each.
++    mce_vec: u64,
++    /// Membership identifiers of the members.
++    member_mask: u32,
++}
++
++/// The shared part of the network engine.
++#[pin_data]
++pub(crate) struct Engine {
++    io: DevresIoMem<NE_SIZE>,
++    pools: [DmaBuf; POOLS],
++    /// Serialises read-modify-write of the queue manager registers that hold
++    /// one field per CPU port.
++    #[pin]
++    qm_lock: SpinLockIrq<()>,
++    #[pin]
++    l2: Mutex<L2State>,
++}
++
++impl Engine {
++    pub(crate) fn new(
++        dev: &device::Device,
++        io: DevresIoMem<NE_SIZE>,
++    ) -> Result<impl PinInit<Self, Error>> {
++        let pools = [
++            DmaBuf::alloc(dev, POOL_BUFS * BUF_SIZE)?,
++            DmaBuf::alloc(dev, POOL_BUFS * BUF_SIZE)?,
++        ];
++        Ok(try_pin_init!(Self {
++            io,
++            pools,
++            qm_lock <- new_spinlock_irq!(()),
++            l2 <- new_mutex!(L2State { mce_vec: 0, member_mask: 0 }),
++        }))
++    }
++
++    // ---- Register access ----
++
++    pub(crate) fn rd(&self, off: usize) -> Result<u32> {
++        let g = self.io.try_access().ok_or(ENODEV)?;
++        (*g).try_read32(off)
++    }
++
++    pub(crate) fn wr(&self, off: usize, v: u32) -> Result {
++        let g = self.io.try_access().ok_or(ENODEV)?;
++        (*g).try_write32(v, off)
++    }
++
++    /// Clears the bits of `clear`, then sets those of `set`.
++    pub(crate) fn rmw(&self, off: usize, clear: u32, set: u32) -> Result {
++        let g = self.io.try_access().ok_or(ENODEV)?;
++        let v = (*g).try_read32(off)?;
++        (*g).try_write32((v & !clear) | set, off)
++    }
++
++    /// Waits for `mask` to read as set in `off`, sleeping between polls.
++    fn wait_set(&self, off: usize, mask: u32, tries: u32) -> Result {
++        for _ in 0..tries {
++            if self.rd(off)? & mask != 0 {
++                return Ok(());
++            }
++            fsleep(Delta::from_micros(100));
++        }
++        pr_err!("block not ready: {:#x} & {:#x} stays clear\n", off, mask);
++        Err(ETIMEDOUT)
++    }
++
++    // ---- Indirect tables ----
++    //
++    // An access register is followed by the data words of one entry, most
++    // significant word first.
++
++    fn tbl_wait(&self, cmd: usize) -> Result {
++        for _ in 0..TBL_POLLS {
++            if self.rd(cmd)? & TBL_START == 0 {
++                return Ok(());
++            }
++        }
++        pr_err!("table access at {:#x} does not complete\n", cmd);
++        Err(ETIMEDOUT)
++    }
++
++    fn tbl_write(&self, cmd: usize, index: u32, words: &[u32]) -> Result {
++        let n = words.len();
++        for (i, w) in words.iter().enumerate() {
++            self.wr(cmd + 4 * (n - i), *w)?;
++        }
++        self.wr(cmd, TBL_START | TBL_WRITE | index)?;
++        self.tbl_wait(cmd)
++    }
++
++    fn tbl_read(&self, cmd: usize, index: u32, words: &mut [u32]) -> Result {
++        self.wr(cmd, TBL_START | index)?;
++        self.tbl_wait(cmd)?;
++        let n = words.len();
++        for (i, w) in words.iter_mut().enumerate() {
++            *w = self.rd(cmd + 4 * (n - i))?;
++        }
++        Ok(())
++    }
++
++    /// Reads entry `index`, lets `f` change it and writes it back, so that
++    /// fields this driver does not know keep their value.
++    fn tbl_update<const N: usize>(
++        &self,
++        cmd: usize,
++        index: u32,
++        f: impl FnOnce(&mut [u32; N]),
++    ) -> Result {
++        let mut words = [0u32; N];
++        self.tbl_read(cmd, index, &mut words)?;
++        f(&mut words);
++        self.tbl_write(cmd, index, &words)
++    }
++
++    // ---- Initialisation ----
++
++    /// Brings the engine from reset to a state where ports can be added.
++    /// Sleeps.
++    pub(crate) fn init(&self) -> Result {
++        self.wait_set(NI_INIT_DONE, NI_INIT_DONE_BIT, 5000)?;
++        self.init_ni()?;
++        self.init_l2tm()?;
++        self.init_l2fe()?;
++        self.init_qm()?;
++        self.init_lso()?;
++        self.fill_pools()
++    }
++
++    fn init_ni(&self) -> Result {
++        // Receive multiplexer: WAN port and pipeline length, which the
++        // forwarding engine must agree with.
++        self.rmw(NI_RXMUX_CTRL, 0xffff_0000, PORT_PON << 28 | 10 << 16)?;
++        self.rmw(
++            L2FE_PIPELINE_CFG,
++            L2FE_PIPELINE_CYCLES,
++            10 << 1 | L2FE_PIPELINE_1P_IF_POP,
++        )?;
++        for n in 0..4 {
++            self.rmw(
++                NI_RXMUX_FC_THRESHOLD + 4 * n,
++                mask(18, 10) | mask(8, 0),
++                0x82 << 10 | 10,
++            )?;
++        }
++
++        // Output of the layer-3 engine, normal and deep-queue sets.
++        for (i, first) in [48, 32, 16, 0].into_iter().enumerate() {
++            self.wr(NI_L3FE_DEMUX_48_63 + 4 * i, demux_word(first))?;
++            self.wr(NI_L3FE_DQ_DEMUX_48_63 + 4 * i, demux_word(first))?;
++        }
++        self.wr(NI_INTERNAL_PORT_ID_CFG, 0x7e)?;
++        self.rmw(NI_REG_1F8, mask(19, 14), 0x21 << 14)?;
++
++        // No gigabit port on the management FIFO, counters in their default
++        // mode.
++        self.rmw(NI_STATIC_CFG, 0x0703_000f, 0x0200_000f)?;
++
++        // Release the port interfaces. The XFI PCS resets are driven again
++        // when a rate is programmed.
++        self.wr(NI_INTF_RST, 0)?;
++
++        self.rmw(
++            NI_PKT_LEN_CFG,
++            mask(25, 16) | mask(13, 0),
++            NI_MIN_PKT << 16 | NI_MAX_PKT,
++        )?;
++        ms(1);
++        self.rmw(NI_PKT_STORE_CFG, mask(13, 0), NI_MAX_PKT)?;
++
++        // The replication vectors are the one table known not to come up
++        // cleared.
++        for i in 0..NI_MCE_ENTRIES {
++            self.tbl_write(NI_MCE, i, &[0, 0])?;
++        }
++        Ok(())
++    }
++
++    fn init_l2tm(&self) -> Result {
++        // Internal buffers: the second pool only, 29 private buffers per
++        // port.
++        self.wr(L2TM_QM_EQ_CFG, bit(31) | 29 << 20 | 8 << 16)?;
++        self.wr(L2TM_QM_PRVT_PROFILE, 29)?;
++        self.wr(L2TM_QM_THRESHOLD, 0x4000 << 16 | bit(15) | 0x21)?;
++
++        // Egress scheduler: every port but 14, eight queues each.
++        self.wr(L2TM_ES_CTRL, 0x8000_bfff)?;
++        for i in 0..15 {
++            self.wr(L2TM_ES_PORT_VOQ_ENA + 0xc * i, 0xff)?;
++        }
++        self.rmw(L2TM_REG_010, 0, bit(31))?;
++        // Policers, shapers and tail drop stay off: their thresholds are not
++        // programmed.
++        self.rmw(L2TM_REG_418, 0, bit(31))
++    }
++
++    fn init_l2fe(&self) -> Result {
++        for p in 0..PORT_COUNT {
++            self.tbl_write(L2FE_IPPB, p, &[p])?;
++            self.tbl_write(L2FE_MMSHP_CHK_ID_MAP, p, &[membership_id(p)])?;
++            // Nothing may be reached until a port pair is added.
++            self.tbl_write(L2FE_PORT_MMSHP_CHK, p, &[0, 0])?;
++        }
++        // Both halves of the map, with and without the deep-buffer flag: no
++        // destination is diverted to the deep queues, which are not set up.
++        for i in 0..256 {
++            self.tbl_write(L2FE_ARB_PDPID_MAP, i, &[pdpid(i & 0x3f)])?;
++        }
++        self.rmw(
++            L2FE_ARB_CTRL,
++            ARB_CTRL_USE_HDR_A_DBUF_EN | ARB_CTRL_PORT7_EMPTY_WAIT,
++            ARB_CTRL_DBUF_SEL | 0x12 << 26 | ARB_CTRL_KEEP_O_LSPID_FOR_MC,
++        )?;
++
++        for cmd in L2FE_VLAN_FIB {
++            for i in 0..VLAN_FIB_ENTRIES {
++                self.tbl_update::<4>(cmd, i, |w| w[2] |= VLAN_FIB2_STP_FORWARD)?;
++            }
++        }
++
++        // Frames whose VLAN has no entry, which is all of them, are checked
++        // against the member maps and flooded to one group.
++        self.rmw(L2FE_VLAN_MODE_CFG, 0, bit(0))?;
++        for i in 0..4 {
++            self.wr(L2FE_TX_TPID + 4 * i, 0x8100)?;
++        }
++        self.rmw(L2FE_MEMSHIP_CFG, 0, bit(1) | bit(0))?;
++        self.wr(L2FE_RX_UNKNOWN_VLAN_CFG, FLOOD_GROUP << 16 | bit(15))?;
++        self.rmw(L2FE_TX_UNKNOWN_VLAN_CFG, mask(15, 0), bit(15))?;
++        self.rmw(L2FE_TX_UNKNOWN_VLAN_STP_CFG, 0, bit(0))?;
++        self.rmw(L2FE_VLAN_FWD_CFG, 0, L2FE_UNKNOWN_VLAN_FWD_ENA)?;
++
++        // Address table: ageing and limits as usual, learning off. Events
++        // that would need the CPU go to CPU port 0.
++        self.wr(L2FE_FDB_CTRL, FDB_CTRL_DEFAULT | FDB_CTRL_LRN_DIS)?;
++        self.wr(L2FE_FDB_AGING_CFG, 0xef6 << 19 | 300)?;
++        self.wr(L2FE_LEARN_CFG, 0x45)?;
++        self.wr(L2FE_FDB_LEARN_MODE, 2)?;
++        self.rmw(
++            L2FE_SA_LEARN_FWD_CFG,
++            mask(8, 0),
++            bit(29) | 7 << 6 | PORT_CPU0,
++        )?;
++        self.rmw(
++            L2FE_SA_LIMIT_FWD_CFG,
++            mask(26, 25) | mask(21, 16) | mask(10, 9) | mask(5, 0),
++            PORT_CPU0 << 16 | PORT_CPU0,
++        )?;
++
++        // One enable bit per stage, set once the tables are in place.
++        self.rmw(L2FE_REG_1D4, 0, bit(4))?;
++        self.rmw(L2FE_REG_74C, 0, bit(4))?;
++        self.rmw(L2FE_MEMSHIP_CFG, 0, bit(4))?;
++        self.rmw(L3FE_REG_0AC, 0, bit(31))?;
++        self.rmw(L2FE_REG_700, 0, bit(8))
++    }
++
++    fn init_qm(&self) -> Result {
++        self.wait_set(QM_INIT_STATUS, QM_INIT_DONE, 10_000)?;
++        self.rmw(QM_RMU0_CTRL, QM_RMU0_RX_EN, 0)?;
++
++        // Pool profile 0 (pools 0 and 1) for every CPU port, 32 bytes of head
++        // room in each buffer.
++        self.wr(QM_EQ_PROFILE, 0x10)?;
++        for p in 0..CPU_PORTS as usize {
++            self.wr(QM_DEST_PORT_EQ_CFG + 4 * p, 0)?;
++            self.rmw(
++                QM_PORT_HEAD_ROOM + 4 * p,
++                mask(21, 16) | mask(5, 0),
++                (HEAD_ROOM as u32 / 16) << 16 | HEAD_ROOM as u32 / 16,
++            )?;
++        }
++        let refill = (POOL_BUFS as u32 - 16) / 8;
++        for e in 0..POOLS {
++            let eq = qm_eq(e as u32);
++            self.wr(eq + QM_EQ_CFG0, QM_EQ_CFG0_EN)?;
++            self.wr(
++                eq + QM_EQ_CFG1,
++                (POOL_BUFS as u32) << 16 | POOL_BID_START[e],
++            )?;
++            self.wr(
++                eq + QM_EQ_CFG2,
++                refill << 8 | QM_EQ_CFG2_CPU_EQ | QM_EQ_CFG2_SIZE_2048,
++            )?;
++            self.wr(eq + QM_EQ_CFG3, QM_EQ_CFG3_AXI)?;
++            self.wr(eq + QM_EQ_CFG4, 0)?;
++        }
++        // Take the pool configuration.
++        self.wr(QM_LOAD_KEY, QM_LOAD_KEY_VALUE)?;
++        self.wr(QM_EQ_LOAD, 0xffff)?;
++        self.wr(QM_EQ_LOAD, 0)?;
++        self.wr(QM_LOAD_KEY, 0)?;
++        self.rmw(QM_GLB, bit(13) | bit(11), 0xff)?;
++
++        // No interrupt until a port is opened.
++        self.wr(QM_EPP_INT_EN, 0)?;
++        self.wr(QM_EPP_INT_EN + 4, 0)?;
++        self.wr(QM_REFILL_INT_EN, 0)?;
++
++        // Descriptor FIFOs: one profile, 128 descriptors per queue.
++        self.wr(QM_REG_4EC, 0)?;
++        self.rmw(QM_EPP_FIFO_PROFILE, !0xe000_00f0, 0x20f2)?;
++        for p in 0..CPU_PORTS as usize {
++            self.rmw(QM_CPU_EPP_CFG + 4 * p, mask(2, 0), 0)?;
++            for v in 0..VOQS {
++                self.wr(QM_EPP_FIFO_CFG + 0x20 * p + 4 * v, 0)?;
++            }
++        }
++        for n in 0..QM_ES_VOQ_ENA_COUNT {
++            self.wr(QM_ES_VOQ_ENA + 4 * n, 0xff)?;
++        }
++
++        // Buffer manager: not used, left in its idle configuration.
++        self.rmw(FBM_CTRL, 0, bit(10))?;
++        self.wr(FBM_REG_00C, 0)?;
++        self.wr(FBM_REG_010, 0)?;
++        self.wr(FBM_REG_004, 0x6_0100)?;
++
++        // Scheduler on, no CPU port served yet; receive on.
++        self.wr(QM_ES_CTRL, QM_ES_ENABLE)?;
++        self.rmw(QM_RMU0_CTRL, 0, QM_RMU0_RX_EN)
++    }
++
++    fn init_lso(&self) -> Result {
++        for vp in 0..2 {
++            self.wr(lso_vp(vp) + LSO_VP_CONTROL, 0xff)?;
++        }
++        self.rmw(LSO_AXIM2_CONFIG, mask(10, 8), 0x7aff)?;
++        self.wr(LSO_AXI_USER_SEL0, 0x55_5555)?;
++        for i in 0..4 {
++            self.wr(LSO_AXI_USER_PAT + 4 * i, 0x0200_8080)?;
++        }
++        self.rmw(LSO_SS_CTRL, 0, bit(31))?;
++        self.wr(LSO_CTRL, 0x2d)?;
++        for n in 0..8 {
++            self.wr(LSO_REG_E04 + 0x10 * n, 0x3003)?;
++        }
++        for vp in 0..2 {
++            let v = lso_vp(vp);
++            self.wr(v + LSO_VP_REG_060, 3)?;
++            self.wr(v + LSO_VP_REG_06C, 0x01ff_ffff)?;
++            self.wr(v + LSO_VP_REG_074, 1)?;
++        }
++        Ok(())
++    }
++
++    /// Number of buffers pool `e` can still take.
++    fn pool_room(&self, e: usize) -> Result<u32> {
++        for _ in 0..100 {
++            let v = self.rd(QM_INACTIVE_BID + 4 * e)?;
++            if v & QM_INACTIVE_BID_VALID != 0 {
++                return Ok(v & QM_INACTIVE_BID_COUNT);
++            }
++        }
++        Err(ETIMEDOUT)
++    }
++
++    /// Hands every buffer of both pools to the hardware.
++    fn fill_pools(&self) -> Result {
++        for e in 0..POOLS {
++            let mut room = 0;
++            for i in 0..POOL_BUFS {
++                if i % 8 == 0 {
++                    room = self.pool_room(e)?;
++                }
++                if room == 0 {
++                    pr_err!("buffer pool {} is full after {} buffers\n", e, i);
++                    return Err(ENOSPC);
++                }
++                let addr = self.pools[e].dma_addr32(i * BUF_SIZE)?;
++                if !self.push_buffer(0, addr, e as u32)? {
++                    pr_err!("buffer pool {} does not take buffers\n", e);
++                    return Err(ETIMEDOUT);
++                }
++                room -= 1;
++            }
++        }
++        Ok(())
++    }
++
++    // ---- Buffers ----
++
++    /// Gives an empty buffer back to pool `eqid` through the push register of
++    /// CPU port `cpu`. Returns false when the hardware is not ready to take
++    /// it; the caller keeps it and tries again later.
++    pub(crate) fn push_buffer(&self, cpu: u32, addr: u32, eqid: u32) -> Result<bool> {
++        let p = 8 * cpu as usize;
++        for _ in 0..100 {
++            if self.rd(QM_PUSH_STATUS + p)? & QM_PUSH_READY != 0 {
++                self.wr(QM_PUSH + p, (addr & RXD_ADDR) | (eqid & RXD_EQID))?;
++                return Ok(true);
++            }
++        }
++        Ok(false)
++    }
++
++    /// Finds the pool and the offset of the buffer at bus address `addr`.
++    pub(crate) fn buffer(&self, addr: u32) -> Option<(&DmaBuf, usize)> {
++        for pool in &self.pools {
++            if let Some(off) = pool.offset_of(addr) {
++                if off % BUF_SIZE == 0 {
++                    return Some((pool, off));
++                }
++            }
++        }
++        None
++    }
++
++    // ---- Ports ----
++
++    /// Pairs front port `port` with CPU port `cpu`: frames received on one
++    /// are flooded to the other and to nothing else.
++    pub(crate) fn add_port(&self, port: u32, cpu: u32, wan: bool) -> Result {
++        let cpu_port = PORT_CPU0 + cpu;
++        let mut l2 = self.l2.lock();
++
++        self.tbl_update::<{ L2FE_ILPB_WORDS }>(L2FE_ILPB, port, |w| {
++            w[1] = (w[1] & !(ILPB1_STP_MODE | ILPB1_STATION_MOVE_EN)) | ILPB1_STP_FORWARD;
++            if wan {
++                w[4] |= ILPB4_WAN_IND;
++            }
++        })?;
++        self.tbl_update::<{ L2FE_ILPB_WORDS }>(L2FE_ILPB, cpu_port, |w| {
++            w[1] = (w[1] & !(ILPB1_STP_MODE | ILPB1_STATION_MOVE_EN)) | ILPB1_STP_FORWARD_NO_LEARN;
++        })?;
++        self.tbl_write(L2FE_ELPB, port, &[if wan { ELPB_WAN } else { ELPB_LAN }])?;
++        self.tbl_write(L2FE_ELPB, cpu_port, &[ELPB_LAN])?;
++
++        // Each side may only reach the other.
++        self.tbl_write(L2FE_PORT_MMSHP_CHK, port, &[1 << cpu_port, 0])?;
++        if port < 32 {
++            self.tbl_write(L2FE_PORT_MMSHP_CHK, cpu_port, &[1 << port, 0])?;
++        } else {
++            self.tbl_write(L2FE_PORT_MMSHP_CHK, cpu_port, &[0, 1 << (port - 32)])?;
++        }
++
++        // Two replication targets, then the group vector and the member maps.
++        for (i, ldpid) in [port, cpu_port].into_iter().enumerate() {
++            let entry = 2 * cpu + i as u32;
++            let mut w3 = ldpid << 4 | MC_FIB3_COS1 | MC_FIB3_COS_CMD | MC_FIB3_KEEP_O_LSPID;
++            if wan && i == 0 {
++                w3 |= MC_FIB3_WAN_DST;
++            }
++            self.tbl_write(L2FE_ARB_MC_FIB, entry, &[0, 0, 0, w3])?;
++            l2.mce_vec |= 1 << entry;
++        }
++        l2.member_mask |= 1 << membership_id(port) | 1 << membership_id(cpu_port);
++        self.tbl_write(
++            NI_MCE,
++            FLOOD_GROUP,
++            &[(l2.mce_vec & 0xffff_ffff) as u32, (l2.mce_vec >> 32) as u32],
++        )?;
++        let members = l2.member_mask | bit(15);
++        self.wr(L2FE_RX_UNKNOWN_VLAN_CFG, FLOOD_GROUP << 16 | members)?;
++        self.rmw(L2FE_TX_UNKNOWN_VLAN_CFG, mask(15, 0), members)
++    }
++
++    /// Points the eight receive FIFOs of CPU port `cpu` at `base`.
++    pub(crate) fn set_rx_fifos(&self, cpu: u32, base: u32) -> Result {
++        for v in 0..VOQS {
++            let i = 8 * cpu as usize + v;
++            self.wr(QM_FIFO_PADDR_START + 4 * i, base + (FIFO_BYTES * v) as u32)?;
++        }
++        Ok(())
++    }
++
++    /// Enables or disables the receive interrupt of CPU port `cpu`.
++    pub(crate) fn rx_irq_enable(&self, cpu: u32, on: bool) {
++        let off = QM_EPP_INT_EN + 4 * (cpu as usize / 4);
++        let field = 0xff << (8 * (cpu % 4));
++        let _g = self.qm_lock.lock();
++        let _ = self.rmw(off, field, if on { field } else { 0 });
++    }
++
++    /// Lets the queue manager serve CPU port `cpu`, or stops it.
++    pub(crate) fn cpu_enable(&self, cpu: u32, on: bool) {
++        let _g = self.qm_lock.lock();
++        let _ = self.rmw(QM_ES_CTRL, bit(cpu), if on { bit(cpu) } else { 0 });
++    }
++
++    /// Declares the descriptor ring of transmit queue `q` of virtual port
++    /// `vp`: `1 << order` descriptors at `base`.
++    pub(crate) fn set_tx_ring(&self, vp: u32, q: u32, base: u32, order: u32) -> Result {
++        let v = lso_vp(vp);
++        self.wr(v + LSO_VP_TXQ_DATA0, (base & !0xf) | order)?;
++        self.wr(v + LSO_VP_TXQ_DATA1, 0)?;
++        self.wr(v + LSO_VP_TXQ_ACCESS, TBL_START | TBL_WRITE | q)?;
++        self.tbl_wait(v + LSO_VP_TXQ_ACCESS)
++    }
++
++    // ---- Diagnostics ----
++
++    /// Frames the forwarding engine dropped for `cause`.
++    pub(crate) fn drop_count(&self, cause: u32) -> u32 {
++        let mut w = [0u32; 1];
++        match self.tbl_read(L2FE_PE_DROP_STTS, cause, &mut w) {
++            Ok(()) => w[0],
++            Err(_) => 0,
++        }
++    }
++
++    pub(crate) fn counter(&self, off: usize) -> u32 {
++        self.rd(off).unwrap_or(0)
++    }
++}
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/port.rs b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+new file mode 100644
+index 000000000..d926ea0e0
+--- /dev/null
++++ b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+@@ -0,0 +1,724 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! One front port as a network device.
++//!
++//! Every front port owns one CPU port of the queue manager (its eight receive
++//! FIFOs and its interrupt) and one transmit queue of the CPU transmit DMA.
++//!
++//! Receive: the hardware stores a frame in one or more 2 KiB buffers taken
++//! from the shared pools and pushes one descriptor per buffer in a FIFO. The
++//! driver copies the frame into a socket buffer and hands the buffers back at
++//! once. Transmit: the frame is copied into a slot of a bounce area behind a
++//! 16-byte header block that carries the CPU tag, and two descriptors (header
++//! block, frame) are queued. The CPU path only carries the traffic of the
++//! device itself, so both directions trade a copy for simplicity: no buffer
++//! is ever shared between the stack and the hardware.
++
++use kernel::device::property::FwNode;
++use kernel::net::dev::{self, Device, LinkOps, NapiIrq, Registration, TxResult};
++use kernel::net::dmabuf::DmaBuf;
++use kernel::net::napi::Napi;
++use kernel::net::phylink::{self, Caps, Interface, LinkState, Phylink};
++use kernel::net::poll::PollTimer;
++use kernel::net::skb::SkBuff;
++use kernel::prelude::*;
++use kernel::sync::aref::ARef;
++use kernel::sync::{new_spinlock_irq, Arc, SpinLockIrq};
++use kernel::time::Delta;
++use kernel::{bindings, device};
++
++use crate::engine::{Engine, BUF_SIZE, FIFO_BYTES, HEAD_ROOM, VOQS};
++use crate::regs::*;
++use crate::xfi::{self, Rate};
++
++const ETH_ZLEN: usize = 60;
++const ETH_MIN_MTU: u32 = 68;
++const ETH_DATA_LEN: u32 = 1500;
++/// Largest frame handled, without FCS: a full frame with two VLAN tags.
++const MAX_FRAME: usize = 1522;
++/// Room for a trailing FCS, should the hardware count it in the length.
++const MAX_RX: usize = MAX_FRAME + 4;
++
++/// Transmit ring: 1024 descriptors, two per frame.
++const TX_RING_ORDER: u32 = 10;
++const TX_RING: u32 = 1 << TX_RING_ORDER;
++/// Frames in flight at most, each with a slot of the bounce area.
++const TX_SLOTS: u32 = 64;
++const TX_SLOT_SIZE: usize = 2048;
++/// Offset of the frame in its slot, after the header block.
++const TX_DATA: usize = 64;
++
++/// Period of the timer that polls beside the interrupt, and without it.
++const POLL_SAFETY_MS: i64 = 100;
++const POLL_ONLY_MS: i64 = 10;
++
++/// Buffers waiting for the hardware to take them back.
++const RET_MAX: usize = 32;
++
++// Private statistics.
++const RX_NO_SOP: usize = 0;
++const RX_BAD_ADDR: usize = 1;
++const RX_BAD_TAG: usize = 2;
++const RX_OTHER_PORT: usize = 3;
++const RX_TOO_LONG: usize = 4;
++const RX_TRUNCATED: usize = 5;
++const RX_BUF_LOST: usize = 6;
++const TX_RING_FULL: usize = 7;
++const IRQS: usize = 8;
++const SW_STATS: usize = 9;
++
++/// Counters of the engine shown beside the port's own.
++const ENGINE_STATS: &[(usize, bool)] = &[
++    (L2FE_NI2PP_CNT, false),
++    (L2FE_PE2TM_CNT, false),
++    (QM_RX_PKT_CNT, false),
++    (QM_TX_PKT_CNT, false),
++    (QM_NO_BUF_DROP_CNT, false),
++    (QM_FE_DROP_CNT, false),
++    (L2TM_QM_FREE_CNT, false),
++    // Drop causes of the forwarding engine.
++    (3, true),
++    (8, true),
++    (15, true),
++    (16, true),
++    (17, true),
++    (18, true),
++    (21, true),
++    (22, true),
++    (27, true),
++];
++
++struct State {
++    stats: [u64; SW_STATS],
++    irq: Option<NapiIrq>,
++    poll: Option<PollTimer>,
++    /// Next free descriptor of the transmit ring.
++    tx_wr: u32,
++    tx_stopped: bool,
++    ret: [u32; RET_MAX],
++    ret_n: usize,
++    rate: Option<Rate>,
++    warned_no_table: bool,
++}
++
++/// Private data of one port.
++#[pin_data]
++pub(crate) struct PortData {
++    ne: Arc<Engine>,
++    /// Logical port number in the forwarding engine.
++    port: u32,
++    /// XFI index of the port.
++    xfi: u32,
++    /// CPU port (and transmit queue) serving this port.
++    cpu: u32,
++    irq: Option<u32>,
++    rx_fifo: DmaBuf,
++    tx_ring: DmaBuf,
++    tx_buf: DmaBuf,
++    serdes_10g: KVec<u32>,
++    serdes_1g: KVec<u32>,
++    #[pin]
++    napi: Napi,
++    #[pin]
++    phylink: Phylink<Port>,
++    #[pin]
++    state: SpinLockIrq<State>,
++}
++
++/// What a port needs from its node and from the platform device.
++pub(crate) struct PortConfig {
++    pub(crate) fwnode: ARef<FwNode>,
++    pub(crate) port: u32,
++    pub(crate) cpu: u32,
++    pub(crate) irq: Option<u32>,
++    pub(crate) serdes_10g: KVec<u32>,
++    pub(crate) serdes_1g: KVec<u32>,
++}
++
++impl PortData {
++    fn bump(&self, idx: usize) {
++        self.state.lock().stats[idx] += 1;
++    }
++
++    fn txq(&self) -> usize {
++        lso_vp(0) + 8 * self.cpu as usize
++    }
++
++    // ---- Receive ----
++
++    /// Gives a buffer back to its pool, or keeps it for the next poll.
++    fn give_back(&self, addr: u32, eqid: u32) {
++        if let Ok(true) = self.ne.push_buffer(self.cpu, addr, eqid) {
++            return;
++        }
++        let mut st = self.state.lock();
++        if st.ret_n < RET_MAX {
++            let n = st.ret_n;
++            st.ret[n] = (addr & RXD_ADDR) | (eqid & RXD_EQID);
++            st.ret_n += 1;
++        } else {
++            st.stats[RX_BUF_LOST] += 1;
++        }
++    }
++
++    fn flush_returns(&self) {
++        loop {
++            let word = {
++                let st = self.state.lock();
++                if st.ret_n == 0 {
++                    return;
++                }
++                st.ret[st.ret_n - 1]
++            };
++            match self
++                .ne
++                .push_buffer(self.cpu, word & RXD_ADDR, word & RXD_EQID)
++            {
++                Ok(true) => self.state.lock().ret_n -= 1,
++                _ => return,
++            }
++        }
++    }
++
++    /// Takes the next descriptor of FIFO `v`, if there is one.
++    fn next_desc(&self, v: usize) -> Result<Option<u32>> {
++        let i = 4 * (8 * self.cpu as usize + v);
++        let rd = self.ne.rd(QM_FIFO_RDPTR + i)? & QM_FIFO_PTR;
++        let wr = self.ne.rd(QM_FIFO_WRPTR + i)? & QM_FIFO_PTR;
++        if rd == wr {
++            return Ok(None);
++        }
++        let rd = rd as usize % FIFO_BYTES;
++        let desc = self.rx_fifo.read32(FIFO_BYTES * v + rd)?;
++        self.ne
++            .wr(QM_FIFO_RDPTR + i, ((rd + 4) % FIFO_BYTES) as u32)?;
++        Ok(Some(desc))
++    }
++
++    /// Receives one frame from FIFO `v`. Returns false when the FIFO is
++    /// empty. With `deliver` unset the frame is dropped and its buffers
++    /// returned: this drains the FIFO.
++    fn rx_one(&self, dev: &Device, napi: &Napi, v: usize, deliver: bool) -> Result<bool> {
++        let Some(mut desc) = self.next_desc(v)? else {
++            return Ok(false);
++        };
++
++        let mut skb: Option<SkBuff> = None;
++        let mut want = 0usize;
++        let mut got = 0usize;
++        let mut first = true;
++        let mut bad: Option<usize> = None;
++
++        loop {
++            let addr = desc & RXD_ADDR;
++            match self.ne.buffer(addr) {
++                None => bad = bad.or(Some(RX_BAD_ADDR)),
++                Some((pool, off)) => {
++                    let mut data = off + HEAD_ROOM;
++                    if first {
++                        if desc & RXD_SOP == 0 {
++                            bad = bad.or(Some(RX_NO_SOP));
++                        } else {
++                            // The CPU tag: two big-endian words.
++                            let mut tag = [0u8; 8];
++                            pool.copy_to(data, &mut tag)?;
++                            let w0 = u32::from_be_bytes([tag[0], tag[1], tag[2], tag[3]]);
++                            let w1 = u32::from_be_bytes([tag[4], tag[5], tag[6], tag[7]]);
++                            data += 8;
++                            want = ((w1 >> TAG1_PKT_SIZE_SHIFT) & TAG1_PKT_SIZE) as usize;
++                            if w0 & TAG0_CPU_FLG != 0 {
++                                // An 8-byte CPU header follows, counted in
++                                // the size.
++                                data += 8;
++                                want = want.saturating_sub(8);
++                            }
++                            let ldpid = (w1 >> TAG1_LDPID_SHIFT) & TAG1_PORT;
++                            let lspid = (w1 >> TAG1_LSPID_SHIFT) & TAG1_PORT;
++                            if ldpid != PORT_CPU0 + self.cpu || want < 14 {
++                                bad = bad.or(Some(RX_BAD_TAG));
++                            } else if lspid != self.port {
++                                bad = bad.or(Some(RX_OTHER_PORT));
++                            } else if want > MAX_RX {
++                                bad = bad.or(Some(RX_TOO_LONG));
++                            } else if deliver {
++                                skb = napi.alloc_skb(want);
++                            }
++                        }
++                    }
++                    if bad.is_none() {
++                        if let Some(skb) = skb.as_mut() {
++                            let n = core::cmp::min(want - got, off + BUF_SIZE - data);
++                            if n > 0 {
++                                pool.copy_to(data, skb.put(n))?;
++                                got += n;
++                            }
++                        }
++                    }
++                    self.give_back(addr, desc & RXD_EQID);
++                }
++            }
++            first = false;
++            if desc & RXD_EOP != 0 {
++                break;
++            }
++            // The rest of the frame, or only its FCS, is in further buffers.
++            match self.next_desc(v)? {
++                Some(d) => desc = d,
++                None => {
++                    bad = bad.or(Some(RX_TRUNCATED));
++                    break;
++                }
++            }
++        }
++
++        if !deliver {
++            return Ok(true);
++        }
++        match (bad, skb) {
++            (None, Some(mut skb)) if got == want => {
++                skb.eth_type_trans(dev);
++                dev.add_rx_packets(1);
++                dev.add_rx_bytes(got as u64);
++                napi.gro_receive(skb);
++            }
++            (None, Some(_)) => {
++                self.bump(RX_TRUNCATED);
++                dev.add_rx_errors(1);
++            }
++            (None, None) => dev.add_rx_dropped(1),
++            (Some(idx), _) => {
++                self.bump(idx);
++                dev.add_rx_errors(1);
++            }
++        }
++        Ok(true)
++    }
++
++    /// Empties the receive FIFOs, giving every buffer back.
++    fn drain(&self, dev: &Device) {
++        for v in 0..VOQS {
++            for _ in 0..FIFO_BYTES {
++                match self.rx_one(dev, &self.napi, v, false) {
++                    Ok(true) => {}
++                    _ => break,
++                }
++            }
++        }
++        self.flush_returns();
++    }
++
++    // ---- Transmit ----
++
++    /// Frames queued and not yet read by the hardware.
++    fn tx_in_flight(&self, wr: u32) -> Result<u32> {
++        let rd = self.ne.rd(self.txq() + LSO_VP_TXQ_RDPTR)? & (TX_RING - 1);
++        Ok((wr.wrapping_sub(rd) & (TX_RING - 1)) / 2)
++    }
++
++    fn xmit(&self, dev: &Device, skb: SkBuff) -> Result<TxResult> {
++        let len = skb.as_ref().len() as usize;
++        if len > MAX_FRAME {
++            dev.add_tx_dropped(1);
++            return Ok(TxResult::Ok);
++        }
++
++        let mut st = self.state.lock();
++        let wr = st.tx_wr;
++        if self.tx_in_flight(wr)? >= TX_SLOTS - 1 {
++            st.stats[TX_RING_FULL] += 1;
++            st.tx_stopped = true;
++            drop(st);
++            dev.stop_queue();
++            return Ok(TxResult::Busy(skb));
++        }
++
++        // Header block: two segmentation words (none asked for, frame
++        // length), then the CPU tag. The tag names this port as the egress
++        // port and bypasses the forwarding decision.
++        let flen = core::cmp::max(len, ETH_ZLEN);
++        let slot = ((wr / 2) % TX_SLOTS) as usize * TX_SLOT_SIZE;
++        let tag1 = self.port << TAG1_LDPID_SHIFT
++            | (PORT_CPU0 + self.cpu) << TAG1_LSPID_SHIFT
++            | (flen as u32) << TAG1_PKT_SIZE_SHIFT
++            | TAG1_FE_BYPASS;
++        self.tx_buf.write32(0, slot)?;
++        self.tx_buf.write32(flen as u32, slot + 4)?;
++        self.tx_buf.write32(0, slot + 8)?;
++        self.tx_buf.write32(tag1, slot + 12)?;
++        self.tx_buf
++            .copy_from_skb(slot + TX_DATA, skb.as_ref(), 0, len)?;
++        if flen > len {
++            self.tx_buf.zero(slot + TX_DATA + len, flen - len)?;
++        }
++
++        let d = 8 * wr as usize;
++        self.tx_ring.write32(self.tx_buf.dma_addr32(slot)?, d)?;
++        self.tx_ring.write32(TXD_HEADER_BLOCK, d + 4)?;
++        self.tx_ring
++            .write32(self.tx_buf.dma_addr32(slot + TX_DATA)?, d + 8)?;
++        self.tx_ring
++            .write32(TXD_LAST | (flen as u32) << 8, d + 12)?;
++
++        // Moving the write pointer starts the transmission.
++        st.tx_wr = (wr + 2) % TX_RING;
++        self.ne.wr(self.txq() + LSO_VP_TXQ_WRPTR, st.tx_wr)?;
++        drop(st);
++
++        dev.add_tx_packets(1);
++        dev.add_tx_bytes(len as u64);
++        dev.trans_update();
++        skb.consume();
++        Ok(TxResult::Ok)
++    }
++
++    /// Restarts a queue stopped on a full ring once half of it is free.
++    fn tx_reclaim(&self, dev: &Device) {
++        let mut st = self.state.lock();
++        if !st.tx_stopped {
++            return;
++        }
++        if let Ok(n) = self.tx_in_flight(st.tx_wr) {
++            if n < TX_SLOTS / 2 {
++                st.tx_stopped = false;
++                drop(st);
++                dev.wake_queue();
++            }
++        }
++    }
++
++    /// Aligns the software write pointer with the hardware read pointer,
++    /// dropping whatever was queued.
++    fn tx_resync(&self) -> Result {
++        let mut st = self.state.lock();
++        // Frames always take two descriptors.
++        let rd = self.ne.rd(self.txq() + LSO_VP_TXQ_RDPTR)? & (TX_RING - 1) & !1;
++        st.tx_wr = rd;
++        st.tx_stopped = false;
++        self.ne.wr(self.txq() + LSO_VP_TXQ_WRPTR, rd)
++    }
++
++    fn table(&self, rate: Rate) -> &[u32] {
++        match rate {
++            Rate::G1 => &self.serdes_1g,
++            Rate::G10 => &self.serdes_10g,
++        }
++    }
++}
++
++/// The network driver of a port.
++pub(crate) struct Port;
++
++impl Port {
++    /// Creates and registers the network device of one port.
++    pub(crate) fn register(
++        dev: &device::Device,
++        ne: Arc<Engine>,
++        cfg: PortConfig,
++    ) -> Result<Registration<Port>> {
++        Registration::<Port>::register_ether(dev, 1, 1, move |ndev: &Device| {
++            let PortConfig {
++                fwnode,
++                port,
++                cpu,
++                irq,
++                serdes_10g,
++                serdes_1g,
++            } = cfg;
++            let x = port - 5;
++
++            if let Some(label) = fwnode
++                .property_read::<kernel::str::CString>(c"label")
++                .optional()
++            {
++                ndev.set_name(&label);
++            }
++            if !ndev.read_fwnode_addr(&fwnode)? {
++                ndev.set_random_addr();
++            }
++            ndev.set_mtu_range(ETH_MIN_MTU, ETH_DATA_LEN);
++            // SAFETY: HZ is a positive constant.
++            ndev.set_watchdog_timeo(5 * unsafe { bindings::config_hz() });
++
++            let rx_fifo = DmaBuf::alloc(dev, VOQS * FIFO_BYTES)?;
++            let tx_ring = DmaBuf::alloc(dev, 8 * TX_RING as usize)?;
++            let tx_buf = DmaBuf::alloc(dev, TX_SLOTS as usize * TX_SLOT_SIZE)?;
++
++            ne.rx_irq_enable(cpu, false);
++            ne.cpu_enable(cpu, false);
++            ne.set_rx_fifos(cpu, rx_fifo.dma_addr32(0)?)?;
++            ne.set_tx_ring(0, cpu, tx_ring.dma_addr32(0)?, TX_RING_ORDER)?;
++            xfi::mac_init(&ne, x)?;
++            xfi::mac_set_addr(&ne, x, &ndev.dev_addr())?;
++            ne.add_port(port, cpu, false)?;
++
++            let phylink = Phylink::new(
++                ndev,
++                fwnode,
++                Caps::FD_10000.or(Caps::FD_1000),
++                &[Interface::BASER_10G, Interface::BASEX_1000],
++            );
++
++            dev_info!(
++                dev,
++                "port {}: CPU port {}, {}, analog settings: 10G {}, 1G {}\n",
++                port,
++                cpu,
++                if irq.is_some() {
++                    "interrupt driven"
++                } else {
++                    "polled"
++                },
++                serdes_10g.len() / 2,
++                serdes_1g.len() / 2
++            );
++
++            Ok(try_pin_init!(PortData {
++                ne,
++                port,
++                xfi: x,
++                cpu,
++                irq,
++                rx_fifo,
++                tx_ring,
++                tx_buf,
++                serdes_10g,
++                serdes_1g,
++                napi <- Napi::new(),
++                phylink <- phylink,
++                state <- new_spinlock_irq!(State {
++                    stats: [0; SW_STATS],
++                    irq: None,
++                    poll: None,
++                    tx_wr: 0,
++                    tx_stopped: false,
++                    ret: [0; RET_MAX],
++                    ret_n: 0,
++                    rate: None,
++                    warned_no_table: false,
++                }),
++            }))
++        })
++    }
++}
++
++impl dev::Driver for Port {
++    type Data = PortData;
++    const DRIVER_NAME: &'static CStr = c"saturn-ne";
++    const LINK_OPS: LinkOps = phylink::link_ops::<Self>();
++    const STAT_NAMES: &'static [&'static CStr] = &[
++        c"rx_no_sop",
++        c"rx_bad_buffer_address",
++        c"rx_bad_tag",
++        c"rx_other_port",
++        c"rx_too_long",
++        c"rx_truncated",
++        c"rx_buffers_lost",
++        c"tx_ring_full",
++        c"interrupts",
++        c"engine_rx_frames",
++        c"engine_to_tm_frames",
++        c"cpu_queue_rx_frames",
++        c"cpu_queue_tx_frames",
++        c"cpu_queue_no_buffer_drops",
++        c"cpu_queue_engine_drops",
++        c"tm_free_buffers",
++        c"drop_port_blocked",
++        c"drop_unknown_vlan",
++        c"drop_unknown_destination",
++        c"drop_not_in_rx_vlan",
++        c"drop_not_in_port_members",
++        c"drop_not_in_tx_vlan",
++        c"drop_loopback",
++        c"drop_egress_blocked",
++        c"drop_flood_to_source",
++        c"xfi_serdes_status",
++        c"xfi_pcs_status_10g",
++        c"xfi_pcs_status_1g",
++    ];
++
++    fn napi(data: &Self::Data) -> &Napi {
++        &data.napi
++    }
++
++    fn open(dev: &Device, data: &Self::Data) -> Result {
++        data.tx_resync()?;
++        data.drain(dev);
++        data.phylink.connect()?;
++
++        let irq = match data.irq {
++            Some(n) => dev.request_irq::<Port>(n, c"saturn-ne-rx").ok(),
++            None => None,
++        };
++        let period = if irq.is_some() {
++            POLL_SAFETY_MS
++        } else {
++            POLL_ONLY_MS
++        };
++        let timer = match PollTimer::start(&data.napi, Delta::from_millis(period)) {
++            Ok(t) => t,
++            Err(e) => {
++                drop(irq);
++                data.phylink.stop();
++                return Err(e);
++            }
++        };
++        data.napi.enable();
++        {
++            let mut st = data.state.lock();
++            st.irq = irq;
++            st.poll = Some(timer);
++        }
++
++        data.ne.cpu_enable(data.cpu, true);
++        data.ne.rx_irq_enable(data.cpu, true);
++        data.phylink.start();
++        dev.start_queue();
++        Ok(())
++    }
++
++    fn stop(dev: &Device, data: &Self::Data) -> Result {
++        dev.stop_queue();
++        data.phylink.stop();
++        data.ne.rx_irq_enable(data.cpu, false);
++        data.ne.cpu_enable(data.cpu, false);
++        // Release the interrupt and the timer outside the lock: both wait.
++        let (irq, timer) = {
++            let mut st = data.state.lock();
++            (st.irq.take(), st.poll.take())
++        };
++        drop(irq);
++        drop(timer);
++        data.napi.disable();
++        data.drain(dev);
++        Ok(())
++    }
++
++    fn start_xmit(dev: &Device, data: &Self::Data, skb: SkBuff) -> TxResult {
++        match data.xmit(dev, skb) {
++            Ok(r) => r,
++            Err(_) => {
++                dev.add_tx_errors(1);
++                TxResult::Ok
++            }
++        }
++    }
++
++    fn set_rx_mode(_dev: &Device, _data: &Self::Data) {
++        // Every frame of the port reaches the CPU port; the stack filters.
++    }
++
++    fn set_mac_address(dev: &Device, data: &Self::Data) -> Result {
++        xfi::mac_set_addr(&data.ne, data.xfi, &dev.dev_addr())
++    }
++
++    fn tx_timeout(dev: &Device, data: &Self::Data, _txqueue: u32) {
++        dev.add_tx_errors(1);
++        let _ = data.tx_resync();
++        dev.wake_queue();
++    }
++
++    fn irq(_dev: &Device, data: &Self::Data) -> bool {
++        // The source stays masked until the poll has emptied the FIFOs.
++        data.ne.rx_irq_enable(data.cpu, false);
++        data.state.lock().stats[IRQS] += 1;
++        data.napi.schedule();
++        true
++    }
++
++    fn poll(dev: &Device, data: &Self::Data, napi: &Napi, budget: i32) -> i32 {
++        data.tx_reclaim(dev);
++        data.flush_returns();
++
++        let mut work = 0;
++        'voqs: for v in (0..VOQS).rev() {
++            loop {
++                if work >= budget {
++                    break 'voqs;
++                }
++                match data.rx_one(dev, napi, v, true) {
++                    Ok(true) => work += 1,
++                    _ => break,
++                }
++            }
++        }
++
++        if work < budget && napi.complete_done(work) {
++            data.ne.rx_irq_enable(data.cpu, true);
++        }
++        work
++    }
++
++    fn stat(data: &Self::Data, index: usize) -> u64 {
++        if index < SW_STATS {
++            return data.state.lock().stats[index];
++        }
++        let index = index - SW_STATS;
++        if let Some(&(what, is_cause)) = ENGINE_STATS.get(index) {
++            return if is_cause {
++                data.ne.drop_count(what as u32)
++            } else {
++                data.ne.counter(what)
++            } as u64;
++        }
++        let off = match index - ENGINE_STATS.len() {
++            0 => serdes(data.xfi) + SERDES_RG_STATUS,
++            1 => pcs(data.xfi) + PCS_STATUS_10G,
++            2 => pcs(data.xfi) + PCS_STATUS_1G,
++            _ => return 0,
++        };
++        data.ne.counter(off) as u64
++    }
++}
++
++impl phylink::Mac for Port {
++    fn phylink(data: &Self::Data) -> &Phylink<Self> {
++        &data.phylink
++    }
++
++    fn pcs_config(dev: &Device, data: &Self::Data, interface: Interface) -> Result {
++        let rate = if interface == Interface::BASER_10G {
++            Rate::G10
++        } else if interface == Interface::BASEX_1000 {
++            Rate::G1
++        } else {
++            return Err(EINVAL);
++        };
++        let table = data.table(rate);
++        if table.is_empty() {
++            let mut st = data.state.lock();
++            if !st.warned_no_table {
++                st.warned_no_table = true;
++                drop(st);
++                netdev_warn(dev, rate);
++            }
++        }
++        xfi::set_rate(&data.ne, data.xfi, rate, table)?;
++        data.state.lock().rate = Some(rate);
++        Ok(())
++    }
++
++    fn pcs_get_state(_dev: &Device, data: &Self::Data, _interface: Interface) -> LinkState {
++        let rate = data.state.lock().rate;
++        let link = rate.is_some() && xfi::link(&data.ne, data.xfi).unwrap_or(false);
++        LinkState {
++            link,
++            an_complete: link,
++            speed: rate.map_or(0, Rate::speed),
++        }
++    }
++
++    fn mac_link_down(_dev: &Device, data: &Self::Data, _interface: Interface) {
++        let _ = xfi::mac_enable(&data.ne, data.xfi, false);
++    }
++
++    fn mac_link_up(_dev: &Device, data: &Self::Data, _interface: Interface, _speed: i32) {
++        let _ = xfi::mac_enable(&data.ne, data.xfi, true);
++    }
++}
++
++fn netdev_warn(_dev: &Device, rate: Rate) {
++    pr_warn!(
++        "no serdes analog settings for {} Mbit/s, keeping the current ones\n",
++        rate.speed()
++    );
++}
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/regs.rs b/drivers/net/ethernet/cortina/saturn_ne/regs.rs
+new file mode 100644
+index 000000000..c238f4ee8
+--- /dev/null
++++ b/drivers/net/ethernet/cortina/saturn_ne/regs.rs
+@@ -0,0 +1,292 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! Register map of the network engine, as offsets into its 64 KiB window.
++//!
++//! Names follow the public register descriptions of the CA8271A; a name that
++//! only says where a register is (`REG_xxx`) marks one whose role is not
++//! established and which is programmed with the value the engine is known to
++//! work with.
++
++#![allow(dead_code)]
++
++/// Size of the register window.
++pub(crate) const NE_SIZE: usize = 0x10000;
++
++pub(crate) const fn bit(n: u32) -> u32 {
++    1 << n
++}
++
++/// A mask covering bits `hi` down to `lo`.
++pub(crate) const fn mask(hi: u32, lo: u32) -> u32 {
++    (((1u64 << (hi - lo + 1)) - 1) as u32) << lo
++}
++
++// Indirect table access, common to every table of the engine.
++pub(crate) const TBL_START: u32 = bit(31);
++pub(crate) const TBL_WRITE: u32 = bit(30);
++pub(crate) const TBL_POLLS: u32 = 10_000;
++
++// Logical ports.
++pub(crate) const PORT_PON: u32 = 7;
++pub(crate) const PORT_CPU0: u32 = 0x10;
++pub(crate) const PORT_COUNT: u32 = 64;
++
++// ---- Layer-2 forwarding engine (0x1000) ----
++
++pub(crate) const L2FE_PIPELINE_CFG: usize = 0x1004;
++pub(crate) const L2FE_PIPELINE_CYCLES: u32 = mask(5, 1);
++pub(crate) const L2FE_PIPELINE_1P_IF_POP: u32 = bit(6);
++pub(crate) const L2FE_NI2PP_CNT: usize = 0x11b8;
++pub(crate) const L2FE_REG_1D4: usize = 0x11d4;
++pub(crate) const L2FE_IPPB: usize = 0x11d8;
++pub(crate) const L2FE_ILPB: usize = 0x11e0;
++pub(crate) const L2FE_ILPB_WORDS: usize = 5;
++/// ILPB word 1.
++pub(crate) const ILPB1_STATION_MOVE_EN: u32 = bit(29);
++pub(crate) const ILPB1_STP_MODE: u32 = mask(31, 30);
++pub(crate) const ILPB1_STP_FORWARD: u32 = 3 << 30;
++pub(crate) const ILPB1_STP_FORWARD_NO_LEARN: u32 = 2 << 30;
++/// ILPB word 4.
++pub(crate) const ILPB4_WAN_IND: u32 = bit(10);
++
++pub(crate) const L2FE_VLAN_FWD_CFG: usize = 0x1404;
++pub(crate) const L2FE_UNKNOWN_VLAN_FWD_ENA: u32 = bit(1);
++pub(crate) const L2FE_SA_LEARN_FWD_CFG: usize = 0x1408;
++pub(crate) const L2FE_SA_LIMIT_FWD_CFG: usize = 0x140c;
++pub(crate) const L2FE_LEARN_CFG: usize = 0x1410;
++pub(crate) const L2FE_VLAN_MODE_CFG: usize = 0x1414;
++pub(crate) const L2FE_ELPB: usize = 0x1420;
++pub(crate) const ELPB_LAN: u32 = 0x18_0007;
++pub(crate) const ELPB_WAN: u32 = 0x18_000f;
++pub(crate) const L2FE_MEMSHIP_CFG: usize = 0x1500;
++pub(crate) const L2FE_RX_UNKNOWN_VLAN_CFG: usize = 0x1508;
++pub(crate) const L2FE_TX_UNKNOWN_VLAN_STP_CFG: usize = 0x150c;
++pub(crate) const L2FE_TX_UNKNOWN_VLAN_CFG: usize = 0x1510;
++pub(crate) const L2FE_MMSHP_CHK_ID_MAP: usize = 0x1554;
++pub(crate) const L2FE_PORT_MMSHP_CHK: usize = 0x155c;
++pub(crate) const L2FE_ARB_CTRL: usize = 0x1600;
++pub(crate) const ARB_CTRL_DBUF_SEL: u32 = bit(1);
++pub(crate) const ARB_CTRL_USE_HDR_A_DBUF_EN: u32 = bit(8);
++pub(crate) const ARB_CTRL_PORT7_EMPTY_WAIT: u32 = mask(30, 26);
++pub(crate) const ARB_CTRL_KEEP_O_LSPID_FOR_MC: u32 = bit(31);
++pub(crate) const L2FE_ARB_MC_FIB: usize = 0x162c;
++pub(crate) const MC_FIB3_COS1: u32 = 1 << 1;
++pub(crate) const MC_FIB3_WAN_DST: u32 = bit(13);
++pub(crate) const MC_FIB3_COS_CMD: u32 = bit(14);
++pub(crate) const MC_FIB3_KEEP_O_LSPID: u32 = bit(15);
++pub(crate) const L2FE_ARB_PDPID_MAP: usize = 0x1650;
++pub(crate) const L2FE_REG_700: usize = 0x1700;
++pub(crate) const L2FE_TX_TPID: usize = 0x1704;
++pub(crate) const L2FE_PE2TM_CNT: usize = 0x1730;
++pub(crate) const L2FE_REG_74C: usize = 0x174c;
++pub(crate) const L2FE_PE_DROP_STTS: usize = 0x1750;
++pub(crate) const L2FE_VLAN_FIB: [usize; 3] = [0x1a0c, 0x1a28, 0x1a44];
++pub(crate) const VLAN_FIB_ENTRIES: u32 = 128;
++pub(crate) const VLAN_FIB2_STP_FORWARD: u32 = 3 << 17;
++pub(crate) const L2FE_FDB_CTRL: usize = 0x1c00;
++pub(crate) const FDB_CTRL_DEFAULT: u32 = 0x8e9f_8ff9;
++pub(crate) const FDB_CTRL_LRN_DIS: u32 = bit(22);
++pub(crate) const L2FE_FDB_AGING_CFG: usize = 0x1c04;
++pub(crate) const L2FE_FDB_LEARN_MODE: usize = 0x1cc0;
++
++// ---- Layer-2 traffic manager (0x2000) ----
++
++pub(crate) const L2TM_REG_010: usize = 0x2010;
++pub(crate) const L2TM_QM_EQ_CFG: usize = 0x2208;
++pub(crate) const L2TM_QM_THRESHOLD: usize = 0x2210;
++pub(crate) const L2TM_QM_PRVT_PROFILE: usize = 0x2218;
++pub(crate) const L2TM_QM_FREE_CNT: usize = 0x2234;
++pub(crate) const L2TM_ES_CTRL: usize = 0x2300;
++pub(crate) const L2TM_ES_PORT_VOQ_ENA: usize = 0x2304;
++pub(crate) const L2TM_REG_418: usize = 0x2418;
++
++// ---- Layer-3 engine (0x3000): one bit of the end-of-initialisation set ----
++
++pub(crate) const L3FE_REG_0AC: usize = 0x30ac;
++
++// ---- Network interface block (0x4000) ----
++
++pub(crate) const NI_INIT_DONE: usize = 0x4004;
++pub(crate) const NI_INIT_DONE_BIT: u32 = bit(1);
++pub(crate) const NI_INTF_RST: usize = 0x4008;
++pub(crate) const NI_STATIC_CFG: usize = 0x400c;
++pub(crate) const NI_PKT_LEN_CFG: usize = 0x4020;
++pub(crate) const NI_PKT_STORE_CFG: usize = 0x4024;
++pub(crate) const NI_MAX_PKT: u32 = 12000;
++pub(crate) const NI_MIN_PKT: u32 = 64;
++pub(crate) const NI_RXMUX_CTRL: usize = 0x40a4;
++pub(crate) const NI_RXMUX_FC_THRESHOLD: usize = 0x40b8;
++pub(crate) const NI_INTERNAL_PORT_ID_CFG: usize = 0x41c8;
++pub(crate) const NI_L3FE_DEMUX_48_63: usize = 0x41d8;
++pub(crate) const NI_L3FE_DQ_DEMUX_48_63: usize = 0x41e8;
++pub(crate) const NI_REG_1F8: usize = 0x41f8;
++pub(crate) const NI_MCE: usize = 0x4ac4;
++pub(crate) const NI_MCE_ENTRIES: u32 = 256;
++
++/// XFI PCS reset bit of `NI_INTF_RST` for XFI port `x` (0 or 1).
++pub(crate) const fn ni_xfi_pcs_rst(x: u32) -> u32 {
++    bit(17 - x)
++}
++
++// XGE MAC, one per XFI port.
++pub(crate) const fn xge(x: u32) -> usize {
++    0x4b80 + 0x100 * x as usize
++}
++pub(crate) const XGE_CMN_CONFIG: usize = 0x00;
++pub(crate) const XGE_CMN_IN_SERVICE: u32 = 0x14;
++pub(crate) const XGE_CMN_RX_DISABLE: u32 = bit(14);
++pub(crate) const XGE_CMN_TX_DISABLE: u32 = bit(15);
++pub(crate) const XGE_RX_CONFIG: usize = 0x04;
++pub(crate) const XGE_RX_PROMISC: u32 = bit(0);
++pub(crate) const XGE_RX_DROP_SHORT: u32 = bit(1);
++pub(crate) const XGE_RX_LEN_CHK_EN: u32 = bit(6);
++pub(crate) const XGE_RX_LEN_CHK_EN_PAD: u32 = bit(8);
++pub(crate) const XGE_RX_FCS_CHK_EN: u32 = bit(9);
++pub(crate) const XGE_MAC_ADDR0: usize = 0x14;
++pub(crate) const XGE_FRAME_LEN_MAX: usize = 0x30;
++pub(crate) const XGE_MISC_CONFIG: usize = 0xa8;
++pub(crate) const XGE_MISC_10G: u32 = 0xff;
++pub(crate) const XGE_MISC_LOWRATE: u32 = 0x8000_00ff;
++
++// ---- XFI PCS (0x5000), one per XFI port ----
++
++pub(crate) const fn pcs(x: u32) -> usize {
++    0x5000 + 0x800 * x as usize
++}
++pub(crate) const PCS_SPEED_CTRL: usize = 0x000;
++pub(crate) const PCS_SPEED_CODE: u32 = mask(2, 0);
++pub(crate) const PCS_SPEED_LATCH: u32 = bit(15);
++pub(crate) const PCS_SOFT_RESET: usize = 0x00c;
++pub(crate) const PCS_SOFT_RESET_1: u32 = 0x1800;
++pub(crate) const PCS_SOFT_RESET_2: u32 = 0x3800;
++pub(crate) const PCS_SXG_INTR_CFG: usize = 0x01c;
++pub(crate) const PCS_SXG_INTR_CFG_B31: u32 = bit(31);
++pub(crate) const PCS_LINKSPDCTL: usize = 0x05c;
++pub(crate) const PCS_LINKSPDCTL_1G: u32 = bit(0);
++pub(crate) const PCS_LINKSPDCTL_2G5: u32 = 0x11;
++pub(crate) const PCS_LINKSPDCTL_RECONFIG: u32 = bit(31);
++pub(crate) const PCS_STS_204: usize = 0x204;
++pub(crate) const PCS_STATUS_10G: usize = 0x280;
++pub(crate) const PCS_STATUS_10G_LINK: u32 = bit(12);
++pub(crate) const PCS_STATUS_1G: usize = 0x404;
++pub(crate) const PCS_STATUS_1G_LINK: u32 = bit(2);
++pub(crate) const PCS_MODE_45C: usize = 0x45c;
++pub(crate) const PCS_MODE_45C_2G5: u32 = 0x14;
++
++// ---- Queue manager of the CPU ports (0x7000) ----
++
++pub(crate) const QM_GLB: usize = 0x7000;
++pub(crate) const QM_RMU0_CTRL: usize = 0x7104;
++pub(crate) const QM_RMU0_RX_EN: u32 = bit(31);
++pub(crate) const QM_ES_CTRL: usize = 0x7108;
++pub(crate) const QM_ES_ENABLE: u32 = bit(31) | 0xff00;
++pub(crate) const QM_EPP_INT_EN: usize = 0x710c;
++pub(crate) const QM_REFILL_INT_EN: usize = 0x7114;
++pub(crate) const QM_EQ_PROFILE: usize = 0x7124;
++pub(crate) const QM_DEST_PORT_EQ_CFG: usize = 0x7144;
++pub(crate) const QM_PORT_HEAD_ROOM: usize = 0x7184;
++pub(crate) const fn qm_eq(e: u32) -> usize {
++    0x71a4 + 0x14 * e as usize
++}
++pub(crate) const QM_EQ_CFG0: usize = 0x00;
++pub(crate) const QM_EQ_CFG0_EN: u32 = bit(0);
++pub(crate) const QM_EQ_CFG1: usize = 0x04;
++pub(crate) const QM_EQ_CFG2: usize = 0x08;
++pub(crate) const QM_EQ_CFG2_CPU_EQ: u32 = bit(3);
++pub(crate) const QM_EQ_CFG2_SIZE_2048: u32 = 5;
++pub(crate) const QM_EQ_CFG3: usize = 0x0c;
++pub(crate) const QM_EQ_CFG3_AXI: u32 = 0x2000_0020;
++pub(crate) const QM_EQ_CFG4: usize = 0x10;
++pub(crate) const QM_INACTIVE_BID: usize = 0x72e4;
++pub(crate) const QM_INACTIVE_BID_VALID: u32 = bit(31);
++pub(crate) const QM_INACTIVE_BID_COUNT: u32 = mask(13, 0);
++pub(crate) const QM_PUSH_STATUS: usize = 0x7324;
++pub(crate) const QM_PUSH_READY: u32 = bit(31);
++pub(crate) const QM_PUSH: usize = 0x7328;
++pub(crate) const QM_EQ_LOAD: usize = 0x7364;
++pub(crate) const QM_ES_VOQ_ENA: usize = 0x7380;
++pub(crate) const QM_ES_VOQ_ENA_COUNT: usize = 48;
++pub(crate) const QM_CPU_EPP_CFG: usize = 0x74cc;
++pub(crate) const QM_REG_4EC: usize = 0x74ec;
++pub(crate) const QM_EPP_FIFO_PROFILE: usize = 0x74f0;
++pub(crate) const QM_EPP_FIFO_STATUS: usize = 0x7510;
++pub(crate) const QM_EPP_FIFO_CFG: usize = 0x7518;
++pub(crate) const QM_LOAD_KEY: usize = 0x7648;
++pub(crate) const QM_LOAD_KEY_VALUE: u32 = 0x0510_2013;
++pub(crate) const QM_RX_PKT_CNT: usize = 0x774c;
++pub(crate) const QM_TX_PKT_CNT: usize = 0x7758;
++pub(crate) const QM_NO_BUF_DROP_CNT: usize = 0x778c;
++pub(crate) const QM_FE_DROP_CNT: usize = 0x7790;
++pub(crate) const QM_INIT_STATUS: usize = 0x77a8;
++pub(crate) const QM_INIT_DONE: u32 = bit(30);
++pub(crate) const QM_FIFO_WRPTR: usize = 0x8000;
++pub(crate) const QM_FIFO_RDPTR: usize = 0x8100;
++pub(crate) const QM_FIFO_PADDR_START: usize = 0x8200;
++pub(crate) const QM_FIFO_PTR: u32 = mask(23, 0);
++
++/// Receive descriptor: one little-endian word per buffer.
++pub(crate) const RXD_ADDR: u32 = mask(31, 7);
++pub(crate) const RXD_EOP: u32 = bit(6);
++pub(crate) const RXD_SOP: u32 = bit(4);
++pub(crate) const RXD_EQID: u32 = mask(3, 0);
++
++// ---- Buffer manager (0x9000) ----
++
++pub(crate) const FBM_CTRL: usize = 0x9000;
++pub(crate) const FBM_REG_004: usize = 0x9004;
++pub(crate) const FBM_REG_00C: usize = 0x900c;
++pub(crate) const FBM_REG_010: usize = 0x9010;
++
++// ---- CPU transmit DMA (0xa000) ----
++
++pub(crate) const LSO_CTRL: usize = 0xa000;
++pub(crate) const LSO_AXI_USER_SEL0: usize = 0xa014;
++pub(crate) const LSO_AXI_USER_PAT: usize = 0xa018;
++pub(crate) const fn lso_vp(vp: u32) -> usize {
++    0xa100 + 0xa0 * vp as usize
++}
++pub(crate) const LSO_VP_CONTROL: usize = 0x00;
++pub(crate) const LSO_VP_TXQ_ACCESS: usize = 0x04;
++pub(crate) const LSO_VP_TXQ_DATA1: usize = 0x08;
++pub(crate) const LSO_VP_TXQ_DATA0: usize = 0x0c;
++pub(crate) const LSO_VP_TXQ_WRPTR: usize = 0x18;
++pub(crate) const LSO_VP_TXQ_RDPTR: usize = 0x1c;
++pub(crate) const LSO_VP_REG_060: usize = 0x60;
++pub(crate) const LSO_VP_REG_06C: usize = 0x6c;
++pub(crate) const LSO_VP_REG_074: usize = 0x74;
++pub(crate) const LSO_SS_CTRL: usize = 0xa900;
++pub(crate) const LSO_AXIM2_CONFIG: usize = 0xad80;
++pub(crate) const LSO_REG_E04: usize = 0xae04;
++
++/// Transmit descriptor, word 1.
++pub(crate) const TXD_HEADER_BLOCK: u32 = 0x4100_0000 | (16 << 8);
++pub(crate) const TXD_LAST: u32 = bit(29);
++
++/// CPU tag, word 1.
++pub(crate) const TAG1_COS: u32 = mask(2, 0);
++pub(crate) const TAG1_LDPID_SHIFT: u32 = 3;
++pub(crate) const TAG1_LSPID_SHIFT: u32 = 9;
++pub(crate) const TAG1_PORT: u32 = 0x3f;
++pub(crate) const TAG1_PKT_SIZE_SHIFT: u32 = 15;
++pub(crate) const TAG1_PKT_SIZE: u32 = 0x3fff;
++pub(crate) const TAG1_FE_BYPASS: u32 = bit(29);
++/// CPU tag, word 0.
++pub(crate) const TAG0_CPU_FLG: u32 = bit(31);
++
++// ---- XFI serdes (0xc000), one per XFI port ----
++
++pub(crate) const fn serdes(x: u32) -> usize {
++    0xc000 + 0x1000 * x as usize
++}
++pub(crate) const SERDES_SIZE: u32 = 0x1000;
++pub(crate) const SERDES_RG_028: usize = 0x028;
++pub(crate) const SERDES_RG_028_B15: u32 = bit(15);
++pub(crate) const SERDES_RG_104: usize = 0x104;
++pub(crate) const SERDES_RG_104_ENABLE: u32 = bit(19);
++pub(crate) const SERDES_RG_104_TABLE_MASK: u32 = 0x37_ffff;
++pub(crate) const SERDES_RG_STATUS: usize = 0x11c;
++pub(crate) const SERDES_CLK_RDY: u32 = bit(2);
++pub(crate) const SERDES_RXIDLE: u32 = bit(1);
++pub(crate) const SERDES_RG_134: usize = 0x134;
++pub(crate) const SERDES_RG_134_RECAL_0: u32 = 0x0103_0c00;
++pub(crate) const SERDES_RG_134_RECAL_1: u32 = 0x0303_0c00;
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+new file mode 100644
+index 000000000..a7257c197
+--- /dev/null
++++ b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+@@ -0,0 +1,195 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! Cortina Access CA8271x network engine: front ports through the forwarding
++//! engine.
++//!
++//! The 10G ports and the PON MAC of the CA8271x ("Saturn SFU") only exchange
++//! frames with the CPU through the forwarding engine of the SoC: a frame
++//! received on a front port is classified, queued by the traffic manager and
++//! handed to a CPU port of the queue manager, which stores it in memory
++//! buffers; the CPU sends through a DMA engine, with a tag that names the
++//! egress port. This driver sets that path up and gives every front port
++//! described in the device tree a network device.
++//!
++//! Each front port is paired with a CPU port of its own and isolated from the
++//! other front ports: the devices behave as independent interfaces. The
++//! pairing is the only forwarding rule programmed, so that a later change can
++//! let the hardware bridge two front ports while the CPU ports keep carrying
++//! the traffic of the device itself.
++//!
++//! Only XFI ports (logical ports 5 and 6) are handled: a 10G MAC with a PCS
++//! and a serdes that run 10GBASE-R or 1000BASE-X, managed by phylink.
++//!
++//! The register descriptions this driver follows are those of the open
++//! CA8271A register map; the frame formats on the CPU side (receive
++//! descriptor, CPU tag, transmit descriptor and header block) are described
++//! there too.
++
++use kernel::device::property::FwNode;
++use kernel::net::dev::Registration;
++use kernel::prelude::*;
++use kernel::reset::Reset;
++use kernel::sync::Arc;
++use kernel::time::{delay::fsleep, Delta};
++use kernel::{device, platform};
++
++mod engine;
++mod port;
++mod regs;
++mod xfi;
++
++use engine::Engine;
++use port::{Port, PortConfig};
++use regs::NE_SIZE;
++
++/// Block resets of the engine, in release order.
++const RESETS: [&CStr; 7] = [c"ni", c"l2fe", c"l2tm", c"l3fe", c"tqm", c"dma", c"fbm"];
++
++/// A bound network engine. The ports go first.
++struct SaturnNe {
++    _ports: KVec<Registration<Port>>,
++    _engine: Arc<Engine>,
++}
++
++struct SaturnNeDriver;
++
++kernel::of_device_table!(
++    OF_TABLE,
++    <SaturnNeDriver as platform::Driver>::IdInfo,
++    [(kernel::of::DeviceId::new(c"cortina,ca8271a-ne"), ())]
++);
++
++/// Reads the list of serdes writes for one rate of XFI port `x`: from the
++/// port node, else from a firmware file, else none.
++fn serdes_table(
++    dev: &device::Device,
++    node: &FwNode,
++    property: &CStr,
++    x: u32,
++    mode: &str,
++) -> Result<KVec<u32>> {
++    if let Ok(n) = node.property_count_elem::<u32>(property) {
++        let t = node
++            .property_read_array_vec::<u32>(property, n)?
++            .required_by(dev)?;
++        if !xfi::table_valid(&t) {
++            dev_err!(dev, "{}: malformed list of serdes settings\n", property);
++            return Err(EINVAL);
++        }
++        return Ok(t);
++    }
++    serdes_table_fw(dev, x, mode)
++}
++
++#[cfg(CONFIG_RUST_FW_LOADER_ABSTRACTIONS)]
++fn serdes_table_fw(dev: &device::Device, x: u32, mode: &str) -> Result<KVec<u32>> {
++    use kernel::firmware::Firmware;
++    use kernel::str::CString;
++
++    let mut t = KVec::new();
++    let name = CString::try_from_fmt(fmt!("cortina/ca8271a-xfi{}-{}.bin", x, mode))?;
++    let Ok(fw) = Firmware::request_nowarn(&name, dev) else {
++        return Ok(t);
++    };
++    for w in fw.data().chunks_exact(4) {
++        t.push(u32::from_le_bytes([w[0], w[1], w[2], w[3]]), GFP_KERNEL)?;
++    }
++    if fw.data().len() % 8 != 0 || !xfi::table_valid(&t) {
++        dev_err!(dev, "{}: malformed list of serdes settings\n", &*name);
++        return Err(EINVAL);
++    }
++    Ok(t)
++}
++
++#[cfg(not(CONFIG_RUST_FW_LOADER_ABSTRACTIONS))]
++fn serdes_table_fw(_dev: &device::Device, _x: u32, _mode: &str) -> Result<KVec<u32>> {
++    Ok(KVec::new())
++}
++
++fn probe(pdev: &platform::Device<device::Core<'_>>) -> Result<SaturnNe> {
++    let dev: &device::Device = pdev.as_ref();
++
++    // Start from the reset state of every block: the driver relies on tables
++    // that read zero and on empty buffer pools.
++    let mut resets = KVec::new();
++    for name in RESETS {
++        if let Some(r) = Reset::get_optional(dev, Some(name))? {
++            resets.push(r, GFP_KERNEL)?;
++        }
++    }
++    for r in resets.iter().rev() {
++        r.assert()?;
++    }
++    fsleep(Delta::from_millis(1));
++    for r in resets.iter() {
++        r.deassert()?;
++        fsleep(Delta::from_millis(1));
++    }
++
++    let io = pdev
++        .io_request_by_index(0)
++        .ok_or(ENODEV)?
++        .iomap_sized::<NE_SIZE>()?
++        .into_devres()?;
++    let engine = Arc::pin_init(Engine::new(dev, io)?, GFP_KERNEL)?;
++    engine.init().inspect_err(|e| {
++        dev_err!(dev, "engine initialisation failed: {:?}\n", e);
++    })?;
++
++    let mut ports = KVec::new();
++    let root = dev.fwnode().ok_or(ENODEV)?;
++    let Some(list) = root.get_child_by_name(c"ethernet-ports") else {
++        dev_warn!(dev, "no port described\n");
++        return Ok(SaturnNe {
++            _ports: ports,
++            _engine: engine,
++        });
++    };
++    for node in list.children() {
++        let port: u32 = node.property_read(c"reg").required_by(dev)?;
++        if port != 5 && port != 6 {
++            dev_warn!(dev, "port {}: only the XFI ports are supported\n", port);
++            continue;
++        }
++        // CPU ports and their interrupts are handed out in node order.
++        let cpu = ports.len() as u32;
++        if cpu >= 8 {
++            break;
++        }
++        let x = port - 5;
++        let cfg = PortConfig {
++            serdes_10g: serdes_table(dev, &node, c"cortina,serdes-10gbase-r", x, "10gbase-r")?,
++            serdes_1g: serdes_table(dev, &node, c"cortina,serdes-1000base-x", x, "1000base-x")?,
++            irq: pdev.optional_irq_by_index(cpu).ok().map(|r| r.irq()),
++            fwnode: node,
++            port,
++            cpu,
++        };
++        ports.push(Port::register(dev, engine.clone(), cfg)?, GFP_KERNEL)?;
++    }
++
++    Ok(SaturnNe {
++        _ports: ports,
++        _engine: engine,
++    })
++}
++
++impl platform::Driver for SaturnNeDriver {
++    type IdInfo = ();
++    type Data<'bound> = SaturnNe;
++    const OF_ID_TABLE: Option<kernel::of::IdTable<Self::IdInfo>> = Some(&OF_TABLE);
++
++    fn probe<'bound>(
++        pdev: &'bound platform::Device<device::Core<'_>>,
++        _info: Option<&'bound Self::IdInfo>,
++    ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
++        probe(pdev)
++    }
++}
++
++kernel::module_platform_driver! {
++    type: SaturnNeDriver,
++    name: "saturn_ne",
++    description: "Cortina Access CA8271x network engine ports",
++    license: "GPL",
++}
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/xfi.rs b/drivers/net/ethernet/cortina/saturn_ne/xfi.rs
+new file mode 100644
+index 000000000..4a62c36a2
+--- /dev/null
++++ b/drivers/net/ethernet/cortina/saturn_ne/xfi.rs
+@@ -0,0 +1,209 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! One XFI port: the 10G MAC, its PCS and its serdes.
++//!
++//! The line rate is a property of the whole chain. Changing it holds the MAC
++//! stopped, resets the PCS, selects the PCS mode, writes the analog settings
++//! of the serdes for that rate, recalibrates, pulses the PCS reset and latches
++//! the speed code. There is no negotiation at 10 Gbit/s: the rate is whatever
++//! the module in the cage needs, and phylink asks for it.
++//!
++//! The analog settings are board and silicon tuning data: a list of register
++//! writes for each rate. The driver does not carry them. It takes them from
++//! the port node of the device tree or from a firmware file, as pairs of
++//! 32-bit values (offset in the serdes page of the port, value), applied in
++//! order. Without a list the serdes keeps whatever settings it has, which may
++//! or may not give a link.
++
++use kernel::prelude::*;
++use kernel::time::{delay::fsleep, Delta};
++
++use crate::engine::Engine;
++use crate::regs::*;
++
++/// A line rate of the serdes.
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub(crate) enum Rate {
++    /// 1.25 GBd, 1000BASE-X.
++    G1,
++    /// 10.3125 GBd, 10GBASE-R.
++    G10,
++}
++
++impl Rate {
++    /// Speed code of the PCS.
++    fn code(self) -> u32 {
++        match self {
++            Rate::G1 => 2,
++            Rate::G10 => 3,
++        }
++    }
++
++    fn linkspdctl(self) -> u32 {
++        match self {
++            Rate::G1 => PCS_LINKSPDCTL_1G,
++            Rate::G10 => PCS_LINKSPDCTL_RECONFIG,
++        }
++    }
++
++    fn misc(self) -> u32 {
++        match self {
++            Rate::G1 => XGE_MISC_LOWRATE,
++            Rate::G10 => XGE_MISC_10G,
++        }
++    }
++
++    /// Link speed in Mbit/s.
++    pub(crate) fn speed(self) -> i32 {
++        match self {
++            Rate::G1 => 1000,
++            Rate::G10 => 10000,
++        }
++    }
++}
++
++fn ms(n: i64) {
++    fsleep(Delta::from_millis(n));
++}
++
++/// Checks a list of serdes writes: pairs of (offset, value), offsets being
++/// word-aligned and inside the serdes page.
++pub(crate) fn table_valid(table: &[u32]) -> bool {
++    table.len() % 2 == 0
++        && table
++            .chunks_exact(2)
++            .all(|e| e[0] % 4 == 0 && e[0] < SERDES_SIZE)
++}
++
++/// Stops or starts the MAC of XFI port `x`.
++pub(crate) fn mac_enable(ne: &Engine, x: u32, on: bool) -> Result {
++    let stop = XGE_CMN_RX_DISABLE | XGE_CMN_TX_DISABLE;
++    ne.wr(
++        xge(x) + XGE_CMN_CONFIG,
++        if on {
++            XGE_CMN_IN_SERVICE
++        } else {
++            XGE_CMN_IN_SERVICE | stop
++        },
++    )
++}
++
++/// One-time configuration of the MAC of XFI port `x`.
++pub(crate) fn mac_init(ne: &Engine, x: u32) -> Result {
++    mac_enable(ne, x, false)?;
++    // Drop runts and frames with a bad FCS, do not check the length field
++    // (the port carries tagged and untagged frames of any type), take every
++    // destination address: the forwarding engine decides.
++    ne.rmw(
++        xge(x) + XGE_RX_CONFIG,
++        XGE_RX_LEN_CHK_EN | XGE_RX_LEN_CHK_EN_PAD,
++        XGE_RX_PROMISC | XGE_RX_DROP_SHORT | XGE_RX_FCS_CHK_EN,
++    )?;
++    ne.wr(xge(x) + XGE_FRAME_LEN_MAX, NI_MAX_PKT)
++}
++
++/// Writes the station address of the MAC of XFI port `x`.
++pub(crate) fn mac_set_addr(ne: &Engine, x: u32, m: &[u8; 6]) -> Result {
++    for i in 0..3 {
++        ne.wr(
++            xge(x) + XGE_MAC_ADDR0 + 4 * i,
++            (m[2 * i] as u32) << 8 | m[2 * i + 1] as u32,
++        )?;
++    }
++    Ok(())
++}
++
++/// Programs XFI port `x` for `rate`, with the analog settings of `table`.
++/// Leaves the MAC stopped. Sleeps, for about 150 ms plus 1 ms per table
++/// entry.
++pub(crate) fn set_rate(ne: &Engine, x: u32, rate: Rate, table: &[u32]) -> Result {
++    let (mac, pcs, sds) = (xge(x), pcs(x), serdes(x));
++    let pcs_rst = ni_xfi_pcs_rst(x);
++
++    // PCS out of reset, MAC stopped, lane disabled.
++    ne.rmw(NI_INTF_RST, pcs_rst, 0)?;
++    ms(1);
++    mac_enable(ne, x, false)?;
++    ms(1);
++    ne.rmw(sds + SERDES_RG_104, SERDES_RG_104_ENABLE, 0)?;
++    ms(1);
++
++    ne.wr(pcs + PCS_SOFT_RESET, PCS_SOFT_RESET_1)?;
++    ms(5);
++    ne.wr(pcs + PCS_SOFT_RESET, PCS_SOFT_RESET_2)?;
++    ms(5);
++
++    // Mode of the MAC and of the PCS.
++    ne.wr(mac + XGE_MISC_CONFIG, rate.misc())?;
++    ne.wr(
++        pcs + PCS_LINKSPDCTL,
++        rate.linkspdctl() | PCS_LINKSPDCTL_RECONFIG,
++    )?;
++    ms(30);
++    ne.wr(pcs + PCS_LINKSPDCTL, rate.linkspdctl())?;
++    ne.wr(pcs + PCS_MODE_45C, 0)?;
++    ms(10);
++
++    // Analog settings. Two registers of the list take time to settle, and
++    // the lane enable bit stays clear until the end.
++    for e in table.chunks_exact(2) {
++        let (off, val) = (e[0] as usize, e[1]);
++        match off {
++            SERDES_RG_104 => {
++                ne.wr(sds + off, val & SERDES_RG_104_TABLE_MASK)?;
++                ms(30);
++            }
++            SERDES_RG_134 => {
++                ne.wr(sds + off, val)?;
++                ms(if rate == Rate::G10 { 20 } else { 10 });
++            }
++            _ => {
++                ne.wr(sds + off, val)?;
++                ms(1);
++            }
++        }
++    }
++
++    // Recalibrate, enable the lane.
++    ne.wr(sds + SERDES_RG_134, SERDES_RG_134_RECAL_0)?;
++    ms(1);
++    ne.wr(sds + SERDES_RG_134, SERDES_RG_134_RECAL_1)?;
++    ms(1);
++    ne.rmw(sds + SERDES_RG_104, 0, SERDES_RG_104_ENABLE)?;
++    ms(1);
++
++    // Pulse the PCS reset, select the mode again and latch the speed code.
++    ne.rmw(NI_INTF_RST, 0, pcs_rst)?;
++    ms(1);
++    ne.rmw(NI_INTF_RST, pcs_rst, 0)?;
++    ms(1);
++    ne.rmw(pcs + PCS_SXG_INTR_CFG, 0, PCS_SXG_INTR_CFG_B31)?;
++    ne.wr(pcs + PCS_LINKSPDCTL, rate.linkspdctl())?;
++    ne.wr(pcs + PCS_MODE_45C, 0)?;
++    ne.rmw(
++        pcs + PCS_SPEED_CTRL,
++        PCS_SPEED_CODE | PCS_SPEED_LATCH,
++        rate.code(),
++    )?;
++    ms(1);
++    ne.rmw(pcs + PCS_SPEED_CTRL, 0, PCS_SPEED_LATCH)?;
++    ms(1);
++
++    ne.rmw(sds + SERDES_RG_028, SERDES_RG_028_B15, 0)?;
++    ms(1);
++    Ok(())
++}
++
++/// Whether the PCS of XFI port `x` reports a link, at the rate it is
++/// programmed for.
++pub(crate) fn link(ne: &Engine, x: u32) -> Result<bool> {
++    if ne.rd(NI_INTF_RST)? & ni_xfi_pcs_rst(x) != 0 {
++        return Ok(false);
++    }
++    let pcs = pcs(x);
++    Ok(if ne.rd(pcs + PCS_LINKSPDCTL)? & PCS_LINKSPDCTL_1G != 0 {
++        ne.rd(pcs + PCS_STATUS_1G)? & PCS_STATUS_1G_LINK != 0
++    } else {
++        ne.rd(pcs + PCS_STATUS_10G)? & PCS_STATUS_10G_LINK != 0
++    })
++}

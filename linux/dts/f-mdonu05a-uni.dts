@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Free F-MDONU05A, user port: the line rate follows the module in the cage
+ * (10GBASE-R or 1000BASE-X), which is hot-pluggable.
+ *
+ * The loss-of-signal and transmit-fault pins of the cage are not known to
+ * reach a GPIO; the link state comes from the PCS.
+ */
+/dts-v1/;
+
+#include "f-mdonu05a-uni.dtsi"
+
+/ {
+	sfp_uni: sfp-uni {
+		compatible = "sff,sfp";
+		i2c-bus = <&i2c_uni>;
+		mod-def0-gpios = <&gpio 9 GPIO_ACTIVE_LOW>;
+		tx-disable-gpios = <&gpio 4 GPIO_ACTIVE_HIGH>;
+	};
+};
+
+&uni {
+	sfp = <&sfp_uni>;
+};

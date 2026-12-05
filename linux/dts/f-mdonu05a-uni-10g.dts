@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Free F-MDONU05A, user port forced to 10GBASE-R whatever the module or
+ * cable in the cage announces. The cage is not managed: its transmitter is
+ * always enabled and the module EEPROM is exposed as plain EEPROMs.
+ */
+/dts-v1/;
+
+#include "f-mdonu05a-uni.dtsi"
+
+&gpio {
+	uni-sfp-tx-enable-hog {
+		gpio-hog;
+		gpios = <4 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "uni-sfp-tx-disable";
+	};
+};
+
+&i2c_uni {
+	eeprom@50 {
+		compatible = "atmel,24c02";
+		reg = <0x50>;
+		label = "uni-sfp-id";
+		read-only;
+	};
+
+	eeprom@51 {
+		compatible = "atmel,24c02";
+		reg = <0x51>;
+		label = "uni-sfp-diag";
+		read-only;
+	};
+};

@@ -1,7 +1,7 @@
-From 11d92de1096cf3c73d3cce1759596ef435ea1896 Mon Sep 17 00:00:00 2001
+From 4cd753317606aadbeb6c8afbf3b07344ff37de4e Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Sat, 5 Dec 2026 06:25:37 +0100
-Subject: [PATCH 16/19] rust: net: add minimal network device abstractions
+Date: Sat, 5 Dec 2026 07:26:40 +0100
+Subject: [PATCH 16/22] rust: net: add minimal network device abstractions
 
 Add the abstractions a simple management-class MAC driver needs, on top of the
 existing Rust PHY abstractions: a network device (allocation with private

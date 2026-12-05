@@ -1,0 +1,581 @@
+From fb392475186f1db90f8dede0df3610fe722afa59 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 5 Dec 2026 07:26:41 +0100
+Subject: [PATCH 18/22] rust: net: add interrupts, coherent buffers and port
+ naming
+
+Extend the network device abstractions with what a driver for a port of a
+multi-port device needs.
+
+A device can request an interrupt line whose handler is a method of the
+driver, called with the device and its private data: the handler typically
+masks the source in the device and schedules NAPI. The line is requested when
+the interface is brought up and released when the handle is dropped.
+
+A DmaBuf is a coherent DMA allocation that holds a reference to its device
+instead of borrowing it, so that rings, descriptor FIFOs and bounce buffers
+can live in the private data of the network device. Its accessors are
+bounds-checked.
+
+The entry points of link management (ethtool link settings, MII ioctl) become
+a constant of the driver, phylib by default, so that another layer can provide
+them. A device can be named and can take its station address from a firmware
+node other than the one of its parent device.
+
+---
+ rust/helpers/helpers.c    |   1 +
+ rust/helpers/net/dev.c    |  37 ++++++++
+ rust/helpers/net/dmabuf.c |  32 +++++++
+ rust/kernel/net/dev.rs    | 155 ++++++++++++++++++++++++++++++--
+ rust/kernel/net/dmabuf.rs | 182 ++++++++++++++++++++++++++++++++++++++
+ rust/kernel/net/mod.rs    |   4 +
+ rust/kernel/net/skb.rs    |   2 +-
+ 7 files changed, 406 insertions(+), 7 deletions(-)
+ create mode 100644 rust/helpers/net/dmabuf.c
+ create mode 100644 rust/kernel/net/dmabuf.rs
+
+diff --git a/rust/helpers/helpers.c b/rust/helpers/helpers.c
+index 745c9f8b9..9b111ad6c 100644
+--- a/rust/helpers/helpers.c
++++ b/rust/helpers/helpers.c
+@@ -78,6 +78,7 @@
+ #include "mm.c"
+ #include "mutex.c"
+ #include "net/dev.c"
++#include "net/dmabuf.c"
+ #include "net/genetlink.c"
+ #include "of.c"
+ #include "page.c"
+diff --git a/rust/helpers/net/dev.c b/rust/helpers/net/dev.c
+index 4706f7316..a5357569f 100644
+--- a/rust/helpers/net/dev.c
++++ b/rust/helpers/net/dev.c
+@@ -13,7 +13,10 @@
+ #include <linux/etherdevice.h>
+ #include <linux/ethtool.h>
+ #include <linux/skbuff.h>
++#include <linux/interrupt.h>
++#include <linux/of_net.h>
+ #include <linux/phy.h>
++#include <linux/property.h>
+ #include <net/gro.h>
+ 
+ #ifdef CONFIG_NET
+@@ -262,6 +265,40 @@ __rust_helper void rust_helper_dev_kfree_skb_any(struct sk_buff *skb)
+ 	dev_kfree_skb_any(skb);
+ }
+ 
++/* Naming, interrupts and firmware-node helpers for multi-port drivers. */
++
++__rust_helper void rust_helper_netdev_set_name(struct net_device *dev,
++					       const char *name)
++{
++	strscpy(dev->name, name, sizeof(dev->name));
++}
++
++__rust_helper int rust_helper_fwnode_get_ethdev_address(struct fwnode_handle *fwnode,
++							struct net_device *dev)
++{
++	return of_get_ethdev_address(to_of_node(fwnode), dev);
++}
++
++__rust_helper void rust_helper_netdev_set_fwnode(struct net_device *dev,
++						 struct fwnode_handle *fwnode)
++{
++	device_set_node(&dev->dev, fwnode);
++}
++
++__rust_helper int rust_helper_netdev_request_irq(unsigned int irq,
++						 irq_handler_t handler,
++						 const char *name,
++						 struct net_device *dev)
++{
++	return request_irq(irq, handler, 0, name, dev);
++}
++
++__rust_helper void rust_helper_netdev_free_irq(unsigned int irq,
++					       struct net_device *dev)
++{
++	free_irq(irq, dev);
++}
++
+ /*
+  * net_device statistics. Updated without extra locking, as the C driver does
+  * on the NAPI and transmit paths which the core serialises.
+diff --git a/rust/helpers/net/dmabuf.c b/rust/helpers/net/dmabuf.c
+new file mode 100644
+index 000000000..66520868a
+--- /dev/null
++++ b/rust/helpers/net/dmabuf.c
+@@ -0,0 +1,32 @@
++// SPDX-License-Identifier: GPL-2.0
++
++/*
++ * Helpers for the coherent DMA buffer of the network abstractions.
++ */
++
++#include <linux/device.h>
++#include <linux/dma-mapping.h>
++#include <linux/string.h>
++
++__rust_helper void *rust_helper_net_dma_alloc(struct device *dev, size_t size,
++					      dma_addr_t *handle)
++{
++	return dma_alloc_coherent(dev, size, handle, GFP_KERNEL);
++}
++
++__rust_helper void rust_helper_net_dma_free(struct device *dev, size_t size,
++					    void *cpu, dma_addr_t handle)
++{
++	dma_free_coherent(dev, size, cpu, handle);
++}
++
++__rust_helper void rust_helper_net_dma_copy(void *dst, const void *src,
++					    size_t len)
++{
++	memcpy(dst, src, len);
++}
++
++__rust_helper void rust_helper_net_dma_zero(void *dst, size_t len)
++{
++	memset(dst, 0, len);
++}
+diff --git a/rust/kernel/net/dev.rs b/rust/kernel/net/dev.rs
+index be0e5237c..d8d1d4a1c 100644
+--- a/rust/kernel/net/dev.rs
++++ b/rust/kernel/net/dev.rs
+@@ -44,7 +44,7 @@ impl Device {
+     /// # Safety
+     ///
+     /// `ptr` must point at a valid `net_device` for the duration of `'a`.
+-    unsafe fn from_raw<'a>(ptr: *mut bindings::net_device) -> &'a Self {
++    pub(crate) unsafe fn from_raw<'a>(ptr: *mut bindings::net_device) -> &'a Self {
+         // CAST: transparent wrapper.
+         unsafe { &*ptr.cast::<Self>() }
+     }
+@@ -128,6 +128,51 @@ pub fn read_of_addr(&self, dev: &device::Device) -> Result<bool> {
+         }
+     }
+ 
++    /// Sets the interface name, before registration. A `%d` in the name is
++    /// replaced by a unit number at registration.
++    pub fn set_name(&self, name: &CStr) {
++        // SAFETY: valid, not yet registered device; NUL-terminated name.
++        unsafe { bindings::netdev_set_name(self.as_raw(), name.as_char_ptr()) };
++    }
++
++    /// Reads the station address from a firmware node (a port node of a
++    /// multi-port device), if present.
++    ///
++    /// Returns `Ok(true)` if one was found and set.
++    pub fn read_fwnode_addr(&self, fwnode: &device::property::FwNode) -> Result<bool> {
++        // SAFETY: valid device and firmware node; the call sets the address
++        // on success.
++        let ret =
++            unsafe { bindings::fwnode_get_ethdev_address(fwnode.as_raw(), self.as_raw()) };
++        match ret {
++            0 => Ok(true),
++            e if e == -(bindings::EPROBE_DEFER as i32) => Err(Error::from_errno(e)),
++            _ => Ok(false),
++        }
++    }
++
++    /// Requests interrupt line `irq` for this device, with [`Driver::irq`] as
++    /// the handler. Meant to be called when the interface is brought up, with
++    /// the returned handle dropped when it is brought down.
++    pub fn request_irq<T: Driver>(&self, irq: u32, name: &'static CStr) -> Result<NapiIrq> {
++        // SAFETY: valid device whose private data is live (the device is
++        // registered); the handler has the C signature and receives the
++        // device back as its cookie.
++        to_result(unsafe {
++            bindings::netdev_request_irq(
++                irq,
++                Some(Adapter::<T>::irq_cb),
++                name.as_char_ptr(),
++                self.as_raw(),
++            )
++        })?;
++        // SAFETY: `as_raw` never returns null.
++        Ok(NapiIrq {
++            irq,
++            ndev: unsafe { NonNull::new_unchecked(self.as_raw()) },
++        })
++    }
++
+     /// Sets the minimum and maximum MTU.
+     pub fn set_mtu_range(&self, min: u32, max: u32) {
+         // SAFETY: valid device.
+@@ -308,6 +353,66 @@ pub fn update_bits(&self, reg: u32, mask: u32, val: u32) -> Result {
+     }
+ }
+ 
++/// An interrupt line requested with [`Device::request_irq`].
++///
++/// Dropping it releases the line, waiting for a running handler. This may
++/// sleep.
++///
++/// # Invariants
++///
++/// `irq` is requested with `ndev` as its cookie until dropped.
++pub struct NapiIrq {
++    irq: u32,
++    ndev: NonNull<bindings::net_device>,
++}
++
++// SAFETY: releasing an interrupt line is safe from any thread.
++unsafe impl Send for NapiIrq {}
++unsafe impl Sync for NapiIrq {}
++
++impl Drop for NapiIrq {
++    fn drop(&mut self) {
++        // SAFETY: requested with this cookie by the invariant.
++        unsafe { bindings::netdev_free_irq(self.irq, self.ndev.as_ptr()) };
++    }
++}
++
++/// The link-management entry points of a device: the `ethtool` link settings
++/// and the MII ioctl. They are plain C callbacks so that the layer managing
++/// the link (phylib, phylink) can provide them.
++pub struct LinkOps {
++    /// `ethtool_ops::get_link_ksettings`.
++    pub get_link_ksettings: Option<
++        unsafe extern "C" fn(
++            *mut bindings::net_device,
++            *mut bindings::ethtool_link_ksettings,
++        ) -> c_int,
++    >,
++    /// `ethtool_ops::set_link_ksettings`.
++    pub set_link_ksettings: Option<
++        unsafe extern "C" fn(
++            *mut bindings::net_device,
++            *const bindings::ethtool_link_ksettings,
++        ) -> c_int,
++    >,
++    /// `ethtool_ops::nway_reset`.
++    pub nway_reset: Option<unsafe extern "C" fn(*mut bindings::net_device) -> c_int>,
++    /// `net_device_ops::ndo_eth_ioctl`.
++    pub eth_ioctl: Option<
++        unsafe extern "C" fn(*mut bindings::net_device, *mut bindings::ifreq, c_int) -> c_int,
++    >,
++}
++
++impl LinkOps {
++    /// The link is managed by phylib, through [`Device::connect_phy`].
++    pub const PHYLIB: Self = Self {
++        get_link_ksettings: Some(bindings::phy_ethtool_get_link_ksettings),
++        set_link_ksettings: Some(bindings::phy_ethtool_set_link_ksettings),
++        nway_reset: Some(bindings::phy_ethtool_nway_reset),
++        eth_ioctl: Some(bindings::phy_do_ioctl_running),
++    };
++}
++
+ /// A driver for a network device.
+ pub trait Driver: Sized {
+     /// Private data stored inside the device.
+@@ -319,6 +424,9 @@ pub trait Driver: Sized {
+     /// Names of the private statistics, in the order [`Driver::stat`] uses.
+     const STAT_NAMES: &'static [&'static CStr] = &[];
+ 
++    /// Who manages the link. phylib by default.
++    const LINK_OPS: LinkOps = LinkOps::PHYLIB;
++
+     /// Returns the NAPI context embedded in the private data.
+     fn napi(data: &Self::Data) -> &Napi;
+ 
+@@ -344,7 +452,17 @@ pub trait Driver: Sized {
+     fn poll(dev: &Device, data: &Self::Data, napi: &Napi, budget: i32) -> i32;
+ 
+     /// Reacts to a link change reported by phylib.
+-    fn adjust_link(dev: &Device, data: &Self::Data);
++    fn adjust_link(dev: &Device, data: &Self::Data) {
++        let _ = (dev, data);
++    }
++
++    /// Handles an interrupt requested with [`Device::request_irq`], in hard
++    /// interrupt context: typically masks the source in the device and
++    /// schedules NAPI. Returns whether the interrupt was for this device.
++    fn irq(dev: &Device, data: &Self::Data) -> bool {
++        let _ = (dev, data);
++        false
++    }
+ 
+     /// Reads the private statistic at `index`.
+     fn stat(data: &Self::Data, index: usize) -> u64 {
+@@ -353,6 +471,19 @@ fn stat(data: &Self::Data, index: usize) -> u64 {
+     }
+ }
+ 
++/// Returns the device and the private data behind a raw `net_device`.
++///
++/// # Safety
++///
++/// `ndev` must be a valid device registered for driver `T`, whose private
++/// area holds a live `T::Data`, for the duration of `'a`.
++pub(crate) unsafe fn dev_and_data<'a, T: Driver>(
++    ndev: *mut bindings::net_device,
++) -> (&'a Device, &'a T::Data) {
++    // SAFETY: by the contract of this function.
++    unsafe { (Device::from_raw(ndev), Adapter::<T>::data(ndev)) }
++}
++
+ /// Dispatches C callbacks to a [`Driver`].
+ struct Adapter<T: Driver>(PhantomData<T>);
+ 
+@@ -444,6 +575,18 @@ unsafe fn data<'a>(ndev: *mut bindings::net_device) -> &'a T::Data {
+         T::poll(dev, data, napi, budget)
+     }
+ 
++    unsafe extern "C" fn irq_cb(_irq: c_int, cookie: *mut c_void) -> bindings::irqreturn_t {
++        let ndev = cookie.cast::<bindings::net_device>();
++        // SAFETY: the cookie is the device the line was requested for, which
++        // is registered with live private data until the line is released.
++        let (dev, data) = unsafe { (Device::from_raw(ndev), Self::data(ndev)) };
++        if T::irq(dev, data) {
++            bindings::irqreturn_t(bindings::irqreturn::IRQ_HANDLED.0)
++        } else {
++            bindings::irqreturn_t(bindings::irqreturn::IRQ_NONE.0)
++        }
++    }
++
+     unsafe extern "C" fn adjust_link_cb(ndev: *mut bindings::net_device) {
+         // SAFETY: as above.
+         let (dev, data) = unsafe { (Device::from_raw(ndev), Self::data(ndev)) };
+@@ -516,7 +659,7 @@ unsafe fn data<'a>(ndev: *mut bindings::net_device) -> &'a T::Data {
+         ndo_set_mac_address: Some(Self::set_mac_address_cb),
+         ndo_validate_addr: Some(bindings::eth_validate_addr),
+         ndo_tx_timeout: Some(Self::tx_timeout_cb),
+-        ndo_eth_ioctl: Some(bindings::phy_do_ioctl_running),
++        ndo_eth_ioctl: T::LINK_OPS.eth_ioctl,
+         // SAFETY: zero-initialises the remaining optional callbacks to `None`.
+         ..unsafe { core::mem::MaybeUninit::<bindings::net_device_ops>::zeroed().assume_init() }
+     };
+@@ -524,9 +667,9 @@ unsafe fn data<'a>(ndev: *mut bindings::net_device) -> &'a T::Data {
+     const ETHTOOL_OPS: bindings::ethtool_ops = bindings::ethtool_ops {
+         get_drvinfo: Some(Self::get_drvinfo_cb),
+         get_link: Some(bindings::ethtool_op_get_link),
+-        get_link_ksettings: Some(bindings::phy_ethtool_get_link_ksettings),
+-        set_link_ksettings: Some(bindings::phy_ethtool_set_link_ksettings),
+-        nway_reset: Some(bindings::phy_ethtool_nway_reset),
++        get_link_ksettings: T::LINK_OPS.get_link_ksettings,
++        set_link_ksettings: T::LINK_OPS.set_link_ksettings,
++        nway_reset: T::LINK_OPS.nway_reset,
+         get_sset_count: Some(Self::get_sset_count_cb),
+         get_strings: Some(Self::get_strings_cb),
+         get_ethtool_stats: Some(Self::get_ethtool_stats_cb),
+diff --git a/rust/kernel/net/dmabuf.rs b/rust/kernel/net/dmabuf.rs
+new file mode 100644
+index 000000000..a01d2cb0b
+--- /dev/null
++++ b/rust/kernel/net/dmabuf.rs
+@@ -0,0 +1,182 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! A coherent DMA buffer owned by a network driver.
++//!
++//! Rings, descriptor FIFOs and bounce buffers of a network device live as long
++//! as the device's private data, which sits inside the C `net_device` and has
++//! no lifetime parameter. [`DmaBuf`] therefore keeps a reference to the device
++//! it was allocated for instead of borrowing it, and frees the memory when it
++//! is dropped. The driver must drop it before the device is unbound, which the
++//! network device registration guarantees for anything stored in the private
++//! data.
++//!
++//! All accessors are bounds-checked and take `&self`: the memory is shared
++//! with the hardware, so the driver, not the type system, orders the accesses.
++
++use crate::{bindings, device, error::*, prelude::*, sync::aref::ARef};
++use core::ptr::NonNull;
++
++/// A zeroed, coherent DMA allocation.
++///
++/// # Invariants
++///
++/// `cpu` points at `size` bytes obtained from `dma_alloc_coherent()` for
++/// `dev`, with bus address `dma`, until the value is dropped.
++pub struct DmaBuf {
++    dev: ARef<device::Device>,
++    cpu: NonNull<u8>,
++    dma: bindings::dma_addr_t,
++    size: usize,
++}
++
++// SAFETY: the buffer is plain memory; accesses are raw copies.
++unsafe impl Send for DmaBuf {}
++// SAFETY: as above; concurrent accesses are ordered by the driver's protocol
++// with the hardware and never create references to the memory.
++unsafe impl Sync for DmaBuf {}
++
++impl DmaBuf {
++    /// Allocates `size` zeroed bytes for `dev`.
++    pub fn alloc(dev: &device::Device, size: usize) -> Result<Self> {
++        let mut dma: bindings::dma_addr_t = 0;
++        // SAFETY: valid device; `dma` is a valid out pointer.
++        let cpu = unsafe { bindings::net_dma_alloc(dev.as_raw(), size, &mut dma) };
++        let cpu = NonNull::new(cpu.cast::<u8>()).ok_or(ENOMEM)?;
++        // SAFETY: `cpu` is valid for `size` bytes.
++        unsafe { bindings::net_dma_zero(cpu.as_ptr().cast(), size) };
++        Ok(Self {
++            dev: dev.into(),
++            cpu,
++            dma,
++            size,
++        })
++    }
++
++    /// The size of the buffer, in bytes.
++    pub fn size(&self) -> usize {
++        self.size
++    }
++
++    /// The bus address of byte `offset`, for a device with 32-bit addressing.
++    pub fn dma_addr32(&self, offset: usize) -> Result<u32> {
++        if offset >= self.size {
++            return Err(EINVAL);
++        }
++        u32::try_from(self.dma + offset as bindings::dma_addr_t).map_err(|_| ERANGE)
++    }
++
++    /// The offset in the buffer of bus address `addr`, if it falls inside.
++    pub fn offset_of(&self, addr: u32) -> Option<usize> {
++        let addr = addr as bindings::dma_addr_t;
++        if addr >= self.dma && addr - self.dma < self.size as bindings::dma_addr_t {
++            Some((addr - self.dma) as usize)
++        } else {
++            None
++        }
++    }
++
++    fn check(&self, offset: usize, len: usize) -> Result {
++        match offset.checked_add(len) {
++            Some(end) if end <= self.size => Ok(()),
++            _ => Err(EINVAL),
++        }
++    }
++
++    /// Reads the little-endian word at `offset`.
++    pub fn read32(&self, offset: usize) -> Result<u32> {
++        self.check(offset, 4)?;
++        let mut b = [0u8; 4];
++        // SAFETY: in bounds by the check above; `b` is four writable bytes.
++        unsafe {
++            bindings::net_dma_copy(
++                b.as_mut_ptr().cast(),
++                self.cpu.as_ptr().add(offset).cast(),
++                4,
++            )
++        };
++        Ok(u32::from_le_bytes(b))
++    }
++
++    /// Writes the little-endian word `value` at `offset`.
++    pub fn write32(&self, value: u32, offset: usize) -> Result {
++        self.check(offset, 4)?;
++        let b = value.to_le_bytes();
++        // SAFETY: in bounds by the check above.
++        unsafe {
++            bindings::net_dma_copy(self.cpu.as_ptr().add(offset).cast(), b.as_ptr().cast(), 4)
++        };
++        Ok(())
++    }
++
++    /// Copies `dst.len()` bytes starting at `offset` out of the buffer.
++    pub fn copy_to(&self, offset: usize, dst: &mut [u8]) -> Result {
++        self.check(offset, dst.len())?;
++        // SAFETY: in bounds by the check above; `dst` is writable.
++        unsafe {
++            bindings::net_dma_copy(
++                dst.as_mut_ptr().cast(),
++                self.cpu.as_ptr().add(offset).cast(),
++                dst.len(),
++            )
++        };
++        Ok(())
++    }
++
++    /// Copies `src` into the buffer at `offset`.
++    pub fn copy_from(&self, offset: usize, src: &[u8]) -> Result {
++        self.check(offset, src.len())?;
++        // SAFETY: in bounds by the check above.
++        unsafe {
++            bindings::net_dma_copy(
++                self.cpu.as_ptr().add(offset).cast(),
++                src.as_ptr().cast(),
++                src.len(),
++            )
++        };
++        Ok(())
++    }
++
++    /// Zeroes `len` bytes at `offset`.
++    pub fn zero(&self, offset: usize, len: usize) -> Result {
++        self.check(offset, len)?;
++        // SAFETY: in bounds by the check above.
++        unsafe { bindings::net_dma_zero(self.cpu.as_ptr().add(offset).cast(), len) };
++        Ok(())
++    }
++
++    /// Copies `len` bytes of a socket buffer, from `skb_offset`, into the
++    /// buffer at `offset`.
++    pub fn copy_from_skb(
++        &self,
++        offset: usize,
++        skb: &crate::net::skb::SkBuffRef,
++        skb_offset: u32,
++        len: usize,
++    ) -> Result {
++        self.check(offset, len)?;
++        // SAFETY: the destination is in bounds by the check above; the C
++        // function checks the source range against the socket buffer.
++        to_result(unsafe {
++            bindings::skb_copy_bits(
++                skb.as_raw(),
++                skb_offset as i32,
++                self.cpu.as_ptr().add(offset).cast(),
++                len as i32,
++            )
++        })
++    }
++}
++
++impl Drop for DmaBuf {
++    fn drop(&mut self) {
++        // SAFETY: by the invariant this is a live allocation of `dev`.
++        unsafe {
++            bindings::net_dma_free(
++                self.dev.as_raw(),
++                self.size,
++                self.cpu.as_ptr().cast(),
++                self.dma,
++            )
++        };
++    }
++}
+diff --git a/rust/kernel/net/mod.rs b/rust/kernel/net/mod.rs
+index 6123be279..3d0189705 100644
+--- a/rust/kernel/net/mod.rs
++++ b/rust/kernel/net/mod.rs
+@@ -8,7 +8,11 @@
+ #[cfg(CONFIG_RUST_NETDEV_ABSTRACTIONS)]
+ pub mod dev;
+ #[cfg(CONFIG_RUST_NETDEV_ABSTRACTIONS)]
++pub mod dmabuf;
++#[cfg(CONFIG_RUST_NETDEV_ABSTRACTIONS)]
+ pub mod napi;
++#[cfg(CONFIG_RUST_PHYLINK_ABSTRACTIONS)]
++pub mod phylink;
+ #[cfg(CONFIG_RUST_NETDEV_ABSTRACTIONS)]
+ pub mod poll;
+ #[cfg(CONFIG_RUST_NETDEV_ABSTRACTIONS)]
+diff --git a/rust/kernel/net/skb.rs b/rust/kernel/net/skb.rs
+index b66eb594a..6fc96b4c4 100644
+--- a/rust/kernel/net/skb.rs
++++ b/rust/kernel/net/skb.rs
+@@ -113,7 +113,7 @@ pub(crate) unsafe fn from_raw<'a>(ptr: *mut bindings::sk_buff) -> &'a Self {
+         unsafe { &*ptr.cast::<Self>() }
+     }
+ 
+-    fn as_raw(&self) -> *mut bindings::sk_buff {
++    pub(crate) fn as_raw(&self) -> *mut bindings::sk_buff {
+         core::ptr::from_ref(&self.0).cast_mut()
+     }
+ 

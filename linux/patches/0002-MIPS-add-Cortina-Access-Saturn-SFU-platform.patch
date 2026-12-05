@@ -1,7 +1,7 @@
-From 06f09e0bb025ac38768b28502c916a6a1e98776e Mon Sep 17 00:00:00 2001
+From b0f0ce8f3c0a9b6bf49553c53b25c8384da13365 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Sat, 5 Dec 2026 06:25:35 +0100
-Subject: [PATCH 02/19] MIPS: add Cortina Access Saturn SFU platform
+Date: Sat, 5 Dec 2026 07:26:38 +0100
+Subject: [PATCH 02/22] MIPS: add Cortina Access Saturn SFU platform
 
 Add the MACH_CORTINA_SATURN platform for the Cortina Access "Saturn SFU"
 (CA8271x). The board is described by a device tree, passed by the bootloader
@@ -16,7 +16,8 @@ drops the code for the optional features of later architecture revisions.
 
 ---
  arch/mips/Kbuild.platforms                    |  1 +
- arch/mips/Kconfig                             | 21 +++++
+ arch/mips/Kconfig                             | 22 +++++
+ arch/mips/cortina-saturn/Kconfig              | 14 +++
  arch/mips/cortina-saturn/Makefile             |  6 ++
  arch/mips/cortina-saturn/Platform             |  9 ++
  arch/mips/cortina-saturn/early_printk.c       | 24 +++++
@@ -26,7 +27,8 @@ drops the code for the optional features of later architecture revisions.
  arch/mips/cortina-saturn/time.c               | 37 ++++++++
  arch/mips/cortina-saturn/wbflush.c            | 22 +++++
  .../cpu-feature-overrides.h                   | 93 +++++++++++++++++++
- 11 files changed, 339 insertions(+)
+ 12 files changed, 354 insertions(+)
+ create mode 100644 arch/mips/cortina-saturn/Kconfig
  create mode 100644 arch/mips/cortina-saturn/Makefile
  create mode 100644 arch/mips/cortina-saturn/Platform
  create mode 100644 arch/mips/cortina-saturn/early_printk.c
@@ -50,7 +52,7 @@ index 41a00fa86..8ba0870c3 100644
  platform-$(CONFIG_MACH_DECSTATION)	+= dec/
  platform-$(CONFIG_ECONET)		+= econet/
 diff --git a/arch/mips/Kconfig b/arch/mips/Kconfig
-index 58c7b4b98..67b74c2e9 100644
+index 58c7b4b98..2a32cf638 100644
 --- a/arch/mips/Kconfig
 +++ b/arch/mips/Kconfig
 @@ -1049,6 +1049,27 @@ config CAVIUM_OCTEON_SOC
@@ -81,6 +83,34 @@ index 58c7b4b98..67b74c2e9 100644
  endchoice
  
  source "arch/mips/alchemy/Kconfig"
+@@ -1057,6 +1078,7 @@ source "arch/mips/ath79/Kconfig"
+ source "arch/mips/bcm47xx/Kconfig"
+ source "arch/mips/bcm63xx/Kconfig"
+ source "arch/mips/bmips/Kconfig"
++source "arch/mips/cortina-saturn/Kconfig"
+ source "arch/mips/econet/Kconfig"
+ source "arch/mips/generic/Kconfig"
+ source "arch/mips/ingenic/Kconfig"
+diff --git a/arch/mips/cortina-saturn/Kconfig b/arch/mips/cortina-saturn/Kconfig
+new file mode 100644
+index 000000000..878f4a6a0
+--- /dev/null
++++ b/arch/mips/cortina-saturn/Kconfig
+@@ -0,0 +1,14 @@
++# SPDX-License-Identifier: GPL-2.0
++if MACH_CORTINA_SATURN
++
++config CORTINA_SATURN_BUILTIN_DTB_NAME
++	string "Built-in device tree"
++	depends on BUILTIN_DTB
++	default "f-mdonu05a"
++	help
++	  Name, without extension, of the device tree source of
++	  arch/mips/boot/dts/cortina that the kernel uses when the bootloader
++	  passes none, which is the case of a bootloader that can only jump
++	  to an address.
++
++endif
 diff --git a/arch/mips/cortina-saturn/Makefile b/arch/mips/cortina-saturn/Makefile
 new file mode 100644
 index 000000000..7ae944d4e

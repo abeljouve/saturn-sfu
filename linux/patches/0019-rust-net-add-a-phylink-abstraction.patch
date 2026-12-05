@@ -1,0 +1,542 @@
+From d5d652f93f6e7cfde22057e43461b81b6a93b211 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 5 Dec 2026 07:26:41 +0100
+Subject: [PATCH 19/22] rust: net: add a phylink abstraction
+
+Let a Rust MAC driver hand its link to phylink: a serdes port facing an SFP
+cage, a fixed link, a link whose interface mode changes with the module.
+
+The driver embeds a Phylink in the private data of its network device and
+implements the Mac trait: program the PCS and serdes for an interface mode,
+report the link state of the PCS, start and stop the MAC. The abstraction
+models one MAC with one built-in PCS, polled for its state; pause, EEE and
+separate PCS devices are left out. It provides the ethtool and ioctl entry
+points of the device.
+
+Gated by CONFIG_RUST_PHYLINK_ABSTRACTIONS, selected by the drivers that use
+it.
+
+---
+ net/Kconfig                     |   9 +
+ rust/bindings/bindings_helper.h |   1 +
+ rust/helpers/helpers.c          |   1 +
+ rust/helpers/net/phylink.c      |  72 ++++++
+ rust/kernel/net/phylink.rs      | 386 ++++++++++++++++++++++++++++++++
+ 5 files changed, 469 insertions(+)
+ create mode 100644 rust/helpers/net/phylink.c
+ create mode 100644 rust/kernel/net/phylink.rs
+
+diff --git a/net/Kconfig b/net/Kconfig
+index a64bc8e13..ec906d5f6 100644
+--- a/net/Kconfig
++++ b/net/Kconfig
+@@ -35,6 +35,15 @@ config RUST_NETDEV_ABSTRACTIONS
+ 	  operations, NAPI receive, socket buffers and a phylib attachment. It
+ 	  is selected by the Rust network drivers that use it.
+ 
++config RUST_PHYLINK_ABSTRACTIONS
++	bool
++	depends on RUST_NETDEV_ABSTRACTIONS
++	select PHYLINK
++	help
++	  Adds the abstraction a Rust network driver needs to have phylink
++	  manage the link of a MAC with a built-in PCS, such as a serdes port
++	  facing an SFP cage. It is selected by the drivers that use it.
++
+ config WANT_COMPAT_NETLINK_MESSAGES
+ 	bool
+ 	help
+diff --git a/rust/bindings/bindings_helper.h b/rust/bindings/bindings_helper.h
+index 35cf9be04..714805a8c 100644
+--- a/rust/bindings/bindings_helper.h
++++ b/rust/bindings/bindings_helper.h
+@@ -81,6 +81,7 @@
+ #include <linux/of_net.h>
+ #include <linux/pci.h>
+ #include <linux/phy.h>
++#include <linux/phylink.h>
+ #include <linux/pid_namespace.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_opp.h>
+diff --git a/rust/helpers/helpers.c b/rust/helpers/helpers.c
+index 9b111ad6c..b59f5a6ef 100644
+--- a/rust/helpers/helpers.c
++++ b/rust/helpers/helpers.c
+@@ -80,6 +80,7 @@
+ #include "net/dev.c"
+ #include "net/dmabuf.c"
+ #include "net/genetlink.c"
++#include "net/phylink.c"
+ #include "of.c"
+ #include "page.c"
+ #include "pci.c"
+diff --git a/rust/helpers/net/phylink.c b/rust/helpers/net/phylink.c
+new file mode 100644
+index 000000000..e6b2694a7
+--- /dev/null
++++ b/rust/helpers/net/phylink.c
+@@ -0,0 +1,72 @@
++// SPDX-License-Identifier: GPL-2.0
++
++/*
++ * Helpers for the phylink abstraction.
++ *
++ * The phylink configuration, PCS and link state structures are filled through
++ * bitmap macros and bit-fields, which a Rust caller cannot use directly.
++ */
++
++#include <linux/netdevice.h>
++#include <linux/phylink.h>
++#include <linux/property.h>
++
++#ifdef CONFIG_PHYLINK
++
++__rust_helper void rust_helper_phylink_config_init(struct phylink_config *config,
++						   struct net_device *dev,
++						   unsigned long mac_capabilities)
++{
++	memset(config, 0, sizeof(*config));
++	config->dev = &dev->dev;
++	config->type = PHYLINK_NETDEV;
++	config->mac_capabilities = mac_capabilities;
++}
++
++__rust_helper void rust_helper_phylink_pcs_init(struct phylink_pcs *pcs,
++						const struct phylink_pcs_ops *ops,
++						bool poll)
++{
++	memset(pcs, 0, sizeof(*pcs));
++	pcs->ops = ops;
++	pcs->poll = poll;
++}
++
++__rust_helper void rust_helper_phylink_add_interface(struct phylink_config *config,
++						     struct phylink_pcs *pcs,
++						     phy_interface_t interface)
++{
++	__set_bit(interface, config->supported_interfaces);
++	__set_bit(interface, pcs->supported_interfaces);
++}
++
++__rust_helper struct net_device *
++rust_helper_phylink_config_netdev(const struct phylink_config *config)
++{
++	return to_net_dev(config->dev);
++}
++
++__rust_helper int rust_helper_phylink_fwnode_interface(struct fwnode_handle *fwnode)
++{
++	return fwnode_get_phy_mode(fwnode);
++}
++
++__rust_helper phy_interface_t
++rust_helper_phylink_state_interface(const struct phylink_link_state *state)
++{
++	return state->interface;
++}
++
++__rust_helper void rust_helper_phylink_state_set(struct phylink_link_state *state,
++						 bool link, bool an_complete,
++						 int speed, int duplex)
++{
++	state->link = link;
++	state->an_complete = an_complete;
++	if (link) {
++		state->speed = speed;
++		state->duplex = duplex;
++	}
++}
++
++#endif /* CONFIG_PHYLINK */
+diff --git a/rust/kernel/net/phylink.rs b/rust/kernel/net/phylink.rs
+new file mode 100644
+index 000000000..a56767e25
+--- /dev/null
++++ b/rust/kernel/net/phylink.rs
+@@ -0,0 +1,386 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! phylink, for a MAC whose PCS is part of the same device.
++//!
++//! phylink manages the link of a MAC that has no fixed PHY: a serdes port
++//! facing an SFP cage, a fixed link, a PHY that can change interface mode. A
++//! driver embeds a [`Phylink`] in the private data of its network device and
++//! implements [`Mac`]; phylink then calls back when the interface mode must
++//! be programmed and when the link comes up or goes down, and polls the PCS
++//! for the link state.
++//!
++//! This models one MAC with one built-in PCS, which is what a simple serdes
++//! port needs. A separate PCS device, several PCS per MAC, pause and EEE
++//! negotiation are out of scope.
++//!
++//! C header: [`include/linux/phylink.h`](srctree/include/linux/phylink.h).
++
++use crate::net::dev::{self, Device, LinkOps};
++use crate::{
++    bindings, device::property::FwNode, error::*, prelude::*, sync::aref::ARef, types::Opaque,
++};
++use core::marker::PhantomData;
++
++/// An interface mode (`phy_interface_t`).
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub struct Interface(bindings::phy_interface_t);
++
++impl Interface {
++    /// 1000BASE-X.
++    pub const BASEX_1000: Self = Self(bindings::phy_interface_t_PHY_INTERFACE_MODE_1000BASEX);
++    /// 2500BASE-X.
++    pub const BASEX_2500: Self = Self(bindings::phy_interface_t_PHY_INTERFACE_MODE_2500BASEX);
++    /// SGMII.
++    pub const SGMII: Self = Self(bindings::phy_interface_t_PHY_INTERFACE_MODE_SGMII);
++    /// 10GBASE-R.
++    pub const BASER_10G: Self = Self(bindings::phy_interface_t_PHY_INTERFACE_MODE_10GBASER);
++
++    /// The interface mode a firmware node asks for (`phy-mode`), if any.
++    pub fn from_fwnode(fwnode: &FwNode) -> Option<Self> {
++        // SAFETY: valid firmware node.
++        let mode = unsafe { bindings::phylink_fwnode_interface(fwnode.as_raw()) };
++        if mode < 0 {
++            None
++        } else {
++            Some(Self(mode as bindings::phy_interface_t))
++        }
++    }
++}
++
++/// MAC speed capabilities (`MAC_*`), full duplex only.
++#[derive(Clone, Copy)]
++pub struct Caps(c_ulong);
++
++impl Caps {
++    /// 1 Gbit/s.
++    pub const FD_1000: Self = Self(bindings::MAC_1000FD as c_ulong);
++    /// 2.5 Gbit/s.
++    pub const FD_2500: Self = Self(bindings::MAC_2500FD as c_ulong);
++    /// 10 Gbit/s.
++    pub const FD_10000: Self = Self(bindings::MAC_10000FD as c_ulong);
++
++    /// The union of two capability sets.
++    pub const fn or(self, other: Self) -> Self {
++        Self(self.0 | other.0)
++    }
++}
++
++/// The link state a PCS reports.
++#[derive(Clone, Copy)]
++pub struct LinkState {
++    /// The PCS has a link.
++    pub link: bool,
++    /// In-band negotiation, where there is one, has completed.
++    pub an_complete: bool,
++    /// Speed in Mbit/s, meaningful when `link` is set.
++    pub speed: i32,
++}
++
++/// A MAC (and its PCS) managed by phylink.
++pub trait Mac: dev::Driver {
++    /// Returns the phylink instance embedded in the private data.
++    fn phylink(data: &Self::Data) -> &Phylink<Self>;
++
++    /// Programs the PCS and serdes for `interface`. Called in process
++    /// context with the link down; may sleep.
++    fn pcs_config(dev: &Device, data: &Self::Data, interface: Interface) -> Result;
++
++    /// Reads the link state of the PCS for `interface`. May sleep.
++    fn pcs_get_state(dev: &Device, data: &Self::Data, interface: Interface) -> LinkState;
++
++    /// Stops the MAC: the link went down.
++    fn mac_link_down(dev: &Device, data: &Self::Data, interface: Interface);
++
++    /// Starts the MAC: the link is up at `speed` Mbit/s, full duplex.
++    fn mac_link_up(dev: &Device, data: &Self::Data, interface: Interface, speed: i32);
++}
++
++#[repr(C)]
++struct Inner {
++    config: bindings::phylink_config,
++    pcs: bindings::phylink_pcs,
++    pl: *mut bindings::phylink,
++}
++
++/// A phylink instance, embedded in the private data of a network device.
++///
++/// # Invariants
++///
++/// After initialisation `inner.pl` is a valid phylink instance created for
++/// `inner.config`, until dropped.
++#[pin_data(PinnedDrop)]
++pub struct Phylink<T: Mac> {
++    #[pin]
++    inner: Opaque<Inner>,
++    /// The node the instance was created from, kept for the PHY lookup.
++    fwnode: ARef<FwNode>,
++    _p: PhantomData<T>,
++}
++
++// SAFETY: phylink serialises its own state; the handle only forwards calls.
++unsafe impl<T: Mac> Send for Phylink<T> {}
++unsafe impl<T: Mac> Sync for Phylink<T> {}
++
++impl<T: Mac> Phylink<T> {
++    /// Creates the phylink instance of `dev`, described by `fwnode` (the node
++    /// carrying `phy-mode`, `managed`, `fixed-link` and `sfp`).
++    ///
++    /// `interfaces` lists what the MAC and its PCS can do; the first one is
++    /// used when the node does not name a mode. The returned initialiser must
++    /// initialise a field of the private data of `dev`.
++    pub fn new(
++        dev: &Device,
++        fwnode: ARef<FwNode>,
++        caps: Caps,
++        interfaces: &'static [Interface],
++    ) -> impl PinInit<Self, Error> {
++        let ndev = dev.as_raw();
++        let node = fwnode.clone();
++        try_pin_init!(Self {
++            inner <- Opaque::try_ffi_init(move |slot: *mut Inner| {
++                let fwnode = node;
++                let first = interfaces.first().ok_or(EINVAL)?;
++                let iface = Interface::from_fwnode(&fwnode).unwrap_or(*first);
++                // SAFETY: `slot` is valid for writes; the helpers initialise
++                // the configuration and the PCS in place. `ndev` is the
++                // device this private data belongs to, by the contract of
++                // `new`.
++                unsafe {
++                    let config = &raw mut (*slot).config;
++                    let pcs = &raw mut (*slot).pcs;
++                    bindings::phylink_config_init(config, ndev, caps.0);
++                    bindings::phylink_pcs_init(pcs, &Adapter::<T>::PCS_OPS, true);
++                    for i in interfaces {
++                        bindings::phylink_add_interface(config, pcs, i.0);
++                    }
++                    (&raw mut (*slot).pl).write(core::ptr::null_mut());
++                    let pl = from_err_ptr(bindings::phylink_create(
++                        config,
++                        fwnode.as_raw(),
++                        iface.0,
++                        &Adapter::<T>::MAC_OPS,
++                    ))?;
++                    (&raw mut (*slot).pl).write(pl);
++                }
++                Ok::<(), Error>(())
++            }),
++            fwnode,
++            _p: PhantomData,
++        })
++    }
++
++    fn pl(&self) -> *mut bindings::phylink {
++        // SAFETY: initialised by `new`, never changed afterwards.
++        unsafe { (*self.inner.get()).pl }
++    }
++
++    /// Connects the PHY the firmware node refers to, if there is one. Called
++    /// when the interface is brought up, before [`Phylink::start`].
++    pub fn connect(&self) -> Result {
++        // SAFETY: valid phylink instance and firmware node.
++        to_result(unsafe {
++            bindings::phylink_fwnode_phy_connect(self.pl(), self.fwnode.as_raw(), 0)
++        })
++    }
++
++    /// Starts link management. Called when the interface is brought up.
++    pub fn start(&self) {
++        // SAFETY: valid phylink instance; the caller holds the RTNL lock, as
++        // `ndo_open` does.
++        unsafe { bindings::phylink_start(self.pl()) };
++    }
++
++    /// Stops link management and disconnects the PHY. Called when the
++    /// interface is brought down.
++    pub fn stop(&self) {
++        // SAFETY: as in `start`.
++        unsafe {
++            bindings::phylink_stop(self.pl());
++            bindings::phylink_disconnect_phy(self.pl());
++        }
++    }
++}
++
++#[pinned_drop]
++impl<T: Mac> PinnedDrop for Phylink<T> {
++    fn drop(self: Pin<&mut Self>) {
++        let pl = self.pl();
++        if !pl.is_null() {
++            // SAFETY: valid instance by the invariant; the device has been
++            // unregistered (or was never registered) at this point.
++            unsafe { bindings::phylink_destroy(pl) };
++        }
++    }
++}
++
++/// The link-management entry points of a device managed by phylink, for
++/// [`dev::Driver::LINK_OPS`].
++pub const fn link_ops<T: Mac>() -> LinkOps {
++    LinkOps {
++        get_link_ksettings: Some(Adapter::<T>::get_link_ksettings_cb),
++        set_link_ksettings: Some(Adapter::<T>::set_link_ksettings_cb),
++        nway_reset: Some(Adapter::<T>::nway_reset_cb),
++        eth_ioctl: Some(Adapter::<T>::ioctl_cb),
++    }
++}
++
++struct Adapter<T: Mac>(PhantomData<T>);
++
++impl<T: Mac> Adapter<T> {
++    /// # Safety
++    ///
++    /// `config` must be the configuration of a live [`Phylink<T>`] whose
++    /// device has live private data.
++    unsafe fn ctx<'a>(config: *mut bindings::phylink_config) -> (&'a Device, &'a T::Data) {
++        // SAFETY: the configuration names the network device it belongs to,
++        // which holds live private data by the contract.
++        unsafe { dev::dev_and_data::<T>(bindings::phylink_config_netdev(config)) }
++    }
++
++    /// # Safety
++    ///
++    /// `pcs` must be the PCS of a live [`Phylink<T>`].
++    unsafe fn config_of(pcs: *mut bindings::phylink_pcs) -> *mut bindings::phylink_config {
++        // SAFETY: the PCS is the `pcs` field of an `Inner`.
++        let inner = unsafe { pcs.byte_sub(core::mem::offset_of!(Inner, pcs)) }.cast::<Inner>();
++        // SAFETY: `inner` is valid by the contract.
++        unsafe { &raw mut (*inner).config }
++    }
++
++    unsafe extern "C" fn mac_select_pcs_cb(
++        config: *mut bindings::phylink_config,
++        _interface: bindings::phy_interface_t,
++    ) -> *mut bindings::phylink_pcs {
++        // SAFETY: `config` is the first field of an `Inner`. This callback
++        // may run while the private data is still being built, so it does
++        // not look at it.
++        unsafe { &raw mut (*config.cast::<Inner>()).pcs }
++    }
++
++    unsafe extern "C" fn mac_config_cb(
++        _config: *mut bindings::phylink_config,
++        _mode: c_uint,
++        _state: *const bindings::phylink_link_state,
++    ) {
++    }
++
++    unsafe extern "C" fn mac_link_down_cb(
++        config: *mut bindings::phylink_config,
++        _mode: c_uint,
++        interface: bindings::phy_interface_t,
++    ) {
++        // SAFETY: called by phylink for a started instance.
++        let (dev, data) = unsafe { Self::ctx(config) };
++        T::mac_link_down(dev, data, Interface(interface));
++    }
++
++    unsafe extern "C" fn mac_link_up_cb(
++        config: *mut bindings::phylink_config,
++        _phy: *mut bindings::phy_device,
++        _mode: c_uint,
++        interface: bindings::phy_interface_t,
++        speed: c_int,
++        _duplex: c_int,
++        _tx_pause: bool,
++        _rx_pause: bool,
++    ) {
++        // SAFETY: called by phylink for a started instance.
++        let (dev, data) = unsafe { Self::ctx(config) };
++        T::mac_link_up(dev, data, Interface(interface), speed);
++    }
++
++    unsafe extern "C" fn pcs_get_state_cb(
++        pcs: *mut bindings::phylink_pcs,
++        _neg_mode: c_uint,
++        state: *mut bindings::phylink_link_state,
++    ) {
++        // SAFETY: called by phylink for a started instance.
++        let (dev, data) = unsafe { Self::ctx(Self::config_of(pcs)) };
++        // SAFETY: `state` is valid for the duration of the call.
++        let interface = Interface(unsafe { bindings::phylink_state_interface(state) });
++        let s = T::pcs_get_state(dev, data, interface);
++        // SAFETY: as above.
++        unsafe {
++            bindings::phylink_state_set(
++                state,
++                s.link,
++                s.an_complete,
++                s.speed,
++                bindings::DUPLEX_FULL as c_int,
++            )
++        };
++    }
++
++    unsafe extern "C" fn pcs_config_cb(
++        pcs: *mut bindings::phylink_pcs,
++        _neg_mode: c_uint,
++        interface: bindings::phy_interface_t,
++        _advertising: *const c_ulong,
++        _permit_pause_to_mac: bool,
++    ) -> c_int {
++        from_result(|| {
++            // SAFETY: called by phylink for a started instance.
++            let (dev, data) = unsafe { Self::ctx(Self::config_of(pcs)) };
++            T::pcs_config(dev, data, Interface(interface))?;
++            Ok(0)
++        })
++    }
++
++    unsafe extern "C" fn pcs_an_restart_cb(_pcs: *mut bindings::phylink_pcs) {}
++
++    /// # Safety
++    ///
++    /// `ndev` must be a registered device of driver `T`.
++    unsafe fn pl_of(ndev: *mut bindings::net_device) -> *mut bindings::phylink {
++        // SAFETY: by the contract.
++        let (_, data) = unsafe { dev::dev_and_data::<T>(ndev) };
++        T::phylink(data).pl()
++    }
++
++    unsafe extern "C" fn get_link_ksettings_cb(
++        ndev: *mut bindings::net_device,
++        cmd: *mut bindings::ethtool_link_ksettings,
++    ) -> c_int {
++        // SAFETY: registered device; valid settings pointer from the core.
++        unsafe { bindings::phylink_ethtool_ksettings_get(Self::pl_of(ndev), cmd) }
++    }
++
++    unsafe extern "C" fn set_link_ksettings_cb(
++        ndev: *mut bindings::net_device,
++        cmd: *const bindings::ethtool_link_ksettings,
++    ) -> c_int {
++        // SAFETY: as above.
++        unsafe { bindings::phylink_ethtool_ksettings_set(Self::pl_of(ndev), cmd) }
++    }
++
++    unsafe extern "C" fn nway_reset_cb(ndev: *mut bindings::net_device) -> c_int {
++        // SAFETY: as above.
++        unsafe { bindings::phylink_ethtool_nway_reset(Self::pl_of(ndev)) }
++    }
++
++    unsafe extern "C" fn ioctl_cb(
++        ndev: *mut bindings::net_device,
++        ifr: *mut bindings::ifreq,
++        cmd: c_int,
++    ) -> c_int {
++        // SAFETY: as above.
++        unsafe { bindings::phylink_mii_ioctl(Self::pl_of(ndev), ifr, cmd) }
++    }
++
++    const MAC_OPS: bindings::phylink_mac_ops = bindings::phylink_mac_ops {
++        mac_select_pcs: Some(Self::mac_select_pcs_cb),
++        mac_config: Some(Self::mac_config_cb),
++        mac_link_down: Some(Self::mac_link_down_cb),
++        mac_link_up: Some(Self::mac_link_up_cb),
++        // SAFETY: zero-initialises the remaining optional callbacks to `None`.
++        ..unsafe { core::mem::MaybeUninit::<bindings::phylink_mac_ops>::zeroed().assume_init() }
++    };
++
++    const PCS_OPS: bindings::phylink_pcs_ops = bindings::phylink_pcs_ops {
++        pcs_get_state: Some(Self::pcs_get_state_cb),
++        pcs_config: Some(Self::pcs_config_cb),
++        pcs_an_restart: Some(Self::pcs_an_restart_cb),
++        // SAFETY: zero-initialises the remaining optional callbacks to `None`.
++        ..unsafe { core::mem::MaybeUninit::<bindings::phylink_pcs_ops>::zeroed().assume_init() }
++    };
++}

@@ -4,9 +4,10 @@
  *
  * Realtek RLX528x "Taroko" core with Cortina peripherals. Addresses are
  * physical (the vendor firmware uses the KSEG1 aliases: physical + 0xa0000000).
- * The network engine is only described as far as the management path of its
- * network interface block goes; the forwarding engine, the 10G ports and the
- * PON MAC are not described.
+ * The network engine is described twice: as the management path of its
+ * network interface block (gigabit port 3, no forwarding engine), and as a
+ * whole for the ports that need the forwarding engine. A board enables one or
+ * the other. The PON MAC is not described.
  */
 
 / {
@@ -86,6 +87,16 @@
 			interrupts = <4>;
 		};
 
+		/* Interrupts of the CPU queue manager, lines 8 to 15: CPU ports */
+		qm_ictl: interrupt-controller@1c100094 {
+			compatible = "cortina,per-ictl";
+			reg = <0x1c100094 0x8>;
+			interrupt-controller;
+			#interrupt-cells = <1>;
+			interrupt-parent = <&cpuintc>;
+			interrupts = <4>;
+		};
+
 		/* Interrupts of the network interface block */
 		ni_ictl: interrupt-controller@1400435c {
 			compatible = "cortina,per-ictl";
@@ -162,6 +173,32 @@
 			phy-handle = <&gphy>;
 			phy-mode = "gmii";
 			status = "disabled";
+		};
+
+		/*
+		 * Forwarding engine, traffic manager, network interface
+		 * block with the 10G MACs and their PCS, CPU queue manager,
+		 * CPU transmit DMA and XFI serdes. Front ports are children
+		 * of ethernet-ports, numbered as the forwarding engine
+		 * numbers them: 5 and 6 are the XFI ports. Each gets one CPU
+		 * port of the queue manager, and its interrupt, in node
+		 * order.
+		 */
+		ne: network-engine@14000000 {
+			compatible = "cortina,ca8271a-ne";
+			reg = <0x14000000 0x10000>;
+			resets = <&rst 0>, <&rst 1>, <&rst 2>, <&rst 3>,
+				 <&rst 5>, <&rst 16>, <&rst 26>;
+			reset-names = "ni", "l2fe", "l2tm", "l3fe",
+				      "tqm", "dma", "fbm";
+			interrupts-extended = <&qm_ictl 8>, <&qm_ictl 9>,
+					      <&qm_ictl 10>, <&qm_ictl 11>;
+			status = "disabled";
+
+			ethernet-ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+			};
 		};
 
 		gpio: gpio@12224280 {

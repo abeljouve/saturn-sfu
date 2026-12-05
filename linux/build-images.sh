@@ -8,13 +8,18 @@
 #       /saturn/build-images.sh /linux /out [initramfs.cpio.gz]
 #
 # The kernel tree must be mainline with patches/*.patch applied. When an
-# initramfs archive is given it is built into the kernel.
+# initramfs archive is given it is built into the kernel. BUILTIN_DTB names
+# the device tree built into the kernel (default f-mdonu05a; for instance
+# -e BUILTIN_DTB=f-mdonu05a-uni-10g): it is the one used when the kernel is
+# entered with "go".
 #
 # Output, in the output directory:
 #   vmlinux             ELF kernel, for an emulator or a debugger
 #   vmlinux.bin         raw kernel, loaded and entered at 0x80010000
 #   uImage              the same in a legacy U-Boot image, not signed
-#   f-mdonu05a.dtb      device tree of the board
+#   f-mdonu05a.dtb      device tree of the board, management path
+#   f-mdonu05a-uni.dtb  the same with the 10G user port and its SFP cage
+#   f-mdonu05a-uni-10g.dtb  the user port forced to 10GBASE-R
 #   isacheck.txt        instruction set report of the kernel
 set -eu
 
@@ -29,13 +34,16 @@ cd "$tree"
 make cortina_saturn_defconfig
 if [ -n "$initramfs" ]; then
 	./scripts/config --set-str INITRAMFS_SOURCE "$initramfs"
-	make olddefconfig
 fi
+if [ -n "${BUILTIN_DTB:-}" ]; then
+	./scripts/config --set-str CORTINA_SATURN_BUILTIN_DTB_NAME "$BUILTIN_DTB"
+fi
+make olddefconfig
 make -j"$(nproc)" vmlinux dtbs
 
 mkdir -p "$out"
 cp vmlinux "$out/vmlinux"
-cp arch/mips/boot/dts/cortina/f-mdonu05a.dtb "$out/"
+cp arch/mips/boot/dts/cortina/f-mdonu05a*.dtb "$out/"
 ${CROSS_COMPILE}objcopy -O binary -R .note -R .comment -S vmlinux \
 	"$out/vmlinux.bin"
 

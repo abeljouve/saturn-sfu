@@ -1,24 +1,38 @@
-From b643d1af83733341b80df7a875256dbf5130c38a Mon Sep 17 00:00:00 2001
+From 8869b0804660f1c7c65fbdf3c7a239d234f75de6 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Sat, 5 Dec 2026 06:25:38 +0100
-Subject: [PATCH 18/19] MIPS: dts: add CA8271A and Free F-MDONU05A device trees
+Date: Sat, 5 Dec 2026 07:26:41 +0100
+Subject: [PATCH 21/22] MIPS: dts: add CA8271A and Free F-MDONU05A device trees
 
 Add the device tree for the Cortina Access CA8271A SoC and the Free F-MDONU05A
 board, written with physical addresses. Describes the CPU, clocks, memory,
 the CPU, vectored and aggregator interrupt controllers, resets, GPIO, the
 UART console, the external GPIO watchdog, the serial NAND with the vendor
 partition layout (read-only), the I2C bus with its multiplexer and the module
-EEPROMs, the MDIO bus, the built-in PHY and the management Ethernet port.
+EEPROMs, the MDIO bus, the built-in PHY, the management Ethernet port and the
+network engine.
+
+The management port and the network engine exclude each other, hence three
+board files: f-mdonu05a (management port, the one built into the kernel),
+f-mdonu05a-uni (10G user port, line rate following the module in its SFP
+cage) and f-mdonu05a-uni-10g (user port forced to 10GBASE-R).
 
 ---
- arch/mips/boot/dts/Makefile               |   1 +
- arch/mips/boot/dts/cortina/Makefile       |   3 +
- arch/mips/boot/dts/cortina/ca8271a.dtsi   | 193 ++++++++++++++++++++++
- arch/mips/boot/dts/cortina/f-mdonu05a.dts | 174 +++++++++++++++++++
- 4 files changed, 371 insertions(+)
+ arch/mips/boot/dts/Makefile                   |   1 +
+ arch/mips/boot/dts/cortina/Makefile           |  11 +
+ arch/mips/boot/dts/cortina/ca8271a.dtsi       | 230 ++++++++++++++++++
+ .../boot/dts/cortina/f-mdonu05a-uni-10g.dts   |  34 +++
+ arch/mips/boot/dts/cortina/f-mdonu05a-uni.dts |  24 ++
+ .../mips/boot/dts/cortina/f-mdonu05a-uni.dtsi |  48 ++++
+ arch/mips/boot/dts/cortina/f-mdonu05a.dts     |  35 +++
+ arch/mips/boot/dts/cortina/f-mdonu05a.dtsi    | 155 ++++++++++++
+ 8 files changed, 538 insertions(+)
  create mode 100644 arch/mips/boot/dts/cortina/Makefile
  create mode 100644 arch/mips/boot/dts/cortina/ca8271a.dtsi
+ create mode 100644 arch/mips/boot/dts/cortina/f-mdonu05a-uni-10g.dts
+ create mode 100644 arch/mips/boot/dts/cortina/f-mdonu05a-uni.dts
+ create mode 100644 arch/mips/boot/dts/cortina/f-mdonu05a-uni.dtsi
  create mode 100644 arch/mips/boot/dts/cortina/f-mdonu05a.dts
+ create mode 100644 arch/mips/boot/dts/cortina/f-mdonu05a.dtsi
 
 diff --git a/arch/mips/boot/dts/Makefile b/arch/mips/boot/dts/Makefile
 index 36c5e4c6e..11c07814e 100644
@@ -34,28 +48,37 @@ index 36c5e4c6e..11c07814e 100644
  subdir-y	+= ralink
 diff --git a/arch/mips/boot/dts/cortina/Makefile b/arch/mips/boot/dts/cortina/Makefile
 new file mode 100644
-index 000000000..64d590f66
+index 000000000..39e777055
 --- /dev/null
 +++ b/arch/mips/boot/dts/cortina/Makefile
-@@ -0,0 +1,3 @@
+@@ -0,0 +1,11 @@
 +# SPDX-License-Identifier: GPL-2.0
-+dtb-$(CONFIG_MACH_CORTINA_SATURN)	+= f-mdonu05a.dtb
-+obj-$(CONFIG_BUILTIN_DTB)	+= $(addsuffix .o, $(dtb-y))
++saturn-dtbs	:= f-mdonu05a.dtb f-mdonu05a-uni.dtb f-mdonu05a-uni-10g.dtb
++
++# Every device tree is linked into the kernel, which takes the first one when
++# the bootloader passes none: the selected one goes first.
++ifneq ($(CONFIG_CORTINA_SATURN_BUILTIN_DTB_NAME),)
++saturn-first	:= $(CONFIG_CORTINA_SATURN_BUILTIN_DTB_NAME).dtb
++endif
++
++dtb-$(CONFIG_MACH_CORTINA_SATURN)	+= $(saturn-first)
++dtb-$(CONFIG_MACH_CORTINA_SATURN)	+= $(filter-out $(saturn-first),$(saturn-dtbs))
 diff --git a/arch/mips/boot/dts/cortina/ca8271a.dtsi b/arch/mips/boot/dts/cortina/ca8271a.dtsi
 new file mode 100644
-index 000000000..ba336aa92
+index 000000000..38e82ee4d
 --- /dev/null
 +++ b/arch/mips/boot/dts/cortina/ca8271a.dtsi
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,230 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +/*
 + * Cortina Access CA8271A ("Saturn SFU") SoC.
 + *
 + * Realtek RLX528x "Taroko" core with Cortina peripherals. Addresses are
 + * physical (the vendor firmware uses the KSEG1 aliases: physical + 0xa0000000).
-+ * The network engine is only described as far as the management path of its
-+ * network interface block goes; the forwarding engine, the 10G ports and the
-+ * PON MAC are not described.
++ * The network engine is described twice: as the management path of its
++ * network interface block (gigabit port 3, no forwarding engine), and as a
++ * whole for the ports that need the forwarding engine. A board enables one or
++ * the other. The PON MAC is not described.
 + */
 +
 +/ {
@@ -132,6 +155,16 @@ index 000000000..ba336aa92
 +			interrupt-controller;
 +			#interrupt-cells = <1>;
 +			interrupt-parent = <&vecintc>;
++			interrupts = <4>;
++		};
++
++		/* Interrupts of the CPU queue manager, lines 8 to 15: CPU ports */
++		qm_ictl: interrupt-controller@1c100094 {
++			compatible = "cortina,per-ictl";
++			reg = <0x1c100094 0x8>;
++			interrupt-controller;
++			#interrupt-cells = <1>;
++			interrupt-parent = <&cpuintc>;
 +			interrupts = <4>;
 +		};
 +
@@ -213,6 +246,32 @@ index 000000000..ba336aa92
 +			status = "disabled";
 +		};
 +
++		/*
++		 * Forwarding engine, traffic manager, network interface
++		 * block with the 10G MACs and their PCS, CPU queue manager,
++		 * CPU transmit DMA and XFI serdes. Front ports are children
++		 * of ethernet-ports, numbered as the forwarding engine
++		 * numbers them: 5 and 6 are the XFI ports. Each gets one CPU
++		 * port of the queue manager, and its interrupt, in node
++		 * order.
++		 */
++		ne: network-engine@14000000 {
++			compatible = "cortina,ca8271a-ne";
++			reg = <0x14000000 0x10000>;
++			resets = <&rst 0>, <&rst 1>, <&rst 2>, <&rst 3>,
++				 <&rst 5>, <&rst 16>, <&rst 26>;
++			reset-names = "ni", "l2fe", "l2tm", "l3fe",
++				      "tqm", "dma", "fbm";
++			interrupts-extended = <&qm_ictl 8>, <&qm_ictl 9>,
++					      <&qm_ictl 10>, <&qm_ictl 11>;
++			status = "disabled";
++
++			ethernet-ports {
++				#address-cells = <1>;
++				#size-cells = <0>;
++			};
++		};
++
 +		gpio: gpio@12224280 {
 +			compatible = "cortina,ca8271a-gpio";
 +			reg = <0x12224280 0x90>;
@@ -240,22 +299,191 @@ index 000000000..ba336aa92
 +		};
 +	};
 +};
-diff --git a/arch/mips/boot/dts/cortina/f-mdonu05a.dts b/arch/mips/boot/dts/cortina/f-mdonu05a.dts
+diff --git a/arch/mips/boot/dts/cortina/f-mdonu05a-uni-10g.dts b/arch/mips/boot/dts/cortina/f-mdonu05a-uni-10g.dts
 new file mode 100644
-index 000000000..7a777cb39
+index 000000000..ebe100ed3
 --- /dev/null
-+++ b/arch/mips/boot/dts/cortina/f-mdonu05a.dts
-@@ -0,0 +1,174 @@
++++ b/arch/mips/boot/dts/cortina/f-mdonu05a-uni-10g.dts
+@@ -0,0 +1,34 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +/*
-+ * Free F-MDONU05A: external EPON ONU built on the CA8271A.
++ * Free F-MDONU05A, user port forced to 10GBASE-R whatever the module or
++ * cable in the cage announces. The cage is not managed: its transmitter is
++ * always enabled and the module EEPROM is exposed as plain EEPROMs.
++ */
++/dts-v1/;
++
++#include "f-mdonu05a-uni.dtsi"
++
++&gpio {
++	uni-sfp-tx-enable-hog {
++		gpio-hog;
++		gpios = <4 GPIO_ACTIVE_HIGH>;
++		output-low;
++		line-name = "uni-sfp-tx-disable";
++	};
++};
++
++&i2c_uni {
++	eeprom@50 {
++		compatible = "atmel,24c02";
++		reg = <0x50>;
++		label = "uni-sfp-id";
++		read-only;
++	};
++
++	eeprom@51 {
++		compatible = "atmel,24c02";
++		reg = <0x51>;
++		label = "uni-sfp-diag";
++		read-only;
++	};
++};
+diff --git a/arch/mips/boot/dts/cortina/f-mdonu05a-uni.dts b/arch/mips/boot/dts/cortina/f-mdonu05a-uni.dts
+new file mode 100644
+index 000000000..f62956f52
+--- /dev/null
++++ b/arch/mips/boot/dts/cortina/f-mdonu05a-uni.dts
+@@ -0,0 +1,24 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Free F-MDONU05A, user port: the line rate follows the module in the cage
++ * (10GBASE-R or 1000BASE-X), which is hot-pluggable.
++ *
++ * The loss-of-signal and transmit-fault pins of the cage are not known to
++ * reach a GPIO; the link state comes from the PCS.
++ */
++/dts-v1/;
++
++#include "f-mdonu05a-uni.dtsi"
++
++/ {
++	sfp_uni: sfp-uni {
++		compatible = "sff,sfp";
++		i2c-bus = <&i2c_uni>;
++		mod-def0-gpios = <&gpio 9 GPIO_ACTIVE_LOW>;
++		tx-disable-gpios = <&gpio 4 GPIO_ACTIVE_HIGH>;
++	};
++};
++
++&uni {
++	sfp = <&sfp_uni>;
++};
+diff --git a/arch/mips/boot/dts/cortina/f-mdonu05a-uni.dtsi b/arch/mips/boot/dts/cortina/f-mdonu05a-uni.dtsi
+new file mode 100644
+index 000000000..febb054b1
+--- /dev/null
++++ b/arch/mips/boot/dts/cortina/f-mdonu05a-uni.dtsi
+@@ -0,0 +1,48 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Free F-MDONU05A: the user port (XFI0, logical port 5 of the forwarding
++ * engine) through the network engine. Common to the board files that enable
++ * it.
++ *
++ * The serdes needs analog settings for each line rate. They are tuning data
++ * of the board and are not part of this file: give them in the port node as
++ *
++ *	cortina,serdes-10gbase-r = <offset value  offset value ...>;
++ *	cortina,serdes-1000base-x = <offset value  offset value ...>;
++ *
++ * (offsets in the serdes register page of the port, written in order), or
++ * as the firmware files cortina/ca8271a-xfi0-10gbase-r.bin and
++ * cortina/ca8271a-xfi0-1000base-x.bin holding the same pairs as
++ * little-endian 32-bit words.
++ */
++
++#include "f-mdonu05a.dtsi"
++
++/ {
++	aliases {
++		ethernet0 = &uni;
++	};
++};
++
++&gpio {
++	/* Supply of the cage of the user port */
++	uni-sfp-power-hog {
++		gpio-hog;
++		gpios = <2 GPIO_ACTIVE_HIGH>;
++		output-high;
++		line-name = "uni-sfp-power";
++	};
++};
++
++&ne {
++	status = "okay";
++
++	ethernet-ports {
++		uni: port@5 {
++			reg = <5>;
++			label = "uni";
++			phy-mode = "10gbase-r";
++			managed = "in-band-status";
++		};
++	};
++};
+diff --git a/arch/mips/boot/dts/cortina/f-mdonu05a.dts b/arch/mips/boot/dts/cortina/f-mdonu05a.dts
+new file mode 100644
+index 000000000..b14056ce5
+--- /dev/null
++++ b/arch/mips/boot/dts/cortina/f-mdonu05a.dts
+@@ -0,0 +1,35 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Free F-MDONU05A, management path: gigabit port 3 through the CPU packet
++ * memory of the network interface block. The forwarding engine and the 10G
++ * user port are left alone.
++ */
++/dts-v1/;
++
++#include "f-mdonu05a.dtsi"
++
++&mdio {
++	status = "okay";
++};
++
++/* The PHY of port 3 has no connector on this board, only test points. */
++&ethernet {
++	status = "okay";
++};
++
++/* Nothing manages the cage of the user port: expose the module EEPROM. */
++&i2c_uni {
++	eeprom@50 {
++		compatible = "atmel,24c02";
++		reg = <0x50>;
++		label = "uni-sfp-id";
++		read-only;
++	};
++
++	eeprom@51 {
++		compatible = "atmel,24c02";
++		reg = <0x51>;
++		label = "uni-sfp-diag";
++		read-only;
++	};
++};
+diff --git a/arch/mips/boot/dts/cortina/f-mdonu05a.dtsi b/arch/mips/boot/dts/cortina/f-mdonu05a.dtsi
+new file mode 100644
+index 000000000..f5ec43d70
+--- /dev/null
++++ b/arch/mips/boot/dts/cortina/f-mdonu05a.dtsi
+@@ -0,0 +1,155 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Free F-MDONU05A: external EPON ONU built on the CA8271A. Common part.
 + *
 + * 256 MiB of DDR3, 128 MiB of serial NAND, serial console on UART0, GPIO3
 + * driving an external watchdog that must be toggled from early boot, one I2C
-+ * bus behind a four-channel multiplexer. Board wiring (GPIO roles, I2C
-+ * devices) is documented in the register descriptions.
++ * bus behind a four-channel multiplexer, an SFP+ cage on the XFI port of the
++ * user side. Board wiring (GPIO roles, I2C devices) is documented in the
++ * register descriptions.
++ *
++ * The board files differ in the network port they enable: the management
++ * path to gigabit port 3 and the network engine use the same network
++ * interface block and exclude each other.
 + */
-+/dts-v1/;
 +
 +#include <dt-bindings/gpio/gpio.h>
 +#include "ca8271a.dtsi"
@@ -352,15 +580,6 @@ index 000000000..7a777cb39
 +	};
 +};
 +
-+&mdio {
-+	status = "okay";
-+};
-+
-+/* The PHY of port 3 has no connector on this board, only test points. */
-+&ethernet {
-+	status = "okay";
-+};
-+
 +&i2c {
 +	status = "okay";
 +
@@ -392,24 +611,10 @@ index 000000000..7a777cb39
 +		};
 +
 +		/* SFP+ cage of the user port */
-+		i2c@2 {
++		i2c_uni: i2c@2 {
 +			reg = <2>;
 +			#address-cells = <1>;
 +			#size-cells = <0>;
-+
-+			eeprom@50 {
-+				compatible = "atmel,24c02";
-+				reg = <0x50>;
-+				label = "uni-sfp-id";
-+				read-only;
-+			};
-+
-+			eeprom@51 {
-+				compatible = "atmel,24c02";
-+				reg = <0x51>;
-+				label = "uni-sfp-diag";
-+				read-only;
-+			};
 +		};
 +
 +		/* LED controller at 0x59, no driver */

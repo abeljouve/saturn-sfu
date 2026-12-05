@@ -1,6 +1,6 @@
 # Linux on the Cortina Access Saturn SFU (CA8271x)
 
-A port of a current mainline Linux kernel to the Realtek RLX528x "Taroko" core and the Cortina Access "Saturn SFU" platform: console, interrupts, serial NAND, I2C, GPIO watchdog and Ethernet on the built-in gigabit PHY, with a shell on an initramfs. The code is built from source only; no vendor binary is used or redistributed.
+A port of a current mainline Linux kernel to the Realtek RLX528x "Taroko" core and the Cortina Access "Saturn SFU" platform: console, interrupts, serial NAND, I2C, GPIO watchdog, Ethernet on the built-in gigabit PHY and on the 10G user port behind the forwarding engine, with a shell on an initramfs. The code is built from source only; no vendor binary is used or redistributed.
 
 ## What this is
 
@@ -40,7 +40,10 @@ Apply `patches/*.patch` in order onto mainline (`git am patches/*.patch`).
 | Built-in gigabit PHY | Rust PHY driver for `0x001cc900` |
 | Rust network device abstractions | Network device, NAPI, socket buffers, a poll timer and phylib attachment, plus consumer-side reset and a syscon handle |
 | Management Ethernet (Rust) | Rust rewrite of the management driver on those abstractions, beside the C one; a Kconfig choice selects which is built |
-| Device trees | `ca8271a.dtsi` and the `f-mdonu05a` board |
+| Rust network device abstractions, second part | Interrupt handler of a network device, coherent DMA buffers, device naming, link management as a driver constant |
+| Rust phylink abstraction | A MAC with a built-in PCS managed by phylink: interface mode changes, PCS link state, SFP cages |
+| Network engine | `cortina,ca8271a-ne`: forwarding engine, traffic manager, CPU queue manager, CPU transmit DMA and the XFI ports (10G MAC, PCS, serdes), one network device per front port |
+| Device trees | `ca8271a.dtsi` and the `f-mdonu05a` board in three variants (see [Device trees](#device-trees)) |
 | defconfig | `cortina_saturn_defconfig` |
 
 ## Build
@@ -71,7 +74,9 @@ docker run --rm -v <kernel tree>:/linux -v <output>:/out -v "$PWD":/saturn \
 | `vmlinux` | ELF kernel, for an emulator or a debugger |
 | `vmlinux.bin` | Raw kernel, loaded and entered at `0x80010000` |
 | `uImage` | The same in a legacy U-Boot image (no compression, not signed) |
-| `f-mdonu05a.dtb` | Device tree |
+| `f-mdonu05a.dtb` | Device tree, management port (the default built-in one) |
+| `f-mdonu05a-uni.dtb` | Device tree, 10G user port following the module in its SFP cage |
+| `f-mdonu05a-uni-10g.dtb` | Device tree, user port forced to 10GBASE-R |
 | `isacheck.txt` | Instruction set report |
 
 ### Instruction set
@@ -80,23 +85,96 @@ The kernel stays within the instructions the vendor software runs on this core: 
 
 ### Rust
 
-`CONFIG_RUST=y` is part of the defconfig. Written in Rust: the SoC identification driver (which also exists in C), the built-in PHY driver, and the management Ethernet driver. The last comes with a set of network device abstractions (network device allocation and registration, the `ndo_*` operations, NAPI receive, socket buffers, a poll timer and phylib attachment from the MAC side), plus a consumer-side reset control and a syscon register-map handle. The C and Rust Ethernet drivers sit side by side; a Kconfig choice selects which is built, and the defconfig selects the Rust one. The Rust rewrite runs the receive side with NAPI driven by a periodic timer.
+`CONFIG_RUST=y` is part of the defconfig. Written in Rust: the SoC identification driver (which also exists in C), the built-in PHY driver, the management Ethernet driver and the network engine driver. The Ethernet drivers come with a set of network device abstractions: network device allocation and registration, the `ndo_*` operations, NAPI receive, socket buffers, a poll timer, an interrupt handler that is a method of the driver, coherent DMA buffers, phylib attachment from the MAC side and phylink for a MAC with a built-in PCS, plus a consumer-side reset control and a syscon register-map handle. The C and Rust management drivers sit side by side; a Kconfig choice selects which is built, and the defconfig selects the Rust one, which runs the receive side with NAPI driven by a periodic timer. The network engine driver only exists in Rust and is interrupt driven.
 
 The interrupt controllers, GPIO, the flash controller, the I2C master and the MDIO bus are in C: the kernel has no Rust abstraction yet for interrupt chips, `gpio_chip`, spi-mem controllers, I2C adapters or MDIO buses.
 
 ## Drivers
 
-**Interrupts.** The CP0 lines carry the timer (IP7) and two aggregators (IP2, IP3). The network engine interrupts arrive on Lexra vector 4, through an aggregator of the SoC control block, then one inside the network interface block.
+**Interrupts.** The CP0 lines carry the timer (IP7) and three aggregators (IP2, IP3, and IP4 for the CPU queue manager). The interrupts of the network interface block arrive on Lexra vector 4, through an aggregator of the SoC control block, then one inside the block.
 
 **Serial NAND.** The flash is handled by the generic serial NAND layer with the on-die ECC of the chip. The partitions of the vendor layout are all read-only in the board device tree; remove `read-only` from `image1` or `userdata` to write there, never from `ssb`, `image0` or `fbxserial`. The vendor firmware keeps a bad block table in the last four blocks and trusts it over the block markers: with `nand-on-flash-bbt` the kernel reads that table, skips the blocks it lists and reserves the blocks that hold it. The table is never written, so a block that Linux marks bad later is only known to Linux.
 
 The flash controller driver sends single, dual and quad accesses. Bare opcodes, register accesses, page reads, quad reads, page program and its quad data phase use the access encodings the vendor bootloader uses; block erase goes through the generic encoding, which is the one of the page read and program execute commands.
 
-**Ethernet.** `eth0` is gigabit port 3, whose PHY is built into the SoC. Frames go through the CPU packet memory of the network interface block: no forwarding engine, queue manager or DMA engine is involved, every frame is copied through uncached memory and one frame is transmitted at a time. It is a management interface. The driver takes the block out of reset, routes the port to the CPU and lets phylib manage the link; the PHY driver releases the PHY from reset and runs its bring-up sequence, so nothing depends on the bootloader having used the network. With `interrupts` in the device tree the driver is interrupt driven and a slow timer counts what the interrupts miss (`ethtool -S`, `irq_missed`); without, it polls. The 10G ports and the PON MAC are not supported.
+**Ethernet.** `eth0` is gigabit port 3, whose PHY is built into the SoC. Frames go through the CPU packet memory of the network interface block: no forwarding engine, queue manager or DMA engine is involved, every frame is copied through uncached memory and one frame is transmitted at a time. It is a management interface. The driver takes the block out of reset, routes the port to the CPU and lets phylib manage the link; the PHY driver releases the PHY from reset and runs its bring-up sequence, so nothing depends on the bootloader having used the network. With `interrupts` in the device tree the driver is interrupt driven and a slow timer counts what the interrupts miss (`ethtool -S`, `irq_missed`); without, it polls.
+
+**User port (10G).** The XFI ports and the PON MAC have no path to the CPU packet memory: their frames go through the forwarding engine, a traffic manager and a queue manager that stores them in memory buffers of a CPU port, and the CPU transmits through a DMA engine with an 8-byte tag naming the egress port. The network engine driver (`saturn_ne`) brings all of this up from reset and gives each front port of the device tree a network device. See [User port](#user-port) below. The PON MAC is not supported.
 
 **I2C.** One bus with a PCA9544 multiplexer: channel 0 carries the EEPROM of the PON optical module, channel 2 the one of the SFP+ cage of the user port (`at24`, read-only), channel 3 an LED controller without driver.
 
 **Watchdog.** The external watchdog is kicked through GPIO 3 by `gpio_wdt`, from an early initcall and without waiting for user space.
+
+## User port
+
+### What the driver programs
+
+After reset the forwarding engine drops everything: its port tables read zero and nothing is flooded. The driver programs the least that carries frames between a front port and the CPU:
+
+- the pipeline length, the receive multiplexer of the network interface block and the output selector of the layer-3 engine;
+- the internal buffers and the egress scheduler of the traffic manager;
+- the identity map from physical to logical source port, and the map from logical destination port to traffic-manager port;
+- forwarding of frames whose VLAN has no entry (no VLAN is created) to one replication group, with address learning off, so that every frame is flooded to the members its source port may reach;
+- one pair per front port: the port and a CPU port of its own are added to the group, and each may only reach the other.
+
+The front ports are therefore independent interfaces, isolated from each other. Frames sent by the CPU carry a tag with the egress port and the bypass flag, and skip the forwarding decision. The pairing is the only forwarding rule: letting the hardware bridge two front ports is a change of the member maps (and of learning), which the driver does not do yet.
+
+On the CPU side each port has the eight receive FIFOs and the interrupt of its CPU port, and one transmit ring. Both directions copy the frame, into and out of coherent memory: this path carries the traffic of the device itself, not the forwarded traffic. Checksum and segmentation offload of the DMA engine are not used.
+
+`ethtool -S` shows, beside the counters of the driver, where frames die on the way: frames entering the forwarding engine and leaving it for the traffic manager, drop counters by cause, frames into the CPU queue manager and its drops, free buffers of the traffic manager, and the raw status words of the serdes and of the PCS.
+
+### Line rate and SFP cage
+
+An XFI port is a 10G MAC, a PCS and a serdes. The driver runs it at 10GBASE-R or 1000BASE-X and leaves the choice to phylink:
+
+- with `sfp = <&...>` in the port node (`f-mdonu05a-uni.dts`), the kernel reads the module in the cage and asks for the rate it needs; modules can be swapped while the system runs. The cage is described by an `sff,sfp` node: I2C through channel 2 of the multiplexer, module presence on GPIO 9, transmit disable on GPIO 4. Its supply (GPIO 2) is switched on by a GPIO hog. The loss-of-signal and transmit-fault pins are not known to reach a GPIO; the link state comes from the PCS;
+- without it (`f-mdonu05a-uni-10g.dts`), the port stays at the `phy-mode` of its node, 10GBASE-R, whatever the module or cable announces, and the carrier follows the PCS. This is the way to force 10G with a cable whose EEPROM says 1G. The transmitter of the cage is then enabled by a GPIO hog.
+
+Changing the rate holds the MAC stopped, resets the PCS, selects its mode, writes the analog settings of the serdes, recalibrates, pulses the PCS reset and latches the speed code.
+
+### Serdes analog settings
+
+The serdes needs a list of register writes for each line rate (transmit amplitude and emphasis, receive equalisation, clocking). They are tuning data of the board and are **not** part of this repository. The driver takes them, for each port and rate, from the first of:
+
+1. a property of the port node, `cortina,serdes-10gbase-r` or `cortina,serdes-1000base-x`: pairs of cells, offset in the serdes register page of the port and value;
+2. a firmware file, `cortina/ca8271a-xfi<n>-10gbase-r.bin` or `cortina/ca8271a-xfi<n>-1000base-x.bin` (`<n>` is 0 for port 5): the same pairs as little-endian 32-bit words.
+
+The writes are applied in order, one millisecond apart. Two registers are special: a write to offset `0x104` never sets the lane enable bit (the driver sets it at the end) and is followed by 30 ms, a write to `0x134` by 20 ms at 10G and 10 ms at 1G. The registers a list may contain are described in [`regs/ca8271a/xfi.json`](../regs/ca8271a/xfi.json) (block `xfi_serdes`): lane rate, transmit amplitude, pre- and post-emphasis and their enables, receive equaliser selection and filter value, and others whose role is not established.
+
+Without a list the driver says so and leaves the serdes as it finds it. One way to obtain a list is to read the serdes page back on a unit whose link is up at the wanted rate, then feed it to the driver in ascending order:
+
+```sh
+# on the unit, link up; one "offset value" pair per line, both in hexadecimal
+for o in $(seq 0 4 316); do
+    printf '0x%03x %s\n' $o $(devmem $((0x1400c000 + o)))
+done > xfi0.txt
+# anywhere: the firmware file
+while read o v; do
+    for w in $o $v; do
+        printf "$(printf '\\x%02x\\x%02x\\x%02x\\x%02x' \
+            $((w & 255)) $((w >> 8 & 255)) $((w >> 16 & 255)) $((w >> 24 & 255)))"
+    done
+done < xfi0.txt > ca8271a-xfi0-10gbase-r.bin
+```
+
+Whether a read-back list, written in ascending order, is as good as the order a vendor driver uses is not known.
+
+### Device trees
+
+| File | Network |
+| --- | --- |
+| `f-mdonu05a.dts` | Management port only (gigabit port 3 through the CPU packet memory). The default built-in one: it touches the least hardware |
+| `f-mdonu05a-uni.dts` | Network engine with the user port, `uni`; line rate from the module in the SFP cage |
+| `f-mdonu05a-uni-10g.dts` | Network engine with the user port forced to 10GBASE-R; cage not managed |
+
+The management port and the network engine use the same network interface block and reset it: a device tree enables one of the two.
+
+The three device trees are linked into the kernel, and the one named by `CONFIG_CORTINA_SATURN_BUILTIN_DTB_NAME` is used when the bootloader passes none, which is the case with `go`. To use another one, pass it to the kernel (UHI), or build with it as the built-in:
+
+```sh
+docker run --rm -e BUILTIN_DTB=f-mdonu05a-uni-10g -v <kernel tree>:/linux -v <output>:/out \
+    -v "$PWD":/saturn saturn-sfu/kernel-build /saturn/build-images.sh /linux /out [initramfs.cpio.gz]
+```
 
 ## Test initramfs
 
@@ -144,11 +222,14 @@ qemu-system-mipsel -M saturn-sfu -display none -serial stdio -no-reboot \
 
 Add `-initrd initramfs.cpio.gz` when the initramfs is not built into the kernel.
 
+The user port needs a QEMU that models the CPU queue manager and the CPU transmit DMA; pass `-dtb f-mdonu05a-uni-10g.dtb`. Where the model has no XFI PCS (the link bit never rises), a device tree with a `fixed-link` in the port node in place of `managed` exercises the CPU path alone.
+
 ## Status
 
-Runs under emulation: the kernel boots to the shell with every driver above probed, reads the flash, finds the vendor bad block table, reads the EEPROMs behind the multiplexer and exchanges traffic on `eth0`. Nothing has been run on hardware yet. To check on a board first:
+Runs under emulation: the kernel boots to the shell with every driver above probed, reads the flash, finds the vendor bad block table, reads the EEPROMs behind the multiplexer and exchanges traffic on `eth0`. With the user port device trees it exchanges traffic on `uni` through the queue manager and the transmit DMA, interrupt driven; against a model of the XFI PCS and of an SFP module it follows the module (10GBASE-R, 1000BASE-X), keeps the carrier down with an empty cage or a far end at another rate, and holds 10GBASE-R when forced to. Nothing has been run on hardware yet. To check on a board first:
 
 - the acknowledge polarity of the I2C controller and the interrupt semantics of the network interface block (the driver has a polling mode);
 - the encoding of a flash access without address (first identification attempt of the serial NAND layer) and of the block erase;
 - whether the core implements `wait` (the kernel does not use it for idle) and `sync`;
-- the `rdhwr` behaviour and the CCTL cache semantics, which follow the analysis of the vendor kernel.
+- the `rdhwr` behaviour and the CCTL cache semantics, which follow the analysis of the vendor kernel;
+- for the user port, everything the emulation cannot tell: that the tables of the forwarding engine read zero after reset, that a port pair isolated by the member maps floods to its CPU port with learning off, that the traffic manager forwards with its policers and thresholds left off, whether the path from the traffic manager to the CPU queue manager needs the layer-3 engine configured, whether the receive length counts the FCS, the byte order of the station address registers of the 10G MAC, whether the 1.25 GBd mode of the PCS is 1000BASE-X with clause 37 negotiation, and the serdes settings themselves. The counters of `ethtool -S` are there to tell these apart.
