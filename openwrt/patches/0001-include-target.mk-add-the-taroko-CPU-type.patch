@@ -1,0 +1,20 @@
+From: Abel JOUVE <abel.jouve@live.fr>
+Subject: include/target.mk: add the taroko CPU type
+
+Realtek RLX528x "Taroko" (Lexra) cores: MIPS II without branch-likely and
+conditional trap instructions, no FPU, thread pointer in the Lexra TLPTR
+register. -mlexra and -mlexra-tls come from the GCC patch
+toolchain/gcc/patches-15.x/980-mips-add-mlexra-and-mlexra-tls.patch.
+
+diff --git a/include/target.mk b/include/target.mk
+index d801e5d..f109bc2 100644
+--- a/include/target.mk
++++ b/include/target.mk
+@@ -235,6 +235,7 @@ ifeq ($(DUMP),1)
+     CPU_CFLAGS_4kec = -mips32r2 -mtune=4kec
+     CPU_CFLAGS_24kc = -mips32r2 -mtune=24kc
+     CPU_CFLAGS_74kc = -mips32r2 -mtune=74kc
++    CPU_CFLAGS_taroko = -march=mips2 -mlexra -mlexra-tls
+     CPU_CFLAGS_octeonplus = -march=octeon+ -mabi=64
+   endif
+   ifeq ($(ARCH),i386)

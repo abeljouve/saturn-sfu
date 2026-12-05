@@ -1,0 +1,110 @@
+From: Abel JOUVE <abel.jouve@live.fr>
+Subject: mips: add -mlexra and -mlexra-tls
+
+Lexra-derived cores (Realtek RLX, "Taroko") implement MIPS I with the MIPS II
+ll/sc, but neither the conditional trap instructions nor the branch-likely
+ones, and keep the thread pointer in the Lexra TLPTR register (LX coprocessor
+0 register 8, readable from user mode) instead of emulating rdhwr.
+
+-mlexra: no conditional trap (teq/tne/...; divide-by-zero checks and
+__builtin_trap use break) and no branch-likely instruction. Defines
+__mips_lexra, which also gives __speculation_barrier of libgcc a plain jr
+instead of the jr.hb encoding.
+
+-mlexra-tls: read the thread pointer with "mflxc0 $3, $8" (emitted as a
+.word, assemblers do not know the instruction). Defines __mips_lexra_tls.
+
+The clang of the Saturn SFU toolchain uses the same option names and macros.
+
+diff --git a/gcc/config/mips/mips.h b/gcc/config/mips/mips.h
+index e224ade..35eaa5c 100644
+--- a/gcc/config/mips/mips.h
++++ b/gcc/config/mips/mips.h
+@@ -685,6 +685,11 @@ struct mips_cpu_info {
+ 	builtin_define ("__GCC_HAVE_BUILTIN_MIPS_CACHE");		\
+       if (!ISA_HAS_LXC1_SXC1)						\
+ 	builtin_define ("__mips_no_lxc1_sxc1");				\
++									\
++      if (TARGET_LEXRA)							\
++	builtin_define ("__mips_lexra");				\
++      if (TARGET_LEXRA_TLS)						\
++	builtin_define ("__mips_lexra_tls");				\
+       if (!ISA_HAS_UNFUSED_MADD4 && !ISA_HAS_FUSED_MADD4)		\
+ 	builtin_define ("__mips_no_madd4");				\
+ 									\
+@@ -1012,7 +1017,7 @@ struct mips_cpu_info {
+ /* ISA has branch likely instructions (e.g. mips2).  */
+ /* Disable branchlikely for tx39 until compare rewrite.  They haven't
+    been generated up to this point.  */
+-#define ISA_HAS_BRANCHLIKELY	(!ISA_MIPS1 && mips_isa_rev <= 5)
++#define ISA_HAS_BRANCHLIKELY	(!ISA_MIPS1 && mips_isa_rev <= 5 && !TARGET_LEXRA)
+ 
+ /* ISA has 32 single-precision registers.  */
+ #define ISA_HAS_ODD_SPREG	((mips_isa_rev >= 1			\
+@@ -1135,10 +1140,12 @@ struct mips_cpu_info {
+ 
+ /* ISA has conditional trap instructions.  */
+ #define ISA_HAS_COND_TRAP	(!ISA_MIPS1				\
++				 && !TARGET_LEXRA			\
+ 				 && !TARGET_MIPS16)
+ 
+ /* ISA has conditional trap with immediate instructions.  */
+ #define ISA_HAS_COND_TRAPI	(!ISA_MIPS1				\
++				 && !TARGET_LEXRA			\
+ 				 && mips_isa_rev <= 5			\
+ 				 && !TARGET_MIPS16)
+ 
+diff --git a/gcc/config/mips/mips.md b/gcc/config/mips/mips.md
+index aadf4dd..9b4ba37 100644
+--- a/gcc/config/mips/mips.md
++++ b/gcc/config/mips/mips.md
+@@ -7761,6 +7761,11 @@
+ 	(unspec:P [(const_int 0)] UNSPEC_TLS_GET_TP))]
+   "HAVE_AS_TLS && !TARGET_MIPS16"
+   {
++    /* mflxc0 $3, $8: the kernel keeps the thread pointer in the Lexra
++       TLPTR register, readable from user mode.  */
++    if (TARGET_LEXRA_TLS)
++      return ".word\t0x40634000\t# mflxc0\t$3,$8";
++
+     if (mips_isa_rev >= 2)
+       return "rdhwr\t$3,$29";
+ 
+diff --git a/gcc/config/mips/mips.opt b/gcc/config/mips/mips.opt
+index e245654..2a8fba2 100644
+--- a/gcc/config/mips/mips.opt
++++ b/gcc/config/mips/mips.opt
+@@ -465,6 +465,14 @@ mxgot
+ Target Var(TARGET_XGOT)
+ Lift restrictions on GOT size.
+ 
++mlexra
++Target Var(TARGET_LEXRA)
++Generate code for Lexra and Realtek RLX cores: no conditional trap and no branch-likely instructions.
++
++mlexra-tls
++Target Var(TARGET_LEXRA_TLS)
++Read the thread pointer from the Lexra TLPTR register (mflxc0 $3, $8) instead of rdhwr.
++
+ modd-spreg
+ Target Mask(ODD_SPREG)
+ Enable use of odd-numbered single-precision registers.
+diff --git a/libgcc/config/mips/lib1funcs.S b/libgcc/config/mips/lib1funcs.S
+index 128d496..4c0eb31 100644
+--- a/libgcc/config/mips/lib1funcs.S
++++ b/libgcc/config/mips/lib1funcs.S
+@@ -55,8 +55,14 @@ __speculation_barrier:
+ 	.rept 8
+ 	.word	0x00000040 /* The encoding of ssnop.  */
+ 	.endr
++#ifdef __mips_lexra
++	/* Lexra cores: no hazard barrier hint in jr.  */
++	jr	$ra
++	nop
++#else
+ 	/* jr.hb will be decoded as jr on earlier processors.  */
+ 	.word	0x03e00408 /* The encoding of jr.hb $ra.  */
++#endif
+ #endif
+ 	.set	pop
+ 	.end	__speculation_barrier
