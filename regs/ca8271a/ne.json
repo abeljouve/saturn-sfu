@@ -1,0 +1,3210 @@
+{
+  "meta": {
+    "soc": "ca8271a",
+    "title": "Network engine: network interface, GE MAC, management FIFO, forwarding engine, CPU queues",
+    "format_version": 1
+  },
+  "blocks": [
+    {
+      "id": 800,
+      "name": "ni_glb",
+      "title": "Network interface: initialisation status",
+      "subsystem": "network",
+      "access_type": "mmio",
+      "parent": "ne_core",
+      "phys": "0x14004000",
+      "kseg1": "0xb4004000",
+      "bus": "0xd0004000",
+      "size": "0x8",
+      "confidence": "confirmed",
+      "sources": [
+        "vendor-kernel",
+        "vendor-u-boot",
+        "related-soc-u-boot"
+      ],
+      "registers": [
+        {
+          "offset": "0x4",
+          "name": "NI_HV_GLB_INIT_DONE",
+          "width": 32,
+          "access": "R",
+          "description": "Self-initialisation status of the NI block after its reset is released.",
+          "fields": [
+            {
+              "name": "NI_INIT_DONE",
+              "hi": 1,
+              "lo": 1,
+              "description": "1 = internal memories initialised. Polled before any other NI access."
+            }
+          ]
+        }
+      ],
+      "notes": [
+        "The next register (offset 0x8, INTF_RST_CONFIG, described with the XFI blocks) also carries the GE port resets: bit 3 and 4 interface reset of port 3 and 4, bit 8 and 9 MAC receive reset of port 3 and 4, bit 13 and 14 MAC transmit reset of port 3 and 4. 1 = held in reset. The vendor boot loader clears the three bits of the port it uses; the vendor kernel writes 0 to the whole register."
+      ]
+    },
+    {
+      "id": 801,
+      "name": "ni_cfg",
+      "title": "Network interface: static configuration, station address, frame length",
+      "subsystem": "network",
+      "access_type": "mmio",
+      "parent": "ne_core",
+      "phys": "0x1400400c",
+      "kseg1": "0xb400400c",
+      "bus": "0xd000400c",
+      "size": "0x1c",
+      "confidence": "observed",
+      "sources": [
+        "vendor-kernel"
+      ],
+      "registers": [
+        {
+          "offset": "0x0",
+          "name": "NI_HV_GLB_STATIC_CFG",
+          "width": 32,
+          "access": "RMW",
+          "fields": [
+            {
+              "name": "PORT_TO_CPU",
+              "hi": 3,
+              "lo": 0,
+              "description": "GE port connected to the management FIFO (XRAM). 3 or 4 in the vendor boot loader, 15 (none) in the vendor kernel. Whether values 5 to 7 (XGE and PON ports) are decoded is not established.",
+              "confidence": "confirmed",
+              "sources": [
+                "vendor-kernel",
+                "vendor-u-boot",
+                "related-soc-u-boot"
+              ]
+            },
+            {
+              "name": "MGMT_PT_TO_FE_ALSO",
+              "hi": 4,
+              "lo": 4,
+              "description": "Management port traffic is also handed to the forwarding engine.",
+              "confidence": "inferred",
+              "sources": [
+                "related-soc-u-boot"
+              ]
+            },
+            {
+              "name": "TXCRC_CHK_EN",
+              "hi": 5,
+              "lo": 5,
+              "confidence": "inferred",
+              "sources": [
+                "related-soc-u-boot"
+              ]
+            },
+            {
+              "name": "RXMIB_MODE",
+              "hi": 16,
+              "lo": 16,
+              "description": "Set together with TXMIB_MODE by the boot loader, cleared by the kernel.",
+              "confidence": "confirmed",
+              "sources": [
+                "vendor-kernel",
+                "vendor-u-boot",
+                "related-soc-u-boot"
+              ]
+            },
+            {
+              "name": "TXMIB_MODE",
+              "hi": 17,
+              "lo": 17,
+              "confidence": "confirmed",
+              "sources": [
+                "vendor-kernel",
+                "vendor-u-boot",
+                "related-soc-u-boot"
+              ]
+            },
+            {
+              "name": "CNT_OP_MODE",
+              "hi": 26,
+              "lo": 24,
+              "description": "Counter operating mode. The vendor kernel writes 2."
+            }
+          ]
+        },
+        {
+          "offset": "0x4",
+          "name": "NI_HV_GLB_MAC_ADDR_CFG0",
+          "width": 32,
+          "access": "RW",
+          "description": "Station address bytes 0 to 3, byte 0 in bits 31:24. Byte 5 is per port (PORT_STATIC_CFG.MAC_ADDR6).",
+          "confidence": "confirmed",
+          "sources": [
+            "vendor-kernel",
+            "vendor-u-boot",
+            "related-soc-u-boot"
+          ]
+        },
+        {
+          "offset": "0x8",
+          "name": "NI_HV_GLB_MAC_ADDR_CFG1",
+          "width": 32,
+          "access": "RW",
+          "confidence": "confirmed",
+          "sources": [
+            "vendor-kernel",
+            "vendor-u-boot",
+            "related-soc-u-boot"
+          ],
+          "fields": [
+            {
+              "name": "MAC_ADDR1",
+              "hi": 7,
+              "lo": 0,
+              "description": "Station address byte 4."
+            }
+          ]
+        },
+        {
+          "offset": "0x14",
+          "name": "PKT_LEN_CFG",
+          "width": 32,
+          "access": "RMW",
+          "description": "Frame length limits. Descriptive name. Vendor kernel: minimum 64, maximum 12000.",
+          "fields": [
+            {
+              "name": "MAX_PKT_SIZE",
+              "hi": 13,
+              "lo": 0
+            },
+            {
+              "name": "MIN_PKT_SIZE",
+              "hi": 25,
+              "lo": 16
+            }
+          ]
+        },
+        {
+          "offset": "0x18",
+          "name": "PKT_STORE_CFG",
+          "width": 32,
+          "access": "RMW",
+          "description": "Descriptive name.",
+          "fields": [
+            {
+              "name": "MAX_STORE_PKT_LEN",
+              "hi": 13,
+              "lo": 0,
+              "description": "Vendor kernel: 12000."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 802,
+      "name": "ni_rxmux",
+      "title": "Network interface: receive multiplexer towards the forwarding engine",
+      "subsystem": "network",
+      "access_type": "mmio",
+      "parent": "ne_core",
+      "phys": "0x140040a4",
+      "kseg1": "0xb40040a4",
+      "bus": "0xd00040a4",
+      "size": "0x44",
+      "confidence": "observed",
+      "sources": [
+        "vendor-kernel"
+      ],
+      "registers": [
+        {
+          "offset": "0x0",
+          "name": "RXMUX_CTRL",
+          "width": 32,
+          "access": "RMW",
+          "description": "Descriptive name.",
+          "fields": [
+            {
+              "name": "PIPELINE_CLK_NUM",
+              "hi": 27,
+              "lo": 16,
+              "description": "Copy of the L2FE pipeline cycle count (10, or 12 with the 32-entry classifier)."
+            },
+            {
+              "name": "WAN_PORT",
+              "hi": 31,
+              "lo": 28,
+              "description": "Port number of the WAN (PON) port: 7."
+            }
+          ]
+        },
+        {
+          "offset": "0x10",
+          "name": "RXMUX_MONITOR",
+          "width": 32,
+          "access": "R",
+          "description": "Monitor counter. Descriptive name."
+        },
+        {
+          "offset": "0x14",
+          "name": "RXMUX_FC_THRESHOLD",
+          "width": 32,
+          "access": "RMW",
+          "count": 12,
+          "description": "Flow-control thresholds, one register per multiplexer source.",
+          "fields": [
+            {
+              "name": "LOW_THRESHOLD",
+              "hi": 8,
+              "lo": 0
+            },
+            {
+              "name": "HIGH_THRESHOLD",
+              "hi": 18,
+              "lo": 10
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 803,
+      "name": "ni_mib",
+      "title": "Network interface: GE port statistics (indirect)",
+      "subsystem": "network",
+      "access_type": "mmio",
+      "parent": "ne_core",
+      "phys": "0x140041b0",
+      "kseg1": "0xb40041b0",
+      "bus": "0xd00041b0",
+      "size": "0x18",
+      "confidence": "observed",
+      "sources": [
+        "vendor-kernel"
+      ],
+      "registers": [
+        {
+          "offset": "0x0",
+          "name": "RXMIB_ACCESS",
+          "width": 32,
+          "access": "RW",
+          "description": "Receive counter access. Descriptive name.",
+          "fields": [
+            {
+              "name": "COUNTER",
+              "hi": 4,
+              "lo": 0,
+              "description": "Counter number. 24 selects the 64-bit byte counter."
+            },
+            {
+              "name": "PORT",
+              "hi": 9,
+              "lo": 5,
+              "description": "GE port number."
+            },
+            {
+              "name": "OP",
+              "hi": 30,
+              "lo": 28,
+              "description": "Operation code (plain read or read and clear)."
+            },
+            {
+              "name": "START",
+              "hi": 31,
+              "lo": 31,
+              "description": "Write 1 to start; reads 1 while busy"
+            }
+          ]
+        },
+        {
+          "offset": "0x4",
+          "name": "RXMIB_DATA1",
+          "width": 32,
+          "access": "R",
+          "description": "Upper word of a 64-bit counter."
+        },
+        {
+          "offset": "0x8",
+          "name": "RXMIB_DATA0",
+          "width": 32,
+          "access": "R",
+          "description": "Counter value, lower word."
+        },
+        {
+          "offset": "0xc",
+          "name": "TXMIB_ACCESS",
+          "width": 32,
+          "access": "RW",
+          "description": "Transmit counter access, same layout as RXMIB_ACCESS."
+        },
+        {
+          "offset": "0x10",
+          "name": "TXMIB_DATA1",
+          "width": 32,
+          "access": "R",
+          "confidence": "inferred"
+        },
+        {
+          "offset": "0x14",
+          "name": "TXMIB_DATA0",
+          "width": 32,
+          "access": "R",
+          "confidence": "inferred"
+        }
+      ],
+      "notes": [
+        "Counters per direction, in the order of the vendor diagnostic tool: byte count, CRC errors, unicast, multicast, broadcast, OAM, pause, unknown opcode, undersize, oversize, then the RMON size bins 64, 65-127, 128-255, 256-511, 512-1023, 1024-1518, 1519-1533, 1534-2299, 2300-2599, 2600-max. The counter numbers are not established except for the byte counter."
+      ]
+    },
+    {
+      "id": 804,
+      "name": "ni_l3fe_demux",
+      "title": "Network interface: internal port and L3 engine output demultiplexer",
+      "subsystem": "network",
+      "access_type": "mmio",
+      "parent": "ne_core",
+      "phys": "0x140041c8",
+      "kseg1": "0xb40041c8",
+      "bus": "0xd00041c8",
+      "size": "0x34",
+      "confidence": "observed",
+      "sources": [
+        "vendor-kernel"
+      ],
+      "registers": [
+        {
+          "offset": "0x0",
+          "name": "NI_HV_GLB_INTERNAL_PORT_ID_CFG",
+          "width": 32,
+          "access": "RW",
+          "description": "Vendor kernel writes 0x7e (0 when the upstream deep queue is used); bits 23:22 follow a board option. Semantics not established."
+        },
+        {
+          "offset": "0x10",
+          "name": "L3FE_DEMUX_48_63",
+          "width": 32,
+          "access": "RW",
+          "description": "Two bits per logical destination port, 16 ports per word: 0 = CPU queue manager, 1 = WAN, 2 = L2 forwarding engine."
+        },
+        {
+          "offset": "0x14",
+          "name": "L3FE_DEMUX_32_47",
+          "width": 32,
+          "access": "RW",
+          "description": "Two bits per logical destination port, 16 ports per word: 0 = CPU queue manager, 1 = WAN, 2 = L2 forwarding engine."
+        },
+        {
+          "offset": "0x18",
+          "name": "L3FE_DEMUX_16_31",
+          "width": 32,
+          "access": "RW",
+          "description": "Two bits per logical destination port, 16 ports per word: 0 = CPU queue manager, 1 = WAN, 2 = L2 forwarding engine."
+        },
+        {
+          "offset": "0x1c",
+          "name": "L3FE_DEMUX_0_15",
+          "width": 32,
+          "access": "RW",
+          "description": "Two bits per logical destination port, 16 ports per word: 0 = CPU queue manager, 1 = WAN, 2 = L2 forwarding engine."
+        },
+        {
+          "offset": "0x20",
+          "name": "L3FE_DQ_DEMUX_48_63",
+          "width": 32,
+          "access": "RW",
+          "description": "Same for the deep-queue path."
+        },
+        {
+          "offset": "0x24",
+          "name": "L3FE_DQ_DEMUX_32_47",
+          "width": 32,
+          "access": "RW"
+        },
+        {
+          "offset": "0x28",
+          "name": "L3FE_DQ_DEMUX_16_31",
+          "width": 32,
+          "access": "RW"
+        },
+        {
+          "offset": "0x2c",
+          "name": "L3FE_DQ_DEMUX_0_15",
+          "width": 32,
+          "access": "RW"
+        },
+        {
+          "offset": "0x30",
+          "name": "REG_1F8",
+          "width": 32,
+          "access": "RMW",
+          "description": "Vendor kernel sets bits 19:14 to 0x21."
+        }
+      ],
+      "notes": [
+        "Vendor defaults: ports 0-6 and 16-23 to the CPU queue manager, port 7, 8-15, 24-28, 30 and 32-63 to the L2 engine."
+      ]
+    },
+    {
+      "id": 805,
+      "name": "ni_intr",
+      "title": "Network interface: interrupts",
+      "subsystem": "network",
+      "access_type": "mmio",
+      "parent": "ne_core",
+      "phys": "0x14004318",
+      "kseg1": "0xb4004318",
+      "bus": "0xd0004318",
+      "size": "0x4c",
+      "irq": [
+        {
+          "controller": "ne_ictl",
+          "line": 0
+        }
+      ],
+      "confidence": "observed",
+      "sources": [
+        "vendor-kernel",
+        "vendor-device-tree"
+      ],
+      "registers": [
+        {
+          "offset": "0x0",
+          "name": "REG_318",
+          "width": 32,
+          "access": "RMW",
+          "description": "Interrupt enable of unknown scope. Vendor kernel sets bits 0, 2, 3, 4 and 10."
+        },
+        {
+          "offset": "0x18",
+          "name": "REG_330",
+          "width": 32,
+          "access": "W",
+          "description": "Interrupt enable of unknown scope. Vendor kernel writes 0x68."
+        },
+        {
+          "offset": "0x44",
+          "name": "NI_HV_GLB_INTERRUPT",
+          "width": 32,
+          "access": "W1C",
+          "description": "Top-level NI interrupt status. Bit positions taken from the enable register.",
+          "confidence": "inferred",
+          "fields": [
+            {
+              "name": "PSPID_3",
+              "hi": 3,
+              "lo": 3
+            },
+            {
+              "name": "PSPID_4",
+              "hi": 4,
+              "lo": 4
+            },
+            {
+              "name": "PSPID_8",
+              "hi": 8,
+              "lo": 8
+            },
+            {
+              "name": "PSPID_9",
+              "hi": 9,
+              "lo": 9
+            },
+            {
+              "name": "PSPID_10",
+              "hi": 10,
+              "lo": 10
+            },
+            {
+              "name": "XGE6",
+              "hi": 13,
+              "lo": 13
+            },
+            {
+              "name": "XGE5",
+              "hi": 14,
+              "lo": 14
+            },
+            {
+              "name": "TXEM",
+              "hi": 16,
+              "lo": 16
+            },
+            {
+              "name": "MACSEC_DE",
+              "hi": 17,
+              "lo": 17
+            },
+            {
+              "name": "MACSEC_EN",
+              "hi": 18,
+              "lo": 18
+            },
+            {
+              "name": "PC3",
+              "hi": 20,
+              "lo": 20
+            },
+            {
+              "name": "PC4",
+              "hi": 21,
+              "lo": 21
+            },
+            {
+              "name": "CPUXRAM_CNTR",
+              "hi": 25,
+              "lo": 25
+            },
+            {
+              "name": "CPUXRAM_ERR",
+              "hi": 26,
+              "lo": 26
+            },
+            {
+              "name": "PTP",
+              "hi": 27,
+              "lo": 27
+            },
+            {
+              "name": "MCENG",
+              "hi": 28,
+              "lo": 28
+            },
+            {
+              "name": "CPUXRAM_RXPKT",
+              "hi": 29,
+              "lo": 29,
+              "description": "A frame is available in the management receive FIFO."
+            },
+            {
+              "name": "CPUXRAM_TXPKT",
+              "hi": 30,
+              "lo": 30,
+              "description": "Management transmit FIFO event."
+            }
+          ]
+        },
+        {
+          "offset": "0x48",
+          "name": "NI_HV_GLB_INTERRUPTE",
+          "width": 32,
+          "access": "RMW",
+          "description": "Top-level NI interrupt enable. Vendor kernel sets bits 29 and 30.",
+          "fields": [
+            {
+              "name": "PSPID_3",
+              "hi": 3,
+              "lo": 3
+            },
+            {
+              "name": "PSPID_4",
+              "hi": 4,
+              "lo": 4
+            },
+            {
+              "name": "PSPID_8",
+              "hi": 8,
+              "lo": 8
+            },
+            {
+              "name": "PSPID_9",
+              "hi": 9,
+              "lo": 9
+            },
+            {
+              "name": "PSPID_10",
+              "hi": 10,
+              "lo": 10
+            },
+            {
+              "name": "XGE6",
+              "hi": 13,
+              "lo": 13
+            },
+            {
+              "name": "XGE5",
+              "hi": 14,
+              "lo": 14
+            },
+            {
+              "name": "TXEM",
+              "hi": 16,
+              "lo": 16
+            },
+            {
+              "name": "MACSEC_DE",
+              "hi": 17,
+              "lo": 17
+            },
+            {
+              "name": "MACSEC_EN",
+              "hi": 18,
+              "lo": 18
+            },
+            {
+              "name": "PC3",
+              "hi": 20,
+              "lo": 20
+            },
+            {
+              "name": "PC4",
+              "hi": 21,
+              "lo": 21
+            },
+            {
+              "name": "CPUXRAM_CNTR",
+              "hi": 25,
+              "lo": 25
+            },
+            {
+              "name": "CPUXRAM_ERR",
+              "hi": 26,
+              "lo": 26
+            },
+            {
+              "name": "PTP",
+              "hi": 27,
+              "lo": 27
+            },
+            {
+              "name": "MCENG",
+              "hi": 28,
+              "lo": 28
+            },
+            {
+              "name": "CPUXRAM_RXPKT",
+              "hi": 29,
+              "lo": 29,
+              "description": "A frame is available in the management receive FIFO."
+            },
+            {
+              "name": "CPUXRAM_TXPKT",
+              "hi": 30,
+              "lo": 30,
+              "description": "Management transmit FIFO event."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 806,
+      "name": "ni_ge_port",
+      "title": "Network interface: GE MAC, one unit per port",
+      "subsystem": "network",
+      "access_type": "mmio",
+      "parent": "ne_core",
+      "phys": "0x140043a0",
+      "kseg1": "0xb40043a0",
+      "bus": "0xd00043a0",
+      "size": "0x320",
+      "stride": {
+        "var": "port",
+        "bytes": 160,
+        "count": 5
+      },
+      "confidence": "observed",
+      "sources": [
+        "vendor-kernel"
+      ],
+      "registers": [
+        {
+          "offset": "0x0",
+          "name": "NI_HV_PT_PORT_STATIC_CFG",
+          "width": 32,
+          "access": "RMW",
+          "confidence": "confirmed",
+          "sources": [
+            "vendor-kernel",
+            "vendor-u-boot",
+            "related-soc-u-boot"
+          ],
+          "fields": [
+            {
+              "name": "INT_CFG",
+              "hi": 3,
+              "lo": 0,
+              "description": "MAC interface.",
+              "values": {
+                "0": "GMII",
+                "1": "MII",
+                "2": "RGMII 1000",
+                "3": "RGMII 100"
+              }
+            },
+            {
+              "name": "PHY_MODE",
+              "hi": 4,
+              "lo": 4
+            },
+            {
+              "name": "RMII_CLKSRC",
+              "hi": 5,
+              "lo": 5
+            },
+            {
+              "name": "INV_CLK_IN",
+              "hi": 6,
+              "lo": 6
+            },
+            {
+              "name": "INV_CLK_OUT",
+              "hi": 7,
+              "lo": 7
+            },
+            {
+              "name": "INV_RXCLK_OUT",
+              "hi": 8,
+              "lo": 8
+            },
+            {
+              "name": "TX_USE_GEFIFO",
+              "hi": 9,
+              "lo": 9
+            },
+            {
+              "name": "SMII_TX_STAT",
+              "hi": 10,
+              "lo": 10
+            },
+            {
+              "name": "CRS_POLARITY",
+              "hi": 11,
+              "lo": 11
+            },
+            {
+              "name": "LPBK_MODE",
+              "hi": 13,
+              "lo": 12
+            },
+            {
+              "name": "SUP_TX_TO_RX_LPBK_DATA",
+              "hi": 15,
+              "lo": 15
+            },
+            {
+              "name": "MAC_ADDR6",
+              "hi": 31,
+              "lo": 24,
+              "description": "Station address byte 5 for this port."
+            }
+          ]
+        },
+        {
+          "offset": "0x4",
+          "name": "NI_HV_PT_PORT_GLB_CFG",
+          "width": 32,
+          "access": "RMW",
+          "confidence": "confirmed",
+          "sources": [
+            "vendor-kernel",
+            "vendor-u-boot",
+            "related-soc-u-boot"
+          ],
+          "fields": [
+            {
+              "name": "SPEED",
+              "hi": 0,
+              "lo": 0,
+              "description": "1 = 10 Mbit/s, 0 = 100 or 1000 Mbit/s."
+            },
+            {
+              "name": "DUPLEX",
+              "hi": 1,
+              "lo": 1,
+              "description": "1 = half duplex."
+            },
+            {
+              "name": "POWER_DWN_RX",
+              "hi": 11,
+              "lo": 11
+            },
+            {
+              "name": "POWER_DWN_TX",
+              "hi": 12,
+              "lo": 12
+            }
+          ]
+        },
+        {
+          "offset": "0x8",
+          "name": "NI_HV_PT_RXMAC_CFG",
+          "width": 32,
+          "access": "RMW",
+          "confidence": "confirmed",
+          "sources": [
+            "vendor-kernel",
+            "vendor-u-boot",
+            "related-soc-u-boot"
+          ],
+          "fields": [
+            {
+              "name": "RX_EN",
+              "hi": 0,
+              "lo": 0
+            },
+            {
+              "name": "RX_FLOW_DISABLE",
+              "hi": 8,
+              "lo": 8
+            },
+            {
+              "name": "RX_FLOW_TO_TX_EN",
+              "hi": 12,
+              "lo": 12
+            },
+            {
+              "name": "RX_PFC_DISABLE",
+              "hi": 13,
+              "lo": 13
+            },
+            {
+              "name": "SEND_PG_DATA",
+              "hi": 29,
+              "lo": 29
+            }
+          ]
+        },
+        {
+          "offset": "0x10",
+          "name": "PORT_STATUS",
+          "width": 32,
+          "access": "R",
+          "description": "Link status seen by the MAC (bits 3:0). Descriptive name."
+        },
+        {
+          "offset": "0x14",
+          "name": "NI_HV_PT_TXMAC_CFG",
+          "width": 32,
+          "access": "RMW",
+          "confidence": "confirmed",
+          "sources": [
+            "vendor-kernel",
+            "vendor-u-boot",
+            "related-soc-u-boot"
+          ],
+          "fields": [
+            {
+              "name": "TX_EN",
+              "hi": 0,
+              "lo": 0
+            },
+            {
+              "name": "MAC_CRC_CALC_EN",
+              "hi": 8,
+              "lo": 8
+            },
+            {
+              "name": "TX_IPG_SEL",
+              "hi": 11,
+              "lo": 9
+            },
+            {
+              "name": "TX_FLOW_DISABLE",
+              "hi": 12,
+              "lo": 12
+            },
+            {
+              "name": "TX_DRAIN",
+              "hi": 13,
+              "lo": 13
+            },
+            {
+              "name": "TX_PFC_DISABLE",
+              "hi": 14,
+              "lo": 14
+            },
+            {
+              "name": "TX_PAU_SEL",
+              "hi": 16,
+              "lo": 15
+            },
+            {
+              "name": "TX_AUTO_XON",
+              "hi": 26,
+              "lo": 26
+            }
+          ]
+        },
+        {
+          "offset": "0x18",
+          "name": "PFC_QUANTA",
+          "width": 32,
+          "access": "RW",
+          "count": 4,
+          "description": "Priority flow-control pause quanta, two 16-bit values per register (8 priorities). Vendor kernel: 0xffff."
+        },
+        {
+          "offset": "0x28",
+          "name": "REG_028",
+          "width": 32,
+          "access": "RMW",
+          "description": "Vendor kernel clears bit 0 and sets bit 1."
+        },
+        {
+          "offset": "0x38",
+          "name": "RX_CNTRL",
+          "width": 32,
+          "access": "RMW",
+          "description": "Receive filter control. Descriptive name.",
+          "fields": [
+            {
+              "name": "FF_OVERRUN_DROP_DIS",
+              "hi": 2,
+              "lo": 2
+            },
+            {
+              "name": "CRC_DROP_DIS",
+              "hi": 4,
+              "lo": 4
+            },
+            {
+              "name": "OVR_DROP_DIS",
+              "hi": 5,
+              "lo": 5
+            },
+            {
+              "name": "RUNT_DROP_DIS",
+              "hi": 6,
+              "lo": 6
+            },
+            {
+              "name": "UKOPCODE_DROP_DIS",
+              "hi": 8,
+              "lo": 8
+            },
+            {
+              "name": "OAM_DROP_DIS",
+              "hi": 9,
+              "lo": 9
+            },
+            {
+              "name": "LINKSTAT_DROP_DIS",
+              "hi": 10,
+              "lo": 10
+            },
+            {
+              "name": "PFC_DROP_DIS",
+              "hi": 11,
+              "lo": 11
+            },
+            {
+              "name": "RXCTRL_BYP_DPID",
+              "hi": 21,
+              "lo": 16,
+              "description": "Destination port used when the bypass is enabled."
+            },
+            {
+              "name": "RXCTRL_BYP_COS",
+              "hi": 26,
+              "lo": 24
+            },
+            {
+              "name": "RXCTRL_BYP_EN",
+              "hi": 28,
+              "lo": 28,
+              "description": "Bypass with imposed destination and class. Never set by the vendor driver; effect not verified."
+            }
+          ]
+        },
+        {
+          "offset": "0x3c",
+          "name": "TXFIFO_THRESHOLD",
+          "width": 32,
+          "access": "RMW",
+          "description": "Descriptive name. Two 10-bit transmit FIFO thresholds.",
+          "fields": [
+            {
+              "name": "THRESHOLD1",
+              "hi": 9,
+              "lo": 0
+            },
+            {
+              "name": "THRESHOLD0",
+              "hi": 25,
+              "lo": 16
+            }
+          ]
+        }
+      ],
+      "notes": [
+        "Units 3 and 4 are the only ones the vendor software accepts on this chip: port 3 is wired to the integrated gigabit PHY, port 4 is the RGMII port. Units 0 to 2 are the port slots of the related SoC.",
+        "The vendor kernel sets UKOPCODE_DROP_DIS and OAM_DROP_DIS, and leaves the MAC disabled until the port is opened."
+      ]
+    },
+    {
+      "id": 807,
+      "name": "ni_xram_ctrl",
+      "title": "Network interface: management FIFO (XRAM) control",
+      "subsystem": "network",
+      "access_type": "mmio",
+      "parent": "ne_core",
+      "phys": "0x14004a80",
+      "kseg1": "0xb4004a80",
+      "bus": "0xd0004a80",
+      "size": "0x2c",
+      "confidence": "confirmed",
+      "sources": [
+        "vendor-u-boot",
+        "related-soc-u-boot",
+        "vendor-kernel"
+      ],
+      "registers": [
+        {
+          "offset": "0x0",
+          "name": "NI_HV_XRAM_CPUXRAM_ADRCFG_RX",
+          "width": 32,
+          "access": "RW",
+          "description": "Receive area, in 8-byte units.",
+          "fields": [
+            {
+              "name": "RX_BASE_ADDR",
+              "hi": 9,
+              "lo": 0
+            },
+            {
+              "name": "RX_TOP_ADDR",
+              "hi": 25,
+              "lo": 16
+            }
+          ]
+        },
+        {
+          "offset": "0x4",
+          "name": "NI_HV_XRAM_CPUXRAM_ADRCFG_TX_0",
+          "width": 32,
+          "access": "RW",
+          "description": "Transmit area, in 8-byte units.",
+          "fields": [
+            {
+              "name": "TX_BASE_ADDR",
+              "hi": 9,
+              "lo": 0
+            },
+            {
+              "name": "TX_TOP_ADDR",
+              "hi": 25,
+              "lo": 16
+            }
+          ]
+        },
+        {
+          "offset": "0x8",
+          "name": "NI_HV_XRAM_CPUXRAM_CFG",
+          "width": 32,
+          "access": "RMW",
+          "fields": [
+            {
+              "name": "RX_0_CPU_PKT_DIS",
+              "hi": 0,
+              "lo": 0,
+              "description": "1 = reception to the CPU disabled."
+            },
+            {
+              "name": "TX_0_CPU_PKT_DIS",
+              "hi": 9,
+              "lo": 9,
+              "description": "1 = transmission from the CPU disabled."
+            },
+            {
+              "name": "RX_X_DROP_ERR_PKT",
+              "hi": 11,
+              "lo": 11,
+              "confidence": "inferred",
+              "sources": [
+                "related-soc-u-boot"
+              ]
+            },
+            {
+              "name": "XRAM_MGMT_DIS_DROP_OVSZ_PKT",
+              "hi": 12,
+              "lo": 12,
+              "confidence": "inferred",
+              "sources": [
+                "related-soc-u-boot"
+              ]
+            },
+            {
+              "name": "XRAM_MGMT_TERM_LARGE_PKT",
+              "hi": 13,
+              "lo": 13,
+              "confidence": "inferred",
+              "sources": [
+                "related-soc-u-boot"
+              ]
+            },
+            {
+              "name": "XRAM_MGMT_PROMISC_MODE",
+              "hi": 15,
+              "lo": 14,
+              "description": "0 = broadcast and station address only, 3 = all frames."
+            },
+            {
+              "name": "XRAM_RX_MGMTFIFO_SRST",
+              "hi": 21,
+              "lo": 21,
+              "confidence": "inferred",
+              "sources": [
+                "related-soc-u-boot"
+              ]
+            },
+            {
+              "name": "XRAM_DMA_FIFO_SRST",
+              "hi": 22,
+              "lo": 22,
+              "confidence": "inferred",
+              "sources": [
+                "related-soc-u-boot"
+              ]
+            }
+          ]
+        },
+        {
+          "offset": "0xc",
+          "name": "NI_HV_XRAM_CPUXRAM_CPU_CFG_RX_0",
+          "width": 32,
+          "access": "RW",
+          "fields": [
+            {
+              "name": "PKT_RD_PTR",
+              "hi": 9,
+              "lo": 0,
+              "description": "Software read pointer. Written with the NEXT_LINK of the frame just consumed."
+            }
+          ]
+        },
+        {
+          "offset": "0x10",
+          "name": "NI_HV_XRAM_CPUXRAM_CPU_STA_RX_0",
+          "width": 32,
+          "access": "R",
+          "fields": [
+            {
+              "name": "PKT_WR_PTR",
+              "hi": 9,
+              "lo": 0,
+              "description": "Hardware write pointer."
+            },
+            {
+              "name": "INT_COLSC_THRESH_REACHED",
+              "hi": 15,
+              "lo": 15,
+              "confidence": "inferred",
+              "sources": [
+                "related-soc-u-boot"
+              ]
+            }
+          ]
+        },
+        {
+          "offset": "0x24",
+          "name": "NI_HV_XRAM_CPUXRAM_CPU_CFG_TX_0",
+          "width": 32,
+          "access": "RW",
+          "fields": [
+            {
+              "name": "PKT_WR_PTR",
+              "hi": 9,
+              "lo": 0,
+              "description": "Software write pointer. Written with the NEXT_LINK of the frame just queued."
+            }
+          ]
+        },
+        {
+          "offset": "0x28",
+          "name": "NI_HV_XRAM_CPUXRAM_CPU_STAT_TX_0",
+          "width": 32,
+          "access": "R",
+          "description": "Hardware read pointer (bits 9:0). The FIFO is idle when it equals the software write pointer."
+        }
+      ]
+    },
+    {
+      "id": 808,
+      "name": "ni_mce",
+      "title": "Network interface: multicast replication vectors (indirect)",
+      "subsystem": "network",
+      "access_type": "mmio",
+      "parent": "ne_core",
+      "phys": "0x14004ac4",
+      "kseg1": "0xb4004ac4",
+      "bus": "0xd0004ac4",
+      "size": "0xc",
+      "confidence": "observed",
+      "sources": [
+        "vendor-kernel"
+      ],
+      "registers": [
+        {
+          "offset": "0x0",
+          "name": "MCE_ACCESS",
+          "width": 32,
+          "access": "RW",
+          "description": "256 entries indexed by multicast group. Descriptive name.",
+          "fields": [
+            {
+              "name": "INDEX",
+              "hi": 7,
+              "lo": 0
+            },
+            {
+              "name": "WRITE",
+              "hi": 30,
+              "lo": 30
+            },
+            {
+              "name": "START",
+              "hi": 31,
+              "lo": 31,
+              "description": "Write 1 to start; reads 1 while busy"
+            }
+          ]
+        },
+        {
+          "offset": "0x4",
+          "name": "MCE_DATA1",
+          "width": 32,
+          "access": "RW",
+          "description": "Replication vector bits 63:32."
+        },
+        {
+          "offset": "0x8",
+          "name": "MCE_DATA0",
+          "width": 32,
+          "access": "RW",
+          "description": "Replication vector bits 31:0. Each bit selects one entry of the L2FE multicast FIB."
+        }
+      ],
+      "notes": [
+        "The vendor kernel clears all 256 entries at initialisation."
+      ]
+    },
+    {
+      "id": 809,
+      "name": "ni_xram",
+      "title": "Management FIFO memory (XRAM)",
+      "subsystem": "network",
+      "access_type": "mmio",
+      "phys": "0x14040000",
+      "kseg1": "0xb4040000",
+      "bus": "0xd0040000",
+      "size": "0x2000",
+      "confidence": "observed",
+      "sources": [
+        "vendor-u-boot",
+        "related-soc-u-boot"
+      ],
+      "registers": [],
+      "notes": [
+        "8 KiB addressed in 8-byte units (0x000 to 0x3ff). The vendor boot loader uses units 0x000-0x2ff for reception and 0x300-0x3ff for transmission. The vendor kernel maps the same memory at bus address 0xf4500000 but does not use it.",
+        "A frame starts on a unit boundary. Unit 0: word 0 unused, word 1 header (bits 9:0 NEXT_LINK = unit of the next frame, 13:10 BYTES_VALID in the last unit, 30 HDR_A, 31 OWNERSHIP). Pointers wrap from the top of an area to its base, word by word.",
+        "Reception: OWNERSHIP = 0 marks a completed frame. Unit 1 word 0 is the status (13:0 size including FCS, 19 VALID, 20 DROP, 21 RUNT, 22 OVERSIZE, 23 JUMBO, 24 LINK_STATUS, 25 JABBER, 26 CRC_ERROR, 27 PAUSE, 28 OAM, 29 UNKNOWN_OPCODE, 30 MULTICAST, 31 BROADCAST); frame data starts at unit 2.",
+        "Transmission: header with OWNERSHIP = 1, then an 8-byte CPU tag (all zero for the port selected by PORT_TO_CPU), then the frame padded to 60 bytes and 4 FCS bytes, the total rounded so that frame plus FCS is a multiple of 8."
+      ]
+    },
+    {
+      "id": 810,
+      "name": "gphy_mdio_window",
+      "title": "Integrated gigabit PHY: memory-mapped MII registers",
+      "subsystem": "phy",
+      "access_type": "mmio",
+      "parent": "ne_gphy",
+      "phys": "0x1400b000",
+      "kseg1": "0xb400b000",
+      "bus": "0xd000b000",
+      "size": "0x280",
+      "stride": {
+        "var": "phy_addr",
+        "bytes": 128,
+        "count": 5
+      },
+      "confidence": "observed",
+      "sources": [
+        "vendor-u-boot",
+        "vendor-kernel",
+        "related-soc-u-boot"
+      ],
+      "registers": [
+        {
+          "offset": "0x0",
+          "name": "MII_REG",
+          "width": 32,
+          "access": "RW",
+          "count": 32,
+          "description": "MII register n at offset 4 * n, 16 significant bits. Register 31 is the page selector."
+        }
+      ],
+      "notes": [
+        "The vendor boot loader reaches the PHY of port 3 at unit 1 (PHY address 1). The vendor kernel uses unit 0 for the same PHY and waits 1 ms after each write. Units 2 to 4 are the other PHYs of the quad block.",
+        "The PHY block is held in reset until bit 0 of the GLOBAL register at offset 0x68 is set; the boot loader then writes page 0xa46, register 20 = 1 and waits 100 ms."
+      ]
+    },
+    {
+      "id": 820,
+      "name": "l2fe",
+      "title": "Layer-2 forwarding engine",
+      "subsystem": "forwarding",
+      "access_type": "mmio",
+      "parent": "ne_core",
+      "phys": "0x14001000",
+      "kseg1": "0xb4001000",
+      "bus": "0xd0001000",
+      "size": "0x1000",
+      "confidence": "observed",
+      "sources": [
+        "vendor-kernel"
+      ],
+      "registers": [
+        {
+          "offset": "0x4",
+          "name": "PIPELINE_CFG",
+          "width": 32,
+          "access": "RMW",
+          "description": "Descriptive name.",
+          "fields": [
+            {
+              "name": "CLK_NUM",
+              "hi": 5,
+              "lo": 1,
+              "description": "Pipeline cycle count: 10."
+            },
+            {
+              "name": "CHANGE_1P_IF_POP",
+              "hi": 6,
+              "lo": 6
+            }
+          ]
+        },
+        {
+          "offset": "0x104",
+          "name": "DPB_CTRL",
+          "width": 32,
+          "access": "RMW",
+          "fields": [
+            {
+              "name": "LDPID_PATTERN",
+              "hi": 2,
+              "lo": 0
+            }
+          ]
+        },
+        {
+          "offset": "0x1d4",
+          "name": "REG_1D4",
+          "width": 32,
+          "access": "RMW",
+          "description": "Bit 4 is set at the end of initialisation."
+        },
+        {
+          "offset": "0x1d8",
+          "name": "IPPB_ACCESS",
+          "width": 32,
+          "access": "RW",
+          "description": "Indirect access to the IPPB table (64 entries, indexed by ingress port). Bits 5:0: logical source port. Identity mapping in the vendor driver.",
+          "fields": [
+            {
+              "name": "START",
+              "hi": 31,
+              "lo": 31,
+              "description": "Write 1 to start; reads 1 while busy"
+            },
+            {
+              "name": "WRITE",
+              "hi": 30,
+              "lo": 30,
+              "description": "1 = write, 0 = read"
+            }
+          ]
+        },
+        {
+          "offset": "0x1dc",
+          "name": "IPPB_DATA",
+          "width": 32,
+          "access": "RW",
+          "description": "Entry data."
+        },
+        {
+          "offset": "0x1e0",
+          "name": "ILPB_ACCESS",
+          "width": 32,
+          "access": "RW",
+          "description": "Indirect access to the ILPB table (64 entries, indexed by logical source port). Ingress port behaviour. Word 1 bits 31:30 STP_MODE (0 = blocked, 1 = learn only, 2 = forward, 3 = forward and learn), bit 29 STATION_MOVE_EN, bits 25:22 SPCL_PKT_IDX, bit 21 IGR_CLS_LOOKUP_EN; word 3 bits 12:1 DEFAULT_VLANID; word 4 bit 10 WAN_IND.",
+          "fields": [
+            {
+              "name": "START",
+              "hi": 31,
+              "lo": 31,
+              "description": "Write 1 to start; reads 1 while busy"
+            },
+            {
+              "name": "WRITE",
+              "hi": 30,
+              "lo": 30,
+              "description": "1 = write, 0 = read"
+            }
+          ]
+        },
+        {
+          "offset": "0x1e4",
+          "name": "ILPB_DATA",
+          "width": 32,
+          "access": "RW",
+          "count": 5,
+          "description": "Entry data, most significant word first: this register holds word 4, the last one word 0."
+        },
+        {
+          "offset": "0x1f8",
+          "name": "DPB_ACCESS",
+          "width": 32,
+          "access": "RW",
+          "description": "Indirect access to the DPB table (64 entries, indexed by tag destination). Bits 2:0 COS, 8:3 LDPID, 9 BYPASS.",
+          "fields": [
+            {
+              "name": "START",
+              "hi": 31,
+              "lo": 31,
+              "description": "Write 1 to start; reads 1 while busy"
+            },
+            {
+              "name": "WRITE",
+              "hi": 30,
+              "lo": 30,
+              "description": "1 = write, 0 = read"
+            }
+          ]
+        },
+        {
+          "offset": "0x1fc",
+          "name": "DPB_DATA",
+          "width": 32,
+          "access": "RW",
+          "description": "Entry data."
+        },
+        {
+          "offset": "0x30c",
+          "name": "SPB_ACCESS",
+          "width": 32,
+          "access": "RW",
+          "description": "Indirect access to the SPB table (256 entries, indexed by special-packet profile * 32 + packet type). Special packet action.",
+          "fields": [
+            {
+              "name": "START",
+              "hi": 31,
+              "lo": 31,
+              "description": "Write 1 to start; reads 1 while busy"
+            },
+            {
+              "name": "WRITE",
+              "hi": 30,
+              "lo": 30,
+              "description": "1 = write, 0 = read"
+            }
+          ]
+        },
+        {
+          "offset": "0x310",
+          "name": "SPB_DATA",
+          "width": 32,
+          "access": "RW",
+          "description": "Entry data."
+        },
+        {
+          "offset": "0x404",
+          "name": "VLAN_FWD_CFG",
+          "width": 32,
+          "access": "RMW",
+          "description": "Descriptive name.",
+          "fields": [
+            {
+              "name": "VLAN_4095_FWD_ENA",
+              "hi": 0,
+              "lo": 0
+            },
+            {
+              "name": "UNKNOWN_VLAN_FWD_ENA",
+              "hi": 1,
+              "lo": 1
+            }
+          ]
+        },
+        {
+          "offset": "0x408",
+          "name": "SA_LEARN_FWD_CFG",
+          "width": 32,
+          "access": "RMW",
+          "description": "Descriptive name. Bits 5:0 software-learning destination port, 8:6 its class, 25 SA_MISS_FWD, 29 SM_STATIC_ENTRY_FWD."
+        },
+        {
+          "offset": "0x40c",
+          "name": "SA_LIMIT_FWD_CFG",
+          "width": 32,
+          "access": "RMW",
+          "description": "Descriptive name. Bits 5:0 destination when the address limit is exceeded, 21:16 destination on hash collision."
+        },
+        {
+          "offset": "0x410",
+          "name": "LEARN_CFG",
+          "width": 32,
+          "access": "RMW",
+          "description": "Descriptive name. Vendor value 0x45.",
+          "fields": [
+            {
+              "name": "UNKVLAN_LEARN",
+              "hi": 0,
+              "lo": 0
+            },
+            {
+              "name": "UNK_ETHTYPE_NO_LEARN",
+              "hi": 1,
+              "lo": 1
+            },
+            {
+              "name": "IGR_DROPPED_PKT_NO_LEARN",
+              "hi": 2,
+              "lo": 2
+            },
+            {
+              "name": "LOOP_PKT_NO_LEARN",
+              "hi": 6,
+              "lo": 6
+            }
+          ]
+        },
+        {
+          "offset": "0x414",
+          "name": "VLAN_MODE_CFG",
+          "width": 32,
+          "access": "RMW",
+          "description": "Descriptive name.",
+          "fields": [
+            {
+              "name": "VLAN_MODE",
+              "hi": 0,
+              "lo": 0
+            }
+          ]
+        },
+        {
+          "offset": "0x420",
+          "name": "ELPB_ACCESS",
+          "width": 32,
+          "access": "RW",
+          "description": "Indirect access to the ELPB table (64 entries, indexed by logical destination port). Bit 0 EGR_VLAN_AWARE_MODE, 1 EGR_PORT_STP_STATUS (1 = forwarding), 2 EGR_VE_SRCH_EN, 3 EGR_DEST_WAN, 9:4 EGR_CLS_LENGTH, 17:10 EGR_CLS_START, 18 EGR_CLS_LOOKUP_EN.",
+          "fields": [
+            {
+              "name": "START",
+              "hi": 31,
+              "lo": 31,
+              "description": "Write 1 to start; reads 1 while busy"
+            },
+            {
+              "name": "WRITE",
+              "hi": 30,
+              "lo": 30,
+              "description": "1 = write, 0 = read"
+            }
+          ]
+        },
+        {
+          "offset": "0x424",
+          "name": "ELPB_DATA",
+          "width": 32,
+          "access": "RW",
+          "description": "Entry data."
+        },
+        {
+          "offset": "0x500",
+          "name": "MEMSHIP_CFG",
+          "width": 32,
+          "access": "RMW",
+          "description": "Descriptive name. Bit 4 is set at the end of initialisation.",
+          "fields": [
+            {
+              "name": "LAN_MEMSHIP_CHECK_ENA",
+              "hi": 0,
+              "lo": 0
+            },
+            {
+              "name": "WAN_MEMSHIP_CHECK_ENA",
+              "hi": 1,
+              "lo": 1
+            },
+            {
+              "name": "LOOPBACK_PACKET_FWD_ENA",
+              "hi": 3,
+              "lo": 3
+            }
+          ]
+        },
+        {
+          "offset": "0x508",
+          "name": "RX_UNKNOWN_VLAN_CFG",
+          "width": 32,
+          "access": "RW",
+          "description": "Descriptive name.",
+          "fields": [
+            {
+              "name": "MEMSHIP_CHECK_BMP",
+              "hi": 15,
+              "lo": 0,
+              "description": "Members of the default flooding domain, one bit per membership identifier."
+            },
+            {
+              "name": "GRP_ID",
+              "hi": 25,
+              "lo": 16,
+              "description": "Multicast group used to flood frames of an unknown VLAN."
+            }
+          ]
+        },
+        {
+          "offset": "0x50c",
+          "name": "TX_UNKNOWN_VLAN_STP_CFG",
+          "width": 32,
+          "access": "RMW",
+          "description": "Descriptive name.",
+          "fields": [
+            {
+              "name": "STP_MODE_FORWARD_ENA",
+              "hi": 0,
+              "lo": 0
+            }
+          ]
+        },
+        {
+          "offset": "0x510",
+          "name": "TX_UNKNOWN_VLAN_CFG",
+          "width": 32,
+          "access": "RW",
+          "description": "Descriptive name.",
+          "fields": [
+            {
+              "name": "MEMSHIP_CHECK_BMP",
+              "hi": 15,
+              "lo": 0
+            },
+            {
+              "name": "UNTAG_BMP",
+              "hi": 31,
+              "lo": 16
+            }
+          ]
+        },
+        {
+          "offset": "0x54c",
+          "name": "DFT_FWD_ACCESS",
+          "width": 32,
+          "access": "RW",
+          "description": "Indirect access to the DFT_FWD table (256 entries, indexed by logical source port * 4 + unknown-destination type). Bit 0 deny, 10:1 multicast group, 11 redirect enable, 12 group valid. Not written by the vendor driver by default.",
+          "fields": [
+            {
+              "name": "START",
+              "hi": 31,
+              "lo": 31,
+              "description": "Write 1 to start; reads 1 while busy"
+            },
+            {
+              "name": "WRITE",
+              "hi": 30,
+              "lo": 30,
+              "description": "1 = write, 0 = read"
+            }
+          ]
+        },
+        {
+          "offset": "0x550",
+          "name": "DFT_FWD_DATA",
+          "width": 32,
+          "access": "RW",
+          "description": "Entry data."
+        },
+        {
+          "offset": "0x554",
+          "name": "MMSHP_CHK_ID_MAP_ACCESS",
+          "width": 32,
+          "access": "RW",
+          "description": "Indirect access to the MMSHP_CHK_ID_MAP table (64 entries, indexed by logical port). Bits 3:0: membership identifier of the port.",
+          "fields": [
+            {
+              "name": "START",
+              "hi": 31,
+              "lo": 31,
+              "description": "Write 1 to start; reads 1 while busy"
+            },
+            {
+              "name": "WRITE",
+              "hi": 30,
+              "lo": 30,
+              "description": "1 = write, 0 = read"
+            }
+          ]
+        },
+        {
+          "offset": "0x558",
+          "name": "MMSHP_CHK_ID_MAP_DATA",
+          "width": 32,
+          "access": "RW",
+          "description": "Entry data."
+        },
+        {
+          "offset": "0x55c",
+          "name": "PORT_MMSHP_CHK_ACCESS",
+          "width": 32,
+          "access": "RW",
+          "description": "Indirect access to the PORT_MMSHP_CHK table (64 entries, indexed by logical source port). 64-bit map of permitted destination ports. All ones in the vendor driver.",
+          "fields": [
+            {
+              "name": "START",
+              "hi": 31,
+              "lo": 31,
+              "description": "Write 1 to start; reads 1 while busy"
+            },
+            {
+              "name": "WRITE",
+              "hi": 30,
+              "lo": 30,
+              "description": "1 = write, 0 = read"
+            }
+          ]
+        },
+        {
+          "offset": "0x560",
+          "name": "PORT_MMSHP_CHK_DATA",
+          "width": 32,
+          "access": "RW",
+          "count": 2,
+          "description": "Entry data, most significant word first: this register holds word 1, the last one word 0."
+        },
+        {
+          "offset": "0x600",
+          "name": "ARB_CTRL",
+          "width": 32,
+          "access": "RMW",
+          "description": "Arbiter control."
+        },
+        {
+          "offset": "0x60c",
+          "name": "ARB_REDIR_LDPID_ACCESS",
+          "width": 32,
+          "access": "RW",
+          "description": "Indirect access to the ARB_REDIR_LDPID table (64 entries, indexed by logical destination port). Bit 0 class valid, 3:1 class, 9:4 new destination, 10 enable, 11 WAN destination.",
+          "fields": [
+            {
+              "name": "START",
+              "hi": 31,
+              "lo": 31,
+              "description": "Write 1 to start; reads 1 while busy"
+            },
+            {
+              "name": "WRITE",
+              "hi": 30,
+              "lo": 30,
+              "description": "1 = write, 0 = read"
+            }
+          ]
+        },
+        {
+          "offset": "0x610",
+          "name": "ARB_REDIR_LDPID_DATA",
+          "width": 32,
+          "access": "RW",
+          "description": "Entry data."
+        },
+        {
+          "offset": "0x614",
+          "name": "ARB_REDIR_DROP_SRC_ACCESS",
+          "width": 32,
+          "access": "RW",
+          "description": "Indirect access to the ARB_REDIR_DROP_SRC table (32 entries, indexed by drop cause). Same layout as ARB_REDIR_LDPID. Never written by the vendor driver.",
+          "fields": [
+            {
+              "name": "START",
+              "hi": 31,
+              "lo": 31,
+              "description": "Write 1 to start; reads 1 while busy"
+            },
+            {
+              "name": "WRITE",
+              "hi": 30,
+              "lo": 30,
+              "description": "1 = write, 0 = read"
+            }
+          ]
+        },
+        {
+          "offset": "0x618",
+          "name": "ARB_REDIR_DROP_SRC_DATA",
+          "width": 32,
+          "access": "RW",
+          "description": "Entry data."
+        },
+        {
+          "offset": "0x61c",
+          "name": "ARB_NON_KNOWN_POL_MAP_ACCESS",
+          "width": 32,
+          "access": "RW",
+          "description": "Indirect access to the ARB_NON_KNOWN_POL_MAP table (32 entries, indexed by port * 4 + type). Bits 3:0: flooding policer, 15 = none.",
+          "fields": [
+            {
+              "name": "START",
+              "hi": 31,
+              "lo": 31,
+              "description": "Write 1 to start; reads 1 while busy"
+            },
+            {
+              "name": "WRITE",
+              "hi": 30,
+              "lo": 30,
+              "description": "1 = write, 0 = read"
+            }
+          ]
+        },
+        {
+          "offset": "0x620",
+          "name": "ARB_NON_KNOWN_POL_MAP_DATA",
+          "width": 32,
+          "access": "RW",
+          "description": "Entry data."
+        },
+        {
+          "offset": "0x62c",
+          "name": "ARB_MC_FIB_ACCESS",
+          "width": 32,
+          "access": "RW",
+          "description": "Indirect access to the ARB_MC_FIB table (64 entries, indexed by replication bit number). Replication target. Word 3: bits 3:1 COS, 9:4 LDPID, 13 WAN_DST, 14 COS_CMD, 15 KEEP_O_LSPID.",
+          "fields": [
+            {
+              "name": "START",
+              "hi": 31,
+              "lo": 31,
+              "description": "Write 1 to start; reads 1 while busy"
+            },
+            {
+              "name": "WRITE",
+              "hi": 30,
+              "lo": 30,
+              "description": "1 = write, 0 = read"
+            }
+          ]
+        },
+        {
+          "offset": "0x630",
+          "name": "ARB_MC_FIB_DATA",
+          "width": 32,
+          "access": "RW",
+          "count": 4,
+          "description": "Entry data, most significant word first: this register holds word 3, the last one word 0."
+        },
+        {
+          "offset": "0x650",
+          "name": "ARB_PDPID_MAP_ACCESS",
+          "width": 32,
+          "access": "RW",
+          "description": "Indirect access to the ARB_PDPID_MAP table (256 entries, indexed by logical destination port (plus two flag bits)). Bits 3:0: traffic-manager port. Vendor mapping: 0-7 identity, 16-23 to 9 (CPU), 24 to 10, 25 to 13, 32-63 to 7 (PON).",
+          "fields": [
+            {
+              "name": "START",
+              "hi": 31,
+              "lo": 31,
+              "description": "Write 1 to start; reads 1 while busy"
+            },
+            {
+              "name": "WRITE",
+              "hi": 30,
+              "lo": 30,
+              "description": "1 = write, 0 = read"
+            }
+          ]
+        },
+        {
+          "offset": "0x654",
+          "name": "ARB_PDPID_MAP_DATA",
+          "width": 32,
+          "access": "RW",
+          "description": "Entry data."
+        },
+        {
+          "offset": "0x700",
+          "name": "REG_700",
+          "width": 32,
+          "access": "RMW",
+          "description": "Bit 8 is set at the end of initialisation."
+        },
+        {
+          "offset": "0x704",
+          "name": "TX_TPID",
+          "width": 32,
+          "access": "RW",
+          "count": 4,
+          "description": "Transmit TPID values, 0x8100 in the vendor driver."
+        },
+        {
+          "offset": "0x74c",
+          "name": "REG_74C",
+          "width": 32,
+          "access": "RMW",
+          "description": "Bit 4 is set at the end of initialisation."
+        },
+        {
+          "offset": "0x750",
+          "name": "PE_DROP_STTS_ACCESS",
+          "width": 32,
+          "access": "RW",
+          "description": "Indirect access to the PE_DROP_STTS table (32 entries, indexed by drop cause). Drop counters by cause.",
+          "fields": [
+            {
+              "name": "START",
+              "hi": 31,
+              "lo": 31,
+              "description": "Write 1 to start; reads 1 while busy"
+            },
+            {
+              "name": "WRITE",
+              "hi": 30,
+              "lo": 30,
+              "description": "1 = write, 0 = read"
+            }
+          ]
+        },
+        {
+          "offset": "0x754",
+          "name": "PE_DROP_STTS_DATA",
+          "width": 32,
+          "access": "RW",
+          "description": "Entry data."
+        },
+        {
+          "offset": "0x758",
+          "name": "PE_TPID_SEL_ACCESS",
+          "width": 32,
+          "access": "RW",
+          "description": "Indirect access to the PE_TPID_SEL table (64 entries, indexed by logical destination port). TPID selection per tag.",
+          "fields": [
+            {
+              "name": "START",
+              "hi": 31,
+              "lo": 31,
+              "description": "Write 1 to start; reads 1 while busy"
+            },
+            {
+              "name": "WRITE",
+              "hi": 30,
+              "lo": 30,
+              "description": "1 = write, 0 = read"
+            }
+          ]
+        },
+        {
+          "offset": "0x75c",
+          "name": "PE_TPID_SEL_DATA",
+          "width": 32,
+          "access": "RW",
+          "description": "Entry data."
+        },
+        {
+          "offset": "0xa04",
+          "name": "WAN_SVLAN_IDX_ACCESS",
+          "width": 32,
+          "access": "RW",
+          "description": "Indirect access to the WAN_SVLAN_IDX table (4096 entries, indexed by VLAN identifier). Bit 0 valid, 7:1 FIB index.",
+          "fields": [
+            {
+              "name": "START",
+              "hi": 31,
+              "lo": 31,
+              "description": "Write 1 to start; reads 1 while busy"
+            },
+            {
+              "name": "WRITE",
+              "hi": 30,
+              "lo": 30,
+              "description": "1 = write, 0 = read"
+            }
+          ]
+        },
+        {
+          "offset": "0xa08",
+          "name": "WAN_SVLAN_IDX_DATA",
+          "width": 32,
+          "access": "RW",
+          "description": "Entry data."
+        },
+        {
+          "offset": "0xa0c",
+          "name": "WAN_SVLAN_FIB_ACCESS",
+          "width": 32,
+          "access": "RW",
+          "description": "Indirect access to the WAN_SVLAN_FIB table (128 entries, indexed by FIB index). VLAN entry.",
+          "fields": [
+            {
+              "name": "START",
+              "hi": 31,
+              "lo": 31,
+              "description": "Write 1 to start; reads 1 while busy"
+            },
+            {
+              "name": "WRITE",
+              "hi": 30,
+              "lo": 30,
+              "description": "1 = write, 0 = read"
+            }
+          ]
+        },
+        {
+          "offset": "0xa10",
+          "name": "WAN_SVLAN_FIB_DATA",
+          "width": 32,
+          "access": "RW",
+          "count": 4,
+          "description": "Entry data, most significant word first: this register holds word 3, the last one word 0."
+        },
+        {
+          "offset": "0xa20",
+          "name": "WAN_CVLAN_IDX_ACCESS",
+          "width": 32,
+          "access": "RW",
+          "description": "Indirect access to the WAN_CVLAN_IDX table (4096 entries, indexed by VLAN identifier). Bit 0 valid, 7:1 FIB index.",
+          "fields": [
+            {
+              "name": "START",
+              "hi": 31,
+              "lo": 31,
+              "description": "Write 1 to start; reads 1 while busy"
+            },
+            {
+              "name": "WRITE",
+              "hi": 30,
+              "lo": 30,
+              "description": "1 = write, 0 = read"
+            }
+          ]
+        },
+        {
+          "offset": "0xa24",
+          "name": "WAN_CVLAN_IDX_DATA",
+          "width": 32,
+          "access": "RW",
+          "description": "Entry data."
+        },
+        {
+          "offset": "0xa28",
+          "name": "WAN_CVLAN_FIB_ACCESS",
+          "width": 32,
+          "access": "RW",
+          "description": "Indirect access to the WAN_CVLAN_FIB table (128 entries, indexed by FIB index). VLAN entry.",
+          "fields": [
+            {
+              "name": "START",
+              "hi": 31,
+              "lo": 31,
+              "description": "Write 1 to start; reads 1 while busy"
+            },
+            {
+              "name": "WRITE",
+              "hi": 30,
+              "lo": 30,
+              "description": "1 = write, 0 = read"
+            }
+          ]
+        },
+        {
+          "offset": "0xa2c",
+          "name": "WAN_CVLAN_FIB_DATA",
+          "width": 32,
+          "access": "RW",
+          "count": 4,
+          "description": "Entry data, most significant word first: this register holds word 3, the last one word 0."
+        },
+        {
+          "offset": "0xa3c",
+          "name": "LAN_VLAN_IDX_ACCESS",
+          "width": 32,
+          "access": "RW",
+          "description": "Indirect access to the LAN_VLAN_IDX table (4096 entries, indexed by VLAN identifier). Bit 0 valid, 7:1 FIB index.",
+          "fields": [
+            {
+              "name": "START",
+              "hi": 31,
+              "lo": 31,
+              "description": "Write 1 to start; reads 1 while busy"
+            },
+            {
+              "name": "WRITE",
+              "hi": 30,
+              "lo": 30,
+              "description": "1 = write, 0 = read"
+            }
+          ]
+        },
+        {
+          "offset": "0xa40",
+          "name": "LAN_VLAN_IDX_DATA",
+          "width": 32,
+          "access": "RW",
+          "description": "Entry data."
+        },
+        {
+          "offset": "0xa44",
+          "name": "LAN_VLAN_FIB_ACCESS",
+          "width": 32,
+          "access": "RW",
+          "description": "Indirect access to the LAN_VLAN_FIB table (128 entries, indexed by FIB index). Word 0: bits 15:0 untag map, 31:16 membership map; word 1 bits 9:0 flooding group; word 2 bit 9 destination valid, 15:10 destination, 18:17 STP mode.",
+          "fields": [
+            {
+              "name": "START",
+              "hi": 31,
+              "lo": 31,
+              "description": "Write 1 to start; reads 1 while busy"
+            },
+            {
+              "name": "WRITE",
+              "hi": 30,
+              "lo": 30,
+              "description": "1 = write, 0 = read"
+            }
+          ]
+        },
+        {
+          "offset": "0xa48",
+          "name": "LAN_VLAN_FIB_DATA",
+          "width": 32,
+          "access": "RW",
+          "count": 4,
+          "description": "Entry data, most significant word first: this register holds word 3, the last one word 0."
+        },
+        {
+          "offset": "0xc00",
+          "name": "FDB_CTRL",
+          "width": 32,
+          "access": "RW",
+          "description": "Vendor value 0x8e9f8ff9.",
+          "fields": [
+            {
+              "name": "AGING_EN",
+              "hi": 0,
+              "lo": 0
+            },
+            {
+              "name": "ST_MOVE_EN",
+              "hi": 11,
+              "lo": 11
+            },
+            {
+              "name": "LRN_DIS",
+              "hi": 22,
+              "lo": 22
+            },
+            {
+              "name": "LRN_MODE",
+              "hi": 24,
+              "lo": 23
+            },
+            {
+              "name": "HASHING_MODE",
+              "hi": 27,
+              "lo": 26
+            },
+            {
+              "name": "CPU_OPT_MODE",
+              "hi": 31,
+              "lo": 31
+            }
+          ]
+        },
+        {
+          "offset": "0xc04",
+          "name": "FDB_AGING_CFG",
+          "width": 32,
+          "access": "RW",
+          "fields": [
+            {
+              "name": "AGING_OUT_TIME",
+              "hi": 18,
+              "lo": 0
+            },
+            {
+              "name": "CNT_TO_1S",
+              "hi": 31,
+              "lo": 19
+            }
+          ]
+        },
+        {
+          "offset": "0xc2c",
+          "name": "FDB_CMD_STATUS",
+          "width": 32,
+          "access": "RW",
+          "description": "Bits 3:0: result of the last command (5 = done, 4 = table full). Written 0 before a command."
+        },
+        {
+          "offset": "0xca4",
+          "name": "FDB_CMD",
+          "width": 32,
+          "access": "RW",
+          "description": "Bit 31 start/busy. Operation in the low bits: 0x45 add, 0x65 add or replace, 0x85 delete, 0x42 flush, index << 8 | 1 read by index, 4 search."
+        },
+        {
+          "offset": "0xca8",
+          "name": "FDB_DATA",
+          "width": 32,
+          "access": "RW",
+          "count": 4,
+          "description": "Entry, word 3 first. Word 0: bits 5:0 destination port with bit 9 set, 10 multicast, 18:11 age, 19 static, 20 DA permit, 21 SA permit; word 1 bits 18:7 VLAN key; MAC address in bits 98:51."
+        },
+        {
+          "offset": "0xcc0",
+          "name": "FDB_LEARN_MODE",
+          "width": 32,
+          "access": "RW",
+          "description": "2 = hardware learning, 3 = software learning."
+        }
+      ],
+      "notes": [
+        "CPU tag (header A), 8 bytes ahead of frames exchanged with the CPU. Word 1: bits 2:0 COS, 8:3 LDPID (destination port), 14:9 LSPID (source port), 28:15 PKT_SIZE, 29 FE_BYPASS (skip the forwarding engine, LDPID is the egress port), 31:30 HDR_TYPE. Word 0: bits 7:0 MCGID, 10:8 DROP_CODE, 12:11 RX_PKT_TYPE, 13 NO_DROP, 14 MIRROR, 15 MARK, 26:18 POL_ID, 29:27 POL_GRP_ID, 30 DEEP_Q, 31 CPU_FLG (a CPU header follows).",
+        "Logical ports: 3 and 4 GE, 5 and 6 XGE, 7 PON, 16 to 23 CPU ports 0 to 7, 24 and 25 L3 engine, 32 to 63 PON logical links.",
+        "Tables are reached through an access register followed by the data words. Write: load the data, write START | WRITE | index, wait for START to clear. Read: write START | index, wait, read the data.",
+        "The vendor driver never clears the port and VLAN tables and only modifies selected fields, so the tables are assumed to read zero after reset; with STP_MODE = 0 in every ILPB entry the engine is then expected to drop all traffic until configured. Not verified on hardware."
+      ]
+    },
+    {
+      "id": 821,
+      "name": "l2tm",
+      "title": "Layer-2 traffic manager",
+      "subsystem": "forwarding",
+      "access_type": "mmio",
+      "parent": "ne_core",
+      "phys": "0x14002000",
+      "kseg1": "0xb4002000",
+      "bus": "0xd0002000",
+      "size": "0x1000",
+      "confidence": "observed",
+      "sources": [
+        "vendor-kernel"
+      ],
+      "registers": [
+        {
+          "offset": "0x10",
+          "name": "REG_010",
+          "width": 32,
+          "access": "RMW",
+          "description": "Bit 31: counters clear on read."
+        },
+        {
+          "offset": "0x208",
+          "name": "QM_EQ_CFG",
+          "width": 32,
+          "access": "RW",
+          "description": "Internal 64-byte buffer pools. Descriptive name.",
+          "fields": [
+            {
+              "name": "EQ0_BUFF_NUM",
+              "hi": 4,
+              "lo": 0
+            },
+            {
+              "name": "EQ0_PRVT_BUFF_NUM",
+              "hi": 15,
+              "lo": 5
+            },
+            {
+              "name": "EQ1_BUFF_NUM",
+              "hi": 19,
+              "lo": 16
+            },
+            {
+              "name": "EQ1_PRVT_BUFF_NUM",
+              "hi": 29,
+              "lo": 20
+            },
+            {
+              "name": "EQ0_ENA",
+              "hi": 30,
+              "lo": 30
+            },
+            {
+              "name": "EQ1_ENA",
+              "hi": 31,
+              "lo": 31
+            }
+          ]
+        },
+        {
+          "offset": "0x210",
+          "name": "QM_THRESHOLD",
+          "width": 32,
+          "access": "RW",
+          "description": "Descriptive name.",
+          "fields": [
+            {
+              "name": "NO_DROP_THRESHOLD",
+              "hi": 14,
+              "lo": 0
+            },
+            {
+              "name": "DROP_ENA",
+              "hi": 15,
+              "lo": 15
+            },
+            {
+              "name": "NON_CONG_THRESHOLD",
+              "hi": 30,
+              "lo": 16
+            },
+            {
+              "name": "FE_BP_ENA",
+              "hi": 31,
+              "lo": 31
+            }
+          ]
+        },
+        {
+          "offset": "0x218",
+          "name": "QM_PRVT_PROFILE",
+          "width": 32,
+          "access": "RW",
+          "description": "Private buffer profiles, 15 bits each. Descriptive name."
+        },
+        {
+          "offset": "0x300",
+          "name": "ES_CTRL",
+          "width": 32,
+          "access": "RW",
+          "description": "Egress scheduler. Vendor value 0x8000bfff. Descriptive name.",
+          "fields": [
+            {
+              "name": "PORT_ENA",
+              "hi": 15,
+              "lo": 0
+            },
+            {
+              "name": "ES_ENA",
+              "hi": 31,
+              "lo": 31
+            }
+          ]
+        },
+        {
+          "offset": "0x304",
+          "name": "ES_PORT_VOQ_ENA",
+          "width": 32,
+          "access": "RW",
+          "description": "Bits 7:0 enable the eight queues of traffic-manager port 0. One such register every 12 bytes for the 15 scheduled ports; vendor value 0xff."
+        },
+        {
+          "offset": "0x404",
+          "name": "TE_CTRL",
+          "width": 32,
+          "access": "RW",
+          "description": "Descriptive name. Vendor value 0x0f.",
+          "fields": [
+            {
+              "name": "POLICER_ENA",
+              "hi": 0,
+              "lo": 0
+            },
+            {
+              "name": "SHAPER_ENA",
+              "hi": 1,
+              "lo": 1
+            },
+            {
+              "name": "TAIL_DROP_ENA",
+              "hi": 2,
+              "lo": 2
+            },
+            {
+              "name": "WRED_ENA",
+              "hi": 3,
+              "lo": 3
+            }
+          ]
+        },
+        {
+          "offset": "0x410",
+          "name": "TE_STATUS",
+          "width": 32,
+          "access": "R",
+          "description": "Descriptive name.",
+          "fields": [
+            {
+              "name": "INIT_DONE",
+              "hi": 31,
+              "lo": 31
+            }
+          ]
+        },
+        {
+          "offset": "0x418",
+          "name": "REG_418",
+          "width": 32,
+          "access": "RMW",
+          "description": "Bit 31 is set first when the traffic engine is initialised."
+        }
+      ]
+    },
+    {
+      "id": 830,
+      "name": "l3qm",
+      "title": "CPU queue manager: buffer pools and CPU receive FIFOs",
+      "subsystem": "cpu-path",
+      "access_type": "mmio",
+      "parent": "ne_core",
+      "phys": "0x14007000",
+      "kseg1": "0xb4007000",
+      "bus": "0xd0007000",
+      "size": "0x1300",
+      "irq": [
+        {
+          "controller": "qm_ictl",
+          "line": 8
+        },
+        {
+          "controller": "qm_ictl",
+          "line": 9
+        },
+        {
+          "controller": "qm_ictl",
+          "line": 10
+        },
+        {
+          "controller": "qm_ictl",
+          "line": 11
+        },
+        {
+          "controller": "qm_ictl",
+          "line": 12
+        },
+        {
+          "controller": "qm_ictl",
+          "line": 13
+        },
+        {
+          "controller": "qm_ictl",
+          "line": 14
+        },
+        {
+          "controller": "qm_ictl",
+          "line": 15
+        },
+        {
+          "controller": "qm_ictl",
+          "line": 16
+        },
+        {
+          "controller": "qm_ictl",
+          "line": 17
+        }
+      ],
+      "confidence": "observed",
+      "sources": [
+        "vendor-kernel",
+        "console"
+      ],
+      "registers": [
+        {
+          "offset": "0x0",
+          "name": "REG_000",
+          "width": 32,
+          "access": "RMW",
+          "description": "Vendor kernel sets bits 7:0 and clears bits 11 and 13."
+        },
+        {
+          "offset": "0x104",
+          "name": "QM_QM_RMU0_CTRL",
+          "width": 32,
+          "access": "RMW",
+          "fields": [
+            {
+              "name": "RX_EN",
+              "hi": 31,
+              "lo": 31
+            }
+          ]
+        },
+        {
+          "offset": "0x108",
+          "name": "ES_CTRL",
+          "width": 32,
+          "access": "RMW",
+          "description": "Descriptive name.",
+          "fields": [
+            {
+              "name": "CPU_EN",
+              "hi": 7,
+              "lo": 0,
+              "description": "One bit per CPU port."
+            },
+            {
+              "name": "PORT_EN",
+              "hi": 15,
+              "lo": 8
+            },
+            {
+              "name": "ES_EN",
+              "hi": 31,
+              "lo": 31
+            }
+          ]
+        },
+        {
+          "offset": "0x10c",
+          "name": "CPU_EPP_INT_EN0",
+          "width": 32,
+          "access": "RW",
+          "description": "FIFO interrupt enable, CPU ports 0-3: one byte per port, one bit per queue. Descriptive name."
+        },
+        {
+          "offset": "0x110",
+          "name": "CPU_EPP_INT_EN1",
+          "width": 32,
+          "access": "RW",
+          "description": "Same for CPU ports 4-7."
+        },
+        {
+          "offset": "0x114",
+          "name": "REFILL_INT_EN",
+          "width": 32,
+          "access": "RW",
+          "description": "Refill-threshold interrupt enable, one bit per buffer pool. Descriptive name."
+        },
+        {
+          "offset": "0x118",
+          "name": "QM_QM_INT_SRC",
+          "width": 32,
+          "access": "W1C",
+          "fields": [
+            {
+              "name": "PKT_LENGTH_ERROR",
+              "hi": 7,
+              "lo": 7
+            },
+            {
+              "name": "RMU0_NO_BUFFER_DROP",
+              "hi": 8,
+              "lo": 8
+            },
+            {
+              "name": "RMU0_CHECK_ERROR",
+              "hi": 9,
+              "lo": 9
+            },
+            {
+              "name": "RMU0_FIFO_ERROR",
+              "hi": 10,
+              "lo": 10
+            },
+            {
+              "name": "DQM_FE_DROP",
+              "hi": 13,
+              "lo": 13
+            }
+          ]
+        },
+        {
+          "offset": "0x11c",
+          "name": "REG_11C",
+          "width": 32,
+          "access": "RW",
+          "description": "Mask of QM_QM_INT_SRC with a different layout. Vendor value 0xe6d54f85."
+        },
+        {
+          "offset": "0x124",
+          "name": "QM_QM_EQ_PROFILE",
+          "width": 32,
+          "access": "RW",
+          "count": 8,
+          "fields": [
+            {
+              "name": "EQP0",
+              "hi": 3,
+              "lo": 0
+            },
+            {
+              "name": "EQP1",
+              "hi": 7,
+              "lo": 4
+            },
+            {
+              "name": "RULE",
+              "hi": 31,
+              "lo": 31
+            }
+          ]
+        },
+        {
+          "offset": "0x144",
+          "name": "QM_QM_DEST_PORT_EQ_CFG",
+          "width": 32,
+          "access": "RW",
+          "count": 16,
+          "fields": [
+            {
+              "name": "PROFILE_SEL",
+              "hi": 2,
+              "lo": 0
+            }
+          ]
+        },
+        {
+          "offset": "0x184",
+          "name": "PORT_HEAD_ROOM",
+          "width": 32,
+          "access": "RW",
+          "count": 8,
+          "description": "Head room left before the frame in a buffer, in 16-byte units (bits 5:0 and 21:16). Descriptive name."
+        },
+        {
+          "offset": "0x2e4",
+          "name": "EQ_INACTIVE_BID_CNT",
+          "width": 32,
+          "access": "R",
+          "count": 16,
+          "description": "Descriptive name.",
+          "fields": [
+            {
+              "name": "COUNT",
+              "hi": 13,
+              "lo": 0,
+              "description": "Buffers the pool can still accept."
+            },
+            {
+              "name": "VALID",
+              "hi": 31,
+              "lo": 31
+            }
+          ]
+        },
+        {
+          "offset": "0x324",
+          "name": "CPU_PUSH_STATUS",
+          "width": 32,
+          "access": "R",
+          "description": "Per CPU port, every 8 bytes. Descriptive name.",
+          "fields": [
+            {
+              "name": "READY",
+              "hi": 31,
+              "lo": 31
+            }
+          ]
+        },
+        {
+          "offset": "0x328",
+          "name": "CPU_PUSH_PADDR",
+          "width": 32,
+          "access": "W",
+          "description": "Gives one empty buffer to a pool. Per CPU port, every 8 bytes. Descriptive name.",
+          "fields": [
+            {
+              "name": "EQID",
+              "hi": 3,
+              "lo": 0
+            },
+            {
+              "name": "PADDR",
+              "hi": 31,
+              "lo": 7,
+              "description": "Physical address of the buffer, 128-byte aligned."
+            }
+          ]
+        },
+        {
+          "offset": "0x364",
+          "name": "EQ_CFG_LOAD",
+          "width": 32,
+          "access": "RW",
+          "description": "One bit per pool; written 0xffff then 0 while the key register holds its key. Descriptive name."
+        },
+        {
+          "offset": "0x380",
+          "name": "ES_VOQ_EN",
+          "width": 32,
+          "access": "RW",
+          "count": 48,
+          "description": "Bits 7:0 enable the eight queues of one scheduler port. Descriptive name."
+        },
+        {
+          "offset": "0x4cc",
+          "name": "QM_QM_CPU_EPP_CFG",
+          "width": 32,
+          "access": "RW",
+          "count": 8,
+          "fields": [
+            {
+              "name": "MAP_MODE",
+              "hi": 2,
+              "lo": 0
+            }
+          ]
+        },
+        {
+          "offset": "0x4f0",
+          "name": "QM_QM_CPU_EPP_FIFO_CFG_PROFILE",
+          "width": 32,
+          "access": "RW",
+          "count": 8,
+          "fields": [
+            {
+              "name": "SIZE",
+              "hi": 28,
+              "lo": 8
+            }
+          ]
+        },
+        {
+          "offset": "0x510",
+          "name": "CPU_EPP_STATUS0",
+          "width": 32,
+          "access": "R",
+          "description": "CPU ports 0-3: one byte per port, one bit per queue holding descriptors. Descriptive name."
+        },
+        {
+          "offset": "0x514",
+          "name": "CPU_EPP_STATUS1",
+          "width": 32,
+          "access": "R",
+          "description": "Same for CPU ports 4-7."
+        },
+        {
+          "offset": "0x518",
+          "name": "QM_QM_CPU_EPP_FIFO_CFG",
+          "width": 32,
+          "access": "RW",
+          "count": 64,
+          "description": "Profile number (bits 2:0) of FIFO port * 8 + queue."
+        },
+        {
+          "offset": "0x648",
+          "name": "EQ_CFG_KEY",
+          "width": 32,
+          "access": "W",
+          "description": "0x05102013 unlocks EQ_CFG_LOAD. Descriptive name."
+        },
+        {
+          "offset": "0x74c",
+          "name": "QM_QM_RMU0_RX_PKT_CNTR",
+          "width": 32,
+          "access": "R"
+        },
+        {
+          "offset": "0x750",
+          "name": "QM_QM_RMU0_RX_PACKET_HEADER_INFO",
+          "width": 32,
+          "access": "R",
+          "count": 2,
+          "description": "Last CPU tag received, two words."
+        },
+        {
+          "offset": "0x788",
+          "name": "QM_QM_RMU0_NO_BUF_DROP_PKT_INFO",
+          "width": 32,
+          "access": "R"
+        },
+        {
+          "offset": "0x78c",
+          "name": "QM_QM_RMU0_NO_BUF_DROP_PKT_CNTR",
+          "width": 32,
+          "access": "R"
+        },
+        {
+          "offset": "0x790",
+          "name": "QM_QM_RMU0_FE_DROP_PKT_CNTR",
+          "width": 32,
+          "access": "R"
+        },
+        {
+          "offset": "0x7a8",
+          "name": "INIT_STATUS",
+          "width": 32,
+          "access": "R",
+          "description": "Descriptive name.",
+          "fields": [
+            {
+              "name": "INIT_DONE",
+              "hi": 30,
+              "lo": 30
+            }
+          ]
+        },
+        {
+          "offset": "0x7b0",
+          "name": "QM_QM_RMU0_FIFO_STS",
+          "width": 32,
+          "access": "R"
+        },
+        {
+          "offset": "0x1000",
+          "name": "QM_QM_CPUEPP_FIFO_WRPTR",
+          "width": 32,
+          "access": "R",
+          "count": 64,
+          "description": "Hardware write pointer of FIFO port * 8 + queue, in bytes (bits 23:0)."
+        },
+        {
+          "offset": "0x1100",
+          "name": "QM_QM_CPUEPP_FIFO_RDPTR",
+          "width": 32,
+          "access": "RW",
+          "count": 64,
+          "description": "Software read pointer, in bytes (bits 23:0)."
+        },
+        {
+          "offset": "0x1200",
+          "name": "QM_QM_CPUEPP_FIFO_PADDR_START",
+          "width": 32,
+          "access": "RW",
+          "count": 64,
+          "description": "Physical address of the descriptor FIFO."
+        }
+      ],
+      "notes": [
+        "Receive descriptor (32 bits, in a FIFO of 128 descriptors per CPU port and queue): bits 31:7 buffer address, 6 end of packet, 5 L4 checksum error, 4 start of packet, 3:0 source pool.",
+        "First buffer of a frame: head room, then the 8-byte CPU tag stored as two big-endian words, then an optional 8-byte CPU header when the tag says so, then the frame.",
+        "Interrupt lines 8 to 15 are the FIFOs of CPU ports 0 to 7; lines 16 and 17 are the refill requests of pools 0 and 1."
+      ]
+    },
+    {
+      "id": 831,
+      "name": "l3qm_eq",
+      "title": "CPU queue manager: buffer pool configuration, one unit per pool",
+      "subsystem": "cpu-path",
+      "access_type": "mmio",
+      "parent": "l3qm",
+      "phys": "0x140071a4",
+      "kseg1": "0xb40071a4",
+      "bus": "0xd00071a4",
+      "size": "0x140",
+      "stride": {
+        "var": "eq",
+        "bytes": 20,
+        "count": 16
+      },
+      "confidence": "observed",
+      "sources": [
+        "vendor-kernel",
+        "console"
+      ],
+      "registers": [
+        {
+          "offset": "0x0",
+          "name": "QM_QM_CFG0_EQ",
+          "width": 32,
+          "access": "RW",
+          "fields": [
+            {
+              "name": "EQ_EN",
+              "hi": 0,
+              "lo": 0
+            },
+            {
+              "name": "PHY_ADDR_START",
+              "hi": 31,
+              "lo": 7
+            }
+          ]
+        },
+        {
+          "offset": "0x4",
+          "name": "QM_QM_CFG1_EQ",
+          "width": 32,
+          "access": "RW",
+          "fields": [
+            {
+              "name": "BID_START",
+              "hi": 13,
+              "lo": 0
+            },
+            {
+              "name": "TOTAL_BUFFER_NUM",
+              "hi": 29,
+              "lo": 16
+            }
+          ]
+        },
+        {
+          "offset": "0x8",
+          "name": "QM_QM_CFG2_EQ",
+          "width": 32,
+          "access": "RW",
+          "fields": [
+            {
+              "name": "BUFFER_SIZE",
+              "hi": 2,
+              "lo": 0,
+              "values": {
+                "1": "128",
+                "2": "256",
+                "3": "512",
+                "4": "1024",
+                "5": "2048",
+                "6": "4096"
+              }
+            },
+            {
+              "name": "CPU_EQ",
+              "hi": 3,
+              "lo": 3
+            },
+            {
+              "name": "REFILL_FBM_EQID",
+              "hi": 6,
+              "lo": 4
+            },
+            {
+              "name": "REFILL_EN",
+              "hi": 7,
+              "lo": 7
+            },
+            {
+              "name": "REFILL_THS",
+              "hi": 15,
+              "lo": 8
+            }
+          ]
+        },
+        {
+          "offset": "0xc",
+          "name": "QM_QM_CFG3_EQ",
+          "width": 32,
+          "access": "RW",
+          "description": "Bus attributes. Vendor value 0x20000020."
+        },
+        {
+          "offset": "0x10",
+          "name": "QM_QM_CFG4_EQ",
+          "width": 32,
+          "access": "RW"
+        }
+      ]
+    },
+    {
+      "id": 840,
+      "name": "dma_lso_glb",
+      "title": "CPU transmit DMA: global registers",
+      "subsystem": "cpu-path",
+      "access_type": "mmio",
+      "parent": "ne_dma_lso",
+      "phys": "0x1400a000",
+      "kseg1": "0xb400a000",
+      "bus": "0xd000a000",
+      "size": "0x64",
+      "confidence": "observed",
+      "sources": [
+        "vendor-kernel"
+      ],
+      "registers": [
+        {
+          "offset": "0x0",
+          "name": "DMA_SEC_DMA_GLB_DMA_LSO_CTRL",
+          "width": 32,
+          "access": "RW",
+          "description": "Vendor value 0x2d."
+        },
+        {
+          "offset": "0xc",
+          "name": "VLAN_TAG_TYPE",
+          "width": 32,
+          "access": "RW",
+          "count": 2,
+          "description": "Bit 31 valid, bits 15:0 TPID. Descriptive name."
+        },
+        {
+          "offset": "0x14",
+          "name": "DMA_SEC_DMA_GLB_DMA_LSO_AXI_USER_SEL0",
+          "width": 32,
+          "access": "RW",
+          "description": "Vendor value 0x555555."
+        },
+        {
+          "offset": "0x18",
+          "name": "DMA_SEC_DMA_GLB_AXI_USER_PAT",
+          "width": 32,
+          "access": "RW",
+          "count": 4,
+          "description": "Vendor value 0x02008080."
+        }
+      ]
+    },
+    {
+      "id": 841,
+      "name": "dma_lso_vp",
+      "title": "CPU transmit DMA: virtual port, eight transmit queues each",
+      "subsystem": "cpu-path",
+      "access_type": "mmio",
+      "parent": "ne_dma_lso",
+      "phys": "0x1400a100",
+      "kseg1": "0xb400a100",
+      "bus": "0xd000a100",
+      "size": "0x140",
+      "stride": {
+        "var": "vp",
+        "bytes": 160,
+        "count": 2
+      },
+      "confidence": "observed",
+      "sources": [
+        "vendor-kernel"
+      ],
+      "registers": [
+        {
+          "offset": "0x0",
+          "name": "DMA_SEC_DMA_LSO_VP_CONTROL",
+          "width": 32,
+          "access": "RW",
+          "description": "Vendor value 0xff."
+        },
+        {
+          "offset": "0x4",
+          "name": "TXQ_BASE_DEPTH_ACCESS",
+          "width": 32,
+          "access": "RW",
+          "description": "Indirect access to the ring base of one queue. Descriptive name.",
+          "fields": [
+            {
+              "name": "TXQ",
+              "hi": 2,
+              "lo": 0
+            },
+            {
+              "name": "WRITE",
+              "hi": 30,
+              "lo": 30
+            },
+            {
+              "name": "START",
+              "hi": 31,
+              "lo": 31,
+              "description": "Write 1 to start; reads 1 while busy"
+            }
+          ]
+        },
+        {
+          "offset": "0x8",
+          "name": "DMA_SEC_DMA_LSO_VP_TXQ_BASE_DEPTH_DATA1",
+          "width": 32,
+          "access": "RW",
+          "description": "Vendor value 0."
+        },
+        {
+          "offset": "0xc",
+          "name": "DMA_SEC_DMA_LSO_VP_TXQ_BASE_DEPTH_DATA0",
+          "width": 32,
+          "access": "RW",
+          "fields": [
+            {
+              "name": "DEPTH_LOG2",
+              "hi": 3,
+              "lo": 0,
+              "description": "log2 of the number of 8-byte descriptors; 10 in the vendor driver."
+            },
+            {
+              "name": "BASE",
+              "hi": 31,
+              "lo": 4,
+              "description": "Physical address of the ring."
+            }
+          ]
+        },
+        {
+          "offset": "0x18",
+          "name": "TXQ0_WRPTR",
+          "width": 32,
+          "access": "RW",
+          "description": "Software write pointer of queue 0, as a descriptor index. Queue q is at 0x18 + 8 * q. Descriptive name."
+        },
+        {
+          "offset": "0x1c",
+          "name": "TXQ0_RDPTR",
+          "width": 32,
+          "access": "R",
+          "description": "Hardware read pointer of queue 0 (bits 12:0). Queue q is at 0x1c + 8 * q. Descriptive name."
+        },
+        {
+          "offset": "0x60",
+          "name": "REG_060",
+          "width": 32,
+          "access": "RW",
+          "description": "Interrupt control, vendor value 3."
+        },
+        {
+          "offset": "0x68",
+          "name": "MISC_STATUS",
+          "width": 32,
+          "access": "W1C",
+          "description": "Bit 3 * q: queue q drained. Descriptive name."
+        },
+        {
+          "offset": "0x6c",
+          "name": "REG_06C",
+          "width": 32,
+          "access": "RW",
+          "description": "Vendor value 0x1ffffff."
+        },
+        {
+          "offset": "0x74",
+          "name": "REG_074",
+          "width": 32,
+          "access": "RW",
+          "description": "Vendor value 1."
+        },
+        {
+          "offset": "0x78",
+          "name": "DEFAULT_HDR_A",
+          "width": 32,
+          "access": "RW",
+          "description": "Default CPU tag of the virtual port: bits 8:3 destination port, bit 9 engine bypass. Never written by the vendor driver. Descriptive name."
+        }
+      ],
+      "notes": [
+        "Transmit descriptor: word 0 = physical address of the segment; word 1 = bit 30 first segment, bit 29 last segment, bits 23:8 segment length. The first segment is a header block: two segmentation parameter words, the two CPU tag words, optionally a CPU header."
+      ]
+    },
+    {
+      "id": 842,
+      "name": "dma_lso_ss",
+      "title": "CPU transmit DMA: control",
+      "subsystem": "cpu-path",
+      "access_type": "mmio",
+      "parent": "ne",
+      "phys": "0x1400a900",
+      "kseg1": "0xb400a900",
+      "bus": "0xd000a900",
+      "size": "0x4",
+      "confidence": "observed",
+      "sources": [
+        "vendor-kernel"
+      ],
+      "registers": [
+        {
+          "offset": "0x0",
+          "name": "DMA_SEC_SS_CTRL",
+          "width": 32,
+          "access": "RMW",
+          "description": "Vendor kernel sets bit 31."
+        }
+      ]
+    },
+    {
+      "id": 843,
+      "name": "dma_lso_axim",
+      "title": "CPU transmit DMA: bus master configuration",
+      "subsystem": "cpu-path",
+      "access_type": "mmio",
+      "parent": "ne",
+      "phys": "0x1400ad80",
+      "kseg1": "0xb400ad80",
+      "bus": "0xd000ad80",
+      "size": "0x4",
+      "confidence": "observed",
+      "sources": [
+        "vendor-kernel"
+      ],
+      "registers": [
+        {
+          "offset": "0x0",
+          "name": "DMA_SEC_AXIM2_CONFIG",
+          "width": 32,
+          "access": "RMW",
+          "description": "Vendor kernel writes 0x7aff with bits 10:8 forced to 2."
+        }
+      ],
+      "notes": [
+        "The vendor kernel also writes 0x3003 to eight registers at 0x1400ae04 + 16 * n; their role is not established."
+      ]
+    }
+  ]
+}
