@@ -68,7 +68,9 @@ file_transfer_code = 3
 unhandled_set = "acknowledge"
 # Answer success to a Set the hardware failed to apply. Bring-up only.
 acknowledge_unapplied = false
-# Answer zero for a counter the platform does not provide.
+# Answer zero for a counter or an optical measurement the platform does not
+# provide. An OLT reads both from a link in service and drops a link that
+# answers them "unsupported".
 zero_missing_counters = true
 # The meaning of a container width of zero: "128" (bytes) or "empty".
 zero_width = "128"

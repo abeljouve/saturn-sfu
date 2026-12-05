@@ -90,6 +90,12 @@ pub trait Platform {
         None
     }
 
+    /// Fill `out` with the bytes of the first page (`A0h`) of the optical
+    /// module's memory, from `offset`. The range lies inside the page.
+    fn read_module(&mut self, _offset: u8, _out: &mut [u8]) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
+
     // Transmitter.
 
     /// Allow or forbid the MAC to answer discovery GATEs. Enabling it makes

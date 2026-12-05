@@ -9,6 +9,7 @@ does over the OAM channel of a 10G-EPON line managed with DPoE:
 - the downstream key exchange: the ONU draws the AES-128 keys, installs them
   and sends them upstream, at each key expiry;
 - an operator's private OAM, answered from a table in the configuration;
+- the reads of the optical module's memory in the EPON chip vendor's OAM;
 - pushed firmware updates and reset requests, which it refuses.
 
 MPCP (discovery, registration, GATE and REPORT) is not here: it belongs to the
@@ -43,7 +44,7 @@ first.
 
 | Path | Content |
 | --- | --- |
-| `crates/dpoe-oam` | Wire formats and state machines: OAMPDU header, Information TLVs, discovery, DPoE containers, object contexts, variable dictionary, Port Ingress Rules, queue configuration, key exchange, file transfer, operator OAM. `no_std` with `alloc`, no I/O, both directions of every message. |
+| `crates/dpoe-oam` | Wire formats and state machines: OAMPDU header, Information TLVs, discovery, DPoE containers, object contexts, variable dictionary, Port Ingress Rules, queue configuration, key exchange, file transfer, operator OAM, optical module read. `no_std` with `alloc`, no I/O, both directions of every message. |
 | `crates/onu-oam` | The ONU state machine over the `Platform` trait, its permissions and policy, and a simulated hardware. `no_std` with `alloc`, no I/O. |
 | `crates/olt-sim` | A minimal OLT for tests: discovery, the provisioning sequence, and the reactions of an OLT to wrong answers. |
 | `oamd` | The Linux daemon: packet socket, configuration file, logging, guards, replay of recorded frames. |
@@ -114,8 +115,8 @@ cargo run --release -p oamd --example olt -- <interface>
 
 | Request | Answer |
 | --- | --- |
-| Information OAMPDU | Discovery in passive mode; an Information OAMPDU at each state change and once per second. Five seconds of silence from the OLT drop the provisioning and close the data path. |
-| Get | The configured value of the variable, else what the daemon knows (ONU ID, link forwarding state, key expiry, encryption mode, report thresholds, queue configuration, optical monitoring, counters), else "unsupported". |
+| Information OAMPDU | Discovery in passive mode; an Information OAMPDU at each state change and once per second. The OLT's settings are not judged: an OLT may announce OAM version 2. Five seconds of silence from the OLT drop the provisioning and close the data path. |
+| Get | The configured value of the variable, else what the daemon knows (ONU ID, link forwarding state, key expiry, encryption mode, report thresholds, queue configuration, optical monitoring, counters), else "unsupported". Counters and optical measurements the platform does not provide are answered zero by default: an OLT reads them from a link in service and drops a link that answers them "unsupported". |
 | Set `D7/0402`, `D7/0401` | Encryption mode none or 10G downstream; key expiry 0 or at least 10 s. A key is installed, then sent, right after the response, and again at each expiry in the other slot. |
 | Set `D7/010D`, `D7/000B`, `D7/0501` with `D9/0502`, `D9/0501`, `D9/0503` | Parsed, handed to the platform, answered with success only if the platform applied it. |
 | Set `09/0005`, `D9/0601`, `D9/0602` | The user port's administrative state; the data path of the link opened or closed. |
@@ -125,6 +126,7 @@ cargo run --release -p oamd --example olt -- <interface>
 | Key Exchange from the OLT | Ignored: the ONU supplies the keys. |
 | File Transfer | Refused with an error acknowledgment, or ignored, by policy. |
 | Operator OAM | Answered from the table of the configuration, for requests addressed to the link only. Broadcasts are never answered. |
+| Optical module read (OUI `00-0D-B6`) | The bytes the platform reads from the module's first page, or a failed read. |
 
 ## Not established
 

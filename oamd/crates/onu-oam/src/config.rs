@@ -94,7 +94,9 @@ pub struct Policy {
     /// an incomplete platform only: the OLT then believes a state the ONU is
     /// not in.
     pub acknowledge_unapplied: bool,
-    /// Answer zero for a counter the platform does not provide.
+    /// Answer zero for a counter or an optical measurement the platform does
+    /// not provide. An OLT reads both from a link in service, and drops a
+    /// link that answers them "unsupported" within seconds.
     pub zero_missing_counters: bool,
 }
 

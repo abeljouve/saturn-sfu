@@ -41,6 +41,8 @@ pub struct SimPlatform {
     /// The slot the OLT currently encrypts with, as the hardware sees it.
     pub rx_key: Option<u8>,
     pub optical: Option<OpticalMonitor>,
+    /// The first page of the optical module's memory, when it can be read.
+    pub module_memory: Option<[u8; 256]>,
     pub registration_armed: bool,
     pub laser: Laser,
     pub keys: BTreeMap<(u8, u8), Key>,
@@ -64,6 +66,7 @@ impl SimPlatform {
             failing: Vec::new(),
             rx_key: None,
             optical: None,
+            module_memory: None,
             registration_armed: false,
             laser: Laser::Off,
             keys: BTreeMap::new(),
@@ -119,6 +122,13 @@ impl Platform for SimPlatform {
 
     fn counter(&mut self, _object: Object, _variable: Variable) -> Option<u64> {
         None
+    }
+
+    fn read_module(&mut self, offset: u8, out: &mut [u8]) -> Result<(), PlatformError> {
+        let page = self.module_memory.as_ref().ok_or(PlatformError::Unsupported)?;
+        let bytes = page.get(usize::from(offset)..usize::from(offset) + out.len()).ok_or(PlatformError::Failed)?;
+        out.copy_from_slice(bytes);
+        Ok(())
     }
 
     fn set_mpcp_registration(&mut self, enabled: bool) -> Result<(), PlatformError> {

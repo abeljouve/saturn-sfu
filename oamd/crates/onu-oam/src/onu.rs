@@ -35,6 +35,7 @@ use dpoe_oam::dpoe::object::{Object, ObjectKind};
 use dpoe_oam::dpoe::queue::{QueueConfig, ReportThresholds};
 use dpoe_oam::dpoe::rule::{self, Assembler, Part, Rule};
 use dpoe_oam::dpoe::{self, ListWriter, Opcode, Requested, Requests, Tlv, Tlvs, Variable, branch, status};
+use dpoe_oam::module::{self, ReadRequest};
 use dpoe_oam::operator::{self, Message};
 use dpoe_oam::pdu::{self, Code, Flags, Header, Pdu};
 use dpoe_oam::{MacAddr, info};
@@ -441,6 +442,7 @@ impl Onu {
                 other => out.events.push(Event::Note(format!("DPoE opcode {:#04x} not handled", other.byte()))),
             },
             Incoming::Operator { message, .. } => self.operator(&header, message, &mut out),
+            Incoming::Organization { oui: module::OUI, data, .. } => self.module_read(data, p, &mut out),
             Incoming::Organization { oui, data, .. } => {
                 out.events.push(Event::Note(format!("OAM of organization {oui} not handled, {} bytes", data.len())));
             }
@@ -518,11 +520,14 @@ impl Onu {
             (branch::ATTRIBUTE, 0x010D) => self.provisioning.queues.as_ref()?.encode(),
             (branch::ATTRIBUTE, 0x0401) => Some(self.encryption.expiry_s.to_be_bytes().to_vec()),
             (branch::ATTRIBUTE, 0x0402) => Some(vec![if self.encryption.on { 2 } else { 0 }]),
-            (branch::ATTRIBUTE, leaf @ 0x021D..=0x0221) => {
-                let m = p.optical_monitor()?;
-                let words = [m.temperature, m.supply_voltage, m.tx_bias, m.tx_power, m.rx_power];
-                Some(u64::from(words[usize::from(leaf - 0x021D)]).to_be_bytes().to_vec())
-            }
+            (branch::ATTRIBUTE, leaf @ 0x021D..=0x0221) => match p.optical_monitor() {
+                Some(m) => {
+                    let words = [m.temperature, m.supply_voltage, m.tx_bias, m.tx_power, m.rx_power];
+                    Some(u64::from(words[usize::from(leaf - 0x021D)]).to_be_bytes().to_vec())
+                }
+                None if self.cfg.policy.zero_missing_counters => Some(vec![0; 8]),
+                None => None,
+            },
             _ if dict::is_counter(variable) => match p.counter(object, variable) {
                 Some(n) => Some(n.to_be_bytes().to_vec()),
                 None if self.cfg.policy.zero_missing_counters => Some(vec![0; 8]),
@@ -828,6 +833,43 @@ impl Onu {
             }
         }
         out.events.push(Event::FileTransferRefused { what, code });
+    }
+
+    /// A message of the chip vendor's extended OAM: a read of the optical
+    /// module is answered with its bytes, or with a failure when the
+    /// platform cannot read them; any other message is only logged.
+    fn module_read(&mut self, data: &[u8], p: &mut impl Platform, out: &mut Output) {
+        let Some(request) = ReadRequest::parse(data) else {
+            let opcode = data.first().copied().unwrap_or(0);
+            out.events.push(Event::Note(format!("chip vendor OAM opcode {opcode:#04x} not handled")));
+            return;
+        };
+        let mut bytes = Vec::new();
+        let read = match request.first_page_range() {
+            Some((offset, len)) => {
+                bytes.resize(len, 0);
+                match p.read_module(offset, &mut bytes) {
+                    Ok(()) => true,
+                    // A platform without access to the module: not a fault.
+                    Err(PlatformError::Unsupported) => false,
+                    Err(error) => {
+                        out.events.push(Event::Platform { operation: "read_module", error });
+                        false
+                    }
+                }
+            }
+            None => false,
+        };
+        if let Ok(frame) = request.response_frame(self.cfg.mac, self.discovery.flags(), read.then_some(&bytes[..])) {
+            out.frames.push(frame);
+        }
+        out.events.push(Event::Note(format!(
+            "optical module read, selector {}, {} bytes at {:#x}: {}",
+            request.selector,
+            request.length,
+            request.address,
+            if read { "answered" } else { "answered as failed" }
+        )));
     }
 
     /// A message of the operator's private OAM. Only a request addressed to

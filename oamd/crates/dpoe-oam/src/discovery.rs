@@ -19,6 +19,11 @@
 //! One Information OAMPDU is sent in each of the sending states: the local
 //! end leaves `SEND_LOCAL_REMOTE` on the first Information OAMPDU received
 //! after entering it, so the peer always sees the evaluating state once.
+//!
+//! The peer's settings are always found satisfactory, whatever OAM version
+//! its Local Information TLV announces: an OLT may announce a version other
+//! than 1 (2, for one), and an ONU that waited for 1 would never become
+//! stable.
 
 use crate::info::{self, Info};
 use crate::pdu::{Code, Flags, Pdu};
@@ -100,8 +105,6 @@ pub struct Discovery {
     state: State,
     /// The peer's Local Information TLV and the flags that came with it.
     remote: Option<(Info, Flags)>,
-    /// The peer's settings were examined and refused.
-    refused: bool,
     last_rx: u64,
     last_tx: Option<u64>,
     /// An Information OAMPDU is due without waiting for the period.
@@ -114,7 +117,7 @@ impl Discovery {
             Mode::Active => cfg.local.oam_config |= info::oam_config::ACTIVE,
             Mode::Passive => cfg.local.oam_config &= !info::oam_config::ACTIVE,
         }
-        Self { cfg, state: State::Fault, remote: None, refused: false, last_rx: 0, last_tx: None, pending: false }
+        Self { cfg, state: State::Fault, remote: None, last_rx: 0, last_tx: None, pending: false }
     }
 
     pub fn state(&self) -> State {
@@ -143,14 +146,12 @@ impl Discovery {
     pub fn link_down(&mut self) {
         self.state = State::Fault;
         self.remote = None;
-        self.refused = false;
         self.pending = false;
         self.last_tx = None;
     }
 
     fn restart(&mut self, now: u64) {
         self.remote = None;
-        self.refused = false;
         self.last_rx = now;
         self.last_tx = None;
         match self.cfg.mode {
@@ -172,7 +173,23 @@ impl Discovery {
         }
         self.last_rx = now;
         if pdu.header.code != Code::Information {
-            return false;
+            // A peer that already sends other OAMPDUs as stable has completed
+            // its side. Other flags are not taken from them: an OLT sends its
+            // broadcasts with flags 0, whatever the state of each link.
+            let Some((_, flags)) = &mut self.remote else {
+                return false;
+            };
+            if !pdu.header.flags.local_stable() {
+                return false;
+            }
+            let changed = *flags != pdu.header.flags;
+            *flags = pdu.header.flags;
+            let before = self.state;
+            if self.state == State::SendLocalRemoteOk && flags.local_stable() {
+                self.state = State::SendAny;
+            }
+            self.pending |= changed || self.state != before;
+            return self.state != before;
         }
         let Some(remote) = info::local_info(pdu.data) else {
             return false;
@@ -182,22 +199,12 @@ impl Discovery {
         if previous != self.remote {
             self.pending = true;
         }
-        match self.state {
-            State::ActiveSendLocal | State::PassiveWait => {
-                self.state = State::SendLocalRemote;
-                self.refused = false;
-            }
-            _ => {
-                let satisfied = remote.version == info::OAM_VERSION;
-                self.refused = !satisfied;
-                let remote_stable = pdu.header.flags.local_stable();
-                self.state = match (satisfied, remote_stable) {
-                    (false, _) => State::SendLocalRemote,
-                    (true, false) => State::SendLocalRemoteOk,
-                    (true, true) => State::SendAny,
-                };
-            }
-        }
+        self.state = match self.state {
+            State::ActiveSendLocal | State::PassiveWait => State::SendLocalRemote,
+            // The peer's settings are not judged: see the module's comment.
+            _ if pdu.header.flags.local_stable() => State::SendAny,
+            _ => State::SendLocalRemoteOk,
+        };
         if self.state != before {
             self.pending = true;
         }
@@ -208,7 +215,6 @@ impl Discovery {
     pub fn flags(&self) -> Flags {
         let local = match self.state {
             State::SendLocalRemoteOk | State::SendAny => Flags::LOCAL_STABLE,
-            State::SendLocalRemote if self.refused => 0,
             _ => Flags::LOCAL_EVALUATING,
         };
         let remote = self.remote.map_or(0, |(_, flags)| flags.as_remote_bits());
@@ -277,6 +283,7 @@ impl Discovery {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dpoe::testutil::hex;
     use crate::pdu::{self, Header};
     use crate::types::MacAddr;
 
@@ -375,22 +382,38 @@ mod tests {
         assert!(!onu.poll(10_200).lost);
     }
 
+    /// An OLT whose Local Information TLV announces OAM version 2, with the
+    /// DPoE organization TLV while it evaluates, going through the flags
+    /// `0008`, `0028`, `0030`, `0050`. The ONU follows it to the end.
     #[test]
-    fn a_peer_with_another_oam_version_is_refused() {
+    fn a_peer_announcing_oam_version_2_is_followed_to_completion() {
+        let olt_local = hex("01 10 02 0004 06 0B 0600 00005E 00000000");
         let mut onu = end(Mode::Passive);
         onu.link_up(0);
-        let mut peer = Config::new(Mode::Active, Oui([0, 0, 0x5E]), [0; 4]).local;
-        peer.version = 2;
-        let mut data = Vec::new();
-        peer.write(info::TYPE_LOCAL, &mut data);
-        let frame = pdu::build(&Header::new(OLT, Flags(0x0010), Code::Information), &data).unwrap();
-        let pdu = Pdu::parse(&frame).unwrap();
-        assert!(onu.on_pdu(0, &pdu));
-        assert_eq!(onu.flags(), Flags(0x0048));
-        assert!(!onu.on_pdu(10, &pdu));
-        assert_eq!(onu.state(), State::SendLocalRemote);
-        // Neither evaluating nor stable: the local end is not satisfied.
-        assert_eq!(onu.flags(), Flags(0x0040));
+        let mut sent = Vec::new();
+        for (t, olt_flags, remote) in
+            [(0, 0x0008, false), (800, 0x0028, true), (1_600, 0x0030, true), (2_400, 0x0050, true)]
+        {
+            let mut data = olt_local.clone();
+            if remote {
+                data.extend_from_slice(&onu.information_data()[..16]);
+                data[16] = info::TYPE_REMOTE;
+            }
+            if olt_flags != 0x0050 {
+                data.extend_from_slice(&hex("FE 07 001000 0024"));
+            }
+            data.push(info::TYPE_END);
+            let frame = pdu::build(&Header::new(OLT, Flags(olt_flags), Code::Information), &data).unwrap();
+            onu.on_pdu(t, &Pdu::parse(&frame).unwrap());
+            let (flags, data) = onu.poll(t).information.unwrap();
+            // The Remote Information TLV is the OLT's own, byte for byte.
+            assert_eq!(data[16], info::TYPE_REMOTE);
+            assert_eq!(data[17..32], olt_local[1..]);
+            sent.push(flags.0);
+        }
+        assert_eq!(sent, [0x0028, 0x0030, 0x0050, 0x0050]);
+        assert!(onu.is_complete());
+        assert_eq!(onu.remote().map(|i| (i.version, i.revision, i.pdu_config)), Some((2, 4, 0x0600)));
     }
 
     #[test]
@@ -410,6 +433,32 @@ mod tests {
         let empty = pdu::build(&Header::new(OLT, Flags(0), Code::Information), &[]).unwrap();
         assert!(!onu.on_pdu(9_000, &Pdu::parse(&empty).unwrap()));
         assert!(onu.is_complete());
+    }
+
+    /// A peer that sends an extended OAMPDU as stable before any Information
+    /// OAMPDU says so has completed its side: the answer goes out stable.
+    #[test]
+    fn the_flags_of_any_oampdu_complete_discovery() {
+        let mut onu = end(Mode::Passive);
+        onu.link_up(0);
+        let olt = Config::new(Mode::Active, Oui([0, 0, 0x5E]), [0; 4]).local;
+        let mut data = Vec::new();
+        olt.write(info::TYPE_LOCAL, &mut data);
+        for (t, flags) in [(0, 0x0008), (800, 0x0048)] {
+            let frame = pdu::build(&Header::new(OLT, Flags(flags), Code::Information), &data).unwrap();
+            onu.on_pdu(t, &Pdu::parse(&frame).unwrap());
+            onu.poll(t);
+        }
+        assert_eq!((onu.state(), onu.flags()), (State::SendLocalRemoteOk, Flags(0x0030)));
+        let get = pdu::build(&Header::new(OLT, Flags::STABLE, Code::OrganizationSpecific), &[0, 0x10, 0, 1]).unwrap();
+        assert!(onu.on_pdu(900, &Pdu::parse(&get).unwrap()));
+        assert_eq!((onu.state(), onu.flags()), (State::SendAny, Flags::STABLE));
+        assert_eq!(onu.poll(900).information.map(|(f, _)| f), Some(Flags::STABLE));
+        // Before the peer has described itself, flags alone teach nothing.
+        let mut fresh = end(Mode::Passive);
+        fresh.link_up(0);
+        assert!(!fresh.on_pdu(0, &Pdu::parse(&get).unwrap()));
+        assert_eq!(fresh.state(), State::PassiveWait);
     }
 
     #[test]

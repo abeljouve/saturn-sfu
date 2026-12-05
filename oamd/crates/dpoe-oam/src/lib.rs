@@ -14,6 +14,8 @@
 //!   dictionary, Port Ingress Rules, queue configuration, key exchange and
 //!   file transfer.
 //! - [`operator`]: the framing of an operator's private OAM.
+//! - [`module`]: the read of the optical module's memory, in the chip
+//!   vendor's extended OAM.
 //! - [`classify`]: what a received frame is.
 //!
 //! Both directions are implemented for every message, so that either end of
@@ -28,6 +30,7 @@ pub mod classify;
 pub mod discovery;
 pub mod dpoe;
 pub mod info;
+pub mod module;
 pub mod operator;
 pub mod pdu;
 pub mod types;
