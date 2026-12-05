@@ -6,6 +6,7 @@ use sfu_flash::error::{Error, Result};
 use sfu_flash::fdt::Fdt;
 use sfu_flash::fip::Fip;
 use sfu_flash::layout::{DEFAULT_MTDPARTS, parse_mtdparts};
+use sfu_flash::nand::{self, CloneFormat, CloneInput, Dump, Geometry, OobLayout};
 use sfu_flash::report::{self, Options};
 use sfu_flash::resign::{self, KeySet, Replacements};
 use sfu_flash::{bail, certchain, cpio, pki, ubootkey};
@@ -21,6 +22,14 @@ Usage:
                                                    rebuild a re-signed firmware image package
   sfu-flash patch-dump <dump> --fip <fip> --out <dump>
                                                    replace fip0 and fip1 in a copy of a dump
+  sfu-flash nand-info    [geometry] <dump>         describe a dump page by page: layout,
+                                                   bad-block markers, spare areas, bad block table
+  sfu-flash nand-split   [geometry] <raw-dump> --data <file> --oob <file>
+                                                   separate the data and the spare areas
+  sfu-flash nand-compare [geometry] [--limit <n>] <dump> <dump>
+                                                   compare two dumps page by page
+  sfu-flash nand-clone   [geometry] <source> --out <image> [options]
+                                                   build an image to program onto a blank chip
 
 Options of info and extract:
   --mtdparts <spec>  partition layout in the kernel mtdparts syntax
@@ -28,6 +37,19 @@ Options of info and extract:
   --identity         print the serial number and MAC address of the unit
   --tag-key <file>   PEM or DER public key to verify the image tag signature
   --serial-key <file>  PEM or DER public key to verify the serial-data signature
+
+Geometry (default: W25N01GV, 2048-byte pages, 64 spare bytes, 64 pages per block):
+  --page-size <n>  --oob-size <n>  --pages-per-block <n>
+  --oob-layout <winbond|none>  role of the spare bytes (default: winbond)
+
+Options of nand-clone:
+  --format <data|raw>  data: data area only, to program with the on-die ECC on
+                       (default); raw: data and spare areas, ECC off
+  --ecc-data <dump>    dump read through the ECC whose data replaces that of a
+                       raw source, removing the bit errors of the raw read
+  --target <dump>      raw dump of the blank chip to program, read before any
+                       erase: its factory bad blocks are taken into account
+  --target-bad <list>  factory bad blocks of the chip to program (12,40-41)
 
 Options of fip-resign:
   --bl33 <file>      replace the U-Boot payload (default: keep the original)
@@ -226,6 +248,189 @@ fn patch_dump_command(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Options shared by the nand-* commands.
+struct NandArgs {
+    geom: Geometry,
+    positional: Vec<String>,
+    values: Vec<(String, String)>,
+}
+
+impl NandArgs {
+    fn parse(args: &[String], valued: &[&str]) -> Result<Self> {
+        let mut out = NandArgs {
+            geom: Geometry::W25N01GV,
+            positional: Vec::new(),
+            values: Vec::new(),
+        };
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            if !arg.starts_with("--") {
+                out.positional.push(arg.clone());
+                continue;
+            }
+            let value = iter
+                .next()
+                .ok_or_else(|| Error::new(format!("{arg} needs a value")))?;
+            let number = || {
+                value
+                    .parse::<usize>()
+                    .map_err(|_| Error::new(format!("{arg}: invalid number '{value}'")))
+            };
+            match arg.as_str() {
+                "--page-size" => out.geom.page_size = number()?,
+                "--oob-size" => out.geom.oob_size = number()?,
+                "--pages-per-block" => out.geom.pages_per_block = number()?,
+                "--oob-layout" => {
+                    out.geom.oob_layout = match value.as_str() {
+                        "winbond" => OobLayout::Winbond,
+                        "none" => OobLayout::Unknown,
+                        _ => bail!("--oob-layout: expected winbond or none"),
+                    }
+                }
+                option if valued.contains(&option) => {
+                    out.values.push((option.to_string(), value.clone()))
+                }
+                option => bail!("unknown option {option}"),
+            }
+        }
+        Ok(out)
+    }
+
+    fn value(&self, name: &str) -> Option<&str> {
+        self.values
+            .iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+fn open_dump<'a>(buf: &'a [u8], geom: Geometry, path: &str) -> Result<Dump<'a>> {
+    Dump::new(buf, geom).map_err(|e| e.context(path))
+}
+
+fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
+    fs::write(path, bytes).map_err(|e| Error::from(e).context(path))
+}
+
+fn nand_command(name: &str, args: &[String]) -> Result<()> {
+    match name {
+        "nand-info" => {
+            let a = NandArgs::parse(args, &[])?;
+            let [path] = a.positional.as_slice() else {
+                bail!("nand-info takes one dump path\n\n{USAGE}");
+            };
+            let buf = read(path)?;
+            print!("{}", nand::describe(&open_dump(&buf, a.geom, path)?));
+        }
+        "nand-split" => {
+            let a = NandArgs::parse(args, &["--data", "--oob"])?;
+            let [path] = a.positional.as_slice() else {
+                bail!("nand-split takes one dump path\n\n{USAGE}");
+            };
+            let buf = read(path)?;
+            let dump = open_dump(&buf, a.geom, path)?;
+            if !dump.has_oob() {
+                bail!("{path}: the dump has no spare area");
+            }
+            if a.value("--data").is_none() && a.value("--oob").is_none() {
+                bail!("nand-split needs --data, --oob or both");
+            }
+            if let Some(out) = a.value("--data") {
+                write_file(out, &dump.data_image())?;
+            }
+            if let Some(out) = a.value("--oob") {
+                write_file(out, &dump.oob_image())?;
+            }
+        }
+        "nand-compare" => {
+            let a = NandArgs::parse(args, &["--limit"])?;
+            let [pa, pb] = a.positional.as_slice() else {
+                bail!("nand-compare takes two dump paths\n\n{USAGE}");
+            };
+            let limit = match a.value("--limit") {
+                Some(v) => v
+                    .parse()
+                    .map_err(|_| Error::new(format!("--limit: invalid number '{v}'")))?,
+                None => 50,
+            };
+            let (ba, bb) = (read(pa)?, read(pb)?);
+            let (da, db) = (open_dump(&ba, a.geom, pa)?, open_dump(&bb, a.geom, pb)?);
+            println!("a: {pa}\nb: {pb}");
+            print!("{}", nand::compare(&da, &db)?.report(&a.geom, limit));
+        }
+        "nand-clone" => {
+            let a = NandArgs::parse(
+                args,
+                &[
+                    "--out",
+                    "--format",
+                    "--ecc-data",
+                    "--target",
+                    "--target-bad",
+                ],
+            )?;
+            let [path] = a.positional.as_slice() else {
+                bail!("nand-clone takes one source dump\n\n{USAGE}");
+            };
+            let out = a
+                .value("--out")
+                .ok_or_else(|| Error::new("nand-clone needs --out"))?;
+            let format = match a.value("--format").unwrap_or("data") {
+                "data" => CloneFormat::Data,
+                "raw" => CloneFormat::Raw,
+                other => bail!("--format: expected data or raw, not '{other}'"),
+            };
+            let buf = read(path)?;
+            let source = open_dump(&buf, a.geom, path)?;
+            let ecc_buf = a.value("--ecc-data").map(read).transpose()?;
+            let ecc = match (&ecc_buf, a.value("--ecc-data")) {
+                (Some(b), Some(p)) => Some(open_dump(b, a.geom, p)?),
+                _ => None,
+            };
+            let mut target_bad = match a.value("--target-bad") {
+                Some(spec) => nand::parse_block_list(spec)?,
+                None => Vec::new(),
+            };
+            if let Some(tpath) = a.value("--target") {
+                let tbuf = read(tpath)?;
+                let target = open_dump(&tbuf, a.geom, tpath)?;
+                let bad = target.factory_bad_blocks().ok_or_else(|| {
+                    Error::new(format!(
+                        "{tpath}: the target dump has no spare area, its factory markers are unknown"
+                    ))
+                })?;
+                if target.blocks() != source.blocks() {
+                    bail!("{tpath}: not the same number of blocks as the source");
+                }
+                let written: Vec<usize> = (0..target.blocks())
+                    .filter(|&b| !bad.contains(&b) && !target.block_is_blank(b))
+                    .collect();
+                if !written.is_empty() {
+                    eprintln!(
+                        "warning: {} good blocks of the target are not blank (first: {}); \
+                         erase them, and only them, before programming",
+                        written.len(),
+                        written[0]
+                    );
+                }
+                target_bad.extend(bad);
+            }
+            let result = nand::clone_image(&CloneInput {
+                source: &source,
+                ecc_data: ecc.as_ref(),
+                target_bad: &target_bad,
+                format,
+            })?;
+            write_file(out, &result.image)?;
+            print!("{}", result.report);
+            println!("wrote {out}");
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<()> {
     let rest = args.get(1..).unwrap_or_default();
     match (args.first().map(String::as_str), rest) {
@@ -252,6 +457,9 @@ fn run(args: &[String]) -> Result<()> {
         (Some("uboot-keys"), [blob]) => uboot_keys_command(blob),
         (Some("fip-resign"), rest) => fip_resign_command(rest),
         (Some("patch-dump"), rest) => patch_dump_command(rest),
+        (Some(name @ ("nand-info" | "nand-split" | "nand-compare" | "nand-clone")), rest) => {
+            nand_command(name, rest)
+        }
         (Some("help" | "--help" | "-h"), _) => {
             print!("{USAGE}");
             Ok(())

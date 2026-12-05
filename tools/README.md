@@ -16,6 +16,10 @@ sfu-flash cpio       <archive> <out-dir>         unpack a cpio archive without p
 sfu-flash uboot-keys <bl33.bin>                  find the RSA public keys embedded in U-Boot
 sfu-flash fip-resign <dump-or-fip> --out <fip> [options]
 sfu-flash patch-dump <dump> --fip <fip> --out <dump>
+sfu-flash nand-info    [geometry] <dump>
+sfu-flash nand-split   [geometry] <raw-dump> --data <file> --oob <file>
+sfu-flash nand-compare [geometry] [--limit <n>] <dump> <dump>
+sfu-flash nand-clone   [geometry] <source> --out <image> [options]
 ```
 
 Options of `info` and `extract`:
@@ -114,4 +118,75 @@ entry.
 ```
 sfu-flash fip-resign dump.bin --out fip.bin --keys keys/
 sfu-flash patch-dump dump.bin --fip fip.bin --out dump-resigned.bin
+```
+
+### Serial NAND dumps
+
+The `nand-*` commands work page by page on a whole-device dump. Two layouts
+are recognised from the size of the file:
+
+- **data only**: the pages one after the other, as read through the on-die ECC
+  of the flash (134217728 bytes for a W25N01GV);
+- **raw**: each page followed by its spare area, as read with the on-die ECC
+  disabled (138412032 bytes for a W25N01GV, 2112 bytes per page).
+
+Geometry options, shared by all of them:
+
+| Option | Effect |
+| --- | --- |
+| `--page-size <n>` | Data bytes per page. Default 2048. |
+| `--oob-size <n>` | Spare bytes per page. Default 64. |
+| `--pages-per-block <n>` | Pages per erase block. Default 64. |
+| `--oob-layout <winbond\|none>` | Role of the spare bytes. `winbond` (default) reads each 16-byte section as bad-block marker (0-1), user bytes without ECC (2-3), user bytes under ECC (4-7) and ECC parity (8-15). `none` interprets nothing, for chips that keep their parity out of the readable spare area. |
+
+`nand-info` reports the blocks that hold data, the factory bad-block markers
+(a byte other than 0xFF at the start of the spare area of the first page of a
+block), what the spare areas hold, and the bad block tables that the Linux NAND
+layer keeps in the last four blocks: signature `Bbt0` (main) or `1tbB`
+(mirror) followed by a version byte, then two bits per block (`11` good, `00`
+factory bad, other values worn). It flags disagreements between the two copies
+and between the tables and the factory markers.
+
+`nand-split` writes the data areas and the spare areas of a raw dump to two
+files.
+
+`nand-compare` compares two dumps of the same device. The data areas are always
+compared; the spare areas too when both dumps have them, so a raw read can be
+checked against a read through the ECC. Each differing page is listed with the
+number of differing bits per 512-byte sector. A page that differs by at most
+four bits per sector is reported as bit errors, the kind an on-die ECC
+corrects; more than that, or a blank page against a written one, as different
+content.
+
+`nand-clone` builds the image to program onto a blank chip of the same type so
+that it reads back as the source:
+
+| Option | Effect |
+| --- | --- |
+| `--out <image>` | Where to write the image (required). |
+| `--format data` | Default. Data areas only, to program with the on-die ECC enabled: the chip computes fresh parity. Refused when the source has factory bad blocks or user bytes in its spare areas, which this format cannot carry. |
+| `--format raw` | Data and spare areas, to program with the on-die ECC disabled. Every byte is copied, parity and markers included. Needs a raw source. |
+| `--ecc-data <dump>` | A read of the same chip through the ECC. Its data replaces that of the raw source on the pages where the two differ by bit errors, so that the image carries no bit error of the raw read; any difference in content is refused. |
+| `--target <dump>` | A raw read of the chip to program, taken before it is ever erased: its factory bad blocks are taken into account. |
+| `--target-bad <list>` | The same, given as block numbers, for example `12,40-41`. |
+
+A bad block of the target is accepted only where the source is blank, and
+never on a block holding a bad block table. When the source has a table in the
+data area, the block is added to both copies as factory bad, which only the
+`data` format can carry: a raw image would hold a table page whose ECC parity no
+longer matches.
+
+Blank pages (all 0xFF, spare area included in the raw format) are left out by
+programmers that skip them, so a factory bad block of the target is never
+programmed. Erasing the whole chip before programming would also erase its
+factory markers: a new chip is already blank and needs no erase.
+
+With SNANDer and a CH341A programmer, for a W25N01GV:
+
+```
+snander -d -r raw.bin              # raw read, 2112 bytes per page
+snander -r data.bin                # read through the on-die ECC
+sfu-flash nand-compare raw.bin data.bin
+sfu-flash nand-clone raw.bin --ecc-data data.bin --target blank-raw.bin --out image.bin
+snander -w image.bin -v            # data format; add -d for the raw format
 ```

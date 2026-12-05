@@ -14,6 +14,7 @@ pub mod fip;
 pub mod gpt;
 pub mod imagetag;
 pub mod layout;
+pub mod nand;
 pub mod pki;
 pub mod report;
 pub mod resign;
