@@ -1,7 +1,7 @@
-From de93e57ab40e492404f8fbe91446bf08787001da Mon Sep 17 00:00:00 2001
+From b643d1af83733341b80df7a875256dbf5130c38a Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Sat, 5 Dec 2026 04:51:19 +0100
-Subject: [PATCH 16/17] MIPS: dts: add CA8271A and Free F-MDONU05A device trees
+Date: Sat, 5 Dec 2026 06:25:38 +0100
+Subject: [PATCH 18/19] MIPS: dts: add CA8271A and Free F-MDONU05A device trees
 
 Add the device tree for the Cortina Access CA8271A SoC and the Free F-MDONU05A
 board, written with physical addresses. Describes the CPU, clocks, memory,

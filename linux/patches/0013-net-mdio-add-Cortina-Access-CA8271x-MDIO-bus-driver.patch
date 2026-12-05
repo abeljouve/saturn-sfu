@@ -1,7 +1,7 @@
-From 6b6854afa66f85f564bef0ee67005bc1fc4e1fbb Mon Sep 17 00:00:00 2001
+From f70ae0820c8bf1dd43a7c80a1bd2c34b7b1ee32e Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Sat, 5 Dec 2026 04:51:19 +0100
-Subject: [PATCH 13/17] net: mdio: add Cortina Access CA8271x MDIO bus driver
+Date: Sat, 5 Dec 2026 06:25:37 +0100
+Subject: [PATCH 13/19] net: mdio: add Cortina Access CA8271x MDIO bus driver
 
 The built-in gigabit PHYs of the CA8271x are reached through a memory-mapped
 register window, the other addresses through the MDIO master of the

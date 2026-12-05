@@ -1,0 +1,1568 @@
+From 11d92de1096cf3c73d3cce1759596ef435ea1896 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 5 Dec 2026 06:25:37 +0100
+Subject: [PATCH 16/19] rust: net: add minimal network device abstractions
+
+Add the abstractions a simple management-class MAC driver needs, on top of the
+existing Rust PHY abstractions: a network device (allocation with private
+data, registration, the ndo_* operations, basic ethtool), NAPI receive,
+socket buffers (owned on receive, borrowed on transmit, explicit consume), a
+periodic poll timer built on hrtimer, and attachment to phylib from the MAC
+side (connect, start/stop, link parameters). The private data is pinned in the
+C net_device's private area and dropped with it.
+
+Two small abstractions that are missing upstream come with it: a consumer-side
+reset control, and a syscon register-map handle for the few shared registers a
+MAC must touch. The C helpers wrap the static-inline and macro parts of the
+netdev, NAPI, skb, reset and regmap APIs.
+
+Gated by CONFIG_RUST_NETDEV_ABSTRACTIONS, selected by the drivers that use it.
+
+---
+ net/Kconfig                     |   9 +
+ rust/bindings/bindings_helper.h |   8 +
+ rust/helpers/helpers.c          |   3 +
+ rust/helpers/net/dev.c          | 287 ++++++++++++++
+ rust/helpers/regmap.c           |  19 +
+ rust/helpers/reset.c            |  20 +
+ rust/kernel/lib.rs              |   2 +
+ rust/kernel/net/dev.rs          | 661 ++++++++++++++++++++++++++++++++
+ rust/kernel/net/mod.rs          |   9 +
+ rust/kernel/net/napi.rs         | 104 +++++
+ rust/kernel/net/poll.rs         |  75 ++++
+ rust/kernel/net/skb.rs          | 147 +++++++
+ rust/kernel/reset.rs            |  52 +++
+ 13 files changed, 1396 insertions(+)
+ create mode 100644 rust/helpers/net/dev.c
+ create mode 100644 rust/helpers/regmap.c
+ create mode 100644 rust/helpers/reset.c
+ create mode 100644 rust/kernel/net/dev.rs
+ create mode 100644 rust/kernel/net/napi.rs
+ create mode 100644 rust/kernel/net/poll.rs
+ create mode 100644 rust/kernel/net/skb.rs
+ create mode 100644 rust/kernel/reset.rs
+
+diff --git a/net/Kconfig b/net/Kconfig
+index 76ab44aa4..a64bc8e13 100644
+--- a/net/Kconfig
++++ b/net/Kconfig
+@@ -26,6 +26,15 @@ menuconfig NET
+ 
+ if NET
+ 
++config RUST_NETDEV_ABSTRACTIONS
++	bool
++	depends on RUST
++	help
++	  Adds the abstractions needed for network device drivers written in
++	  Rust: network device allocation and registration, the net_device
++	  operations, NAPI receive, socket buffers and a phylib attachment. It
++	  is selected by the Rust network drivers that use it.
++
+ config WANT_COMPAT_NETLINK_MESSAGES
+ 	bool
+ 	help
+diff --git a/rust/bindings/bindings_helper.h b/rust/bindings/bindings_helper.h
+index 3791af0aa..35cf9be04 100644
+--- a/rust/bindings/bindings_helper.h
++++ b/rust/bindings/bindings_helper.h
+@@ -57,6 +57,7 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/dma-resv.h>
+ #include <linux/errname.h>
++#include <linux/etherdevice.h>
+ #include <linux/ethtool.h>
+ #include <linux/fdtable.h>
+ #include <linux/file.h>
+@@ -71,9 +72,13 @@
+ #include <linux/jiffies.h>
+ #include <linux/jump_label.h>
+ #include <linux/mdio.h>
++#include <linux/mfd/syscon.h>
+ #include <linux/mm.h>
+ #include <linux/miscdevice.h>
++#include <linux/netdevice.h>
+ #include <linux/of_device.h>
++#include <linux/of_mdio.h>
++#include <linux/of_net.h>
+ #include <linux/pci.h>
+ #include <linux/phy.h>
+ #include <linux/pid_namespace.h>
+@@ -84,8 +89,11 @@
+ #include <linux/pwm.h>
+ #include <linux/random.h>
+ #include <linux/refcount.h>
++#include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/reset.h>
+ #include <linux/sched.h>
++#include <net/gro.h>
+ #include <linux/security.h>
+ #include <linux/serdev.h>
+ #include <linux/slab.h>
+diff --git a/rust/helpers/helpers.c b/rust/helpers/helpers.c
+index d62c7be1c..745c9f8b9 100644
+--- a/rust/helpers/helpers.c
++++ b/rust/helpers/helpers.c
+@@ -77,6 +77,7 @@
+ #include "math.c"
+ #include "mm.c"
+ #include "mutex.c"
++#include "net/dev.c"
+ #include "net/genetlink.c"
+ #include "of.c"
+ #include "page.c"
+@@ -91,7 +92,9 @@
+ #include "rbtree.c"
+ #include "rcu.c"
+ #include "refcount.c"
++#include "regmap.c"
+ #include "regulator.c"
++#include "reset.c"
+ #include "scatterlist.c"
+ #include "security.c"
+ #include "serdev.c"
+diff --git a/rust/helpers/net/dev.c b/rust/helpers/net/dev.c
+new file mode 100644
+index 000000000..4706f7316
+--- /dev/null
++++ b/rust/helpers/net/dev.c
+@@ -0,0 +1,287 @@
++// SPDX-License-Identifier: GPL-2.0
++
++/*
++ * Helpers for the network device, NAPI and socket buffer abstractions.
++ *
++ * Most of the network device API is made of static inline functions and
++ * macros, so a Rust caller cannot reference them directly. These forwarders
++ * give them an exported symbol. Functions that already have one are wrapped
++ * too, which is harmless and keeps the Rust side uniform.
++ */
++
++#include <linux/netdevice.h>
++#include <linux/etherdevice.h>
++#include <linux/ethtool.h>
++#include <linux/skbuff.h>
++#include <linux/phy.h>
++#include <net/gro.h>
++
++#ifdef CONFIG_NET
++
++/* net_device. */
++
++__rust_helper void *rust_helper_netdev_priv(struct net_device *dev)
++{
++	return netdev_priv(dev);
++}
++
++__rust_helper void rust_helper_SET_NETDEV_DEV(struct net_device *dev,
++					      struct device *pdev)
++{
++	SET_NETDEV_DEV(dev, pdev);
++}
++
++__rust_helper void rust_helper_netif_start_queue(struct net_device *dev)
++{
++	netif_start_queue(dev);
++}
++
++__rust_helper void rust_helper_netif_stop_queue(struct net_device *dev)
++{
++	netif_stop_queue(dev);
++}
++
++__rust_helper void rust_helper_netif_wake_queue(struct net_device *dev)
++{
++	netif_wake_queue(dev);
++}
++
++__rust_helper bool rust_helper_netif_queue_stopped(const struct net_device *dev)
++{
++	return netif_queue_stopped(dev);
++}
++
++__rust_helper void rust_helper_netif_trans_update(struct net_device *dev)
++{
++	netif_trans_update(dev);
++}
++
++__rust_helper void rust_helper_netif_carrier_on(struct net_device *dev)
++{
++	netif_carrier_on(dev);
++}
++
++__rust_helper void rust_helper_netif_carrier_off(struct net_device *dev)
++{
++	netif_carrier_off(dev);
++}
++
++__rust_helper bool rust_helper_netdev_mc_empty(const struct net_device *dev)
++{
++	return netdev_mc_empty(dev);
++}
++
++__rust_helper int rust_helper_netdev_uc_count(const struct net_device *dev)
++{
++	return netdev_uc_count(dev);
++}
++
++__rust_helper void rust_helper_eth_hw_addr_random(struct net_device *dev)
++{
++	eth_hw_addr_random(dev);
++}
++
++__rust_helper void rust_helper_eth_hw_addr_set(struct net_device *dev,
++					       const u8 *addr)
++{
++	eth_hw_addr_set(dev, addr);
++}
++
++__rust_helper const u8 *rust_helper_netdev_dev_addr(const struct net_device *dev)
++{
++	return dev->dev_addr;
++}
++
++__rust_helper unsigned int rust_helper_netdev_flags(const struct net_device *dev)
++{
++	return dev->flags;
++}
++
++__rust_helper struct phy_device *rust_helper_netdev_phydev(const struct net_device *dev)
++{
++	return dev->phydev;
++}
++
++__rust_helper void rust_helper_netdev_set_ops(struct net_device *dev,
++					      const struct net_device_ops *ops)
++{
++	dev->netdev_ops = ops;
++}
++
++__rust_helper void rust_helper_netdev_set_ethtool_ops(struct net_device *dev,
++						const struct ethtool_ops *ops)
++{
++	dev->ethtool_ops = ops;
++}
++
++__rust_helper void rust_helper_netdev_set_mtu_range(struct net_device *dev,
++						    u32 min, u32 max)
++{
++	dev->min_mtu = min;
++	dev->max_mtu = max;
++}
++
++__rust_helper void rust_helper_netdev_set_watchdog_timeo(struct net_device *dev,
++							 int timeo)
++{
++	dev->watchdog_timeo = timeo;
++}
++
++/* PHY, seen from the MAC (link parameters settled by phylib). */
++
++__rust_helper int rust_helper_phydev_link(const struct phy_device *phydev)
++{
++	return phydev->link;
++}
++
++__rust_helper int rust_helper_phydev_speed(const struct phy_device *phydev)
++{
++	return phydev->speed;
++}
++
++__rust_helper int rust_helper_phydev_duplex(const struct phy_device *phydev)
++{
++	return phydev->duplex;
++}
++
++/* NAPI. */
++
++__rust_helper void rust_helper_netif_napi_add(struct net_device *dev,
++					      struct napi_struct *napi,
++					      int (*poll)(struct napi_struct *,
++							  int))
++{
++	netif_napi_add(dev, napi, poll);
++}
++
++__rust_helper void rust_helper_napi_enable(struct napi_struct *napi)
++{
++	napi_enable(napi);
++}
++
++__rust_helper void rust_helper_napi_disable(struct napi_struct *napi)
++{
++	napi_disable(napi);
++}
++
++__rust_helper void rust_helper_netif_napi_del(struct napi_struct *napi)
++{
++	netif_napi_del(napi);
++}
++
++__rust_helper void rust_helper_napi_schedule(struct napi_struct *napi)
++{
++	napi_schedule(napi);
++}
++
++__rust_helper bool rust_helper_napi_complete_done(struct napi_struct *napi,
++						  int work_done)
++{
++	return napi_complete_done(napi, work_done);
++}
++
++__rust_helper gro_result_t rust_helper_napi_gro_receive(struct napi_struct *napi,
++							struct sk_buff *skb)
++{
++	return napi_gro_receive(napi, skb);
++}
++
++__rust_helper struct net_device *rust_helper_napi_dev(const struct napi_struct *napi)
++{
++	return napi->dev;
++}
++
++/* sk_buff. */
++
++__rust_helper struct sk_buff *rust_helper_napi_alloc_skb(struct napi_struct *napi,
++							 unsigned int length)
++{
++	return napi_alloc_skb(napi, length);
++}
++
++__rust_helper void *rust_helper_skb_put(struct sk_buff *skb, unsigned int len)
++{
++	return skb_put(skb, len);
++}
++
++__rust_helper unsigned char *rust_helper_skb_data(const struct sk_buff *skb)
++{
++	return skb->data;
++}
++
++__rust_helper unsigned int rust_helper_skb_len(const struct sk_buff *skb)
++{
++	return skb->len;
++}
++
++__rust_helper void rust_helper_skb_set_protocol(struct sk_buff *skb, __be16 proto)
++{
++	skb->protocol = proto;
++}
++
++/* Miscellaneous. */
++
++__rust_helper struct device_node *rust_helper_dev_of_node(struct device *dev)
++{
++	return dev->of_node;
++}
++
++__rust_helper u32 rust_helper_dev_read_u32_or(struct device *dev,
++					      const char *name, u32 def)
++{
++	u32 v;
++
++	if (of_property_read_u32(dev->of_node, name, &v))
++		return def;
++	return v;
++}
++
++__rust_helper void rust_helper_ethtool_drvinfo_set_driver(struct ethtool_drvinfo *info,
++							  const char *name)
++{
++	strscpy(info->driver, name, sizeof(info->driver));
++}
++
++__rust_helper u32 rust_helper_ether_crc_le(int length, const unsigned char *data)
++{
++	return ether_crc_le(length, data);
++}
++
++__rust_helper int rust_helper_config_hz(void)
++{
++	return HZ;
++}
++
++__rust_helper void rust_helper_dev_consume_skb_any(struct sk_buff *skb)
++{
++	dev_consume_skb_any(skb);
++}
++
++__rust_helper void rust_helper_dev_kfree_skb_any(struct sk_buff *skb)
++{
++	dev_kfree_skb_any(skb);
++}
++
++/*
++ * net_device statistics. Updated without extra locking, as the C driver does
++ * on the NAPI and transmit paths which the core serialises.
++ */
++
++#define NI_STAT_HELPER(name)						\
++	__rust_helper void rust_helper_netdev_add_##name(		\
++		struct net_device *dev, unsigned long n)		\
++	{								\
++		dev->stats.name += n;					\
++	}
++
++NI_STAT_HELPER(rx_packets)
++NI_STAT_HELPER(rx_bytes)
++NI_STAT_HELPER(rx_errors)
++NI_STAT_HELPER(rx_dropped)
++NI_STAT_HELPER(multicast)
++NI_STAT_HELPER(tx_packets)
++NI_STAT_HELPER(tx_bytes)
++NI_STAT_HELPER(tx_dropped)
++NI_STAT_HELPER(tx_errors)
++
++#endif /* CONFIG_NET */
+diff --git a/rust/helpers/regmap.c b/rust/helpers/regmap.c
+new file mode 100644
+index 000000000..1e46588b3
+--- /dev/null
++++ b/rust/helpers/regmap.c
+@@ -0,0 +1,19 @@
++// SPDX-License-Identifier: GPL-2.0
++
++#include <linux/mfd/syscon.h>
++#include <linux/regmap.h>
++
++__rust_helper struct regmap *
++rust_helper_syscon_regmap_lookup_by_phandle_optional(struct device_node *np,
++						      const char *property)
++{
++	return syscon_regmap_lookup_by_phandle_optional(np, property);
++}
++
++__rust_helper int rust_helper_regmap_update_bits(struct regmap *map,
++						 unsigned int reg,
++						 unsigned int mask,
++						 unsigned int val)
++{
++	return regmap_update_bits(map, reg, mask, val);
++}
+diff --git a/rust/helpers/reset.c b/rust/helpers/reset.c
+new file mode 100644
+index 000000000..ed77357da
+--- /dev/null
++++ b/rust/helpers/reset.c
+@@ -0,0 +1,20 @@
++// SPDX-License-Identifier: GPL-2.0
++
++#include <linux/reset.h>
++
++__rust_helper struct reset_control *
++rust_helper_reset_control_get_optional_exclusive(struct device *dev,
++						 const char *id)
++{
++	return devm_reset_control_get_optional_exclusive(dev, id);
++}
++
++__rust_helper int rust_helper_reset_control_assert(struct reset_control *rstc)
++{
++	return reset_control_assert(rstc);
++}
++
++__rust_helper int rust_helper_reset_control_deassert(struct reset_control *rstc)
++{
++	return reset_control_deassert(rstc);
++}
+diff --git a/rust/kernel/lib.rs b/rust/kernel/lib.rs
+index 960d4b79e..8dd674fa9 100644
+--- a/rust/kernel/lib.rs
++++ b/rust/kernel/lib.rs
+@@ -128,6 +128,8 @@
+ pub mod ratelimit;
+ pub mod rbtree;
+ pub mod regulator;
++#[cfg(CONFIG_RESET_CONTROLLER)]
++pub mod reset;
+ pub mod revocable;
+ pub mod safety;
+ pub mod scatterlist;
+diff --git a/rust/kernel/net/dev.rs b/rust/kernel/net/dev.rs
+new file mode 100644
+index 000000000..be0e5237c
+--- /dev/null
++++ b/rust/kernel/net/dev.rs
+@@ -0,0 +1,661 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! Network devices, enough for a simple management-class MAC driver.
++//!
++//! This models the slice of `struct net_device` such a driver needs: a device
++//! that is allocated with private data, configured, registered, and torn down,
++//! with the usual `ndo_*` callbacks, basic `ethtool` support, NAPI receive and
++//! a PHY attached through phylib. It is intentionally small; it is not a
++//! general network-device abstraction.
++//!
++//! The private data `T::Data` lives inside the C `net_device` (its private
++//! area). It is pinned there for the life of the device and dropped, together
++//! with the device, when the [`Registration`] is dropped.
++
++use crate::net::napi::Napi;
++use crate::net::skb::SkBuff;
++use crate::{
++    bindings, device,
++    error::*,
++    prelude::*,
++    types::{Opaque, ScopeGuard},
++};
++use core::marker::PhantomData;
++use core::ptr::NonNull;
++
++/// Result of a transmit callback.
++pub enum TxResult {
++    /// The frame was accepted (and its buffer consumed by the driver).
++    Ok,
++    /// The device is busy; the buffer is handed back to the stack unchanged.
++    Busy(SkBuff),
++}
++
++/// A network device (`struct net_device`).
++///
++/// # Invariants
++///
++/// A shared reference asserts the device is valid and that its methods are
++/// safe to call in the current context.
++#[repr(transparent)]
++pub struct Device(Opaque<bindings::net_device>);
++
++impl Device {
++    /// # Safety
++    ///
++    /// `ptr` must point at a valid `net_device` for the duration of `'a`.
++    unsafe fn from_raw<'a>(ptr: *mut bindings::net_device) -> &'a Self {
++        // CAST: transparent wrapper.
++        unsafe { &*ptr.cast::<Self>() }
++    }
++
++    pub(crate) fn as_raw(&self) -> *mut bindings::net_device {
++        self.0.get()
++    }
++
++    /// Starts the transmit queue.
++    pub fn start_queue(&self) {
++        // SAFETY: valid device.
++        unsafe { bindings::netif_start_queue(self.as_raw()) };
++    }
++
++    /// Stops the transmit queue.
++    pub fn stop_queue(&self) {
++        // SAFETY: valid device.
++        unsafe { bindings::netif_stop_queue(self.as_raw()) };
++    }
++
++    /// Wakes the transmit queue.
++    pub fn wake_queue(&self) {
++        // SAFETY: valid device.
++        unsafe { bindings::netif_wake_queue(self.as_raw()) };
++    }
++
++    /// Records a transmit for the watchdog.
++    pub fn trans_update(&self) {
++        // SAFETY: valid device.
++        unsafe { bindings::netif_trans_update(self.as_raw()) };
++    }
++
++    /// The device flags (`IFF_*`).
++    pub fn flags(&self) -> u32 {
++        // SAFETY: valid device.
++        unsafe { bindings::netdev_flags(self.as_raw()) }
++    }
++
++    /// Whether the multicast list is empty.
++    pub fn mc_empty(&self) -> bool {
++        // SAFETY: valid device.
++        unsafe { bindings::netdev_mc_empty(self.as_raw()) }
++    }
++
++    /// The number of unicast filter entries.
++    pub fn uc_count(&self) -> i32 {
++        // SAFETY: valid device.
++        unsafe { bindings::netdev_uc_count(self.as_raw()) }
++    }
++
++    /// The current station address (six bytes).
++    pub fn dev_addr(&self) -> [u8; 6] {
++        // SAFETY: valid device; `dev_addr` points at six readable bytes.
++        let p = unsafe { bindings::netdev_dev_addr(self.as_raw()) };
++        let mut a = [0u8; 6];
++        // SAFETY: `p` is valid for six bytes.
++        unsafe { core::ptr::copy_nonoverlapping(p, a.as_mut_ptr(), 6) };
++        a
++    }
++
++    /// Sets a random station address.
++    pub fn set_random_addr(&self) {
++        // SAFETY: valid device.
++        unsafe { bindings::eth_hw_addr_random(self.as_raw()) };
++    }
++
++    /// Reads the station address from the device tree, if present.
++    ///
++    /// Returns `Ok(true)` if one was found and set.
++    pub fn read_of_addr(&self, dev: &device::Device) -> Result<bool> {
++        // SAFETY: valid device and node pointer.
++        let np = unsafe { bindings::dev_of_node(dev.as_raw()) };
++        // SAFETY: both pointers valid; the call sets the address on success.
++        let ret = unsafe { bindings::of_get_ethdev_address(np, self.as_raw()) };
++        match ret {
++            0 => Ok(true),
++            // Propagate a deferral; treat any other failure as "no address",
++            // leaving the caller to assign a random one, as the C driver does.
++            e if e == -(bindings::EPROBE_DEFER as i32) => Err(Error::from_errno(e)),
++            _ => Ok(false),
++        }
++    }
++
++    /// Sets the minimum and maximum MTU.
++    pub fn set_mtu_range(&self, min: u32, max: u32) {
++        // SAFETY: valid device.
++        unsafe { bindings::netdev_set_mtu_range(self.as_raw(), min, max) };
++    }
++
++    /// Sets the transmit watchdog timeout, in jiffies.
++    pub fn set_watchdog_timeo(&self, timeo: i32) {
++        // SAFETY: valid device.
++        unsafe { bindings::netdev_set_watchdog_timeo(self.as_raw(), timeo) };
++    }
++
++    /// Statistics counters updated on the fast paths.
++    pub fn add_rx_packets(&self, n: u64) {
++        // SAFETY: valid device.
++        unsafe { bindings::netdev_add_rx_packets(self.as_raw(), n as _) };
++    }
++    /// See [`Device::add_rx_packets`].
++    pub fn add_rx_bytes(&self, n: u64) {
++        unsafe { bindings::netdev_add_rx_bytes(self.as_raw(), n as _) };
++    }
++    /// See [`Device::add_rx_packets`].
++    pub fn add_rx_errors(&self, n: u64) {
++        unsafe { bindings::netdev_add_rx_errors(self.as_raw(), n as _) };
++    }
++    /// See [`Device::add_rx_packets`].
++    pub fn add_rx_dropped(&self, n: u64) {
++        unsafe { bindings::netdev_add_rx_dropped(self.as_raw(), n as _) };
++    }
++    /// See [`Device::add_rx_packets`].
++    pub fn add_multicast(&self, n: u64) {
++        unsafe { bindings::netdev_add_multicast(self.as_raw(), n as _) };
++    }
++    /// See [`Device::add_rx_packets`].
++    pub fn add_tx_packets(&self, n: u64) {
++        unsafe { bindings::netdev_add_tx_packets(self.as_raw(), n as _) };
++    }
++    /// See [`Device::add_rx_packets`].
++    pub fn add_tx_bytes(&self, n: u64) {
++        unsafe { bindings::netdev_add_tx_bytes(self.as_raw(), n as _) };
++    }
++    /// See [`Device::add_rx_packets`].
++    pub fn add_tx_dropped(&self, n: u64) {
++        unsafe { bindings::netdev_add_tx_dropped(self.as_raw(), n as _) };
++    }
++    /// See [`Device::add_rx_packets`].
++    pub fn add_tx_errors(&self, n: u64) {
++        unsafe { bindings::netdev_add_tx_errors(self.as_raw(), n as _) };
++    }
++
++    /// Connects the PHY referenced by the device tree, with `T::adjust_link`
++    /// as the link-change callback. Must be called during set-up.
++    pub fn connect_phy<T: Driver>(&self, dev: &device::Device) -> Result<PhyConn> {
++        // SAFETY: valid device; node pointer may be null (handled by the call).
++        let np = unsafe { bindings::dev_of_node(dev.as_raw()) };
++        // SAFETY: valid net_device and node; the handler has the C signature.
++        let phy = unsafe {
++            bindings::of_phy_get_and_connect(
++                self.as_raw(),
++                np,
++                Some(Adapter::<T>::adjust_link_cb),
++            )
++        };
++        let phy = NonNull::new(phy).ok_or(EPROBE_DEFER)?;
++        Ok(PhyConn(phy))
++    }
++}
++
++/// A PHY connected to this device through phylib.
++///
++/// Dropping it disconnects the PHY.
++///
++/// # Invariants
++///
++/// `self.0` is a connected `phy_device` until dropped.
++pub struct PhyConn(NonNull<bindings::phy_device>);
++
++// SAFETY: the connection is only touched from the device's own serialised
++// contexts (open/stop and the link callback).
++unsafe impl Send for PhyConn {}
++unsafe impl Sync for PhyConn {}
++
++impl PhyConn {
++    /// Caps the advertised speed.
++    pub fn set_max_speed(&self, speed: u32) {
++        // SAFETY: connected PHY.
++        unsafe { bindings::phy_set_max_speed(self.0.as_ptr(), speed) };
++    }
++
++    /// Prints the attachment summary.
++    pub fn attached_info(&self) {
++        // SAFETY: connected PHY.
++        unsafe { bindings::phy_attached_info(self.0.as_ptr()) };
++    }
++
++    /// Starts the PHY state machine.
++    pub fn start(&self) {
++        // SAFETY: connected PHY.
++        unsafe { bindings::phy_start(self.0.as_ptr()) };
++    }
++
++    /// Stops the PHY state machine.
++    pub fn stop(&self) {
++        // SAFETY: connected PHY.
++        unsafe { bindings::phy_stop(self.0.as_ptr()) };
++    }
++
++    /// Prints the current link status.
++    pub fn print_status(&self) {
++        // SAFETY: connected PHY.
++        unsafe { bindings::phy_print_status(self.0.as_ptr()) };
++    }
++
++    /// Whether the link is up.
++    pub fn link(&self) -> bool {
++        // SAFETY: connected PHY.
++        unsafe { bindings::phydev_link(self.0.as_ptr()) != 0 }
++    }
++
++    /// The negotiated speed, in Mbit/s (or a negative unknown marker).
++    pub fn speed(&self) -> i32 {
++        // SAFETY: connected PHY.
++        unsafe { bindings::phydev_speed(self.0.as_ptr()) }
++    }
++
++    /// The negotiated duplex (`DUPLEX_*`).
++    pub fn duplex(&self) -> i32 {
++        // SAFETY: connected PHY.
++        unsafe { bindings::phydev_duplex(self.0.as_ptr()) }
++    }
++}
++
++impl Drop for PhyConn {
++    fn drop(&mut self) {
++        // SAFETY: connected PHY by the invariant.
++        unsafe { bindings::phy_disconnect(self.0.as_ptr()) };
++    }
++}
++
++/// Reads a `u32` device-tree property of `dev`, returning `default` if absent.
++pub fn read_dev_u32(dev: &device::Device, name: &CStr, default: u32) -> u32 {
++    // SAFETY: valid device and NUL-terminated name.
++    unsafe { bindings::dev_read_u32_or(dev.as_raw(), name.as_char_ptr(), default) }
++}
++
++/// A handle to a system-controller register map referenced from the device
++/// tree, for the few shared registers a MAC must touch (such as pad drive).
++///
++/// # Invariants
++///
++/// `self.0` is a valid `regmap` managed by its provider.
++pub struct Syscon(NonNull<bindings::regmap>);
++
++// SAFETY: `regmap` serialises its own accesses.
++unsafe impl Send for Syscon {}
++unsafe impl Sync for Syscon {}
++
++impl Syscon {
++    /// Looks up the register map named by `property` in the device's node.
++    ///
++    /// Returns `Ok(None)` when the property is absent.
++    pub fn from_phandle(dev: &device::Device, property: &CStr) -> Result<Option<Self>> {
++        // SAFETY: valid device; the node pointer may be null (handled below).
++        let np = unsafe { bindings::dev_of_node(dev.as_raw()) };
++        // SAFETY: valid node and property string; returns null when absent or
++        // an error pointer on failure.
++        let map = unsafe {
++            bindings::syscon_regmap_lookup_by_phandle_optional(np, property.as_char_ptr())
++        };
++        let map = from_err_ptr(map)?;
++        Ok(NonNull::new(map).map(Syscon))
++    }
++
++    /// Updates the bits of `reg` selected by `mask` to `val`.
++    pub fn update_bits(&self, reg: u32, mask: u32, val: u32) -> Result {
++        // SAFETY: valid register map by the invariant.
++        to_result(unsafe { bindings::regmap_update_bits(self.0.as_ptr(), reg, mask, val) })
++    }
++}
++
++/// A driver for a network device.
++pub trait Driver: Sized {
++    /// Private data stored inside the device.
++    type Data: Send + Sync;
++
++    /// The driver name reported by `ethtool -i`.
++    const DRIVER_NAME: &'static CStr;
++
++    /// Names of the private statistics, in the order [`Driver::stat`] uses.
++    const STAT_NAMES: &'static [&'static CStr] = &[];
++
++    /// Returns the NAPI context embedded in the private data.
++    fn napi(data: &Self::Data) -> &Napi;
++
++    /// Brings the interface up.
++    fn open(dev: &Device, data: &Self::Data) -> Result;
++
++    /// Brings the interface down.
++    fn stop(dev: &Device, data: &Self::Data) -> Result;
++
++    /// Transmits one frame.
++    fn start_xmit(dev: &Device, data: &Self::Data, skb: SkBuff) -> TxResult;
++
++    /// Applies the receive-filter mode.
++    fn set_rx_mode(dev: &Device, data: &Self::Data);
++
++    /// Applies a station address already written to the device by the core.
++    fn set_mac_address(dev: &Device, data: &Self::Data) -> Result;
++
++    /// Handles a transmit timeout.
++    fn tx_timeout(dev: &Device, data: &Self::Data, txqueue: u32);
++
++    /// Polls for received frames and completed transmits.
++    fn poll(dev: &Device, data: &Self::Data, napi: &Napi, budget: i32) -> i32;
++
++    /// Reacts to a link change reported by phylib.
++    fn adjust_link(dev: &Device, data: &Self::Data);
++
++    /// Reads the private statistic at `index`.
++    fn stat(data: &Self::Data, index: usize) -> u64 {
++        let _ = (data, index);
++        0
++    }
++}
++
++/// Dispatches C callbacks to a [`Driver`].
++struct Adapter<T: Driver>(PhantomData<T>);
++
++impl<T: Driver> Adapter<T> {
++    /// Returns a reference to the private data of `ndev`.
++    ///
++    /// # Safety
++    ///
++    /// `ndev` must be a valid device whose private area holds a live `T::Data`.
++    unsafe fn data<'a>(ndev: *mut bindings::net_device) -> &'a T::Data {
++        // SAFETY: by the contract the private area holds a live `T::Data`.
++        unsafe { &*(bindings::netdev_priv(ndev).cast::<T::Data>()) }
++    }
++
++    unsafe extern "C" fn open_cb(ndev: *mut bindings::net_device) -> c_int {
++        from_result(|| {
++            // SAFETY: the core passes a valid device with live private data.
++            let (dev, data) = unsafe { (Device::from_raw(ndev), Self::data(ndev)) };
++            T::open(dev, data)?;
++            Ok(0)
++        })
++    }
++
++    unsafe extern "C" fn stop_cb(ndev: *mut bindings::net_device) -> c_int {
++        from_result(|| {
++            // SAFETY: as above.
++            let (dev, data) = unsafe { (Device::from_raw(ndev), Self::data(ndev)) };
++            T::stop(dev, data)?;
++            Ok(0)
++        })
++    }
++
++    unsafe extern "C" fn start_xmit_cb(
++        skb: *mut bindings::sk_buff,
++        ndev: *mut bindings::net_device,
++    ) -> bindings::netdev_tx_t {
++        // SAFETY: the core passes a valid device with live private data.
++        let (dev, data) = unsafe { (Device::from_raw(ndev), Self::data(ndev)) };
++        // SAFETY: the core transfers ownership of `skb` to this callback.
++        let skb = unsafe { SkBuff::from_owned(skb) };
++        match T::start_xmit(dev, data, skb) {
++            TxResult::Ok => bindings::netdev_tx_NETDEV_TX_OK,
++            TxResult::Busy(skb) => {
++                // Hand the buffer back to the stack without freeing it.
++                let _ = skb.into_raw();
++                bindings::netdev_tx_NETDEV_TX_BUSY
++            }
++        }
++    }
++
++    unsafe extern "C" fn set_rx_mode_cb(ndev: *mut bindings::net_device) {
++        // SAFETY: as above.
++        let (dev, data) = unsafe { (Device::from_raw(ndev), Self::data(ndev)) };
++        T::set_rx_mode(dev, data);
++    }
++
++    unsafe extern "C" fn set_mac_address_cb(
++        ndev: *mut bindings::net_device,
++        addr: *mut c_void,
++    ) -> c_int {
++        from_result(|| {
++            // Let the core validate and store the address first.
++            // SAFETY: valid device and sockaddr pointer from the core.
++            to_result(unsafe { bindings::eth_mac_addr(ndev, addr) })?;
++            // SAFETY: as above.
++            let (dev, data) = unsafe { (Device::from_raw(ndev), Self::data(ndev)) };
++            T::set_mac_address(dev, data)?;
++            Ok(0)
++        })
++    }
++
++    unsafe extern "C" fn tx_timeout_cb(ndev: *mut bindings::net_device, txqueue: c_uint) {
++        // SAFETY: as above.
++        let (dev, data) = unsafe { (Device::from_raw(ndev), Self::data(ndev)) };
++        T::tx_timeout(dev, data, txqueue);
++    }
++
++    unsafe extern "C" fn poll_cb(napi: *mut bindings::napi_struct, budget: c_int) -> c_int {
++        // SAFETY: a registered NAPI context whose `dev` is the owning device.
++        let ndev = unsafe { bindings::napi_dev(napi) };
++        // SAFETY: valid device with live private data; valid NAPI context.
++        let (dev, data, napi) = unsafe {
++            (
++                Device::from_raw(ndev),
++                Self::data(ndev),
++                Napi::from_raw(napi),
++            )
++        };
++        T::poll(dev, data, napi, budget)
++    }
++
++    unsafe extern "C" fn adjust_link_cb(ndev: *mut bindings::net_device) {
++        // SAFETY: as above.
++        let (dev, data) = unsafe { (Device::from_raw(ndev), Self::data(ndev)) };
++        T::adjust_link(dev, data);
++    }
++
++    // ethtool: private statistics.
++
++    unsafe extern "C" fn get_drvinfo_cb(
++        _ndev: *mut bindings::net_device,
++        info: *mut bindings::ethtool_drvinfo,
++    ) {
++        // SAFETY: valid info pointer; the name is a NUL-terminated C string.
++        unsafe {
++            bindings::ethtool_drvinfo_set_driver(info, T::DRIVER_NAME.as_char_ptr());
++        }
++    }
++
++    unsafe extern "C" fn get_sset_count_cb(
++        _ndev: *mut bindings::net_device,
++        sset: c_int,
++    ) -> c_int {
++        if sset == bindings::ethtool_stringset_ETH_SS_STATS as c_int {
++            T::STAT_NAMES.len() as c_int
++        } else {
++            -(bindings::EOPNOTSUPP as c_int)
++        }
++    }
++
++    unsafe extern "C" fn get_strings_cb(
++        _ndev: *mut bindings::net_device,
++        sset: u32,
++        data: *mut u8,
++    ) {
++        if sset != bindings::ethtool_stringset_ETH_SS_STATS {
++            return;
++        }
++        let slot = bindings::ETH_GSTRING_LEN as usize;
++        for (i, name) in T::STAT_NAMES.iter().enumerate() {
++            let bytes = name.to_bytes();
++            let n = bytes.len().min(slot - 1);
++            // SAFETY: the core provides `len * ETH_GSTRING_LEN` writable bytes;
++            // slot `i` is within it and we write at most `slot` bytes.
++            unsafe {
++                let dst = data.add(i * slot);
++                core::ptr::write_bytes(dst, 0, slot);
++                core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, n);
++            }
++        }
++    }
++
++    unsafe extern "C" fn get_ethtool_stats_cb(
++        ndev: *mut bindings::net_device,
++        _stats: *mut bindings::ethtool_stats,
++        data: *mut u64,
++    ) {
++        // SAFETY: valid device with live private data.
++        let d = unsafe { Self::data(ndev) };
++        for i in 0..T::STAT_NAMES.len() {
++            // SAFETY: the core provides `STAT_NAMES.len()` writable u64 slots.
++            unsafe { *data.add(i) = T::stat(d, i) };
++        }
++    }
++
++    const NET_DEVICE_OPS: bindings::net_device_ops = bindings::net_device_ops {
++        ndo_open: Some(Self::open_cb),
++        ndo_stop: Some(Self::stop_cb),
++        ndo_start_xmit: Some(Self::start_xmit_cb),
++        ndo_set_rx_mode: Some(Self::set_rx_mode_cb),
++        ndo_set_mac_address: Some(Self::set_mac_address_cb),
++        ndo_validate_addr: Some(bindings::eth_validate_addr),
++        ndo_tx_timeout: Some(Self::tx_timeout_cb),
++        ndo_eth_ioctl: Some(bindings::phy_do_ioctl_running),
++        // SAFETY: zero-initialises the remaining optional callbacks to `None`.
++        ..unsafe { core::mem::MaybeUninit::<bindings::net_device_ops>::zeroed().assume_init() }
++    };
++
++    const ETHTOOL_OPS: bindings::ethtool_ops = bindings::ethtool_ops {
++        get_drvinfo: Some(Self::get_drvinfo_cb),
++        get_link: Some(bindings::ethtool_op_get_link),
++        get_link_ksettings: Some(bindings::phy_ethtool_get_link_ksettings),
++        set_link_ksettings: Some(bindings::phy_ethtool_set_link_ksettings),
++        nway_reset: Some(bindings::phy_ethtool_nway_reset),
++        get_sset_count: Some(Self::get_sset_count_cb),
++        get_strings: Some(Self::get_strings_cb),
++        get_ethtool_stats: Some(Self::get_ethtool_stats_cb),
++        // SAFETY: zero-initialises the remaining fields.
++        ..unsafe { core::mem::MaybeUninit::<bindings::ethtool_ops>::zeroed().assume_init() }
++    };
++}
++
++/// A registered network device owning its private data.
++///
++/// # Invariants
++///
++/// `self.ndev` is a registered `net_device` whose private area holds a live
++/// `T::Data`, until this value is dropped.
++pub struct Registration<T: Driver> {
++    ndev: NonNull<bindings::net_device>,
++    _p: PhantomData<T>,
++}
++
++// SAFETY: teardown may run on any thread; the device serialises its own use.
++unsafe impl<T: Driver> Send for Registration<T> {}
++unsafe impl<T: Driver> Sync for Registration<T> {}
++
++impl<T: Driver> Registration<T> {
++    /// Allocates an Ethernet device with room for `T::Data`, builds the data
++    /// with `make` (which may use the device for set-up such as mapping
++    /// registers, reading the MAC address and connecting the PHY), adds its
++    /// NAPI context and registers the device.
++    pub fn register_ether<I, F>(
++        parent: &device::Device,
++        txqs: u32,
++        rxqs: u32,
++        make: F,
++    ) -> Result<Self>
++    where
++        F: FnOnce(&Device) -> Result<I>,
++        I: PinInit<T::Data, Error>,
++    {
++        // SAFETY: standard allocation of an Ethernet device with private area.
++        let ndev = unsafe {
++            bindings::alloc_etherdev_mqs(
++                core::mem::size_of::<T::Data>().try_into()?,
++                txqs,
++                rxqs,
++            )
++        };
++        let ndev = NonNull::new(ndev).ok_or(ENOMEM)?;
++        // Free the device if anything below fails before data is placed.
++        let free = ScopeGuard::new(|| {
++            // SAFETY: freshly allocated, unregistered device.
++            unsafe { bindings::free_netdev(ndev.as_ptr()) };
++        });
++
++        // SAFETY: valid device and parent.
++        unsafe { bindings::SET_NETDEV_DEV(ndev.as_ptr(), parent.as_raw()) };
++        // SAFETY: valid device; the ops tables live for the program's life.
++        unsafe {
++            bindings::netdev_set_ops(ndev.as_ptr(), &Adapter::<T>::NET_DEVICE_OPS);
++            bindings::netdev_set_ethtool_ops(ndev.as_ptr(), &Adapter::<T>::ETHTOOL_OPS);
++        }
++
++        // SAFETY: valid device for the borrow.
++        let dev = unsafe { Device::from_raw(ndev.as_ptr()) };
++        let init = make(dev)?;
++        // SAFETY: the private area is valid, sized for and aligned to `T::Data`
++        // and not yet initialised; on error nothing is placed.
++        unsafe {
++            pin_init::raw_try_init(
++                bindings::netdev_priv(ndev.as_ptr()).cast::<T::Data>(),
++                init,
++            )?;
++        }
++        // From here the data is live; on failure drop it before freeing.
++        let drop_data = ScopeGuard::new(|| {
++            // SAFETY: the private area holds a live `T::Data`.
++            unsafe {
++                core::ptr::drop_in_place(
++                    bindings::netdev_priv(ndev.as_ptr()).cast::<T::Data>(),
++                );
++            }
++        });
++
++        // Add the NAPI context now that the data (which holds it) is placed.
++        // SAFETY: valid device and NAPI context living in the private data.
++        unsafe {
++            let data = &*(bindings::netdev_priv(ndev.as_ptr()).cast::<T::Data>());
++            bindings::netif_napi_add(
++                ndev.as_ptr(),
++                T::napi(data).raw(),
++                Some(Adapter::<T>::poll_cb),
++            );
++        }
++
++        // SAFETY: fully configured device.
++        to_result(unsafe { bindings::register_netdev(ndev.as_ptr()) }).inspect_err(|_| {
++            // SAFETY: NAPI was added above and the device is not registered.
++            unsafe {
++                bindings::netif_napi_del(T::napi(&*(bindings::netdev_priv(ndev.as_ptr())
++                    .cast::<T::Data>()))
++                    .raw());
++            }
++        })?;
++
++        drop_data.dismiss();
++        free.dismiss();
++        Ok(Registration {
++            ndev,
++            _p: PhantomData,
++        })
++    }
++
++    /// The device.
++    pub fn device(&self) -> &Device {
++        // SAFETY: valid registered device by the invariant.
++        unsafe { Device::from_raw(self.ndev.as_ptr()) }
++    }
++}
++
++impl<T: Driver> Drop for Registration<T> {
++    fn drop(&mut self) {
++        let ndev = self.ndev.as_ptr();
++        // SAFETY: registered device; this also calls `ndo_stop` if it is up.
++        unsafe { bindings::unregister_netdev(ndev) };
++        // SAFETY: the private area holds a live `T::Data` with the NAPI context.
++        unsafe {
++            let priv_ptr = bindings::netdev_priv(ndev).cast::<T::Data>();
++            bindings::netif_napi_del(T::napi(&*priv_ptr).raw());
++            core::ptr::drop_in_place(priv_ptr);
++            bindings::free_netdev(ndev);
++        }
++    }
++}
+diff --git a/rust/kernel/net/mod.rs b/rust/kernel/net/mod.rs
+index 8ecae7577..6123be279 100644
+--- a/rust/kernel/net/mod.rs
++++ b/rust/kernel/net/mod.rs
+@@ -5,4 +5,13 @@
+ #[cfg(CONFIG_RUST_PHYLIB_ABSTRACTIONS)]
+ pub mod phy;
+ 
++#[cfg(CONFIG_RUST_NETDEV_ABSTRACTIONS)]
++pub mod dev;
++#[cfg(CONFIG_RUST_NETDEV_ABSTRACTIONS)]
++pub mod napi;
++#[cfg(CONFIG_RUST_NETDEV_ABSTRACTIONS)]
++pub mod poll;
++#[cfg(CONFIG_RUST_NETDEV_ABSTRACTIONS)]
++pub mod skb;
++
+ pub mod netlink;
+diff --git a/rust/kernel/net/napi.rs b/rust/kernel/net/napi.rs
+new file mode 100644
+index 000000000..c92f60b52
+--- /dev/null
++++ b/rust/kernel/net/napi.rs
+@@ -0,0 +1,104 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! NAPI: the receive-side polling context of a network device.
++//!
++//! A [`Napi`] is embedded in a driver's private data and registered with the
++//! device by the [`Registration`](crate::net::dev::Registration). The poll
++//! method of [`crate::net::dev::Driver`] runs in its context. The handle is
++//! also what the interrupt handler or a timer uses to schedule polling.
++
++use crate::net::skb::SkBuff;
++use crate::prelude::*;
++use crate::types::Opaque;
++
++/// A NAPI context (`struct napi_struct`).
++///
++/// # Invariants
++///
++/// Once registered, the inner `napi_struct` is valid and its `dev` back
++/// pointer refers to the owning network device.
++#[repr(transparent)]
++#[pin_data]
++pub struct Napi {
++    #[pin]
++    inner: Opaque<bindings::napi_struct>,
++}
++
++// SAFETY: the NAPI handle is only used to schedule polling and move buffers,
++// operations the C side makes safe from the contexts the driver uses them in.
++unsafe impl Sync for Napi {}
++unsafe impl Send for Napi {}
++
++impl Napi {
++    /// Creates a zeroed NAPI context to embed in private data.
++    ///
++    /// It is initialised when the device registration adds it to the device.
++    pub fn new() -> impl PinInit<Self> {
++        pin_init!(Self {
++            inner <- Opaque::ffi_init(|slot: *mut bindings::napi_struct| {
++                // SAFETY: `slot` is valid for one `napi_struct`; starting it
++                // zeroed is a sound initial state before `netif_napi_add`.
++                unsafe { core::ptr::write_bytes(slot, 0, 1) };
++            }),
++        })
++    }
++
++    pub(crate) fn raw(&self) -> *mut bindings::napi_struct {
++        self.inner.get()
++    }
++
++    /// Borrows a NAPI context from a raw pointer.
++    ///
++    /// # Safety
++    ///
++    /// `ptr` must point at a valid, registered `napi_struct` for `'a`.
++    pub(crate) unsafe fn from_raw<'a>(ptr: *mut bindings::napi_struct) -> &'a Self {
++        // CAST: transparent wrapper around `napi_struct`.
++        unsafe { &*ptr.cast::<Self>() }
++    }
++
++    /// Enables polling on this context.
++    pub fn enable(&self) {
++        // SAFETY: valid registered context by the invariant.
++        unsafe { bindings::napi_enable(self.raw()) };
++    }
++
++    /// Disables polling on this context, waiting for it to go quiet.
++    pub fn disable(&self) {
++        // SAFETY: valid registered context by the invariant.
++        unsafe { bindings::napi_disable(self.raw()) };
++    }
++
++    /// Schedules polling.
++    pub fn schedule(&self) {
++        // SAFETY: valid registered context by the invariant.
++        unsafe { bindings::napi_schedule(self.raw()) };
++    }
++
++    /// Marks polling complete after `work_done` packets.
++    ///
++    /// Returns true if polling was turned off and interrupts may be re-armed.
++    pub fn complete_done(&self, work_done: i32) -> bool {
++        // SAFETY: valid registered context by the invariant.
++        unsafe { bindings::napi_complete_done(self.raw(), work_done) }
++    }
++
++    /// Allocates a receive buffer with `len` bytes of room.
++    pub fn alloc_skb(&self, len: usize) -> Option<SkBuff> {
++        // SAFETY: valid context; the allocation may fail and return null.
++        let ptr = unsafe { bindings::napi_alloc_skb(self.raw(), len as u32) };
++        if ptr.is_null() {
++            None
++        } else {
++            // SAFETY: non-null, freshly allocated, owned buffer.
++            Some(unsafe { SkBuff::from_owned(ptr) })
++        }
++    }
++
++    /// Hands a received buffer to the stack. This consumes the buffer.
++    pub fn gro_receive(&self, skb: SkBuff) {
++        // SAFETY: valid context; `napi_gro_receive` takes ownership of the
++        // buffer, which `into_raw` relinquishes.
++        unsafe { bindings::napi_gro_receive(self.raw(), skb.into_raw()) };
++    }
++}
+diff --git a/rust/kernel/net/poll.rs b/rust/kernel/net/poll.rs
+new file mode 100644
+index 000000000..f0af0defe
+--- /dev/null
++++ b/rust/kernel/net/poll.rs
+@@ -0,0 +1,75 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! A periodic timer that schedules NAPI polling.
++//!
++//! This is what drives a driver that runs without receive interrupts (or as a
++//! safety net beside them): a monotonic timer that, at each tick, schedules the
++//! device's NAPI context. It is built on the in-kernel high-resolution timer.
++
++use crate::net::napi::Napi;
++use crate::prelude::*;
++use crate::sync::{Arc, ArcBorrow};
++use crate::time::hrtimer::{
++    HrTimer, HrTimerCallback, HrTimerCallbackContext, HrTimerPointer, HrTimerRestart, RelativeMode,
++};
++use crate::time::{Delta, Monotonic};
++use crate::{bindings, impl_has_hr_timer};
++use core::ptr::NonNull;
++
++#[pin_data]
++struct PollState {
++    #[pin]
++    timer: HrTimer<Self>,
++    napi: NonNull<bindings::napi_struct>,
++    interval: Delta,
++}
++
++// SAFETY: the stored NAPI pointer is only used to schedule polling, which is
++// safe from any context; the owning device keeps the context alive while the
++// timer runs.
++unsafe impl Send for PollState {}
++unsafe impl Sync for PollState {}
++
++impl PollState {
++    fn new(napi: NonNull<bindings::napi_struct>, interval: Delta) -> impl PinInit<Self> {
++        pin_init!(Self {
++            timer <- HrTimer::new(),
++            napi,
++            interval,
++        })
++    }
++}
++
++impl HrTimerCallback for PollState {
++    type Pointer<'a> = Arc<Self>;
++
++    fn run(this: ArcBorrow<'_, Self>, mut ctx: HrTimerCallbackContext<'_, Self>) -> HrTimerRestart {
++        // Advance the expiry so the timer re-arms one interval from now;
++        // returning Restart without forwarding would fire immediately.
++        ctx.forward_now(this.interval);
++        // SAFETY: the NAPI context is valid while the timer runs.
++        unsafe { bindings::napi_schedule(this.napi.as_ptr()) };
++        HrTimerRestart::Restart
++    }
++}
++
++impl_has_hr_timer! {
++    impl HasHrTimer<Self> for PollState {
++        mode: RelativeMode<Monotonic>, field: self.timer
++    }
++}
++
++/// A running poll timer. Dropping it stops the timer.
++pub struct PollTimer {
++    _handle: <Arc<PollState> as HrTimerPointer>::TimerHandle,
++}
++
++impl PollTimer {
++    /// Starts a timer that schedules `napi` every `interval`.
++    pub fn start(napi: &Napi, interval: Delta) -> Result<Self> {
++        let napi = NonNull::new(napi.raw()).ok_or(EINVAL)?;
++        let state = Arc::pin_init(PollState::new(napi, interval), GFP_KERNEL)?;
++        let handle = state.start(interval);
++        Ok(PollTimer { _handle: handle })
++    }
++}
+diff --git a/rust/kernel/net/skb.rs b/rust/kernel/net/skb.rs
+new file mode 100644
+index 000000000..b66eb594a
+--- /dev/null
++++ b/rust/kernel/net/skb.rs
+@@ -0,0 +1,147 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! Socket buffers (`struct sk_buff`), the part a simple MAC driver needs.
++//!
++//! This is deliberately narrow: enough to receive frames into a freshly
++//! allocated buffer and to read the bytes of a buffer handed to transmit. It
++//! does not model the fast path, cloning, fragments or the many header
++//! offsets; richer uses are out of scope here, as they are for the netlink
++//! socket buffer wrapper.
++//!
++//! An [`SkBuff`] created by [`crate::net::napi::Napi::alloc_skb`] is owned:
++//! dropping it frees the buffer. Handing it to the stack with
++//! [`crate::net::napi::Napi::gro_receive`] consumes it. A buffer the stack
++//! hands to a transmit callback is borrowed ([`SkBuffRef`]) and must not be
++//! freed by the driver.
++
++use crate::net::dev::Device;
++use crate::prelude::*;
++use core::ptr::NonNull;
++
++/// An owned socket buffer, typically allocated on the receive path.
++///
++/// # Invariants
++///
++/// `self.0` owns a valid `struct sk_buff` until the value is consumed.
++pub struct SkBuff(NonNull<bindings::sk_buff>);
++
++// SAFETY: ownership of an unsubmitted `sk_buff` may move between threads.
++unsafe impl Send for SkBuff {}
++
++impl SkBuff {
++    /// Builds an owned buffer from a raw, owned pointer.
++    ///
++    /// # Safety
++    ///
++    /// `ptr` must be non-null and own a valid `struct sk_buff`.
++    pub(crate) unsafe fn from_owned(ptr: *mut bindings::sk_buff) -> Self {
++        // SAFETY: guaranteed non-null and owned by the caller.
++        Self(unsafe { NonNull::new_unchecked(ptr) })
++    }
++
++    pub(crate) fn as_raw(&self) -> *mut bindings::sk_buff {
++        self.0.as_ptr()
++    }
++
++    /// Consumes the value without running its destructor, returning the raw
++    /// pointer for a C function that takes ownership.
++    pub(crate) fn into_raw(self) -> *mut bindings::sk_buff {
++        let ptr = self.0.as_ptr();
++        core::mem::forget(self);
++        ptr
++    }
++
++    /// A borrowed view, for reading the buffer's bytes and length.
++    pub fn as_ref(&self) -> &SkBuffRef {
++        // SAFETY: the owned buffer is valid for the borrow.
++        unsafe { SkBuffRef::from_raw(self.as_raw()) }
++    }
++
++    /// Consumes the buffer on the transmit success path (counts as delivered,
++    /// not dropped).
++    pub fn consume(self) {
++        // SAFETY: owns a valid, unconsumed buffer; relinquished by `into_raw`.
++        unsafe { bindings::dev_consume_skb_any(self.into_raw()) };
++    }
++
++    /// Extends the buffer by `len` bytes and returns the new region as a
++    /// writable slice for the driver to fill.
++    pub fn put(&mut self, len: usize) -> &mut [u8] {
++        // SAFETY: the buffer is valid and has room (the caller allocated at
++        // least `len` bytes of tailroom); `skb_put` returns a pointer to the
++        // `len`-byte region it just reserved.
++        let p = unsafe { bindings::skb_put(self.as_raw(), len as u32) };
++        // SAFETY: `p` points at `len` valid, writable, driver-owned bytes.
++        unsafe { core::slice::from_raw_parts_mut(p.cast::<u8>(), len) }
++    }
++
++    /// Classifies the frame and sets its protocol, as the receive path must do
++    /// before handing the buffer to the stack.
++    pub fn eth_type_trans(&mut self, dev: &Device) {
++        // SAFETY: the buffer and the device are valid; `eth_type_trans` pulls
++        // the Ethernet header and returns the protocol to record.
++        let proto = unsafe { bindings::eth_type_trans(self.as_raw(), dev.as_raw()) };
++        // SAFETY: valid buffer.
++        unsafe { bindings::skb_set_protocol(self.as_raw(), proto) };
++    }
++}
++
++impl Drop for SkBuff {
++    fn drop(&mut self) {
++        // SAFETY: by the invariant this owns a valid, unconsumed buffer; the
++        // helper frees it safely from any context.
++        unsafe { bindings::dev_kfree_skb_any(self.0.as_ptr()) };
++    }
++}
++
++/// A borrowed view of a socket buffer the stack still owns (transmit path).
++///
++/// # Invariants
++///
++/// `self.0` is a valid `struct sk_buff` for the lifetime of the borrow.
++#[repr(transparent)]
++pub struct SkBuffRef(bindings::sk_buff);
++
++impl SkBuffRef {
++    /// Creates a borrowed view from a raw pointer.
++    ///
++    /// # Safety
++    ///
++    /// `ptr` must point at a valid `struct sk_buff` for the duration of `'a`.
++    pub(crate) unsafe fn from_raw<'a>(ptr: *mut bindings::sk_buff) -> &'a Self {
++        // CAST: transparent wrapper around `sk_buff`.
++        unsafe { &*ptr.cast::<Self>() }
++    }
++
++    fn as_raw(&self) -> *mut bindings::sk_buff {
++        core::ptr::from_ref(&self.0).cast_mut()
++    }
++
++    /// The length of the buffer's data, in bytes.
++    pub fn len(&self) -> u32 {
++        // SAFETY: valid buffer by the invariant.
++        unsafe { bindings::skb_len(self.as_raw()) }
++    }
++
++    /// Whether the buffer is empty.
++    pub fn is_empty(&self) -> bool {
++        self.len() == 0
++    }
++
++    /// Copies `dst.len()` bytes starting at `offset` into `dst`.
++    ///
++    /// Returns an error if the range is not fully within the buffer.
++    pub fn copy_to_slice(&self, offset: u32, dst: &mut [u8]) -> Result {
++        // SAFETY: `dst` is writable for `dst.len()` bytes and the C function
++        // reads only within the buffer, reporting an out-of-range copy.
++        let ret = unsafe {
++            bindings::skb_copy_bits(
++                self.as_raw(),
++                offset as i32,
++                dst.as_mut_ptr().cast(),
++                dst.len() as i32,
++            )
++        };
++        crate::error::to_result(ret)
++    }
++}
+diff --git a/rust/kernel/reset.rs b/rust/kernel/reset.rs
+new file mode 100644
+index 000000000..69ac57c85
+--- /dev/null
++++ b/rust/kernel/reset.rs
+@@ -0,0 +1,52 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! Reset controllers, consumer side.
++//!
++//! A thin wrapper over the device-managed reset-control API: enough for a
++//! driver to pulse or hold the reset line of its block. The control is owned
++//! by the device (obtained through `devm`), so this handle does not release it
++//! on drop.
++//!
++//! C header: [`include/linux/reset.h`](srctree/include/linux/reset.h).
++
++use crate::{bindings, device, error::*, prelude::*};
++use core::ptr::NonNull;
++
++/// A handle to one reset line of a device.
++///
++/// # Invariants
++///
++/// `self.0` is a valid `reset_control` owned by the device it came from.
++pub struct Reset(NonNull<bindings::reset_control>);
++
++// SAFETY: the reset-control API is safe to call from any thread.
++unsafe impl Send for Reset {}
++unsafe impl Sync for Reset {}
++
++impl Reset {
++    /// Gets the optional exclusive reset line `id` (or the only one, for
++    /// `None`) of `dev`.
++    ///
++    /// Returns `Ok(None)` when the device has no such reset.
++    pub fn get_optional(dev: &device::Device, id: Option<&CStr>) -> Result<Option<Self>> {
++        let id = id.map_or(core::ptr::null(), |s| s.as_char_ptr());
++        // SAFETY: valid device; `id` is null or a valid C string. The call
++        // returns null when absent or an error pointer on failure.
++        let rstc =
++            unsafe { bindings::reset_control_get_optional_exclusive(dev.as_raw(), id) };
++        let rstc = from_err_ptr(rstc)?;
++        Ok(NonNull::new(rstc).map(Reset))
++    }
++
++    /// Asserts (holds) the reset.
++    pub fn assert(&self) -> Result {
++        // SAFETY: valid reset control by the invariant.
++        to_result(unsafe { bindings::reset_control_assert(self.0.as_ptr()) })
++    }
++
++    /// Deasserts (releases) the reset.
++    pub fn deassert(&self) -> Result {
++        // SAFETY: valid reset control by the invariant.
++        to_result(unsafe { bindings::reset_control_deassert(self.0.as_ptr()) })
++    }
++}

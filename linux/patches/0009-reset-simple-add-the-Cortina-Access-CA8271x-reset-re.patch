@@ -1,7 +1,7 @@
-From 97a7ab136d5073ba2a921519fc682629ca51ee60 Mon Sep 17 00:00:00 2001
+From 53e96dbd825b8102bf141b624a8057df288e630b Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Sat, 5 Dec 2026 04:51:18 +0100
-Subject: [PATCH 09/17] reset: simple: add the Cortina Access CA8271x reset
+Date: Sat, 5 Dec 2026 06:25:36 +0100
+Subject: [PATCH 09/19] reset: simple: add the Cortina Access CA8271x reset
  registers
 
 The block resets of the CA8271x are plain bits of a register of the SoC

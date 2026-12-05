@@ -1,23 +1,23 @@
-From ef7f0f6067df1d7ef09b147f4ca6a411f92c470f Mon Sep 17 00:00:00 2001
+From ea9d0eba5b44b3ecc04bc86e554f157e135bbc58 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Sat, 5 Dec 2026 04:51:19 +0100
-Subject: [PATCH 17/17] MIPS: add cortina_saturn_defconfig
+Date: Sat, 5 Dec 2026 06:25:38 +0100
+Subject: [PATCH 19/19] MIPS: add cortina_saturn_defconfig
 
 A configuration for the Cortina Access Saturn SFU that boots to a shell on an
 initramfs with the console, the GPIO watchdog, the serial NAND, I2C and the
 management Ethernet port, and builds the Rust drivers.
 
 ---
- arch/mips/configs/cortina_saturn_defconfig | 65 ++++++++++++++++++++++
- 1 file changed, 65 insertions(+)
+ arch/mips/configs/cortina_saturn_defconfig | 66 ++++++++++++++++++++++
+ 1 file changed, 66 insertions(+)
  create mode 100644 arch/mips/configs/cortina_saturn_defconfig
 
 diff --git a/arch/mips/configs/cortina_saturn_defconfig b/arch/mips/configs/cortina_saturn_defconfig
 new file mode 100644
-index 000000000..2542f181f
+index 000000000..7734137ea
 --- /dev/null
 +++ b/arch/mips/configs/cortina_saturn_defconfig
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,66 @@
 +CONFIG_MACH_CORTINA_SATURN=y
 +CONFIG_CPU_TAROKO=y
 +# CONFIG_MIPS_FP_SUPPORT is not set
@@ -45,6 +45,7 @@ index 000000000..2542f181f
 +CONFIG_MTD_UBI=y
 +CONFIG_NETDEVICES=y
 +CONFIG_CORTINA_SATURN_NI=y
++CONFIG_CORTINA_SATURN_NI_RUST=y
 +CONFIG_MDIO_CORTINA=y
 +CONFIG_CA8271_GPHY=y
 +# CONFIG_WLAN is not set

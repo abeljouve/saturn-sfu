@@ -1,7 +1,7 @@
-From 963bf0fbe7af2d6a689ba5cedbfd2adc74f57009 Mon Sep 17 00:00:00 2001
+From 2c8472b38404014fe3b93c8eaf5dd8ca224d6629 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Sat, 5 Dec 2026 04:51:18 +0100
-Subject: [PATCH 08/17] soc: cortina: add Saturn SFU SoC identification (C and
+Date: Sat, 5 Dec 2026 06:25:36 +0100
+Subject: [PATCH 08/19] soc: cortina: add Saturn SFU SoC identification (C and
  Rust)
 
 Add a minimal platform driver that reports the CA8271x chip identification at
@@ -9,14 +9,19 @@ boot. Two interchangeable implementations are provided: a C one and a Rust one
 built on the platform and io abstractions; a Kconfig option selects which is
 built.
 
+The control block is shared: it is also a syscon and holds the registers of
+the two reset controllers. The driver therefore maps only the identification
+register, without claiming the region, otherwise the reset controllers (and
+the network port that depends on them) fail to probe.
+
 ---
  drivers/soc/Kconfig                  |  1 +
  drivers/soc/Makefile                 |  1 +
  drivers/soc/cortina/Kconfig          | 16 +++++++
  drivers/soc/cortina/Makefile         |  6 +++
- drivers/soc/cortina/ca-saturn-soc.c  | 47 ++++++++++++++++++++
+ drivers/soc/cortina/ca-saturn-soc.c  | 56 +++++++++++++++++++++++
  drivers/soc/cortina/ca_saturn_soc.rs | 66 ++++++++++++++++++++++++++++
- 6 files changed, 137 insertions(+)
+ 6 files changed, 146 insertions(+)
  create mode 100644 drivers/soc/cortina/Kconfig
  create mode 100644 drivers/soc/cortina/Makefile
  create mode 100644 drivers/soc/cortina/ca-saturn-soc.c
@@ -82,10 +87,10 @@ index 000000000..d662699a4
 +endif
 diff --git a/drivers/soc/cortina/ca-saturn-soc.c b/drivers/soc/cortina/ca-saturn-soc.c
 new file mode 100644
-index 000000000..b6e1743d9
+index 000000000..bd57fd8f7
 --- /dev/null
 +++ b/drivers/soc/cortina/ca-saturn-soc.c
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,56 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +/*
 + * SoC identification for the Cortina Access Saturn SFU (CA8271x).
@@ -104,12 +109,21 @@ index 000000000..b6e1743d9
 +
 +static int ca_saturn_soc_probe(struct platform_device *pdev)
 +{
++	struct resource *res;
 +	void __iomem *base;
 +	u32 id;
 +
-+	base = devm_platform_ioremap_resource(pdev, 0);
-+	if (IS_ERR(base))
-+		return PTR_ERR(base);
++	/*
++	 * The control block is shared (syscon, reset controllers): map the
++	 * identification register without claiming the region, otherwise the
++	 * reset controllers fail to probe and the network port with them.
++	 */
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!res)
++		return -EINVAL;
++	base = devm_ioremap(&pdev->dev, res->start, SOC_JTAG_ID + 4);
++	if (!base)
++		return -ENOMEM;
 +
 +	id = readl(base + SOC_JTAG_ID);
 +	dev_info(&pdev->dev,

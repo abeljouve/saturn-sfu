@@ -38,6 +38,8 @@ Apply `patches/*.patch` in order onto mainline (`git am patches/*.patch`).
 | MDIO bus | `cortina,ca8271a-mdio`: built-in PHY window and MDIO master |
 | Management Ethernet | `cortina,ca8271a-ni`: gigabit port through the CPU packet memory of the network interface block |
 | Built-in gigabit PHY | Rust PHY driver for `0x001cc900` |
+| Rust network device abstractions | Network device, NAPI, socket buffers, a poll timer and phylib attachment, plus consumer-side reset and a syscon handle |
+| Management Ethernet (Rust) | Rust rewrite of the management driver on those abstractions, beside the C one; a Kconfig choice selects which is built |
 | Device trees | `ca8271a.dtsi` and the `f-mdonu05a` board |
 | defconfig | `cortina_saturn_defconfig` |
 
@@ -78,7 +80,9 @@ The kernel stays within the instructions the vendor software runs on this core: 
 
 ### Rust
 
-`CONFIG_RUST=y` is part of the defconfig. Written in Rust: the SoC identification driver (which also exists in C) and the built-in PHY driver. The interrupt controllers, GPIO, the flash controller, the I2C master, the MDIO bus and the Ethernet driver are in C: the kernel has no Rust abstraction yet for interrupt chips, `gpio_chip`, spi-mem controllers, I2C adapters, MDIO buses or network devices.
+`CONFIG_RUST=y` is part of the defconfig. Written in Rust: the SoC identification driver (which also exists in C), the built-in PHY driver, and the management Ethernet driver. The last comes with a set of network device abstractions (network device allocation and registration, the `ndo_*` operations, NAPI receive, socket buffers, a poll timer and phylib attachment from the MAC side), plus a consumer-side reset control and a syscon register-map handle. The C and Rust Ethernet drivers sit side by side; a Kconfig choice selects which is built, and the defconfig selects the Rust one. The Rust rewrite runs the receive side with NAPI driven by a periodic timer.
+
+The interrupt controllers, GPIO, the flash controller, the I2C master and the MDIO bus are in C: the kernel has no Rust abstraction yet for interrupt chips, `gpio_chip`, spi-mem controllers, I2C adapters or MDIO buses.
 
 ## Drivers
 
