@@ -50,7 +50,7 @@
             {"name": "F2", "hi": 2, "lo": 2},
             {"name": "F3", "hi": 3, "lo": 3},
             {"name": "QUANTA_OR_TIME", "hi": 15, "lo": 4, "description": "12-bit quantity set together with the flow-control bits (pause timing, inferred)."},
-            {"name": "B24", "hi": 24, "lo": 24, "description": "Cleared when requested."},
+            {"name": "B24", "hi": 24, "lo": 24, "description": "Cleared when requested. Reserved in the published vendor header."},
             {"name": "B26", "hi": 26, "lo": 26},
             {"name": "B28", "hi": 28, "lo": 28},
             {"name": "B29", "hi": 29, "lo": 29},
@@ -76,9 +76,9 @@
           "offset": "0x0", "name": "CMN_CONFIG", "width": 32, "access": "RMW",
           "description": "Common MAC configuration. Driven to 0xc014 while the link is being reconfigured and to 0x14 in service.",
           "fields": [
-            {"name": "RX_DISABLE", "hi": 14, "lo": 14, "description": "Set together with TX_DISABLE to stop the port; cleared to enable it (inferred from the port-enable path)."},
-            {"name": "TX_DISABLE", "hi": 15, "lo": 15, "description": "Set together with RX_DISABLE to stop the port; cleared to enable it (inferred from the port-enable path)."},
-            {"name": "CFG_LOW", "hi": 9, "lo": 0, "description": "Configuration bits (CRC, padding, preamble and similar); individual roles not decoded. Bit 2 and bit 4 are set in service (0x14)."},
+            {"name": "RX_RESET", "hi": 14, "lo": 14, "description": "Holds the receive side of the MAC in reset. Set together with TX_RESET to stop the port; cleared to enable it.", "confidence": "confirmed", "sources": ["vendor-kernel", "published-vendor-header"]},
+            {"name": "TX_RESET", "hi": 15, "lo": 15, "description": "Holds the transmit side of the MAC in reset. Set together with RX_RESET to stop the port; cleared to enable it.", "confidence": "confirmed", "sources": ["vendor-kernel", "published-vendor-header"]},
+            {"name": "CFG_LOW", "hi": 9, "lo": 0, "description": "Statistics counter options and core loopbacks; individual roles not described here. Bit 2 and bit 4 are set in service (0x14).", "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"]},
             {"name": "CFG_13", "hi": 13, "lo": 13}
           ]
         },
@@ -140,13 +140,13 @@
       "registers": [
         {
           "offset": "0x0", "name": "SPEED_CTRL", "width": 32, "access": "RMW",
-          "description": "PCS speed code. Software writes the code, waits, then sets LATCH to take it.",
+          "description": "PCS speed code. The vendor sequence writes the code, waits, then writes 0 and 1 to bit 15.",
           "fields": [
             {"name": "SPEED_CODE", "hi": 2, "lo": 0, "description": "Line-rate code.", "values": {"0": "10M", "1": "100M", "2": "1G (1.25 GBd)", "3": "10G (10.3125 GBd)", "4": "2.5G (3.125 GBd)", "5": "5G", "6": "2G"}},
-            {"name": "LATCH", "hi": 15, "lo": 15, "description": "Write 0 then 1 to latch SPEED_CODE."}
+            {"name": "AN_COMPLETE", "hi": 15, "lo": 15, "description": "Auto-negotiation complete. The vendor speed-change sequence writes 0 then 1 here after SPEED_CODE.", "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"]}
           ]
         },
-        {"offset": "0xc", "name": "SOFT_RESET", "width": 32, "access": "W", "description": "PCS soft reset: write 0x1800, wait, then 0x3800."},
+        {"offset": "0xc", "name": "SOFT_RESET", "width": 32, "access": "W", "description": "Register-controlled SerDes lines of the PCS. The vendor sequence writes 0x1800, waits, then 0x3800: it takes the bit-error counter reset and the out-of-band detector reset under register control, then releases the latter.", "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"]},
         {
           "offset": "0x1c", "name": "SXG_INTR_CFG", "width": 32, "access": "RMW",
           "description": "SXGRA interrupt configuration. Bit 31 is set as part of every speed change; the other bits are individual interrupt-enable fields.",
@@ -171,8 +171,8 @@
           "offset": "0x5c", "name": "LINKSPDCTL", "width": 32, "access": "RW",
           "description": "Link-speed / mode select. Written 0x80000000 for 10GBASE-R, 0x1 for 1G (1000BASE-X/SGMII) and 0x11 for 2.5G. During reconfiguration bit 31 is held set for about 30 ms.",
           "fields": [
-            {"name": "MODE_1G", "hi": 0, "lo": 0, "description": "1 selects the 1G/2.5G status path (read STATUS_1G); 0 selects the 10G status path (read STATUS_10G)."},
-            {"name": "RECONFIG", "hi": 31, "lo": 31, "description": "Held set while the mode is being reconfigured."}
+            {"name": "MODE_1G", "hi": 0, "lo": 0, "description": "Enables the 1G PCS: 1 selects the 1G/2.5G status path (read STATUS_1G); 0 selects the 10G status path (read STATUS_10G). Bit 4 is set with it for 2.5G."},
+            {"name": "PCS1G_RESET", "hi": 31, "lo": 31, "description": "Reset of the 1G PCS, set at reset. Held set for about 30 ms while the mode is being reconfigured.", "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"]}
           ]
         },
         {
@@ -180,7 +180,7 @@
           "description": "USXGMII hardware auto-negotiation control.",
           "fields": [
             {"name": "AN_EN", "hi": 0, "lo": 0, "description": "Enable USXGMII auto-negotiation."},
-            {"name": "AN_WORD", "hi": 15, "lo": 12, "description": "Advertised configuration nibble."}
+            {"name": "LINK_TIMER", "hi": 31, "lo": 12, "description": "Link timer of the hardware auto-negotiation. The vendor driver writes a 4-bit value into bits 15:12.", "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"]}
           ]
         },
         {
@@ -220,8 +220,8 @@
           "description": "1G / 2.5G link status.",
           "fields": [{"name": "LINK", "hi": 2, "lo": 2, "description": "1 = 1G/2.5G link up."}]
         },
-        {"offset": "0x454", "name": "AN_STS_454", "width": 32, "access": "R", "description": "Clause-37 auto-negotiation status, read in 1G mode."},
-        {"offset": "0x458", "name": "AN_STS_458", "width": 32, "access": "R", "description": "Clause-37 auto-negotiation status, read in 1G mode."},
+        {"offset": "0x454", "name": "DEC_ERR_454", "width": 32, "access": "R", "description": "Count of 8b/10b decoding errors of the 1G PCS (one of two words), read in 1G mode.", "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"]},
+        {"offset": "0x458", "name": "DEC_ERR_458", "width": 32, "access": "R", "description": "Count of 8b/10b decoding errors of the 1G PCS (other word), read in 1G mode.", "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"]},
         {"offset": "0x45c", "name": "MODE_45C", "width": 32, "access": "RW", "description": "Written 0 for 1G and 10G and 0x14 for 2.5G."}
       ],
       "notes": [
@@ -266,7 +266,7 @@
         },
         {
           "offset": "0x28", "name": "RG_028", "width": 32, "access": "RMW",
-          "description": "Bit 15 is cleared at the end of the speed-change sequence (lane enable, inferred).",
+          "description": "Bit 15, a clock amplifier enable, is cleared at the end of the speed-change sequence.",
           "fields": [{"name": "B15", "hi": 15, "lo": 15}]
         },
         {
@@ -277,7 +277,7 @@
         {
           "offset": "0x34", "name": "RG_RXEQ1", "width": 32, "access": "RMW",
           "description": "Receive equalizer filter setting.",
-          "fields": [{"name": "FILTER_OUT", "hi": 15, "lo": 11, "description": "Receive equalizer filter value, 0..31."}]
+          "fields": [{"name": "FILTER_OUT", "hi": 15, "lo": 9, "description": "Receive equalizer filter value, 7 bits. The vendor driver writes a value of 0 to 31 into bits 15:11 and leaves bits 10:9.", "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"]}]
         },
         {
           "offset": "0xc4", "name": "RG_0C4", "width": 32, "access": "RMW",
@@ -286,8 +286,8 @@
         },
         {
           "offset": "0x104", "name": "RG_104", "width": 32, "access": "RMW",
-          "description": "Lane calibration / enable. Bit 19 is cleared before the analog table is written and set after it; the analog table writes this register masked with 0x37ffff.",
-          "fields": [{"name": "ENABLE", "hi": 19, "lo": 19, "description": "Lane enable; cleared during programming, set when done."}]
+          "description": "Impedance calibration, power and receiver controls. Bit 19 is cleared before the analog table is written and set after it; the analog table writes this register masked with 0x37ffff.",
+          "fields": [{"name": "RX_EN", "hi": 19, "lo": 19, "description": "Receiver enable; cleared during programming, set when done.", "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"]}]
         },
         {
           "offset": "0x11c", "name": "RG_STATUS", "width": 32, "access": "R",
@@ -300,7 +300,8 @@
         },
         {
           "offset": "0x134", "name": "RG_134", "width": 32, "access": "RW",
-          "description": "Recalibration control: written 0x01030c00 then 0x03030c00 at the end of the sequence (a pulse on bit 25)."
+          "description": "Equalizer and clock unit enables: written 0x01030c00 then 0x03030c00 at the end of the sequence, which turns on the linear equalizer (bit 25) after the decision-feedback equalizer (bit 24).",
+          "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"]
         }
       ],
       "notes": [

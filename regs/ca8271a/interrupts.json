@@ -119,14 +119,14 @@
           "parent": "global",
           "phys": "0x1c1000e0", "kseg1": "0xbc1000e0", "bus": "0x441000e0",
           "irq": [{"controller": "system_ictl", "line": 0}],
-          "notes": ["The vendor device tree places wol_ictl (parent ne_ictl line 7) at the same address; only one of them can own it."]
+          "notes": ["The vendor device tree places wol_ictl (parent ne_ictl line 7) at the same address. That is an error of the device tree: the wake-on-LAN status and enable registers are at 0x1c1000e8 and 0x1c1000ec."]
         },
         {
           "name": "per_ictl",
           "parent": "per",
           "phys": "0x12224004", "kseg1": "0xb2224004", "bus": "0x52224004",
           "irq": [{"controller": "cpu_intc", "line": 3}],
-          "notes": ["Line 0: a block at PER + 0x0 without a driver. Line 2: hardware timer TMR1. Line 5: SPI. Lines 6 to 9: GPIO banks 0 to 3. Line 11: I2C."]
+          "notes": ["Lines 0 and 1: software interrupts. Line 2: hardware timer TMR1. Line 3: TMR2. Line 4: watchdog. Line 5: SPI. Lines 6 to 9: GPIO banks 0 to 3. Line 11: I2C. Line 12: MDIO."]
         },
         {
           "name": "psds_prbs_ictl",

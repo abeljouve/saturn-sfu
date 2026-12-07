@@ -87,7 +87,7 @@
           "fields": [
             {"name": "LLID", "hi": 15, "lo": 0},
             {"name": "SUB_INDEX", "hi": 21, "lo": 16, "description": "Second 6-bit index, equal to the LLID index in every use seen (role not established)."},
-            {"name": "FLAG", "hi": 22, "lo": 22, "description": "Entries with this bit set are skipped when looking up the LLID of an index (inferred: multicast LLID entry)."},
+            {"name": "FLAG", "hi": 22, "lo": 22, "description": "Multicast LLID entry. Entries with this bit set are skipped when looking up the LLID of an index.", "confidence": "confirmed", "sources": ["vendor-kernel", "published-vendor-header"]},
             {"name": "VALID", "hi": 23, "lo": 23},
             {"name": "INDEX", "hi": 28, "lo": 24, "description": "LLID index, 0 to 31."}
           ]
@@ -111,11 +111,11 @@
         },
         {
           "offset": "0x180", "name": "MISC_CTRL", "width": 32, "access": "RMW",
-          "description": "Laser and optical module control. Several bits are active-low enables. Writing bit 4 = 1, bit 1 = 1 and STATIC_CFG.LASER_ALWAYS_ON = 0 is the 'laser off' state of the vendor driver.",
+          "description": "Laser and optical module control. Writing bit 4 = 1, bit 1 = 1 and STATIC_CFG.LASER_ALWAYS_ON = 0 is the 'laser off' state of the vendor driver. Reset value 0x00020023: bits 0 and 1 set, bit 4 clear.",
           "fields": [
-            {"name": "TX_BURST_DIS", "hi": 0, "lo": 0, "description": "1 = burst mode disabled. Set when the laser is forced off or continuous."},
-            {"name": "TX_DIS", "hi": 1, "lo": 1, "description": "1 = transmission forbidden. Set during MAC initialisation and cleared at the end of it ('laser enable')."},
-            {"name": "DIS_OPT_POWER", "hi": 4, "lo": 4, "description": "1 = optical transmitter power cut. Set for 'laser off'."},
+            {"name": "TX_BURST_OEN", "hi": 0, "lo": 0, "description": "Output enable of the burst-enable signal, active low: at 1 the output is released rather than driven, so what the module sees depends on the board pull resistors (active low and release inferred from the name and the reset value 1). Set by the vendor driver when the laser is forced off or continuous.", "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"]},
+            {"name": "TX_DIS_OEN", "hi": 1, "lo": 1, "description": "Output enable of the transmit-disable signal, active low, same reading as TX_BURST_OEN. Set during MAC initialisation and cleared at the end of it ('laser enable').", "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"]},
+            {"name": "DIS_OPT_POWER", "hi": 4, "lo": 4, "description": "1 = optical transmitter power cut. Set for 'laser off'. Clear at reset.", "confidence": "confirmed", "sources": ["vendor-kernel", "published-vendor-header"]},
             {"name": "DIS_OPT_POWER_POLARITY", "hi": 5, "lo": 5},
             {"name": "FEC_1G_TX", "hi": 19, "lo": 19, "description": "Written together with the 1G upstream FEC encoder enable."},
             {"name": "RSSI_PULSE_ON", "hi": 16, "lo": 16},
@@ -138,9 +138,9 @@
       "notes": [
         "The PON interrupt reaches the CPU on vectored line 2. It is also gated by bit 8 of the SoC control register at GLOBAL + 0xdc, which the vendor handler clears on entry and sets on exit.",
         "Interrupt handling: each group has a status register (write 1 to clear) and an enable register. The handler masks the group, clears the bits it handles, processes them and re-enables the group.",
-        "PON-related bits of the SoC control block (GLOBAL + 0x4): resets of the EPON MAC parts (bits 0 to 3, 5, 6, 8 to 11; bits 5 and 6 reset the 10G encryption core receive and transmit sides), ONU mode in bits 17:16 (1 = 1G/1G, 2 = 10G down / 1G up, 3 = 10G/10G) and Ethernet mode in bit 18. GLOBAL + 0x24: EPON mode (bit 0), PON SerDes resets (bits 1, 2), upstream and downstream controller resets (bits 8, 9). GLOBAL + 0x20 bits 3:0: optical module RX_LOS, MOD_ABS, TX_SD and TX_FAULT pins. GLOBAL + 0x54 bit 10: RX_LOS polarity invert. Bit 4 of the clock register at GLOBAL + 0x9004: PON SerDes burst enable.",
+        "PON-related bits of the SoC control block (GLOBAL + 0x4): resets of the EPON MAC parts (bits 0 to 3, 5, 6, 8 to 11; bits 5 and 6 reset the 10G encryption core receive and transmit sides), ONU mode in bits 17:16 (1 = 1G/1G, 2 = 10G down / 1G up, 3 = 10G/10G) and Ethernet mode in bit 18. GLOBAL + 0x24: EPON mode (bit 0), PON SerDes resets (bits 1, 2), upstream and downstream controller resets (bits 8, 9). GLOBAL + 0x20 bits 3:0: optical module RX_LOS, MOD_ABS, TX_SD and TX_FAULT pins. GLOBAL + 0x54 bit 10: written by the vendor driver as an RX_LOS polarity invert on chip revision C and later, but that register holds pad drive strengths; the receive loss-of-signal polarity of the 10G PCS is bit 1 of the epon_xgpcs register at offset 0xc0. Bit 4 of the clock register at GLOBAL + 0x9004: output enable of the PON SerDes burst-enable signal.",
         "Mode selection: 10G down / 1G up receives on the 10G MAC (epon_xmac) and transmits on the 1G MAC (epon_mac_1g); symmetric 10G uses the 10G MAC both ways; 1G/1G uses the 1G MAC both ways.",
-        "Transmit gates between software and the laser, outermost first: power of the PON optical module (board GPIO); epon_glb MISC_CTRL.DIS_OPT_POWER and TX_DIS; STATIC_CFG.LASER_ALWAYS_ON, which must stay 0; the SerDes burst enable (GLOBAL + 0x9004 bit 4); the MAC transmit enables (epon_mac_1g TX_CFG.TX_ENA, epon_xmac TX_CFG.TX_ENA); and the MPCP engine, which only answers a discovery window after REG_START. The burst-enable output of the SerDes is inferred to drive the TX_DISABLE (burst enable) pin of the optical module; which pin it reaches is board wiring, not verified.",
+        "Transmit gates between software and the laser, outermost first: power of the PON optical module (board GPIO); epon_glb MISC_CTRL.DIS_OPT_POWER, TX_DIS_OEN and TX_BURST_OEN; STATIC_CFG.LASER_ALWAYS_ON and pon_serdes GEARBOX.LAO_EN, which must stay 0; the output enable of the SerDes burst-enable signal (GLOBAL + 0x9004 bit 4); the MAC transmit enables (epon_mac_1g TX_CFG.TX_ENA, epon_xmac TX_CFG.TX_ENA); and the MPCP engine, which only answers a discovery window after REG_START. The output enables release a signal rather than drive it inactive (inferred), so their effect depends on the pull resistors of the board. The burst-enable output of the SerDes is inferred to drive the burst-enable pin of the optical module; which pin it reaches is board wiring, not verified.",
         "Receive-only bring-up: cut the optical transmitter and forbid transmission (MISC_CTRL bits 4 and 1 set, LASER_ALWAYS_ON cleared), keep the SerDes burst enable and both MAC transmit enables at 0, never write REG_START, clear REGISTER_PERMIT and set GRANT_DIS, then bring up the SerDes and enable only the 10G receiver. Downstream broadcast traffic and the MPCP clock can then be observed while every transmit counter of epon_mib stays at zero."
       ]
     },
@@ -164,7 +164,7 @@
           "description": "Receive counters per LLID. Write GO | (index << 5) | counter, wait for GO to clear, read RX_LLID_DATA. Index 32 (bit 10) selects the port-wide counters.",
           "fields": [
             {"name": "COUNTER", "hi": 4, "lo": 0},
-            {"name": "INDEX", "hi": 15, "lo": 5},
+            {"name": "INDEX", "hi": 10, "lo": 5, "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"]},
             {"name": "GO", "hi": 31, "lo": 31}
           ]
         },
@@ -179,7 +179,7 @@
           "description": "Transmit counters per LLID, same format as RX_LLID_CMD.",
           "fields": [
             {"name": "COUNTER", "hi": 4, "lo": 0},
-            {"name": "INDEX", "hi": 15, "lo": 5},
+            {"name": "INDEX", "hi": 10, "lo": 5, "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"]},
             {"name": "GO", "hi": 31, "lo": 31}
           ]
         },
@@ -233,7 +233,7 @@
           "description": "1G transmit MAC. In 10G down / 1G up mode this is the upstream transmitter.",
           "fields": [
             {"name": "TX_ENA", "hi": 0, "lo": 0, "description": "Transmit enable. 0 at MAC initialisation, set when the PON MAC is enabled."},
-            {"name": "PREAMBLE_8B", "hi": 1, "lo": 1},
+            {"name": "PREAMBLE_8B", "hi": 1, "lo": 1, "description": "Written by the 8-byte preamble option of the vendor driver. Reserved in the published vendor header."},
             {"name": "DRAIN", "hi": 3, "lo": 3},
             {"name": "LASER_DELAY", "hi": 17, "lo": 12, "description": "Delay of the burst-enable output, 6 bits."},
             {"name": "BURST_POLARITY", "hi": 18, "lo": 18, "description": "Polarity of the burst-enable output."},
@@ -305,7 +305,7 @@
             {"name": "CRC32_REGEN_EN", "hi": 4, "lo": 4},
             {"name": "RX2TX_LOOPBACK", "hi": 7, "lo": 7},
             {"name": "IPG", "hi": 16, "lo": 12, "description": "Inter-packet gap in bytes; 8 or 12 accepted, 12 at initialisation."},
-            {"name": "IPG_IS_8", "hi": 17, "lo": 17, "description": "Set when IPG is 8; bit 18 is cleared with it."}
+            {"name": "DIC_MAXIMUM", "hi": 18, "lo": 17, "description": "Maximum of the deficit idle count. The vendor driver writes 1 here when the IPG is 8.", "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"]}
           ]
         },
         {"offset": "0xc", "name": "TX_SEC_LLID", "width": 32, "access": "RMW", "description": "One bit per LLID index, cleared when upstream encryption is set up for that index (role not decoded)."},
@@ -360,9 +360,9 @@
             {"name": "SFIFO_RD", "hi": 26, "lo": 20}
           ]
         },
-        {"offset": "0x284", "name": "CNT_CTRL_0", "width": 32, "access": "RMW", "description": "Bit 17 set at MAC initialisation (inferred: counter enable)."},
+        {"offset": "0x284", "name": "CNT_CTRL_0", "width": 32, "access": "RMW", "description": "Control of the counter of MPCP frames received that follows: bits 15:0 an LLID, bit 16 latch, bit 17 clear, bit 18 count only that LLID. The vendor driver sets bit 17 at MAC initialisation; whether the counter is then cleared on read or held at zero is not established.", "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"]},
         {"offset": "0x288", "name": "MPCP_CTRL_FRAMES_RX", "width": 32, "access": "R", "description": "MAC control frames received."},
-        {"offset": "0x29c", "name": "CNT_CTRL_1", "width": 32, "access": "RMW", "description": "Bit 17 set at MAC initialisation (inferred: counter enable)."},
+        {"offset": "0x29c", "name": "CNT_CTRL_1", "width": 32, "access": "RMW", "description": "Control of the counter of MPCP frames transmitted that follows: bits 15:0 an LLID, bit 16 latch, bit 17 clear, bit 18 count only that LLID. The vendor driver sets bit 17 at MAC initialisation; whether the counter is then cleared on read or held at zero is not established.", "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"]},
         {"offset": "0x2a0", "name": "MPCP_CTRL_FRAMES_TX", "width": 32, "access": "R", "description": "MAC control frames transmitted."}
       ]
     },
@@ -388,10 +388,12 @@
           ]
         },
         {
-          "offset": "0x20", "name": "OLT_MAC_HI", "width": 32, "access": "RW",
-          "fields": [{"name": "MAC_0_1", "hi": 15, "lo": 0, "description": "Bytes 0 and 1 of the OLT MAC address. Copied by software from the MPCP engine after each registration."}]
+          "offset": "0x20", "name": "TX_SEED_1", "width": 32, "access": "RW",
+          "description": "Seed of the transmit pseudo-random pattern of the 10G PCS, upper word. The vendor driver copies bytes 0 and 1 of the OLT MAC address into bits 15:0 after each registration; why is not established.",
+          "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"],
+          "fields": [{"name": "MAC_0_1", "hi": 15, "lo": 0, "description": "Bytes 0 and 1 of the OLT MAC address, as written by the vendor driver."}]
         },
-        {"offset": "0x24", "name": "OLT_MAC_LO", "width": 32, "access": "RW", "description": "Bytes 2 (bits 31:24) to 5 (bits 7:0) of the OLT MAC address."},
+        {"offset": "0x24", "name": "TX_SEED_0", "width": 32, "access": "RW", "description": "Lower word of the seed. The vendor driver writes bytes 2 (bits 31:24) to 5 (bits 7:0) of the OLT MAC address here.", "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"]},
         {
           "offset": "0x64", "name": "RX_INTERRUPT", "width": 32, "access": "W1C",
           "description": "Interrupt group 'xgpcs'.",
@@ -406,7 +408,7 @@
           "offset": "0x70", "name": "RX_CTRL", "width": 32, "access": "RMW",
           "description": "Written 0x5000 at MAC initialisation.",
           "fields": [
-            {"name": "BCMC_BLOCK", "hi": 3, "lo": 3, "description": "Set with the laser off and cleared with the laser on when the vendor configuration asks to stop forwarding downstream broadcast and multicast while unregistered (inferred from that configuration item)."},
+            {"name": "DESCRAMBLER_DIS", "hi": 3, "lo": 3, "description": "1 = receive descrambler off, so nothing is received. The vendor driver sets it with the laser off and clears it with the laser on when its configuration asks to stop forwarding downstream broadcast and multicast while unregistered.", "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"]},
             {"name": "RX_PCS_RST", "hi": 15, "lo": 15}
           ]
         },
@@ -524,7 +526,7 @@
           "offset": "0xcc", "name": "RX_LLID_SA_CMD", "width": 32, "access": "RW",
           "description": "Binding of an LLID index to a receive association.",
           "fields": [
-            {"name": "INDEX", "hi": 7, "lo": 0, "description": "LLID index."},
+            {"name": "INDEX", "hi": 5, "lo": 0, "description": "LLID index.", "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"]},
             {"name": "WRITE", "hi": 30, "lo": 30},
             {"name": "GO", "hi": 31, "lo": 31, "description": "Write 1 to start; reads 1 until done."}
           ]
@@ -540,7 +542,7 @@
         {
           "offset": "0xd4", "name": "RX_STATS_CMD", "width": 32, "access": "RW",
           "fields": [
-            {"name": "INDEX", "hi": 7, "lo": 0, "description": "LLID index, 0 to 31."},
+            {"name": "INDEX", "hi": 8, "lo": 0, "description": "Counter memory location; the vendor driver writes the LLID index, 0 to 31.", "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"]},
             {"name": "GO", "hi": 31, "lo": 31}
           ]
         },
@@ -587,7 +589,7 @@
           "description": "Interrupt group 'mpcp'. Registration and deregistration consequences are all handled on REG_CHANGE; the timer interrupts only report.",
           "fields": [
             {"name": "REG_CHANGE", "hi": 0, "lo": 0, "description": "Registration state of an index changed; compare REG_BITMAP with its previous value."},
-            {"name": "REMOTE_DEREG", "hi": 1, "lo": 1, "description": "Read together with REG_CHANGE: set when the OLT requested the deregistration. Not maskable in the vendor configuration."},
+            {"name": "REGISTER_RX", "hi": 1, "lo": 1, "description": "A REGISTER frame was received, whatever its flag (registration or deregistration). The vendor driver reads it together with REG_CHANGE to tell a deregistration requested by the OLT. Not maskable in the vendor configuration.", "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"]},
             {"name": "GATE_TIMEOUT", "hi": 2, "lo": 2, "description": "No GATE received within the GATE timer threshold."},
             {"name": "MPCP_TIMEOUT", "hi": 3, "lo": 3},
             {"name": "TIME_DRIFT", "hi": 6, "lo": 6, "description": "Timestamp drift above the threshold."}
@@ -641,8 +643,8 @@
             {"name": "MPCPTIMER_DEREG_EN", "hi": 16, "lo": 16},
             {"name": "GATETIMER_DEREG_EN", "hi": 17, "lo": 17},
             {"name": "TIMEDRIFT_DEREG_EN", "hi": 18, "lo": 18},
-            {"name": "GRANT_DIS", "hi": 30, "lo": 30, "description": "1 = GATEs refused."},
-            {"name": "REGISTER_PERMIT", "hi": 31, "lo": 31}
+            {"name": "CLR_PERMIT", "hi": 30, "lo": 30, "description": "1 = permission cleared. The vendor configuration presents it as an inverted grant permission. Distinct from the granting disable at bit 7, which the vendor driver does not use.", "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"]},
+            {"name": "REGISTER_PERMIT", "hi": 31, "lo": 31, "description": "LLID enable. Clear at reset."}
           ]
         },
         {
@@ -701,8 +703,10 @@
         {"offset": "0xc0", "name": "GRANT_DROP_1", "width": 32, "access": "R", "description": "Dropped-grant counters 4 to 7, one byte each."},
         {"offset": "0xc8", "name": "SYNC_TIME", "width": 32, "access": "R", "description": "Bits 15:0: synchronisation time announced in the REGISTER frame."},
         {
-          "offset": "0xd0", "name": "LLID_NUM_CFG", "width": 32, "access": "RMW",
-          "fields": [{"name": "LLID_MASK", "hi": 15, "lo": 11, "description": "0x1f for a single LLID; 0x1e, 0x1c, 0x18, 0x10, 0 for up to 2, 4, 8, 16, 32 LLIDs."}]
+          "offset": "0xd0", "name": "SYNC_TIME_CFG", "width": 32, "access": "RMW",
+          "description": "Synchronisation times. Reset value 0x00200020. The vendor driver treats bits 15:11 as an LLID count mask and writes 0x1f there in single-LLID mode (0x1e, 0x1c, 0x18, 0x10, 0 for up to 2, 4, 8, 16, 32 LLIDs), which changes the discovery synchronisation time.",
+          "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"],
+          "fields": [{"name": "SYNC_TIME_DISCOVERY", "hi": 15, "lo": 0, "description": "Synchronisation time used during discovery."}]
         },
         {
           "offset": "0xd4", "name": "LASER_TIME_STATUS", "width": 32, "access": "R",
@@ -741,7 +745,7 @@
           "offset": "0x0", "name": "VOQ_MAP_CMD", "width": 32, "access": "RW",
           "description": "Indirect access to the queue mapping table.",
           "fields": [
-            {"name": "INDEX", "hi": 7, "lo": 0},
+            {"name": "INDEX", "hi": 5, "lo": 0, "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"]},
             {"name": "WRITE", "hi": 30, "lo": 30},
             {"name": "GO", "hi": 31, "lo": 31, "description": "Write 1 to start; reads 1 until done."}
           ]
@@ -850,8 +854,8 @@
       "registers": [
         {
           "offset": "0x90", "name": "TX_CFG", "width": 32, "access": "RMW",
-          "description": "Part of the analog profile.",
-          "fields": [{"name": "BURST_POLARITY", "hi": 5, "lo": 5, "description": "Polarity of the burst-enable output; 1 in the vendor configuration."}]
+          "description": "Part of the analog profile. Bits 2:0 also configure the burst-enable output stage. Reset value 0x25.",
+          "fields": [{"name": "BURST_POLARITY", "hi": 5, "lo": 4, "description": "Polarity select of the burst-enable output, two bits, 2 at reset. The vendor driver sets or clears bit 5 from its polarity setting (bit 5 set in the vendor configuration) and leaves bit 4; the meaning of the four values is not established.", "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"]}]
         },
         {"offset": "0x100", "name": "CAL_TARGET_0", "width": 32, "access": "RMW", "description": "Receives calibration results (bits 11:8) and bits 5:4 during bring-up."},
         {"offset": "0x128", "name": "CAL_TARGET_1", "width": 32, "access": "RMW", "description": "Bits 7:0 receive a calibration result."},
@@ -865,7 +869,7 @@
         },
         {
           "offset": "0x208", "name": "RESTART_CTRL", "width": 32, "access": "RMW",
-          "description": "Restart of the SerDes after a link failure: bit 11 set, 1 ms, bit 15 set and bit 11 cleared, 1 ms, then RESTART in pon_serdes_monitor."
+          "description": "Restart of the SerDes after a link failure: bit 11 (receiver power-down) set, 1 ms, bit 15 (receiver enable) set and bit 11 cleared, 1 ms, then MONITOR_CTRL in pon_serdes_monitor."
         },
         {
           "offset": "0x214", "name": "STATUS", "width": 32, "access": "R",
@@ -877,7 +881,7 @@
             {"name": "CLK_RDY_MPCP", "hi": 12, "lo": 12, "description": "The EPON MAC is only initialised when the three clock-ready bits are set."},
             {"name": "B13", "hi": 13, "lo": 13},
             {"name": "B14", "hi": 14, "lo": 14, "description": "Set with no fibre (role not established)."},
-            {"name": "SYNC", "hi": 15, "lo": 15, "description": "Receiver synchronised (inferred: required by both waits, absent with no fibre)."}
+            {"name": "BER_NOTIFY", "hi": 15, "lo": 15, "description": "Bit-error-rate indication of the receiver. Required set by both waits, clear with no fibre.", "confidence": "observed", "sources": ["vendor-kernel", "console", "published-vendor-header"]}
           ]
         },
         {
@@ -885,21 +889,22 @@
           "fields": [
             {"name": "RX_BIT_ORDER", "hi": 5, "lo": 4, "description": "1 in 10G down / 1G up mode."},
             {"name": "TX_BIT_ORDER", "hi": 7, "lo": 6, "description": "0 in 10G down / 1G up mode."},
-            {"name": "B15", "hi": 15, "lo": 15, "description": "Set in active Ethernet mode."}
+            {"name": "LAO_EN", "hi": 15, "lo": 15, "description": "Continuous transmission (laser always on) of the PON SerDes. Set by the vendor driver in active Ethernet mode only. Must stay 0 on a shared PON. Clear at reset.", "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"]}
           ]
         }
       ],
       "notes": [
         "Bring-up: assert and release the SerDes register reset (GLOBAL + 0x24 bit 2), write the analog profile for the line rates in use (address, value, optional read-back and delay per entry, one column per rate combination), set bit 5 of GLOBAL + 0x9004, wait for STATUS, pulse the SerDes reset (GLOBAL + 0x24 bit 1), calibrate through CAL_SELECT and CAL_RESULT, set the bit order.",
         "The meaning of the individual analog registers in 0x000 to 0x1ff is not decoded.",
-        "Bit 4 of GLOBAL + 0x9004 is the burst enable of the SerDes, i.e. one of the gates between the MAC and the laser. Keep it at 0 in a receive-only configuration.",
+        "Bit 4 of GLOBAL + 0x9004 is the output enable of the burst-enable signal of the SerDes, i.e. one of the gates between the MAC and the laser; clear at reset. Keep it at 0 in a receive-only configuration. With the output not enabled, the level seen by the module depends on the board.",
+        "The PRBS generator is enabled through GEARBOX bit 1 and the register at offset 0x21c, both above the analog profile range.",
         "The two-register interrupt aggregator of the PRBS checker sits at offset 0x220 (psds_prbs_ictl)."
       ]
     },
     {
       "id": 721,
       "name": "pon_serdes_monitor",
-      "title": "PON SerDes PRBS error counter, restart and calibration read-back",
+      "title": "PON SerDes PRBS error counter, debug monitor and calibration read-back",
       "subsystem": "epon",
       "access_type": "mmio",
       "parent": "ne",
@@ -910,8 +915,10 @@
         {"offset": "0x0", "name": "PRBS_ERR_LO", "width": 32, "access": "R", "description": "PRBS error count, low 16 bits in bits 15:0."},
         {"offset": "0x4", "name": "PRBS_ERR_HI", "width": 32, "access": "R", "description": "PRBS error count, high 16 bits in bits 15:0."},
         {
-          "offset": "0x8", "name": "RESTART", "width": 32, "access": "RMW",
-          "fields": [{"name": "START", "hi": 0, "lo": 0, "description": "Set to restart the SerDes (see pon_serdes RESTART_CTRL)."}]
+          "offset": "0x8", "name": "MONITOR_CTRL", "width": 32, "access": "RMW",
+          "description": "Clock enables of the SerDes debug monitor, which also serves the calibration read-back.",
+          "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"],
+          "fields": [{"name": "CLK156_EN", "hi": 0, "lo": 0, "description": "Set by the vendor restart sequence (see pon_serdes RESTART_CTRL) before it waits for STATUS."}]
         },
         {
           "offset": "0x34", "name": "CAL_RESULT", "width": 32, "access": "R",

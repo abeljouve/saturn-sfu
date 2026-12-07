@@ -40,7 +40,8 @@
       "items": {
         "enum": [
           "vendor-device-tree", "vendor-kernel", "vendor-u-boot", "vendor-userspace",
-          "boot-firmware", "console", "related-soc-u-boot", "related-soc-linux"
+          "boot-firmware", "console", "related-soc-u-boot", "related-soc-linux",
+          "published-vendor-header"
         ]
       }
     },

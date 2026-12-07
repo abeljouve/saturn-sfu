@@ -226,10 +226,15 @@
               "description": "Copy of the L2FE pipeline cycle count (10, or 12 with the 32-entry classifier)."
             },
             {
-              "name": "WAN_PORT",
+              "name": "DBG_SEL",
               "hi": 31,
               "lo": 28,
-              "description": "Port number of the WAN (PON) port: 7."
+              "description": "Debug select, 1 at reset. The vendor driver writes 7, the number of the PON port, here; the field does not designate the WAN port.",
+              "confidence": "observed",
+              "sources": [
+                "vendor-kernel",
+                "published-vendor-header"
+              ]
             }
           ]
         },
@@ -293,15 +298,36 @@
             },
             {
               "name": "PORT",
-              "hi": 9,
+              "hi": 7,
               "lo": 5,
-              "description": "GE port number."
+              "description": "GE port number.",
+              "confidence": "observed",
+              "sources": [
+                "vendor-kernel",
+                "published-vendor-header"
+              ]
             },
             {
               "name": "OP",
-              "hi": 30,
+              "hi": 29,
               "lo": 28,
-              "description": "Operation code (plain read or read and clear)."
+              "description": "Operation code (plain read or read and clear).",
+              "confidence": "observed",
+              "sources": [
+                "vendor-kernel",
+                "published-vendor-header"
+              ]
+            },
+            {
+              "name": "WRITE",
+              "hi": 30,
+              "lo": 30,
+              "description": "Read (0) or write (1) access; written with the operation code by the vendor driver.",
+              "confidence": "observed",
+              "sources": [
+                "vendor-kernel",
+                "published-vendor-header"
+              ]
             },
             {
               "name": "START",
@@ -2250,7 +2276,12 @@
           "name": "FDB_LEARN_MODE",
           "width": 32,
           "access": "RW",
-          "description": "2 = hardware learning, 3 = software learning."
+          "description": "Ageing start value of software-learnt entries (bits 7:0), 2 at reset. The vendor driver writes 2 with hardware learning and 3 with software learning, as if it were a learning mode.",
+          "confidence": "observed",
+          "sources": [
+            "vendor-kernel",
+            "published-vendor-header"
+          ]
         }
       ],
       "notes": [

@@ -25,6 +25,7 @@ const SOURCES: &[&str] = &[
     "console",
     "related-soc-u-boot",
     "related-soc-linux",
+    "published-vendor-header",
 ];
 const ACCESS: &[&str] = &["R", "W", "RW", "RMW", "W1C", "UNK"];
 const ACCESS_TYPE: &[&str] = &["mmio", "cp0"];

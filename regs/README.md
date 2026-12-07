@@ -100,6 +100,7 @@ Blocks, regions, windows, GPIO and I2C entries must carry `confidence` and `sour
 | `console` | Boot log of the vendor firmware |
 | `related-soc-u-boot` | Upstream U-Boot drivers for the ARM-based Cortina Access CA77xx family, whose peripheral block shares offsets with this chip |
 | `related-soc-linux` | Linux drivers posted for the same family |
+| `published-vendor-header` | Register header of this chip, generated from the vendor register database and published in a vendor GPL source release |
 
 ## Validation
 

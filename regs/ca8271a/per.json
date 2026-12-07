@@ -43,7 +43,7 @@
         {"offset": "0x14", "name": "REG_014", "width": 32, "access": "RW", "description": "Used in the READ ID sequence.", "confidence": "observed", "sources": ["vendor-kernel"]},
         {"offset": "0x30", "name": "CMD_030", "width": 32, "access": "RW", "description": "Command setup; together with CMD_034 it carries the flash opcode (0x9f for READ ID).", "confidence": "observed", "sources": ["vendor-kernel"]},
         {"offset": "0x34", "name": "CMD_034", "width": 32, "access": "RW", "description": "Command setup, see CMD_030.", "confidence": "observed", "sources": ["vendor-kernel"]},
-        {"offset": "0x38", "name": "DATA_038", "width": 32, "access": "RW", "description": "Data.", "confidence": "observed", "sources": ["vendor-kernel"]},
+        {"offset": "0x38", "name": "ADDR_038", "width": 32, "access": "RW", "description": "Flash address of the command.", "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"]},
         {"offset": "0x3c", "name": "DATA_03C", "width": 32, "access": "RW", "description": "Data.", "confidence": "observed", "sources": ["vendor-kernel"]}
       ],
       "notes": [
@@ -97,18 +97,19 @@
     {
       "id": 403,
       "name": "per_timer",
-      "title": "Peripheral timers (TMR1)",
+      "title": "Peripheral timers (TMR1, TMR2)",
       "subsystem": "timer",
       "access_type": "mmio",
       "parent": "per",
       "compatible": ["cortina,ca-peri"],
-      "phys": "0x12224018", "kseg1": "0xb2224018", "bus": "0x52224018",
+      "phys": "0x12224050", "kseg1": "0xb2224050", "bus": "0x52224050", "size": "0x48",
       "irq": [{"controller": "per_ictl", "line": 2}],
       "confidence": "observed",
-      "sources": ["vendor-device-tree", "console"],
+      "sources": ["vendor-device-tree", "console", "published-vendor-header"],
       "registers": [],
       "notes": [
-        "The vendor device tree declares a 0x1000-byte window from here (overlapping the whole peripheral block) for the vendor platform driver, which runs a hardware timer called TMR1 on this interrupt. Timer register offsets are not described."
+        "Two timers, TMR1 from offset 0x0 and TMR2 from offset 0x20, then a common reload register. Register layout not described here.",
+        "The vendor device tree declares a 0x1000-byte window starting at PER + 0x18 (overlapping the whole peripheral block) for the vendor platform driver, which runs TMR1 on this interrupt. PER + 0x18 itself is a software interrupt register, not a timer."
       ]
     },
     {

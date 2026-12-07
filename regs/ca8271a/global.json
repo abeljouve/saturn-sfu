@@ -78,14 +78,14 @@
           "confidence": "observed", "sources": ["boot-firmware"]
         },
         {
-          "offset": "0x48", "name": "RESET1", "width": 32, "access": "RMW",
-          "description": "Second reset register. The vendor kernel writes 0x3d0 here, then fires the peripheral watchdog, to restart the chip.",
-          "confidence": "confirmed", "sources": ["vendor-device-tree", "vendor-kernel", "console"],
+          "offset": "0x48", "name": "GLOBAL_CONFIG", "width": 32, "access": "RMW",
+          "description": "Global configuration: which blocks a watchdog reset reaches, the external reset output, and power-down controls of some blocks (bits 16 and up, not described here). The vendor kernel writes 0x3d0 here, then fires the peripheral watchdog, to restart the chip.",
+          "confidence": "confirmed", "sources": ["vendor-device-tree", "vendor-kernel", "console", "published-vendor-header"],
           "fields": [
-            {"name": "WDT_RESET_SUB", "hi": 4, "lo": 4, "description": "Name from the related SoC watchdog driver, which sets the same bit pattern before a watchdog reset.", "confidence": "inferred", "sources": ["related-soc-u-boot", "vendor-kernel"]},
-            {"name": "WDT_RESET_ALL_BLOCK", "hi": 6, "lo": 6, "confidence": "inferred", "sources": ["related-soc-u-boot", "vendor-kernel"]},
-            {"name": "WDT_RESET_REMAP", "hi": 7, "lo": 7, "confidence": "inferred", "sources": ["related-soc-u-boot", "vendor-kernel"]},
-            {"name": "WDT_RESET_8", "hi": 8, "lo": 8, "description": "Set on restart. Named WDT_EXT_RESET on the related SoC, where the external reset is bit 8; here the device tree puts the external reset at bit 9.", "confidence": "inferred", "sources": ["related-soc-u-boot", "vendor-kernel"]},
+            {"name": "WDT_RESET_SUB", "hi": 4, "lo": 4, "description": "A watchdog reset also resets the subsystems.", "confidence": "confirmed", "sources": ["related-soc-u-boot", "vendor-kernel", "published-vendor-header"]},
+            {"name": "WDT_RESET_ALL_BLOCK", "hi": 6, "lo": 6, "confidence": "confirmed", "sources": ["related-soc-u-boot", "vendor-kernel", "published-vendor-header"]},
+            {"name": "WDT_RESET_REMAP", "hi": 7, "lo": 7, "confidence": "confirmed", "sources": ["related-soc-u-boot", "vendor-kernel", "published-vendor-header"]},
+            {"name": "WDT_EXT_RESET", "hi": 8, "lo": 8, "description": "A watchdog reset also drives the external reset output. Set on restart, as on the related SoC.", "confidence": "confirmed", "sources": ["related-soc-u-boot", "vendor-kernel", "published-vendor-header"]},
             {"name": "EXT_RESET", "hi": 9, "lo": 9, "description": "External reset output, used by the network engine driver.", "confidence": "observed", "sources": ["vendor-device-tree", "vendor-kernel"]}
           ]
         },
@@ -111,8 +111,8 @@
         },
         {
           "offset": "0x10c", "name": "REG_10C", "width": 32, "access": "UNK",
-          "description": "Accessed by the boot firmware. Role not known; a JTAG TAP control register is a candidate, not verified.",
-          "confidence": "observed", "sources": ["boot-firmware"]
+          "description": "Accessed by the boot firmware. SD card interface delay-line control; not the JTAG TAP control register.",
+          "confidence": "confirmed", "sources": ["boot-firmware", "published-vendor-header"]
         },
         {
           "offset": "0x158", "name": "REG_158", "width": 32, "access": "UNK",
@@ -121,7 +121,7 @@
         }
       ],
       "notes": [
-        "The boot ROM prints a GLOBAL_JTAG_TAP_CONTROL register in its exception dump; its offset is not known.",
+        "The boot ROM prints a GLOBAL_JTAG_TAP_CONTROL register in its exception dump. It is at offset 0xf4 and not described here.",
         "No pull-up or pull-down control register has been identified."
       ]
     },
@@ -141,13 +141,13 @@
           "description": "Function select bits for shared pins.",
           "confidence": "observed", "sources": ["vendor-device-tree", "console"],
           "fields": [
-            {"name": "SFLASH_MULTI_IO", "hi": 18, "lo": 18, "description": "Set to route the extra data lines of the serial flash (quad I/O). Pin group PMUX_024 in the vendor device tree."}
+            {"name": "SFLASH_MULTI_IO", "hi": 24, "lo": 24, "description": "Set to route the extra data lines of the serial flash (quad I/O). Pin group PMUX_024 in the vendor device tree, read as bit 24 of this register. Clear at reset.", "confidence": "confirmed", "sources": ["vendor-device-tree", "published-vendor-header"]}
           ]
         },
         {
           "offset": "0x8", "name": "GPIO_MUX_0", "width": 32, "access": "RMW",
-          "description": "GPIO bank 0: a set bit gives the pin to the GPIO controller, bit n is pin n of the bank.",
-          "confidence": "confirmed", "sources": ["vendor-device-tree", "vendor-kernel", "console"]
+          "description": "GPIO bank 0: a set bit gives the pin to the GPIO controller, bit n is pin n of the bank. Clear at reset: until software sets a bit, the pin keeps its other function.",
+          "confidence": "confirmed", "sources": ["vendor-device-tree", "vendor-kernel", "console", "published-vendor-header"]
         },
         {
           "offset": "0xc", "name": "GPIO_MUX_1", "width": 32, "access": "RMW",
@@ -167,7 +167,7 @@
       ],
       "notes": [
         "No ball names are known: the vendor firmware carries no pin name table.",
-        "The register at offset 0x4 is not described."
+        "The register at offset 0x4 holds the pad drive strengths of the pin groups; its fields are not described here."
       ]
     },
     {
