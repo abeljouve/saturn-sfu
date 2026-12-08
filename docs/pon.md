@@ -164,29 +164,47 @@ A replacement firmware that wants the service of the original ONU has to present
 
 ### What can make the ONU transmit
 
-**static**, from the outermost switch to the innermost:
+Three kinds of switch stand between the SoC and the fibre. They are not equivalent, and only the first kind is a restraint that the SoC holds by itself.
 
-| # | Switch | Transmission stopped when | Remarks |
-| --- | --- | --- | --- |
-| 1 | PON module power, GPIO 10 | low | Also stops the receiver: useless for listening |
-| 2 | TX_DISABLE pin of the module | | No GPIO drives it. The driver asks the device tree for a laser GPIO; the vendor device tree declares none and the function behind it is empty |
-| 3 | Optical power disable bit of the EPON global block | set | Presumably drives a dedicated output |
-| 4 | Transmission allowed bit of the laser control | clear | What the driver calls laser enable |
-| 5 | Laser always on bit | **must stay clear** | When set, the laser emits continuously |
-| 6 | Burst mode bit | | Exact sense not established |
-| 7 | Burst enable of the PON SerDes, in the clock block | clear | Presumably the signal that drives the module's burst input; wiring not checked |
-| 8 | MAC transmit enables (1G, 10G) | clear | |
-| 9 | MPCP start bit and permits | start never raised | Without registration no window is granted, hence no burst (inferred) |
+**Logic inside the SoC.** While these are closed the SoC requests no burst. They form two levels, the transmitter and MPCP, and each level is sufficient alone.
 
-The laser control has three modes: 0 burst (normal), 1 continuous, 2 off.
+| Level | Register | What is held |
+| --- | --- | --- |
+| Transmitter | EPON+0x014 | Laser always on and laser polarity, both clear. A set always-on bit or an inverted polarity is continuous light |
+| Transmitter | EPON+0x834 | 1G MAC transmit enable and burst polarity, clear |
+| Transmitter | EPON+0x1004 | 10G MAC enable, loopback and burst test bits, clear |
+| Transmitter | EPON+0x130c | 10G PCS test modes clear, laser polarity bit set as the vendor driver leaves it in service |
+| Transmitter | GLOBAL+0x004 bit 18 | Ethernet mode on the PON SerDes, clear |
+| Transmitter | PON SerDes +0x218 | Pattern generator, loopbacks and the continuous output of the SerDes, clear |
+| Transmitter | PON SerDes +0x21c | Pattern generator control, clear |
+| Transmitter | PON SerDes +0x08c | Test and forcing bits of the transmitter, clear |
+| Transmitter | PON SerDes +0x090 | Burst output stage and a two-bit polarity select. The meaning of the four values is not known; this board uses 2, the reset value. A wrong select holds the laser on while transmitting |
+| MPCP | EPON+0x200c bit 0 | MPCP start, never raised |
+| MPCP | EPON+0x2024 | Permits cleared, granting disabled, no registration at initialisation, no direct registration |
+| MPCP | EPON+0x20e0 | Every LLID index offline |
 
-At the end of its initialisation the vendor driver opens switches 3 to 8. **Only the MPCP block holds transmission back** until the OAM library arms the registration, and the kernel re-arms it after every deregistration.
+**Output enables.** Three bits (EPON+0x180 bits 0 and 1, GLOBAL+0x9004 bit 4) do not hold a level: they enable the output buffer of the burst, transmit-disable and burst-enable pins. Closing them releases the pin, and the level it then takes is set by the board, not by the SoC.
 
-Other sources of light: the dying gasp frame, sent on the power-fail interrupt of GPIO 1 (presumably held in the upstream queues without registration); the continuous mode; the PRBS generator of the SerDes; mode 7, Ethernet on the PON SerDes. A free driver should refuse the last three.
+**Pins that may not reach the module.** The optical power disable (EPON+0x180 bits 5:4) and the optical module power-down (GLOBAL+0x010) drive dedicated pins. Whether they are routed to the cage on this board is not established. No GPIO drives the TX_DISABLE pin of the module.
+
+> [!WARNING]
+> With every switch closed, the burst and transmit-disable lines are released, not driven. **No register guarantees darkness.** Whether the laser is dark in that state depends on the pull resistors of the board and has to be measured, module unpowered: the resting level of the burst and TX_DISABLE lines at the cage, then the optical output on a bench fibre.
+
+The last restraint is the module supply, GPIO 10. Low, nothing is transmitted and nothing is received.
+
+At the end of its initialisation the vendor driver opens the transmitter level and drives the outputs. **Only the MPCP block holds transmission back** until the OAM library arms the registration, and the kernel re-arms it after every deregistration.
+
+Other sources of light: the dying gasp frame, sent on the power-fail interrupt of GPIO 1 (presumably held in the upstream queues without registration); the continuous modes of the MAC and of the SerDes; the pattern generator of the SerDes; mode 7, Ethernet on the PON SerDes. A free driver should refuse all of them.
+
+A stuck-laser detector exists in the global block (enable at GLOBAL+0x010, thresholds at +0x014, events at +0x018). What it samples is not established, so it can serve as an observer but not as a guarantee.
 
 ### Listening without transmitting
 
-Derived from the code above, not measured. Close switches 3 to 8 before any other write to the EPON block; power the module and read its EEPROM; bring up the SerDes without its burst enable; open the MAC receiver only; clear the MPCP permits and never write the start bit; leave decryption off; use the interrupts for observation only, with nothing that re-arms. Then the synchronisation, the MPCP time, the broadcast GATE counters and the broadcast frames (operator OAM types 1, 4 and 5, in clear) can be observed, and every transmit counter has to stay at zero. Unicast frames of other ONUs are dropped by the LLID filter and stay encrypted.
+Derived from the code and from the register layout, not measured on a board. Close every switch above before any other write to the EPON block, and read each field back; keep the SerDes switches closed before its analogue profile is written, and filter that profile so that it cannot raise a test or forcing bit; bring up the SerDes and open the MAC receiver only; leave decryption off; use the interrupts for observation only, with nothing that re-arms. Power the module last, and only on a board where the released lines have been measured to keep the laser dark. Then watch the transmit counters (MPCP frames of the MAC at EPON+0x12a4, bursts built by the upstream controller at EPON+0x0058, frames of the MPCP state machine at EPON+0x2104, registration state at EPON+0x2014) and cut the module supply on the first count. The clear bit of a counter must be pulsed, not held: held, it can pin the counter at zero.
+
+The synchronisation, the MPCP time, the broadcast GATE counters and the broadcast frames (operator OAM types 1, 4 and 5, in clear) can then be observed. Unicast frames of other ONUs are dropped by the LLID filter and stay encrypted.
+
+The driver in [`linux/`](../linux/README.md) follows this sequence. Its published device tree keeps the module unpowered until a property stating the measurement is added.
 
 A replacement firmware should also refuse the DPoE file transfer and the reset requests of the OLT while it is under development. The daemon in [`oamd/`](../oamd/README.md) starts listen-only, needs a command-line flag to transmit OAM, and two more conditions (a flag and a permit file naming the unit) to arm the registration and the laser.
 
