@@ -1,7 +1,7 @@
-From 20e12adcea37605cc3aee2ee197b88d4c643c199 Mon Sep 17 00:00:00 2001
+From 50e52131232993242fca8bb511f8527150c03ce9 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Sat, 5 Dec 2026 08:34:36 +0100
-Subject: [PATCH 10/27] spi: add Cortina Access serial flash controller driver
+Date: Tue, 8 Dec 2026 02:10:25 +0100
+Subject: [PATCH 11/28] spi: add Cortina Access serial flash controller driver
 
 Add an spi-mem driver for the serial flash controller of the Cortina Access
 CA8271x, which drives the serial NAND of the board. The controller issues one
@@ -9,11 +9,16 @@ flash command per access (opcode, address, dummy clocks, up to four data
 bytes) and keeps the chip selected across accesses for longer data phases.
 Single, dual and quad data and address phases are supported.
 
+Data lines 2 and 3 are not routed to the flash at reset: quad accesses are
+only offered when the controller node has a pin state, which is where a board
+selects that function of the pin multiplexer. Without one the flash is driven
+on one or two lines.
+
 ---
- drivers/spi/Kconfig              |   9 ++
+ drivers/spi/Kconfig              |   9 +
  drivers/spi/Makefile             |   1 +
- drivers/spi/spi-cortina-sflash.c | 270 +++++++++++++++++++++++++++++++
- 3 files changed, 280 insertions(+)
+ drivers/spi/spi-cortina-sflash.c | 286 +++++++++++++++++++++++++++++++
+ 3 files changed, 296 insertions(+)
  create mode 100644 drivers/spi/spi-cortina-sflash.c
 
 diff --git a/drivers/spi/Kconfig b/drivers/spi/Kconfig
@@ -50,10 +55,10 @@ index b493f50b9..451f1293d 100644
  obj-$(CONFIG_SPI_DLN2)			+= spi-dln2.o
 diff --git a/drivers/spi/spi-cortina-sflash.c b/drivers/spi/spi-cortina-sflash.c
 new file mode 100644
-index 000000000..268c02d25
+index 000000000..6a8b826fc
 --- /dev/null
 +++ b/drivers/spi/spi-cortina-sflash.c
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,286 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +/*
 + * Cortina Access serial flash controller, as found on the CA8271x where it
@@ -70,6 +75,12 @@ index 000000000..268c02d25
 + * Only the spi-mem interface is provided; the controller cannot do plain SPI
 + * transfers.
 + *
++ * Data lines 2 and 3 are not routed to the flash when the SoC leaves reset:
++ * a function enable of the pin multiplexer does that. Four-wire accesses are
++ * therefore only offered when the board describes a pin state for the
++ * controller, which is where that function is selected; without one the
++ * flash is driven on one or two lines, whatever the device node asks for.
++ *
 + * Register layout after the serial flash controller driver of U-Boot
 + * (drivers/spi/ca_sflash.c).
 + */
@@ -85,7 +96,7 @@ index 000000000..268c02d25
 +#include <linux/spi/spi-mem.h>
 +
 +#define SF_TYPE			0x0c
-+#define SF_TYPE_SERIAL_NAND	BIT(15)
++#define SF_TYPE_SERIAL_NAND	BIT(15)	/* flash pin select; type field 0 */
 +
 +#define SF_START		0x10
 +#define SF_START_IND		BIT(1)
@@ -111,7 +122,12 @@ index 000000000..268c02d25
 +#define SF_EXT_DATA_CNT		GENMASK(20, 8)
 +#define SF_EXT_ADDR_CNT		GENMASK(23, 21)
 +#define SF_EXT_DUMMY_CNT	GENMASK(29, 24)
-+#define SF_EXT_ENABLE		BIT(31)
++/*
++ * Named as the enable of the direct read command in the register list of the
++ * SoC. It is set on every access made through the start register, as the
++ * U-Boot driver does; this driver makes no direct (memory-mapped) read.
++ */
++#define SF_EXT_DIRECT_RD_CMD_EN	BIT(31)
 +#define SF_EXT_ACCESS		0x34
 +
 +#define SF_ADDRESS		0x38
@@ -228,7 +244,7 @@ index 000000000..268c02d25
 +		access |= SF_ACCESS_FORCE_BURST;
 +
 +	chunk = min_t(unsigned int, len, SF_WORD);
-+	ext = SF_EXT_ENABLE |
++	ext = SF_EXT_DIRECT_RD_CMD_EN |
 +	      FIELD_PREP(SF_EXT_OPCODE, op->cmd.opcode) |
 +	      FIELD_PREP(SF_EXT_DUMMY_CNT, dummy - 1) |
 +	      FIELD_PREP(SF_EXT_ADDR_CNT, addr_bytes - 1) |
@@ -301,7 +317,12 @@ index 000000000..268c02d25
 +	ctlr->dev.of_node = pdev->dev.of_node;
 +	ctlr->bus_num = -1;
 +	ctlr->num_chipselect = 1;
-+	ctlr->mode_bits = SPI_RX_DUAL | SPI_RX_QUAD | SPI_TX_DUAL | SPI_TX_QUAD;
++	ctlr->mode_bits = SPI_RX_DUAL | SPI_TX_DUAL;
++	if (of_property_present(pdev->dev.of_node, "pinctrl-0"))
++		ctlr->mode_bits |= SPI_RX_QUAD | SPI_TX_QUAD;
++	else
++		dev_info(&pdev->dev,
++			 "no pin state: data lines 2 and 3 are not used\n");
 +	ctlr->mem_ops = &ca_sflash_mem_ops;
 +
 +	return devm_spi_register_controller(&pdev->dev, ctlr);

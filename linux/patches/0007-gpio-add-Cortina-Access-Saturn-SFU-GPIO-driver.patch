@@ -1,17 +1,22 @@
-From 73485495d555caea6d897f5b63f7991861c2fef0 Mon Sep 17 00:00:00 2001
+From a08176c3de70f11ed0f8d06e7d5fbdc3585f0e46 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Sat, 5 Dec 2026 08:34:35 +0100
-Subject: [PATCH 06/27] gpio: add Cortina Access Saturn SFU GPIO driver
+Date: Tue, 8 Dec 2026 02:10:24 +0100
+Subject: [PATCH 07/28] gpio: add Cortina Access Saturn SFU GPIO driver
 
 Add a GPIO driver for the Cortina Access Saturn SFU (CA8271x): four banks of
 32 lines, direction and value. Enough to drive the external watchdog from
-early boot.
+early boot: the driver is registered before the devices of the device tree
+are created.
+
+At reset every line is an input and no pin belongs to the controller. With
+"gpio-ranges", requesting a line asks the pin controller to hand its pin
+over.
 
 ---
  drivers/gpio/Kconfig               |   9 ++
  drivers/gpio/Makefile              |   1 +
- drivers/gpio/gpio-cortina-saturn.c | 141 +++++++++++++++++++++++++++++
- 3 files changed, 151 insertions(+)
+ drivers/gpio/gpio-cortina-saturn.c | 160 +++++++++++++++++++++++++++++
+ 3 files changed, 170 insertions(+)
  create mode 100644 drivers/gpio/gpio-cortina-saturn.c
 
 diff --git a/drivers/gpio/Kconfig b/drivers/gpio/Kconfig
@@ -48,10 +53,10 @@ index 88f748846..9348fdea4 100644
  obj-$(CONFIG_GPIO_CADENCE)		+= gpio-cadence.o
 diff --git a/drivers/gpio/gpio-cortina-saturn.c b/drivers/gpio/gpio-cortina-saturn.c
 new file mode 100644
-index 000000000..9c40a3765
+index 000000000..8c0321e94
 --- /dev/null
 +++ b/drivers/gpio/gpio-cortina-saturn.c
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,160 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +/*
 + * GPIO driver for the Cortina Access Saturn SFU (CA8271x).
@@ -61,8 +66,14 @@ index 000000000..9c40a3765
 + * minimal driver provides direction and value, enough to drive the external
 + * watchdog on GPIO3 from early boot. Interrupt support is not implemented.
 + * Written from the register descriptions.
++ *
++ * At reset every line is an input and no pin of the SoC belongs to this
++ * controller: a line only reaches its pin once the pin multiplexer has
++ * handed it over. With "gpio-ranges" in the device tree, requesting a line
++ * does that; without, the lines depend on what a boot loader left.
 + */
 +#include <linux/gpio/driver.h>
++#include <linux/init.h>
 +#include <linux/io.h>
 +#include <linux/mod_devicetable.h>
 +#include <linux/platform_device.h>
@@ -170,6 +181,8 @@ index 000000000..9c40a3765
 +	g->gc.owner		= THIS_MODULE;
 +	g->gc.base		= -1;
 +	g->gc.ngpio		= GPIO_NR_BANKS * GPIO_PER_BANK;
++	g->gc.request		= gpiochip_generic_request;
++	g->gc.free		= gpiochip_generic_free;
 +	g->gc.get_direction	= saturn_gpio_get_dir;
 +	g->gc.direction_input	= saturn_gpio_dir_in;
 +	g->gc.direction_output	= saturn_gpio_dir_out;
@@ -192,4 +205,15 @@ index 000000000..9c40a3765
 +		.of_match_table	= saturn_gpio_match,
 +	},
 +};
-+builtin_platform_driver(saturn_gpio_driver);
++
++/*
++ * Registered before the devices of the device tree are created, like the pin
++ * controller: a line that feeds an external watchdog is then taken over as
++ * soon as its consumer is created, not when deferred probes are retried at
++ * the end of the boot.
++ */
++static int __init saturn_gpio_init(void)
++{
++	return platform_driver_register(&saturn_gpio_driver);
++}
++arch_initcall(saturn_gpio_init);

@@ -113,6 +113,26 @@
 			reg = <0x1c100000 0x10000>;
 		};
 
+		/*
+		 * Pin multiplexing: one word of function enables, then one
+		 * word per bank of 32 GPIO-capable pins, all clear at reset.
+		 * No pin belongs to the GPIO controller, and the serial flash
+		 * has two data lines, until a pin state says so: a board
+		 * describes the function of every pin it uses. A set bit of
+		 * a bank word is taken to select the GPIO controller; add
+		 * "cortina,gpio-select-low" where it is the other way round.
+		 */
+		pinctrl: pinctrl@1c100050 {
+			compatible = "cortina,ca8271a-pinctrl";
+			reg = <0x1c100050 0x18>;
+
+			/* Data lines 2 and 3 of the serial flash */
+			sflash_quad_pins: sflash-quad-pins {
+				groups = "sflash-quad";
+				function = "sflash-quad";
+			};
+		};
+
 		/* Block resets, one bit each, set = held in reset */
 		rst: reset-controller@1c100028 {
 			compatible = "cortina,ca8271a-reset";
@@ -211,6 +231,7 @@
 			gpio-controller;
 			#gpio-cells = <2>;
 			ngpios = <128>;
+			gpio-ranges = <&pinctrl 0 0 128>;
 		};
 
 		uart0: serial@12224148 {

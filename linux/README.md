@@ -1,6 +1,6 @@
 # Linux on the Cortina Access Saturn SFU (CA8271x)
 
-A port of a current mainline Linux kernel to the Realtek RLX528x "Taroko" core and the Cortina Access "Saturn SFU" platform: console, interrupts, serial NAND, I2C, GPIO watchdog, Ethernet on the built-in gigabit PHY and on the 10G user port behind the forwarding engine, the 10G-EPON port as a receiver whose transmitter stays gated, with a shell on an initramfs. The code is built from source only; no vendor binary is used or redistributed.
+A port of a current mainline Linux kernel to the Realtek RLX528x "Taroko" core and the Cortina Access "Saturn SFU" platform: console, interrupts, pin multiplexing, serial NAND, I2C, GPIO watchdog, Ethernet on the built-in gigabit PHY and on the 10G user port behind the forwarding engine, the 10G-EPON port as a receiver whose transmitter stays gated, with a shell on an initramfs. The code is built from source only; no vendor binary is used or redistributed.
 
 ## What this is
 
@@ -28,11 +28,12 @@ Apply `patches/*.patch` in order onto mainline (`git am patches/*.patch`).
 | UART | `cortina,saturn-uart`, with earlycon |
 | Interrupt aggregator | `cortina,per-ictl`: status and mask words, chained |
 | Lexra vectored interrupts | `lexra,vectored-intc`: IP8 to IP15 through ESTATUS, ECAUSE and INTVEC |
-| GPIO | Four banks of 32 lines |
+| Pin multiplexing | `cortina,ca8271a-pinctrl`: the words that hand pins to the GPIO controller and the function enables of the SoC control block (see [Pin multiplexing](#pin-multiplexing)) |
+| GPIO | Four banks of 32 lines, handed over by the pin controller when requested |
 | Rust for MIPS | `HAVE_RUST` for 32-bit little-endian MIPS, generated target specification, and what a MIPS build of the `kernel` crate needs |
 | SoC identification | Minimal platform driver, in C and in Rust |
 | Resets | Block resets and built-in PHY reset through `reset-simple` |
-| Serial flash controller | `cortina,ca8271a-sflash`, spi-mem |
+| Serial flash controller | `cortina,ca8271a-sflash`, spi-mem; quad accesses when a pin state routes data lines 2 and 3 |
 | Serial NAND bad block table | `nand-on-flash-bbt`: read-only use of the table the vendor firmware keeps in the last blocks |
 | I2C master | `cortina,ca8271a-i2c` |
 | MDIO bus | `cortina,ca8271a-mdio`: built-in PHY window and MDIO master |
@@ -43,7 +44,7 @@ Apply `patches/*.patch` in order onto mainline (`git am patches/*.patch`).
 | Rust network device abstractions, second part | Interrupt handler of a network device, coherent DMA buffers, device naming, link management as a driver constant |
 | Rust phylink abstraction | A MAC with a built-in PCS managed by phylink: interface mode changes, PCS link state, SFP cages |
 | Network engine | `cortina,ca8271a-ne`: forwarding engine, traffic manager, CPU queue manager, CPU transmit DMA and the XFI ports (10G MAC, PCS, serdes), one network device per front port |
-| Device trees | `ca8271a.dtsi` and the `f-mdonu05a` board in three variants (see [Device trees](#device-trees)) |
+| Device trees | `ca8271a.dtsi` and the `f-mdonu05a` board in three variants (see [Device trees](#device-trees)), every used pin given its function |
 | defconfig | `cortina_saturn_defconfig` |
 | Rust generic netlink commands | A generic netlink family that receives commands: attribute policy, handlers, replies, and a notifier of released sockets |
 | Rust GPIO output line, reboot notifier | The consumer side of one output line described in a firmware node; a callback when the machine goes down |
@@ -95,7 +96,7 @@ The kernel stays within the instructions the vendor software runs on this core: 
 
 `CONFIG_RUST=y` is part of the defconfig. Written in Rust: the SoC identification driver (which also exists in C), the built-in PHY driver, the management Ethernet driver and the network engine driver. The Ethernet drivers come with a set of network device abstractions: network device allocation and registration, the `ndo_*` operations, NAPI receive, socket buffers, a poll timer, an interrupt handler that is a method of the driver, coherent DMA buffers, phylib attachment from the MAC side and phylink for a MAC with a built-in PCS, plus a consumer-side reset control and a syscon register-map handle. The C and Rust management drivers sit side by side; a Kconfig choice selects which is built, and the defconfig selects the Rust one, which runs the receive side with NAPI driven by a periodic timer. The network engine driver only exists in Rust and is interrupt driven.
 
-The interrupt controllers, GPIO, the flash controller, the I2C master and the MDIO bus are in C: the kernel has no Rust abstraction yet for interrupt chips, `gpio_chip`, spi-mem controllers, I2C adapters or MDIO buses.
+The interrupt controllers, pin multiplexing, GPIO, the flash controller, the I2C master and the MDIO bus are in C: the kernel has no Rust abstraction yet for interrupt chips, pin controllers, `gpio_chip`, spi-mem controllers, I2C adapters or MDIO buses.
 
 ## Drivers
 
@@ -103,7 +104,7 @@ The interrupt controllers, GPIO, the flash controller, the I2C master and the MD
 
 **Serial NAND.** The flash is handled by the generic serial NAND layer with the on-die ECC of the chip. The partitions of the vendor layout are all read-only in the board device tree; remove `read-only` from `image1` or `userdata` to write there, never from `ssb`, `image0` or `fbxserial`. The vendor firmware keeps a bad block table in the last four blocks and trusts it over the block markers: with `nand-on-flash-bbt` the kernel reads that table, skips the blocks it lists and reserves the blocks that hold it. The table is never written, so a block that Linux marks bad later is only known to Linux.
 
-The flash controller driver sends single, dual and quad accesses. Bare opcodes, register accesses, page reads, quad reads, page program and its quad data phase use the access encodings the vendor bootloader uses; block erase goes through the generic encoding, which is the one of the page read and program execute commands.
+The flash controller driver sends single, dual and quad accesses. Data lines 2 and 3 are not routed to the flash when the SoC leaves reset: quad accesses are only offered when the controller node has a pin state, which selects the `sflash-quad` function of the pin controller, as the board files do. Without one the flash is driven on one or two lines. Bare opcodes, register accesses, page reads, quad reads, page program and its quad data phase use the access encodings the vendor bootloader uses; block erase goes through the generic encoding, which is the one of the page read and program execute commands.
 
 **Ethernet.** `eth0` is gigabit port 3, whose PHY is built into the SoC. Frames go through the CPU packet memory of the network interface block: no forwarding engine, queue manager or DMA engine is involved, every frame is copied through uncached memory and one frame is transmitted at a time. It is a management interface. The driver takes the block out of reset, routes the port to the CPU and lets phylib manage the link; the PHY driver releases the PHY from reset and runs its bring-up sequence, so nothing depends on the bootloader having used the network. With `interrupts` in the device tree the driver is interrupt driven and a slow timer counts what the interrupts miss (`ethtool -S`, `irq_missed`); without, it polls.
 
@@ -113,7 +114,28 @@ The flash controller driver sends single, dual and quad accesses. Bare opcodes, 
 
 **I2C.** One bus with a PCA9544 multiplexer: channel 0 carries the EEPROM of the PON optical module, channel 2 the one of the SFP+ cage of the user port (`at24`, read-only), channel 3 an LED controller without driver.
 
-**Watchdog.** The external watchdog is kicked through GPIO 3 by `gpio_wdt`, from an early initcall and without waiting for user space.
+**Watchdog.** The external watchdog is kicked through GPIO 3 by `gpio_wdt`, from an early initcall and without waiting for user space. The pin controller and the GPIO controller are registered before the devices of the device tree are created, so the line is handed to the GPIO controller and toggled as soon as the watchdog device exists.
+
+**MDIO.** The built-in PHY is reached through a register window; other addresses go through the MDIO master, whose clock prescaler the driver sets as a field (MDC at 1.5 MHz from the 125 MHz peripheral clock).
+
+## Pin multiplexing
+
+The SoC control block holds one word of function enables and one word per bank of 32 GPIO-capable pins ([`regs/ca8271a/global.json`](../regs/ca8271a/global.json), block `pinctrl`). The bank words are clear at reset and the GPIO controller leaves reset with every line an input: until software says otherwise **no pin is a GPIO**, not even the line that feeds the external watchdog or the one that switches the supply of the PON optical module. Their level is then whatever the other function of the pin and the board make of it.
+
+The pin controller driver (`cortina,ca8271a-pinctrl`) makes the kernel independent of what a boot chain left there:
+
+- each GPIO-capable pin, `gpio0` to `gpio127`, is a group of its own with two functions, `gpio` and `alt` (the other function, whatever it is: no pin table of the SoC is known);
+- the function enables whose role is known are functions without pins: `sflash-quad` (data lines 2 and 3 of the serial flash) and `optical-power-down` (a dedicated power-down output for an optical module, which no board file selects);
+- a line requested through gpiolib is handed to the GPIO controller at that moment, and stays there when released;
+- the words found at probe are logged, which is the cheapest way to learn what a boot chain leaves.
+
+The board files give every pin they use its function, in a pin state of the device that uses it: GPIO 3 for the watchdog, GPIO 2, 4 and 9 for the cage of the user port, GPIO 10 for the supply of the PON optical module, and `sflash-quad` for the flash controller.
+
+### Which value selects the GPIO controller
+
+Not settled by a measurement. Three things say that a **set** bit hands the pin to the GPIO controller: the name of the words in the register list of the SoC ("GPIO enable"), the vendor kernel, which sets the bit of every line it requests as a GPIO, and a vendor boot stage, which sets the bit of the one line it drives. One thing reads the other way: a boot loader written for a related SoC sets two such bits where it enables a UART. The driver follows the first three. `cortina,gpio-select-low` in the pin controller node selects the other sense.
+
+The test that settles it needs a running vendor firmware and a voltmeter, and no fibre: read the bank word (`devmem 0x1c100058`), note which bits are set, and check that a line the firmware visibly drives (the watchdog line toggles every 100 ms) has its bit set. Then, from the boot loader prompt, clear that bit and watch the line stop following the GPIO output register. With this kernel the same check is the boot log: if the watchdog resets the board a fraction of a second after the kernel starts, or the supply of the cage does not come up, the sense is the other one.
 
 ## User port
 
@@ -140,7 +162,7 @@ An XFI port is a 10G MAC, a PCS and a serdes. The driver runs it at 10GBASE-R or
 - with `sfp = <&...>` in the port node (`f-mdonu05a-uni.dts`), the kernel reads the module in the cage and asks for the rate it needs; modules can be swapped while the system runs. The cage is described by an `sff,sfp` node: I2C through channel 2 of the multiplexer, module presence on GPIO 9, transmit disable on GPIO 4. Its supply (GPIO 2) is switched on by a GPIO hog. The loss-of-signal and transmit-fault pins are not known to reach a GPIO; the link state comes from the PCS;
 - without it (`f-mdonu05a-uni-10g.dts`), the port stays at the `phy-mode` of its node, 10GBASE-R, whatever the module or cable announces, and the carrier follows the PCS. This is the way to force 10G with a cable whose EEPROM says 1G. The transmitter of the cage is then enabled by a GPIO hog.
 
-Changing the rate holds the MAC stopped, resets the PCS, selects its mode, writes the analog settings of the serdes, recalibrates, pulses the PCS reset and latches the speed code.
+Changing the rate holds the MAC in reset, takes the serdes lines of the PCS under register control, selects its mode with the 1G PCS held in reset for a while, writes the analog settings of the serdes with its receiver off, turns the equalisers and the receiver on, pulses the PCS reset and has the speed code taken.
 
 ### Serdes analog settings
 
@@ -149,7 +171,7 @@ The serdes needs a list of register writes for each line rate (transmit amplitud
 1. a property of the port node, `cortina,serdes-10gbase-r` or `cortina,serdes-1000base-x`: pairs of cells, offset in the serdes register page of the port and value;
 2. a firmware file, `cortina/ca8271a-xfi<n>-10gbase-r.bin` or `cortina/ca8271a-xfi<n>-1000base-x.bin` (`<n>` is 0 for port 5): the same pairs as little-endian 32-bit words.
 
-The writes are applied in order, one millisecond apart. Two registers are special: a write to offset `0x104` never sets the lane enable bit (the driver sets it at the end) and is followed by 30 ms, a write to `0x134` by 20 ms at 10G and 10 ms at 1G. The registers a list may contain are described in [`regs/ca8271a/xfi.json`](../regs/ca8271a/xfi.json) (block `xfi_serdes`): lane rate, transmit amplitude, pre- and post-emphasis and their enables, receive equaliser selection and filter value, and others whose role is not established.
+The writes are applied in order, one millisecond apart. Two registers are special: a write to offset `0x104` never sets the receiver enable bit (the driver sets it at the end) and is followed by 30 ms, a write to `0x134` by 20 ms at 10G and 10 ms at 1G. The registers a list may contain are described in [`regs/ca8271a/xfi.json`](../regs/ca8271a/xfi.json) (block `xfi_serdes`): lane rate, transmit amplitude, pre- and post-emphasis and their enables, receive equaliser selection and filter value, and others whose role is not established.
 
 Without a list the driver says so and leaves the serdes as it finds it. One way to obtain a list is to read the serdes page back on a unit whose link is up at the wanted rate, then feed it to the driver in ascending order:
 
@@ -171,40 +193,64 @@ Whether a read-back list, written in ascending order, is as good as the order a 
 
 ## PON port
 
-A PON is shared with other subscribers: an ONU that transmits outside the windows its OLT grants disturbs all of them. On this board no GPIO drives the transmit-disable pin of the PON optical module, and no switch independent of the SoC is known to hold its laser off. The restraint is made of registers, so the driver is organised around one rule: the port comes up dark, stays dark and falls back to dark.
+A PON is shared with other subscribers: an ONU that transmits outside the windows its OLT grants disturbs all of them. On this board no GPIO drives the transmit-disable pin of the PON optical module, and no switch independent of the SoC is known to hold its laser off. The restraint is made of registers, so the driver is organised around one rule: the port comes up dark, stays dark and falls back to dark. It is equally careful to say what registers cannot promise.
 
 ### What "dark" is
 
-A table of transmit gates, in three levels. Each level is enough on its own to keep the fibre silent, and each gate is written to its closed value and read back.
+A table of sixteen transmit gates. A gate is a whole register field, never one bit of a field: the driver writes it in full, reads it back, and audits it every 100 ms. Each gate has one of three values:
+
+| Kind | What closing it does | Counted as a restraint |
+| --- | --- | --- |
+| Logic | Stops the transmit path inside the SoC | Yes |
+| Released output | Stops the SoC from driving a line of the optical module. The line then takes the level the board gives it | No |
+| Pin | Asserts a dedicated power-down output of the SoC, which may not be routed to the module | No |
+
+The twelve logic gates form two levels, each enough on its own to keep the SoC from asking for a burst:
 
 | Level | Gates |
 | --- | --- |
-| Laser and MAC | Laser control register: transmission forbidden, optical transmitter power cut, burst mode off. Continuous laser off. Burst enable of the PON serdes off. 1G and 10G MAC transmitters disabled, no loopback of the receiver into the transmitter. Ethernet mode of the PON serdes off |
-| MPCP | Registration start never written. Registration not permitted, grants refused. Every LLID index offline. An ONU that is not registered is never granted a window |
-| Module pin | `tx-disable-gpios` of the port node, where a board routes the pin to a GPIO: held asserted. This board has none |
+| Transmitters | Continuous laser and laser polarity of the MAC. 1G MAC transmitter and its burst polarity. 10G MAC transmitter, receive-to-transmit loopback and burst test modes. Test modes and laser polarity of the 10G PCS. Ethernet mode of the PON serdes. Continuous emission, pattern generator and loopbacks of the serdes gearbox. Pattern generator control. Test, override and forcing bits of the serdes transmitter. The whole stage of the serdes that drives the burst-enable line: drive strength, output type and polarity select |
+| MPCP | Registration start never written. Registration not permitted, grants refused, no direct registration. Every LLID index offline. An ONU that is not registered is never granted a window |
 
-Around them:
+The four gates that are **not counted**:
 
-- the supply of the optical module (`module-power-gpios`) is only switched on once the first two levels are closed and read back, and it is cut if a gate is ever found open without cause;
-- the serdes stays in reset until the MAC is dark, and the polarity of its burst-enable output is the one of the device tree (`cortina,burst-polarity`, required), whatever the analog settings say: a wrong polarity would hold the laser on;
+- the output enables of the burst-enable and transmit-disable signals of the MAC, and the output enable of the burst-enable signal in the serdes clock block. They are closed, which *releases* the lines. This is also their state when the SoC leaves reset;
+- the optical transmitter power-down of the MAC (with its polarity bit) and the power-down output of the SoC control block. They are asserted, but the pin function that would carry them is not selected by any known board file.
+
+So with every gate closed the SoC does not drive the burst-enable and transmit-disable lines of the optical module at all, and whether the module is dark then depends on pull resistors nobody has measured on this board. The driver does not pretend otherwise:
+
+- it logs, at every start, how many gates hold the transmit path off inside the SoC and how many only release an output or drive a pin and are not counted, and reports the latter apart in its status (`ponctl status`);
+- it switches the supply of the optical module (`module-power-gpios`) on **only** if the port node has `cortina,pon-dark-when-released`, the statement that the two lines rest at the level that keeps the laser off while the SoC does not drive them. `f-mdonu05a-pon.dts` does not have it: the port comes up with the module unpowered, registers can be read, nothing is received. Add the property once it has been measured (see [Before a fibre](#before-a-fibre));
+- the supply is switched on last, after every gate has been closed and read back, the serdes brought up and the watches armed; it is cut if anything is ever found wrong;
+- a board file without `module-power-gpios` gets a warning that the module may be powered whatever the driver does.
+
+One caveat no driver can remove: between reset and the moment the kernel takes GPIO 10 over, the supply line of the module is not driven either (see [Pin multiplexing](#pin-multiplexing)). If the board pulls it on and the released lines light the laser, that happens before any software runs.
+
+Around the gates:
+
+- the polarity select of the burst-enable output is a two-bit field. Its value comes from the device tree (`cortina,burst-enable-select`, 0 to 3, required) and the driver writes the whole output stage with it; a wrong value could hold the laser on. The board file uses the value of the vendor configuration of this board, which is also the reset value;
+- the serdes stays in reset until the MAC is dark, and its own gates are closed before any analog setting is written;
+- a list of analog settings is checked as a whole, against a white list, before anything is touched. A pair passes only if its offset is a register of the analog page and its value sets nothing but bits that have a role in the register list of the SoC; it is refused if it sets a test, override or forcing bit, or a value of the burst-enable stage other than the one the driver programs. The gearbox, where continuous emission lives, cannot be reached by a list. A list read back from a unit may therefore need its undefined bits cleared;
+- three transmit counters of different blocks are read every 100 ms: MPCP frames sent by the MAC, upstream bursts built by the upstream controller, frames sent by the MPCP engine. Any of them moving while gated trips the port, so a counter that never counts does not blind the watch. The clear bit of the first one is pulsed once and left clear;
+- the stuck-laser detector of the SoC control block is armed as an observer (its automatic action is left off, and audited). It is qualified first: if it fires while the module has no supply, it is not watching the laser on this board, the log says so and it is not used. If it fires afterwards, the port trips. `cortina,pon-no-laser-detector` leaves it off;
 - the logical PON ports of the forwarding engine are routed to its sink, and are only paired with a CPU port in the receive direction;
 - the network devices of the PON drop what the stack sends (`tx_dropped_gated` in `ethtool -S`) unless their LLID index is registered with the transmitter released;
 - the port is closed when the driver is unbound and when the machine restarts, halts or powers off;
-- every 100 ms the driver reads the gates back, the registration map and a transmit counter of the MAC. A gate that is open without cause, a registration nobody asked for or a transmit counter that moves while gated *trips* the port: gates closed, module supply cut, port down, transmission locked until the next boot.
+- a gate open without cause, a registration nobody asked for, a transmit counter that moves while gated or the detector firing *trips* the port: gates closed, module supply cut, port down, transmission locked until the next boot. The log names the gate and its kind.
 
-If the probe gives up on the PON for any reason (a missing property, a malformed list of serdes settings, an indirect access that does not complete, clocks that do not come), the gates are closed first and the module has no supply. A MAC that was never taken out of reset is left in reset.
+If the probe gives up on the PON for any reason (a missing or obsolete property, a refused list of serdes settings, an indirect access that does not complete, clocks that do not come), the gates are closed first and the module has no supply. A MAC that was never taken out of reset is left in reset.
 
 ### Receiving
 
 The MAC runs in 10G down / 1G up mode (`cortina,pon-mode`), with only its 10G receiver enabled, the downstream FEC decoder on and no decryption. The downstream controller gives each LLID index its own logical port in the forwarding engine, `0x20` + index. Two network devices exist: `pon`, the link (LLID index 0, which receives nothing until the ONU is registered), and `pon-bc`, the broadcast channel (the index the broadcast LLIDs are attached to, `cortina,broadcast-llid-index`). The carrier of both follows the synchronisation of the receiver. A listener on `pon-bc` sees what the OLT broadcasts, such as an operator's OAM.
 
-The serdes needs analog settings, as for the user port: `cortina,serdes-epon` in the port node, or the firmware file `cortina/ca8271a-pon-epon-10g-1g.bin`, as pairs of offset (below `0x200` in the register page of the PON serdes) and value. The calibration a vendor driver runs after loading its settings is not reproduced: a list read back from a unit whose PON link is up contains its results.
+The serdes needs analog settings, as for the user port: `cortina,serdes-epon` in the port node, or the firmware file `cortina/ca8271a-pon-epon-10g-1g.bin`, as pairs of offset (below `0x200` in the register page of the PON serdes) and value, 16 bits wide. The list is filtered as described above. The calibration a vendor driver runs after loading its settings is not reproduced: a list read back from a unit whose PON link is up contains its results.
 
 ### Control interface
 
 The generic netlink family `saturn-epon` (`include/uapi/linux/saturn_epon.h`):
 
-- status and counters, for anyone: link, signal, the gates open now, the gates that tripped the port, the session, registration and LLID;
+- status and counters, for anyone: link, signal, the gates open now, the gates that tripped the port, the gates that are not counted, the state of the module supply and of the laser detector, the session, registration and LLID; the three watched transmit counters and the pins of the optical module as the SoC sees them;
 - everything else needs `CAP_NET_ADMIN` and a *session*. A session belongs to the netlink socket that opened it, and its owner must send a command, the keep-alive if nothing else, within the timeout it chose (0.5 to 10 s). When it does not, or when its socket is released, the port goes dark and what the session had set up is undone: registration, keys, user traffic. This is the dead man's switch for the daemon that drives the port;
 - commands: arm or take back the MPCP registration of LLID index 0, hold the transmitter off or let it burst, load a downstream decryption key in slot 0 or 1 of an LLID index, enable or disable its decryption, open or close its user traffic in the forwarding engine;
 - every command is logged with the netlink port of its sender and its outcome; those that can lead to a transmission are logged at warning level whether granted or refused. Keys are never logged.
@@ -220,7 +266,9 @@ With it, they still need, all at once:
 3. a port that never tripped since boot;
 4. for arming, a synchronised receiver.
 
-The transmit side is there to exercise these rules. It writes no transmit parameter of the MAC beyond the gates, and the upstream path (queues, report thresholds, FEC) is not programmed: it is not enough to hold a registration on a line.
+Releasing the transmitter then drives the burst-enable and transmit-disable lines, with the polarity fields the driver owns, and opens the gates of the mode in use; the test modes, the continuous modes and the pattern generators have no open value.
+
+The transmit side is there to exercise these rules. It writes no transmit parameter of the MAC beyond the gates, the discovery synchronisation time and the laser timing of the 10G PCS, and the upstream path (queues, report thresholds, FEC) is not programmed: it is not enough to hold a registration on a line.
 
 ### Host tests
 
@@ -233,11 +281,17 @@ rustc --edition 2021 --test -A dead_code -A unexpected_cfgs --cfg CONFIG_CORTINA
     epon_core.rs -o /tmp/epon-tx && /tmp/epon-tx
 ```
 
-The simulation judges on its own, after every single write, whether the laser could fire. It can come out of reset with the gates open, hang any indirect access and hold any gate open. The tests hang each access of the bring-up and of a session in turn, try every command in random order from several callers, and check that light is only ever possible under a live, unlocked and armed session, and that every way out of one ends dark.
+The simulation judges on its own, after every single write, whether the laser could fire, and it knows what a gate is worth: a released output leaves its line to the pull resistors of a simulated board, a power-down pin only matters on a board that routes it, and every continuous or test mode is taken to light the laser. It can come out of reset with the gates open, hang any indirect access, hold any bit of any gate open, keep a transmit counter at zero, and be a board whose pull resistors turn the laser on. The tests hang each access of the bring-up and of a session in turn, try every command in random order from several callers, and check that light is only ever possible under a live, unlocked and armed session, that every way out of one ends dark, that no sequence of commands powers a module the board did not vouch for, that each level alone keeps the fibre silent, and that a released output or a pin alone does not.
 
 ### Before a fibre
 
-None of this has run on hardware, and what the gates do to the optical module is inferred from the vendor software, not measured. Before the unit is connected to a PON, measure with an optical power meter on the transmit side of the module that no light leaves it: with the vendor boot loader alone, during the boot of this kernel, with the port listening, and after each failure this driver can be made to take. Only then connect it, with the default kernel and `f-mdonu05a-pon`, to listen.
+None of this has run on hardware, and what the gates do to the optical module is inferred from register descriptions and from the vendor software, not measured. Before the unit is connected to a PON:
+
+1. with the unit powered and held in reset or stopped at the boot loader prompt, measure the level of the burst-enable and transmit-disable pins of the optical module and of its supply, and, with an optical power meter on the transmit side, that no light leaves it. This is the state the released outputs give, and the state the board is in before any software runs;
+2. read `devmem 0x1c100050` and `0x1c100058` under the vendor firmware: the function enables and the GPIO bank word it leaves (see [Pin multiplexing](#pin-multiplexing));
+3. boot this kernel with `f-mdonu05a-pon` as it is (module supply held off) and check the log: twelve gates closed, the state of the detector, no trip;
+4. only if step 1 found the two lines inactive and no light, add `cortina,pon-dark-when-released` and measure again that no light leaves the module: during the boot, with the port listening, and after each failure this driver can be made to take;
+5. only then connect it, with the default kernel, to listen.
 
 ### Device trees
 
@@ -246,7 +300,7 @@ None of this has run on hardware, and what the gates do to the optical module is
 | `f-mdonu05a.dts` | Management port only (gigabit port 3 through the CPU packet memory). The default built-in one: it touches the least hardware |
 | `f-mdonu05a-uni.dts` | Network engine with the user port, `uni`; line rate from the module in the SFP cage |
 | `f-mdonu05a-uni-10g.dts` | Network engine with the user port forced to 10GBASE-R; cage not managed |
-| `f-mdonu05a-pon.dts` | Network engine with the user port and the PON port, listening |
+| `f-mdonu05a-pon.dts` | Network engine with the user port and the PON port, listening, the optical module unpowered until the board is vouched for |
 
 The management port and the network engine use the same network interface block and reset it: a device tree enables one of the two.
 
@@ -307,11 +361,12 @@ The user port needs a QEMU that models the CPU queue manager and the CPU transmi
 
 ## Status
 
-Runs under emulation: the kernel boots to the shell with every driver above probed, reads the flash, finds the vendor bad block table, reads the EEPROMs behind the multiplexer and exchanges traffic on `eth0`. With the user port device trees it exchanges traffic on `uni` through the queue manager and the transmit DMA, interrupt driven; against a model of the XFI PCS and of an SFP module it follows the module (10GBASE-R, 1000BASE-X), keeps the carrier down with an empty cage or a far end at another rate, and holds 10GBASE-R when forced to. With `f-mdonu05a-pon` and a model of the EPON MAC it brings the PON up as a receiver, delivers broadcast frames on `pon-bc`, refuses every command that would open a transmit gate, and ends dark with the module supply cut in each failure the model can inject. Nothing has been run on hardware yet. To check on a board first:
+Runs under emulation: the kernel boots to the shell with every driver above probed, reads the flash, finds the vendor bad block table, reads the EEPROMs behind the multiplexer and exchanges traffic on `eth0`. With the user port device trees it exchanges traffic on `uni` through the queue manager and the transmit DMA, interrupt driven; against a model of the XFI PCS and of an SFP module it follows the module (10GBASE-R, 1000BASE-X), keeps the carrier down with an empty cage or a far end at another rate, and holds 10GBASE-R when forced to. With `f-mdonu05a-pon` and a model of the EPON MAC and of the board it brings the PON up with the module unpowered; with the board vouched for it receives, delivers broadcast frames on `pon-bc`, refuses every command that would open a transmit gate, and ends dark with the module supply cut in each failure the model can inject. With a flash model that corrupts quad reads while data lines 2 and 3 are not routed, and a GPIO model that only drives pins handed to it, the flash, the watchdog line, the cage and the module supply work from the reset values of the multiplexer. Nothing has been run on hardware yet. To check on a board first:
 
 - the acknowledge polarity of the I2C controller and the interrupt semantics of the network interface block (the driver has a polling mode);
 - the encoding of a flash access without address (first identification attempt of the serial NAND layer) and of the block erase;
 - whether the core implements `wait` (the kernel does not use it for idle) and `sync`;
 - the `rdhwr` behaviour and the CCTL cache semantics, which follow the analysis of the vendor kernel;
 - for the user port, everything the emulation cannot tell: that the tables of the forwarding engine read zero after reset, that a port pair isolated by the member maps floods to its CPU port with learning off, that the traffic manager forwards with its policers and thresholds left off, whether the path from the traffic manager to the CPU queue manager needs the layer-3 engine configured, whether the receive length counts the FCS, the byte order of the station address registers of the 10G MAC, whether the 1.25 GBd mode of the PCS is 1000BASE-X with clause 37 negotiation, and the serdes settings themselves. The counters of `ethtool -S` are there to tell these apart;
-- for the PON port, before any fibre: that no light leaves the module with the gates closed, which pin of the module the burst-enable output of the serdes drives and with which polarity, that the block resets leave the laser off, and that every gate reads back as written (a gate that does not keeps the port down, and the log names it).
+- which value of a GPIO bank bit hands a pin to the GPIO controller, and what the boot chain leaves in the multiplexer;
+- for the PON port, before any fibre: the level of the burst-enable and transmit-disable lines of the module while the SoC does not drive them, that no light leaves the module then, which pin of the module the burst-enable output of the serdes drives and with which polarity select, whether the power-down outputs of the SoC reach the module, what the stuck-laser detector watches, that the block resets leave the laser off, and that every gate reads back as written (a gate that does not keeps the port down, and the log names it).

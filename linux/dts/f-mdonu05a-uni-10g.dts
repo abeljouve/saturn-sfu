@@ -9,6 +9,8 @@
 #include "f-mdonu05a-uni.dtsi"
 
 &gpio {
+	pinctrl-0 = <&uni_power_pins>, <&uni_sfp_pins>;
+
 	uni-sfp-tx-enable-hog {
 		gpio-hog;
 		gpios = <4 GPIO_ACTIVE_HIGH>;

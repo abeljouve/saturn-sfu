@@ -1,7 +1,7 @@
-From 891b9c236e1c2a8b19bbf949ea9c7f7ef18113ad Mon Sep 17 00:00:00 2001
+From 5f99f6a3791d07db334f6ee1264ad76c9a6ea724 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Sat, 5 Dec 2026 08:34:34 +0100
-Subject: [PATCH 02/27] MIPS: add Cortina Access Saturn SFU platform
+Date: Tue, 8 Dec 2026 02:10:23 +0100
+Subject: [PATCH 02/28] MIPS: add Cortina Access Saturn SFU platform
 
 Add the MACH_CORTINA_SATURN platform for the Cortina Access "Saturn SFU"
 (CA8271x). The board is described by a device tree, passed by the bootloader
@@ -23,11 +23,11 @@ drops the code for the optional features of later architecture revisions.
  arch/mips/cortina-saturn/early_printk.c       | 24 +++++
  arch/mips/cortina-saturn/init.c               | 44 +++++++++
  arch/mips/cortina-saturn/irq.c                | 33 +++++++
- arch/mips/cortina-saturn/reset.c              | 49 ++++++++++
+ arch/mips/cortina-saturn/reset.c              | 56 +++++++++++
  arch/mips/cortina-saturn/time.c               | 37 ++++++++
  arch/mips/cortina-saturn/wbflush.c            | 22 +++++
  .../cpu-feature-overrides.h                   | 93 +++++++++++++++++++
- 12 files changed, 354 insertions(+)
+ 12 files changed, 361 insertions(+)
  create mode 100644 arch/mips/cortina-saturn/Kconfig
  create mode 100644 arch/mips/cortina-saturn/Makefile
  create mode 100644 arch/mips/cortina-saturn/Platform
@@ -259,18 +259,19 @@ index 000000000..acdccb020
 +}
 diff --git a/arch/mips/cortina-saturn/reset.c b/arch/mips/cortina-saturn/reset.c
 new file mode 100644
-index 000000000..02e84a855
+index 000000000..a71678c55
 --- /dev/null
 +++ b/arch/mips/cortina-saturn/reset.c
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,56 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +/*
 + * Reset for the Cortina Access Saturn SFU.
 + *
-+ * The chip is restarted by setting the watchdog reset scope in the SoC control
-+ * block (RESET1) and then firing the peripheral watchdog with a zero timeout,
-+ * which is the sequence the vendor kernel uses. Addresses come from the
-+ * register descriptions; the values match the related-SoC watchdog driver.
++ * The chip is restarted by setting the scope of a watchdog reset in the global
++ * configuration register of the SoC control block, then firing the peripheral
++ * watchdog with a zero timeout, which is the sequence the vendor kernel uses.
++ * Addresses come from the register descriptions; the values match the
++ * related-SoC watchdog driver.
 + */
 +#include <linux/init.h>
 +#include <linux/io.h>
@@ -279,9 +280,14 @@ index 000000000..02e84a855
 +#include <asm/addrspace.h>
 +#include <asm/reboot.h>
 +
-+/* SoC control (GLOBAL) second reset register. */
-+#define SATURN_SOC_RESET1	0x1c100048
-+#define  RESET1_RESTART		0x3d0
++/*
++ * SoC control (GLOBAL) configuration register. A watchdog reset reaches the
++ * subsystems (bit 4), every block (6) and the remap logic (7), and drives the
++ * external reset output (8); bit 9 is that output itself. The bits above 15
++ * power blocks down and are left clear.
++ */
++#define SATURN_SOC_GLOBAL_CONFIG	0x1c100048
++#define  GLOBAL_CONFIG_RESTART		0x3d0
 +
 +/* Peripheral watchdog. */
 +#define SATURN_WDT_BASE		0x1222401c
@@ -291,12 +297,13 @@ index 000000000..02e84a855
 +
 +static void saturn_restart(char *command)
 +{
-+	void __iomem *reset1 = (void __iomem *)CKSEG1ADDR(SATURN_SOC_RESET1);
++	void __iomem *config =
++		(void __iomem *)CKSEG1ADDR(SATURN_SOC_GLOBAL_CONFIG);
 +	void __iomem *wdt = (void __iomem *)CKSEG1ADDR(SATURN_WDT_BASE);
 +
 +	local_irq_disable();
 +
-+	__raw_writel(RESET1_RESTART, reset1);
++	__raw_writel(GLOBAL_CONFIG_RESTART, config);
 +	__raw_writel(1, wdt + WDT_LD);
 +	__raw_writel(3, wdt + WDT_LOADE);
 +	__raw_writel(7, wdt + WDT_CTRL);

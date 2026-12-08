@@ -1,11 +1,12 @@
-From 91d877e5cf5ce2b57e46370b8d8c3508254ae0d3 Mon Sep 17 00:00:00 2001
+From 4601b21b3d806f4535fb32bdb8a6a12c3f55eb3d Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Sat, 5 Dec 2026 08:34:38 +0100
-Subject: [PATCH 21/27] MIPS: dts: add CA8271A and Free F-MDONU05A device trees
+Date: Tue, 8 Dec 2026 02:10:27 +0100
+Subject: [PATCH 22/28] MIPS: dts: add CA8271A and Free F-MDONU05A device trees
 
 Add the device tree for the Cortina Access CA8271A SoC and the Free F-MDONU05A
 board, written with physical addresses. Describes the CPU, clocks, memory,
-the CPU, vectored and aggregator interrupt controllers, resets, GPIO, the
+the CPU, vectored and aggregator interrupt controllers, resets, pin
+multiplexing, GPIO, the
 UART console, the external GPIO watchdog, the serial NAND with the vendor
 partition layout (read-only), the I2C bus with its multiplexer and the module
 EEPROMs, the MDIO bus, the built-in PHY, the management Ethernet port and the
@@ -16,16 +17,20 @@ board files: f-mdonu05a (management port, the one built into the kernel),
 f-mdonu05a-uni (10G user port, line rate following the module in its SFP
 cage) and f-mdonu05a-uni-10g (user port forced to 10GBASE-R).
 
+Every pin a board file uses is given its function by a pin state of the
+device that uses it: the GPIO lines, and data lines 2 and 3 of the serial
+flash.
+
 ---
  arch/mips/boot/dts/Makefile                   |   1 +
  arch/mips/boot/dts/cortina/Makefile           |  11 +
- arch/mips/boot/dts/cortina/ca8271a.dtsi       | 230 ++++++++++++++++++
- .../boot/dts/cortina/f-mdonu05a-uni-10g.dts   |  34 +++
- arch/mips/boot/dts/cortina/f-mdonu05a-uni.dts |  24 ++
- .../mips/boot/dts/cortina/f-mdonu05a-uni.dtsi |  48 ++++
+ arch/mips/boot/dts/cortina/ca8271a.dtsi       | 251 ++++++++++++++++++
+ .../boot/dts/cortina/f-mdonu05a-uni-10g.dts   |  36 +++
+ arch/mips/boot/dts/cortina/f-mdonu05a-uni.dts |  26 ++
+ .../mips/boot/dts/cortina/f-mdonu05a-uni.dtsi |  51 ++++
  arch/mips/boot/dts/cortina/f-mdonu05a.dts     |  35 +++
- arch/mips/boot/dts/cortina/f-mdonu05a.dtsi    | 155 ++++++++++++
- 8 files changed, 538 insertions(+)
+ arch/mips/boot/dts/cortina/f-mdonu05a.dtsi    | 192 ++++++++++++++
+ 8 files changed, 603 insertions(+)
  create mode 100644 arch/mips/boot/dts/cortina/Makefile
  create mode 100644 arch/mips/boot/dts/cortina/ca8271a.dtsi
  create mode 100644 arch/mips/boot/dts/cortina/f-mdonu05a-uni-10g.dts
@@ -65,10 +70,10 @@ index 000000000..39e777055
 +dtb-$(CONFIG_MACH_CORTINA_SATURN)	+= $(filter-out $(saturn-first),$(saturn-dtbs))
 diff --git a/arch/mips/boot/dts/cortina/ca8271a.dtsi b/arch/mips/boot/dts/cortina/ca8271a.dtsi
 new file mode 100644
-index 000000000..38e82ee4d
+index 000000000..68d48b226
 --- /dev/null
 +++ b/arch/mips/boot/dts/cortina/ca8271a.dtsi
-@@ -0,0 +1,230 @@
+@@ -0,0 +1,251 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +/*
 + * Cortina Access CA8271A ("Saturn SFU") SoC.
@@ -183,6 +188,26 @@ index 000000000..38e82ee4d
 +			reg = <0x1c100000 0x10000>;
 +		};
 +
++		/*
++		 * Pin multiplexing: one word of function enables, then one
++		 * word per bank of 32 GPIO-capable pins, all clear at reset.
++		 * No pin belongs to the GPIO controller, and the serial flash
++		 * has two data lines, until a pin state says so: a board
++		 * describes the function of every pin it uses. A set bit of
++		 * a bank word is taken to select the GPIO controller; add
++		 * "cortina,gpio-select-low" where it is the other way round.
++		 */
++		pinctrl: pinctrl@1c100050 {
++			compatible = "cortina,ca8271a-pinctrl";
++			reg = <0x1c100050 0x18>;
++
++			/* Data lines 2 and 3 of the serial flash */
++			sflash_quad_pins: sflash-quad-pins {
++				groups = "sflash-quad";
++				function = "sflash-quad";
++			};
++		};
++
 +		/* Block resets, one bit each, set = held in reset */
 +		rst: reset-controller@1c100028 {
 +			compatible = "cortina,ca8271a-reset";
@@ -278,6 +303,7 @@ index 000000000..38e82ee4d
 +			gpio-controller;
 +			#gpio-cells = <2>;
 +			ngpios = <128>;
++			gpio-ranges = <&pinctrl 0 0 128>;
 +		};
 +
 +		uart0: serial@12224148 {
@@ -301,10 +327,10 @@ index 000000000..38e82ee4d
 +};
 diff --git a/arch/mips/boot/dts/cortina/f-mdonu05a-uni-10g.dts b/arch/mips/boot/dts/cortina/f-mdonu05a-uni-10g.dts
 new file mode 100644
-index 000000000..ebe100ed3
+index 000000000..51a30803c
 --- /dev/null
 +++ b/arch/mips/boot/dts/cortina/f-mdonu05a-uni-10g.dts
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,36 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +/*
 + * Free F-MDONU05A, user port forced to 10GBASE-R whatever the module or
@@ -316,6 +342,8 @@ index 000000000..ebe100ed3
 +#include "f-mdonu05a-uni.dtsi"
 +
 +&gpio {
++	pinctrl-0 = <&uni_power_pins>, <&uni_sfp_pins>;
++
 +	uni-sfp-tx-enable-hog {
 +		gpio-hog;
 +		gpios = <4 GPIO_ACTIVE_HIGH>;
@@ -341,10 +369,10 @@ index 000000000..ebe100ed3
 +};
 diff --git a/arch/mips/boot/dts/cortina/f-mdonu05a-uni.dts b/arch/mips/boot/dts/cortina/f-mdonu05a-uni.dts
 new file mode 100644
-index 000000000..f62956f52
+index 000000000..cc9209025
 --- /dev/null
 +++ b/arch/mips/boot/dts/cortina/f-mdonu05a-uni.dts
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,26 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +/*
 + * Free F-MDONU05A, user port: the line rate follows the module in the cage
@@ -360,6 +388,8 @@ index 000000000..f62956f52
 +/ {
 +	sfp_uni: sfp-uni {
 +		compatible = "sff,sfp";
++		pinctrl-names = "default";
++		pinctrl-0 = <&uni_sfp_pins>;
 +		i2c-bus = <&i2c_uni>;
 +		mod-def0-gpios = <&gpio 9 GPIO_ACTIVE_LOW>;
 +		tx-disable-gpios = <&gpio 4 GPIO_ACTIVE_HIGH>;
@@ -371,10 +401,10 @@ index 000000000..f62956f52
 +};
 diff --git a/arch/mips/boot/dts/cortina/f-mdonu05a-uni.dtsi b/arch/mips/boot/dts/cortina/f-mdonu05a-uni.dtsi
 new file mode 100644
-index 000000000..febb054b1
+index 000000000..735145330
 --- /dev/null
 +++ b/arch/mips/boot/dts/cortina/f-mdonu05a-uni.dtsi
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,51 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +/*
 + * Free F-MDONU05A: the user port (XFI0, logical port 5 of the forwarding
@@ -402,6 +432,9 @@ index 000000000..febb054b1
 +};
 +
 +&gpio {
++	pinctrl-names = "default";
++	pinctrl-0 = <&uni_power_pins>;
++
 +	/* Supply of the cage of the user port */
 +	uni-sfp-power-hog {
 +		gpio-hog;
@@ -466,10 +499,10 @@ index 000000000..b14056ce5
 +};
 diff --git a/arch/mips/boot/dts/cortina/f-mdonu05a.dtsi b/arch/mips/boot/dts/cortina/f-mdonu05a.dtsi
 new file mode 100644
-index 000000000..f5ec43d70
+index 000000000..65119f211
 --- /dev/null
 +++ b/arch/mips/boot/dts/cortina/f-mdonu05a.dtsi
-@@ -0,0 +1,155 @@
+@@ -0,0 +1,192 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +/*
 + * Free F-MDONU05A: external EPON ONU built on the CA8271A. Common part.
@@ -479,6 +512,10 @@ index 000000000..f5ec43d70
 + * bus behind a four-channel multiplexer, an SFP+ cage on the XFI port of the
 + * user side. Board wiring (GPIO roles, I2C devices) is documented in the
 + * register descriptions.
++ *
++ * Every pin the board files use is given its function by a pin state of the
++ * device that uses it: nothing relies on what the boot chain left in the
++ * multiplexer.
 + *
 + * The board files differ in the network port they enable: the management
 + * path to gigabit port 3 and the network engine use the same network
@@ -508,6 +545,8 @@ index 000000000..f5ec43d70
 +
 +	watchdog {
 +		compatible = "linux,wdt-gpio";
++		pinctrl-names = "default";
++		pinctrl-0 = <&wdt_pins>;
 +		gpios = <&gpio 3 GPIO_ACTIVE_LOW>;
 +		hw_algo = "toggle";
 +		hw_margin_ms = <100>;
@@ -519,13 +558,44 @@ index 000000000..f5ec43d70
 +	status = "okay";
 +};
 +
++&pinctrl {
++	/* Line to the external watchdog */
++	wdt_pins: wdt-pins {
++		pins = "gpio3";
++		function = "gpio";
++	};
++
++	/* Supply of the cage of the user port */
++	uni_power_pins: uni-power-pins {
++		pins = "gpio2";
++		function = "gpio";
++	};
++
++	/* Cage of the user port: TX_DISABLE and module presence */
++	uni_sfp_pins: uni-sfp-pins {
++		pins = "gpio4", "gpio9";
++		function = "gpio";
++	};
++
++	/* Supply of the optical module of the PON */
++	pon_power_pins: pon-power-pins {
++		pins = "gpio10";
++		function = "gpio";
++	};
++};
++
 +/*
 + * W25N01GV. The vendor firmware keeps a bad block table in the last blocks
 + * of the device and trusts it over the block markers. Every partition is
 + * read-only here: drop the property from image1 or userdata to write them,
 + * never from ssb, image0 or fbxserial.
++ *
++ * The pin state routes data lines 2 and 3; without it the controller keeps
++ * to two lines.
 + */
 +&sflash {
++	pinctrl-names = "default";
++	pinctrl-0 = <&sflash_quad_pins>;
 +	status = "okay";
 +
 +	flash@0 {

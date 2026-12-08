@@ -8,6 +8,10 @@
  * user side. Board wiring (GPIO roles, I2C devices) is documented in the
  * register descriptions.
  *
+ * Every pin the board files use is given its function by a pin state of the
+ * device that uses it: nothing relies on what the boot chain left in the
+ * multiplexer.
+ *
  * The board files differ in the network port they enable: the management
  * path to gigabit port 3 and the network engine use the same network
  * interface block and exclude each other.
@@ -36,6 +40,8 @@
 
 	watchdog {
 		compatible = "linux,wdt-gpio";
+		pinctrl-names = "default";
+		pinctrl-0 = <&wdt_pins>;
 		gpios = <&gpio 3 GPIO_ACTIVE_LOW>;
 		hw_algo = "toggle";
 		hw_margin_ms = <100>;
@@ -47,13 +53,44 @@
 	status = "okay";
 };
 
+&pinctrl {
+	/* Line to the external watchdog */
+	wdt_pins: wdt-pins {
+		pins = "gpio3";
+		function = "gpio";
+	};
+
+	/* Supply of the cage of the user port */
+	uni_power_pins: uni-power-pins {
+		pins = "gpio2";
+		function = "gpio";
+	};
+
+	/* Cage of the user port: TX_DISABLE and module presence */
+	uni_sfp_pins: uni-sfp-pins {
+		pins = "gpio4", "gpio9";
+		function = "gpio";
+	};
+
+	/* Supply of the optical module of the PON */
+	pon_power_pins: pon-power-pins {
+		pins = "gpio10";
+		function = "gpio";
+	};
+};
+
 /*
  * W25N01GV. The vendor firmware keeps a bad block table in the last blocks
  * of the device and trusts it over the block markers. Every partition is
  * read-only here: drop the property from image1 or userdata to write them,
  * never from ssb, image0 or fbxserial.
+ *
+ * The pin state routes data lines 2 and 3; without it the controller keeps
+ * to two lines.
  */
 &sflash {
+	pinctrl-names = "default";
+	pinctrl-0 = <&sflash_quad_pins>;
 	status = "okay";
 
 	flash@0 {

@@ -1,7 +1,7 @@
-From e52e4b952e3e2f78031a6f83995978a9081a9559 Mon Sep 17 00:00:00 2001
+From a7a0060d720b229be721795ebd1c3a0ec74f4bf9 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Sat, 5 Dec 2026 08:34:38 +0100
-Subject: [PATCH 20/27] net: ethernet: cortina: add CA8271x network engine
+Date: Tue, 8 Dec 2026 02:10:27 +0100
+Subject: [PATCH 21/28] net: ethernet: cortina: add CA8271x network engine
  driver
 
 The 10G ports of the Cortina Access CA8271x only exchange frames with the CPU
@@ -40,12 +40,12 @@ driver: a device tree enables one of the two.
  drivers/net/ethernet/cortina/Kconfig          |  20 +
  drivers/net/ethernet/cortina/Makefile         |   1 +
  .../net/ethernet/cortina/saturn_ne/Makefile   |   2 +
- .../net/ethernet/cortina/saturn_ne/engine.rs  | 612 +++++++++++++++
+ .../net/ethernet/cortina/saturn_ne/engine.rs  | 617 +++++++++++++++
  .../net/ethernet/cortina/saturn_ne/port.rs    | 724 ++++++++++++++++++
- .../net/ethernet/cortina/saturn_ne/regs.rs    | 292 +++++++
+ .../net/ethernet/cortina/saturn_ne/regs.rs    | 309 ++++++++
  .../ethernet/cortina/saturn_ne/saturn_ne.rs   | 195 +++++
- drivers/net/ethernet/cortina/saturn_ne/xfi.rs | 209 +++++
- 8 files changed, 2055 insertions(+)
+ drivers/net/ethernet/cortina/saturn_ne/xfi.rs | 210 +++++
+ 8 files changed, 2078 insertions(+)
  create mode 100644 drivers/net/ethernet/cortina/saturn_ne/Makefile
  create mode 100644 drivers/net/ethernet/cortina/saturn_ne/engine.rs
  create mode 100644 drivers/net/ethernet/cortina/saturn_ne/port.rs
@@ -101,10 +101,10 @@ index 000000000..cedefa13b
 +obj-$(CONFIG_CORTINA_SATURN_NE) += saturn_ne.o
 diff --git a/drivers/net/ethernet/cortina/saturn_ne/engine.rs b/drivers/net/ethernet/cortina/saturn_ne/engine.rs
 new file mode 100644
-index 000000000..f349ccff7
+index 000000000..23318faf6
 --- /dev/null
 +++ b/drivers/net/ethernet/cortina/saturn_ne/engine.rs
-@@ -0,0 +1,612 @@
+@@ -0,0 +1,617 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +//! The part of the network engine every port shares: register access, the
@@ -342,8 +342,11 @@ index 000000000..f349ccff7
 +    }
 +
 +    fn init_ni(&self) -> Result {
-+        // Receive multiplexer: WAN port and pipeline length, which the
-+        // forwarding engine must agree with.
++        // Receive multiplexer: the delay to the next start of packet, which
++        // is the pipeline length the forwarding engine must agree with (10
++        // is also the reset value). The top four bits are a debug select;
++        // they take the number of the PON port as on the software in
++        // service, which designates no port.
 +        self.rmw(NI_RXMUX_CTRL, 0xffff_0000, PORT_PON << 28 | 10 << 16)?;
 +        self.rmw(
 +            L2FE_PIPELINE_CFG,
@@ -397,7 +400,9 @@ index 000000000..f349ccff7
 +        self.wr(L2TM_QM_PRVT_PROFILE, 29)?;
 +        self.wr(L2TM_QM_THRESHOLD, 0x4000 << 16 | bit(15) | 0x21)?;
 +
-+        // Egress scheduler: every port but 14, eight queues each.
++        // Egress scheduler: every port but 14, eight queues each. Writing
++        // the queue enables alone clears the speed field of the same word
++        // (4 at reset), as the software in service does.
 +        self.wr(L2TM_ES_CTRL, 0x8000_bfff)?;
 +        for i in 0..15 {
 +            self.wr(L2TM_ES_PORT_VOQ_ENA + 0xc * i, 0xff)?;
@@ -446,10 +451,10 @@ index 000000000..f349ccff7
 +
 +        // Address table: ageing and limits as usual, learning off. Events
 +        // that would need the CPU go to CPU port 0.
-+        self.wr(L2FE_FDB_CTRL, FDB_CTRL_DEFAULT | FDB_CTRL_LRN_DIS)?;
++        self.wr(L2FE_FDB_CTRL, FDB_CTRL_VENDOR | FDB_CTRL_LRN_DIS)?;
 +        self.wr(L2FE_FDB_AGING_CFG, 0xef6 << 19 | 300)?;
 +        self.wr(L2FE_LEARN_CFG, 0x45)?;
-+        self.wr(L2FE_FDB_LEARN_MODE, 2)?;
++        self.wr(L2FE_FDB_SW_AGING_START, 2)?;
 +        self.rmw(
 +            L2FE_SA_LEARN_FWD_CFG,
 +            mask(8, 0),
@@ -1449,10 +1454,10 @@ index 000000000..d926ea0e0
 +}
 diff --git a/drivers/net/ethernet/cortina/saturn_ne/regs.rs b/drivers/net/ethernet/cortina/saturn_ne/regs.rs
 new file mode 100644
-index 000000000..c238f4ee8
+index 000000000..039e9c37b
 --- /dev/null
 +++ b/drivers/net/ethernet/cortina/saturn_ne/regs.rs
-@@ -0,0 +1,292 @@
+@@ -0,0 +1,309 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +//! Register map of the network engine, as offsets into its 64 KiB window.
@@ -1539,10 +1544,14 @@ index 000000000..c238f4ee8
 +pub(crate) const VLAN_FIB_ENTRIES: u32 = 128;
 +pub(crate) const VLAN_FIB2_STP_FORWARD: u32 = 3 << 17;
 +pub(crate) const L2FE_FDB_CTRL: usize = 0x1c00;
-+pub(crate) const FDB_CTRL_DEFAULT: u32 = 0x8e9f_8ff9;
++/// Not the reset value: the settings of the software in service (CPU
++/// option mode, overwrite on hash collision, station move window).
++pub(crate) const FDB_CTRL_VENDOR: u32 = 0x8e9f_8ff9;
 +pub(crate) const FDB_CTRL_LRN_DIS: u32 = bit(22);
 +pub(crate) const L2FE_FDB_AGING_CFG: usize = 0x1c04;
-+pub(crate) const L2FE_FDB_LEARN_MODE: usize = 0x1cc0;
++/// Ageing start value of the entries software learns (bits 7:0), 2 at
++/// reset. Not a learning mode.
++pub(crate) const L2FE_FDB_SW_AGING_START: usize = 0x1cc0;
 +
 +// ---- Layer-2 traffic manager (0x2000) ----
 +
@@ -1589,8 +1598,9 @@ index 000000000..c238f4ee8
 +}
 +pub(crate) const XGE_CMN_CONFIG: usize = 0x00;
 +pub(crate) const XGE_CMN_IN_SERVICE: u32 = 0x14;
-+pub(crate) const XGE_CMN_RX_DISABLE: u32 = bit(14);
-+pub(crate) const XGE_CMN_TX_DISABLE: u32 = bit(15);
++/// Stopping a MAC is holding it in reset: its state and counters are lost.
++pub(crate) const XGE_CMN_RX_RESET: u32 = bit(14);
++pub(crate) const XGE_CMN_TX_RESET: u32 = bit(15);
 +pub(crate) const XGE_RX_CONFIG: usize = 0x04;
 +pub(crate) const XGE_RX_PROMISC: u32 = bit(0);
 +pub(crate) const XGE_RX_DROP_SHORT: u32 = bit(1);
@@ -1610,16 +1620,23 @@ index 000000000..c238f4ee8
 +}
 +pub(crate) const PCS_SPEED_CTRL: usize = 0x000;
 +pub(crate) const PCS_SPEED_CODE: u32 = mask(2, 0);
-+pub(crate) const PCS_SPEED_LATCH: u32 = bit(15);
-+pub(crate) const PCS_SOFT_RESET: usize = 0x00c;
-+pub(crate) const PCS_SOFT_RESET_1: u32 = 0x1800;
-+pub(crate) const PCS_SOFT_RESET_2: u32 = 0x3800;
++/// Named "auto-negotiation complete"; cleared then set after the speed
++/// code, which is what makes the PCS take the code.
++pub(crate) const PCS_SPEED_AN_COMPLETE: u32 = bit(15);
++/// Serdes lines the PCS drives from this register: the reset of the bit
++/// error counter and that of the out-of-band detector are taken under
++/// register control, then the latter is released.
++pub(crate) const PCS_SERDES_LINES: usize = 0x00c;
++pub(crate) const PCS_LINES_TAKEN: u32 = 0x1800;
++pub(crate) const PCS_LINES_OOB_RELEASED: u32 = 0x3800;
 +pub(crate) const PCS_SXG_INTR_CFG: usize = 0x01c;
 +pub(crate) const PCS_SXG_INTR_CFG_B31: u32 = bit(31);
 +pub(crate) const PCS_LINKSPDCTL: usize = 0x05c;
++/// Enable of the 1G PCS; with bit 4, its 2.5 Gbit/s variant.
 +pub(crate) const PCS_LINKSPDCTL_1G: u32 = bit(0);
-+pub(crate) const PCS_LINKSPDCTL_2G5: u32 = 0x11;
-+pub(crate) const PCS_LINKSPDCTL_RECONFIG: u32 = bit(31);
++pub(crate) const PCS_LINKSPDCTL_1G_HISGMII: u32 = 0x11;
++/// Reset of the 1G PCS, set at reset and left set at 10 Gbit/s.
++pub(crate) const PCS_LINKSPDCTL_PCS1G_RESET: u32 = bit(31);
 +pub(crate) const PCS_STS_204: usize = 0x204;
 +pub(crate) const PCS_STATUS_10G: usize = 0x280;
 +pub(crate) const PCS_STATUS_10G_LINK: u32 = bit(12);
@@ -1735,16 +1752,21 @@ index 000000000..c238f4ee8
 +}
 +pub(crate) const SERDES_SIZE: u32 = 0x1000;
 +pub(crate) const SERDES_RG_028: usize = 0x028;
-+pub(crate) const SERDES_RG_028_B15: u32 = bit(15);
++/// Enable of a clock amplifier, cleared once the lane runs.
++pub(crate) const SERDES_RG_028_CLK_AMP_EN: u32 = bit(15);
 +pub(crate) const SERDES_RG_104: usize = 0x104;
-+pub(crate) const SERDES_RG_104_ENABLE: u32 = bit(19);
++pub(crate) const SERDES_RG_104_RX_EN: u32 = bit(19);
++/// What a table may set in the register: everything below the receiver
++/// enable, the receiver idle override (20) and the serdes power (21).
 +pub(crate) const SERDES_RG_104_TABLE_MASK: u32 = 0x37_ffff;
 +pub(crate) const SERDES_RG_STATUS: usize = 0x11c;
 +pub(crate) const SERDES_CLK_RDY: u32 = bit(2);
 +pub(crate) const SERDES_RXIDLE: u32 = bit(1);
 +pub(crate) const SERDES_RG_134: usize = 0x134;
-+pub(crate) const SERDES_RG_134_RECAL_0: u32 = 0x0103_0c00;
-+pub(crate) const SERDES_RG_134_RECAL_1: u32 = 0x0303_0c00;
++/// Equalisers: the decision feedback one (bit 24) first, then the linear
++/// one (bit 25) with it.
++pub(crate) const SERDES_RG_134_DFE: u32 = 0x0103_0c00;
++pub(crate) const SERDES_RG_134_DFE_LEQ: u32 = 0x0303_0c00;
 diff --git a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
 new file mode 100644
 index 000000000..a7257c197
@@ -1948,10 +1970,10 @@ index 000000000..a7257c197
 +}
 diff --git a/drivers/net/ethernet/cortina/saturn_ne/xfi.rs b/drivers/net/ethernet/cortina/saturn_ne/xfi.rs
 new file mode 100644
-index 000000000..4a62c36a2
+index 000000000..ab5b1bc7f
 --- /dev/null
 +++ b/drivers/net/ethernet/cortina/saturn_ne/xfi.rs
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,210 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +//! One XFI port: the 10G MAC, its PCS and its serdes.
@@ -1996,7 +2018,7 @@ index 000000000..4a62c36a2
 +    fn linkspdctl(self) -> u32 {
 +        match self {
 +            Rate::G1 => PCS_LINKSPDCTL_1G,
-+            Rate::G10 => PCS_LINKSPDCTL_RECONFIG,
++            Rate::G10 => PCS_LINKSPDCTL_PCS1G_RESET,
 +        }
 +    }
 +
@@ -2029,9 +2051,9 @@ index 000000000..4a62c36a2
 +            .all(|e| e[0] % 4 == 0 && e[0] < SERDES_SIZE)
 +}
 +
-+/// Stops or starts the MAC of XFI port `x`.
++/// Holds the MAC of XFI port `x` in reset, or releases it.
 +pub(crate) fn mac_enable(ne: &Engine, x: u32, on: bool) -> Result {
-+    let stop = XGE_CMN_RX_DISABLE | XGE_CMN_TX_DISABLE;
++    let stop = XGE_CMN_RX_RESET | XGE_CMN_TX_RESET;
 +    ne.wr(
 +        xge(x) + XGE_CMN_CONFIG,
 +        if on {
@@ -2074,24 +2096,24 @@ index 000000000..4a62c36a2
 +    let (mac, pcs, sds) = (xge(x), pcs(x), serdes(x));
 +    let pcs_rst = ni_xfi_pcs_rst(x);
 +
-+    // PCS out of reset, MAC stopped, lane disabled.
++    // PCS out of reset, MAC held in reset, receiver of the lane off.
 +    ne.rmw(NI_INTF_RST, pcs_rst, 0)?;
 +    ms(1);
 +    mac_enable(ne, x, false)?;
 +    ms(1);
-+    ne.rmw(sds + SERDES_RG_104, SERDES_RG_104_ENABLE, 0)?;
++    ne.rmw(sds + SERDES_RG_104, SERDES_RG_104_RX_EN, 0)?;
 +    ms(1);
 +
-+    ne.wr(pcs + PCS_SOFT_RESET, PCS_SOFT_RESET_1)?;
++    ne.wr(pcs + PCS_SERDES_LINES, PCS_LINES_TAKEN)?;
 +    ms(5);
-+    ne.wr(pcs + PCS_SOFT_RESET, PCS_SOFT_RESET_2)?;
++    ne.wr(pcs + PCS_SERDES_LINES, PCS_LINES_OOB_RELEASED)?;
 +    ms(5);
 +
 +    // Mode of the MAC and of the PCS.
 +    ne.wr(mac + XGE_MISC_CONFIG, rate.misc())?;
 +    ne.wr(
 +        pcs + PCS_LINKSPDCTL,
-+        rate.linkspdctl() | PCS_LINKSPDCTL_RECONFIG,
++        rate.linkspdctl() | PCS_LINKSPDCTL_PCS1G_RESET,
 +    )?;
 +    ms(30);
 +    ne.wr(pcs + PCS_LINKSPDCTL, rate.linkspdctl())?;
@@ -2099,7 +2121,7 @@ index 000000000..4a62c36a2
 +    ms(10);
 +
 +    // Analog settings. Two registers of the list take time to settle, and
-+    // the lane enable bit stays clear until the end.
++    // the receiver enable stays clear until the end.
 +    for e in table.chunks_exact(2) {
 +        let (off, val) = (e[0] as usize, e[1]);
 +        match off {
@@ -2118,15 +2140,16 @@ index 000000000..4a62c36a2
 +        }
 +    }
 +
-+    // Recalibrate, enable the lane.
-+    ne.wr(sds + SERDES_RG_134, SERDES_RG_134_RECAL_0)?;
++    // Equalisers on, one after the other, then the receiver.
++    ne.wr(sds + SERDES_RG_134, SERDES_RG_134_DFE)?;
 +    ms(1);
-+    ne.wr(sds + SERDES_RG_134, SERDES_RG_134_RECAL_1)?;
++    ne.wr(sds + SERDES_RG_134, SERDES_RG_134_DFE_LEQ)?;
 +    ms(1);
-+    ne.rmw(sds + SERDES_RG_104, 0, SERDES_RG_104_ENABLE)?;
++    ne.rmw(sds + SERDES_RG_104, 0, SERDES_RG_104_RX_EN)?;
 +    ms(1);
 +
-+    // Pulse the PCS reset, select the mode again and latch the speed code.
++    // Pulse the PCS reset, select the mode again and have the speed code
++    // taken.
 +    ne.rmw(NI_INTF_RST, 0, pcs_rst)?;
 +    ms(1);
 +    ne.rmw(NI_INTF_RST, pcs_rst, 0)?;
@@ -2136,14 +2159,14 @@ index 000000000..4a62c36a2
 +    ne.wr(pcs + PCS_MODE_45C, 0)?;
 +    ne.rmw(
 +        pcs + PCS_SPEED_CTRL,
-+        PCS_SPEED_CODE | PCS_SPEED_LATCH,
++        PCS_SPEED_CODE | PCS_SPEED_AN_COMPLETE,
 +        rate.code(),
 +    )?;
 +    ms(1);
-+    ne.rmw(pcs + PCS_SPEED_CTRL, 0, PCS_SPEED_LATCH)?;
++    ne.rmw(pcs + PCS_SPEED_CTRL, 0, PCS_SPEED_AN_COMPLETE)?;
 +    ms(1);
 +
-+    ne.rmw(sds + SERDES_RG_028, SERDES_RG_028_B15, 0)?;
++    ne.rmw(sds + SERDES_RG_028, SERDES_RG_028_CLK_AMP_EN, 0)?;
 +    ms(1);
 +    Ok(())
 +}

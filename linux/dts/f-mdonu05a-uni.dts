@@ -13,6 +13,8 @@
 / {
 	sfp_uni: sfp-uni {
 		compatible = "sff,sfp";
+		pinctrl-names = "default";
+		pinctrl-0 = <&uni_sfp_pins>;
 		i2c-bus = <&i2c_uni>;
 		mod-def0-gpios = <&gpio 9 GPIO_ACTIVE_LOW>;
 		tx-disable-gpios = <&gpio 4 GPIO_ACTIVE_HIGH>;

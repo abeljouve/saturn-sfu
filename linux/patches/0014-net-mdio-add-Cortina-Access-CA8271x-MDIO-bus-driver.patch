@@ -1,17 +1,20 @@
-From 59b233f0b6de7452b8bbfa127d641ca8dcd6ba84 Mon Sep 17 00:00:00 2001
+From 95298c85884fcdec8c2c90f79758cfae6f61cc16 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Sat, 5 Dec 2026 08:34:36 +0100
-Subject: [PATCH 13/27] net: mdio: add Cortina Access CA8271x MDIO bus driver
+Date: Tue, 8 Dec 2026 02:10:25 +0100
+Subject: [PATCH 14/28] net: mdio: add Cortina Access CA8271x MDIO bus driver
 
 The built-in gigabit PHYs of the CA8271x are reached through a memory-mapped
 register window, the other addresses through the MDIO master of the
 peripheral block. Expose both as one MDIO bus.
 
+The clock prescaler of the master is a field with a large reset value: it is
+replaced, not or-ed into.
+
 ---
  drivers/net/mdio/Kconfig        |   9 ++
  drivers/net/mdio/Makefile       |   1 +
- drivers/net/mdio/mdio-cortina.c | 149 ++++++++++++++++++++++++++++++++
- 3 files changed, 159 insertions(+)
+ drivers/net/mdio/mdio-cortina.c | 162 ++++++++++++++++++++++++++++++++
+ 3 files changed, 172 insertions(+)
  create mode 100644 drivers/net/mdio/mdio-cortina.c
 
 diff --git a/drivers/net/mdio/Kconfig b/drivers/net/mdio/Kconfig
@@ -48,10 +51,10 @@ index 048586746..ffb823590 100644
  obj-$(CONFIG_MDIO_I2C)			+= mdio-i2c.o
 diff --git a/drivers/net/mdio/mdio-cortina.c b/drivers/net/mdio/mdio-cortina.c
 new file mode 100644
-index 000000000..bcd82f434
+index 000000000..ea0aea1ce
 --- /dev/null
 +++ b/drivers/net/mdio/mdio-cortina.c
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,162 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +/*
 + * Cortina Access CA8271x MDIO bus.
@@ -66,6 +69,7 @@ index 000000000..bcd82f434
 + * (drivers/net/cortina_ni.c).
 + */
 +
++#include <linux/bitfield.h>
 +#include <linux/bits.h>
 +#include <linux/delay.h>
 +#include <linux/io.h>
@@ -77,7 +81,13 @@ index 000000000..bcd82f434
 +#include <linux/platform_device.h>
 +
 +#define CA_MDIO_CFG		0x00
-+#define CA_MDIO_CFG_PRESCALE	0x00280000
++/*
++ * MDC is the peripheral clock divided by 2 * (prescale + 1). The field
++ * holds 0x1000 at reset, a few kilohertz: it is replaced, not added to.
++ */
++#define CA_MDIO_CFG_PRESCALE	GENMASK(31, 16)
++/* 1.5 MHz from the 125 MHz peripheral clock. */
++#define CA_MDIO_PRESCALE	0x28
 +#define CA_MDIO_ADDR		0x04
 +#define CA_MDIO_ADDR_READ	BIT(15)
 +#define CA_MDIO_WRDATA		0x08
@@ -105,6 +115,10 @@ index 000000000..bcd82f434
 +	u32 ctrl;
 +	int ret;
 +
++	/*
++	 * The upper fields of the address word select the frame format;
++	 * zero is a direct (clause 22) access.
++	 */
 +	writel((addr & 0x1f) | ((regnum & 0x1f) << 8) | flags,
 +	       priv->base + CA_MDIO_ADDR);
 +	writel(CA_MDIO_CTRL_START, priv->base + CA_MDIO_CTRL);
@@ -154,6 +168,7 @@ index 000000000..bcd82f434
 +	struct ca_mdio *priv;
 +	struct mii_bus *bus;
 +	struct resource *res;
++	u32 cfg;
 +
 +	bus = devm_mdiobus_alloc_size(&pdev->dev, sizeof(*priv));
 +	if (!bus)
@@ -172,7 +187,8 @@ index 000000000..bcd82f434
 +			return -ENOMEM;
 +	}
 +
-+	writel(readl(priv->base + CA_MDIO_CFG) | CA_MDIO_CFG_PRESCALE,
++	cfg = readl(priv->base + CA_MDIO_CFG) & ~CA_MDIO_CFG_PRESCALE;
++	writel(cfg | FIELD_PREP(CA_MDIO_CFG_PRESCALE, CA_MDIO_PRESCALE),
 +	       priv->base + CA_MDIO_CFG);
 +
 +	bus->name = "Cortina Access MDIO";

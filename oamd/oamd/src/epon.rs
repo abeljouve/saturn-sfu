@@ -17,7 +17,7 @@ use std::fmt;
 use std::io;
 
 pub const FAMILY: &str = "saturn-epon";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 pub mod cmd {
     pub const GET_STATUS: u8 = 1;
@@ -57,10 +57,13 @@ pub mod attr {
     pub const KEY_NUMBER: u16 = 22;
     pub const KEY: u16 = 23;
     pub const STATS: u16 = 26;
+    pub const BOARD_GATES: u16 = 27;
+    pub const MODULE: u16 = 28;
+    pub const DETECTOR: u16 = 29;
 }
 
 /// Names of the words of the statistics, in order.
-pub const STAT_NAMES: [&str; 22] = [
+pub const STAT_NAMES: [&str; 26] = [
     "serdes_status",
     "mac_status",
     "link_10g",
@@ -83,22 +86,103 @@ pub const STAT_NAMES: [&str; 22] = [
     "llid0_tx_0",
     "llid0_tx_1",
     "llid0_rx_encrypted",
+    "tx_bursts",
+    "mpcp_tx_frames",
+    "module_pins",
+    "module_events",
 ];
 
-/// Names of the transmit gates, by bit of the audit word.
-pub const GATE_NAMES: [(u32, &str); 11] = [
-    (0, "laser control"),
-    (1, "continuous laser"),
-    (2, "serdes burst enable"),
-    (3, "1G transmitter"),
-    (4, "10G transmitter"),
-    (5, "Ethernet mode"),
-    (6, "registration start"),
-    (7, "registration permit"),
-    (8, "offline map"),
-    (16, "transmit counter moved while gated"),
-    (17, "registered without being asked to"),
+/// Names of the transmit gates, by bit of the audit word, in the order the
+/// driver closes them; then, from bit 24, what the hardware did while gated.
+pub const GATE_NAMES: [(u32, &str); 21] = [
+    (0, "burst-enable and TX_DISABLE output enables"),
+    (1, "optical transmitter power"),
+    (2, "optical power-down pin"),
+    (3, "serdes burst-enable output enable"),
+    (4, "continuous laser and laser polarity"),
+    (5, "1G transmitter"),
+    (6, "10G transmitter"),
+    (7, "10G PCS test modes and laser polarity"),
+    (8, "Ethernet mode"),
+    (9, "serdes test modes and continuous emission"),
+    (10, "serdes pattern generator"),
+    (11, "serdes transmitter test modes"),
+    (12, "serdes burst-enable stage"),
+    (13, "registration start"),
+    (14, "registration permit"),
+    (15, "offline map"),
+    (24, "MAC sent an MPCP frame while gated"),
+    (25, "registered without being asked to"),
+    (26, "an upstream burst was built while gated"),
+    (27, "the MPCP engine sent a frame while gated"),
+    (28, "the SoC saw the laser stay on"),
 ];
+
+/// What the driver did with the supply of the optical module.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Module {
+    /// The driver has no line to it: the module may be powered.
+    #[default]
+    NoLine,
+    /// Held off: the board description does not state that the module is
+    /// dark while the outputs of the SoC are released, or the port is down.
+    HeldOff,
+    On,
+    /// Cut after something was found wrong.
+    Cut,
+}
+
+impl Module {
+    fn parse(v: u8) -> Self {
+        match v {
+            1 => Self::HeldOff,
+            2 => Self::On,
+            3 => Self::Cut,
+            _ => Self::NoLine,
+        }
+    }
+}
+
+impl fmt::Display for Module {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NoLine => "not controlled by the driver (may be powered)",
+            Self::HeldOff => "held off",
+            Self::On => "on",
+            Self::Cut => "cut",
+        })
+    }
+}
+
+/// The detector of the SoC for a laser that stays on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Detector {
+    #[default]
+    Off,
+    /// It fires with the module without supply: it does not watch the laser.
+    Unusable,
+    Watching,
+}
+
+impl Detector {
+    fn parse(v: u8) -> Self {
+        match v {
+            1 => Self::Unusable,
+            2 => Self::Watching,
+            _ => Self::Off,
+        }
+    }
+}
+
+impl fmt::Display for Detector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Off => "off",
+            Self::Unusable => "not usable on this board",
+            Self::Watching => "watching",
+        })
+    }
+}
 
 // The errno values the driver answers with. Their numbers depend on the
 // architecture.
@@ -251,6 +335,12 @@ pub struct Status {
     pub traffic: u32,
     pub tx_built: bool,
     pub tx_allowed: bool,
+    /// Gates that hold nothing by themselves: an output enable releases a
+    /// signal, and a dedicated pin may not reach the optical module. The
+    /// driver closes them and counts them for nothing.
+    pub board_gates: u32,
+    pub module: Module,
+    pub detector: Detector,
 }
 
 impl Status {
@@ -279,11 +369,16 @@ impl Status {
             traffic: word(attr::TRAFFIC),
             tx_built: flag(attr::TX_BUILT),
             tx_allowed: flag(attr::TX_ALLOWED),
+            board_gates: word(attr::BOARD_GATES),
+            module: Module::parse(m.attr_u8(attr::MODULE).unwrap_or(0)),
+            detector: Detector::parse(m.attr_u8(attr::DETECTOR).unwrap_or(0)),
         }
     }
 
     /// The transmitter is gated at every level, as far as the driver can
-    /// read its registers back.
+    /// read its registers back. That is a statement about the SoC: whether
+    /// the optical module is dark with it also depends on the board, see
+    /// [`Status::board_gates`] and [`Status::module`].
     pub fn dark(&self) -> bool {
         self.audit == 0 && !self.armed && !self.laser && self.traffic == 0
     }
@@ -802,6 +897,9 @@ pub mod sim {
                 .u32(attr::TRAFFIC, self.traffic)
                 .u8(attr::TX_BUILT, self.tx_built.into())
                 .u8(attr::TX_ALLOWED, self.tx_allowed.into())
+                .u32(attr::BOARD_GATES, 0xf)
+                .u8(attr::MODULE, 1)
+                .u8(attr::DETECTOR, 2)
                 .finish()
         }
     }
@@ -847,7 +945,9 @@ pub mod sim {
                     out = st.status(m.seq);
                     0
                 } else if m.cmd() == Some(cmd::GET_STATS) {
-                    out = Reply::new(FAMILY_ID, m.seq, PORT, cmd::GET_STATS).bytes(attr::STATS, &[0; 88]).finish();
+                    out = Reply::new(FAMILY_ID, m.seq, PORT, cmd::GET_STATS)
+                        .bytes(attr::STATS, &[0; 4 * super::STAT_NAMES.len()])
+                        .finish();
                     0
                 } else {
                     let result = st.run(&m);
@@ -899,6 +999,18 @@ mod tests {
         assert!(st.up && st.link && st.dark());
         assert!(!st.tx_built && !st.tx_allowed && st.session == 0);
         assert_eq!(c.stats().unwrap().len(), STAT_NAMES.len());
+    }
+
+    #[test]
+    fn what_depends_on_the_board_is_reported_apart() {
+        let (mut c, _) = client(State::default());
+        let st = c.status().unwrap();
+        // Closed gates say nothing of the four that hold nothing alone.
+        assert!(st.dark() && st.board_gates == 0xf);
+        assert_eq!((st.module, st.detector), (Module::HeldOff, Detector::Watching));
+        assert!(GATE_NAMES.iter().take(4).all(|g| st.board_gates & (1 << g.0) != 0));
+        assert_eq!(Module::parse(3), Module::Cut);
+        assert_eq!(Detector::parse(1), Detector::Unusable);
     }
 
     #[test]

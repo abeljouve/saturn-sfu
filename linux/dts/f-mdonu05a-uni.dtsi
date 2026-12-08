@@ -25,6 +25,9 @@
 };
 
 &gpio {
+	pinctrl-names = "default";
+	pinctrl-0 = <&uni_power_pins>;
+
 	/* Supply of the cage of the user port */
 	uni-sfp-power-hog {
 		gpio-hog;

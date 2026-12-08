@@ -1,7 +1,7 @@
-From 5e1d236604450b1955f3c33b3c04dff1c5941ebc Mon Sep 17 00:00:00 2001
+From e426cbb30880101a0bdb5e7c5e21b047a600b78a Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Sat, 5 Dec 2026 08:34:36 +0100
-Subject: [PATCH 14/27] net: ethernet: cortina: add CA8271x management Ethernet
+Date: Tue, 8 Dec 2026 02:10:25 +0100
+Subject: [PATCH 15/28] net: ethernet: cortina: add CA8271x management Ethernet
  driver
 
 Add a network driver for a gigabit port of the Cortina Access CA8271x through

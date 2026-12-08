@@ -7,6 +7,11 @@
 //! ponctl run <step>...          one control session, the steps in order
 //! ```
 //!
+//! "Every gate closed" is what the driver reads back from the SoC. Some gates
+//! only release an output or drive a pin that may not reach the optical
+//! module: `status` and `dark` list them apart, with the state of the supply
+//! of the module, because what they do depends on the board.
+//!
 //! Steps of `run`: `open[=<timeout ms>]`, `unlock=<MAC>[/<timeout ms>]` (open
 //! with the transmit unlock), `keepalive`, `arm`, `disarm`, `laser=on|off`,
 //! `key=<0|1>`, `encrypt=on|off`, `traffic=on|off`, `close`, `status`,
@@ -19,7 +24,7 @@
 //! closes when it exits.
 
 use oamd::epon::socket::Netlink;
-use oamd::epon::{Client, Error, GATE_NAMES, STAT_NAMES, Status};
+use oamd::epon::{Client, Error, GATE_NAMES, Module, STAT_NAMES, Status};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -48,10 +53,16 @@ fn gates(word: u32) -> String {
 }
 
 fn print_status(st: &Status) {
-    println!("port: {}", if st.up { "up, receiving" } else { "DOWN" });
+    let port = match (st.up, st.module) {
+        (false, _) => "DOWN",
+        (true, Module::HeldOff | Module::Cut) => "up, optical module without supply: nothing is received",
+        (true, _) => "up, receiving",
+    };
+    println!("port: {port}");
     println!("signal: {}, link: {}, serdes status {:#06x}", st.signal, st.link, st.serdes);
     println!("transmit gates open: {} ({:#x})", gates(st.audit), st.audit);
     println!("gates found open without cause: {} ({:#x})", gates(st.tripped), st.tripped);
+    print_board(st);
     println!("transmit support: kernel {}, device tree {}", st.tx_built, st.tx_allowed);
     println!("session: {}, unlocked: {}", st.session, st.unlocked);
     println!("armed: {}, transmitter released: {}, registered: {}", st.armed, st.laser, st.registered);
@@ -60,6 +71,12 @@ fn print_status(st: &Status) {
     }
     println!("decryption {:#x}, user traffic {:#x}", st.encrypted, st.traffic);
     println!("dark: {}", st.dark());
+}
+
+/// What the gates of the SoC cannot vouch for.
+fn print_board(st: &Status) {
+    println!("gates that depend on the board, not counted: {} ({:#x})", gates(st.board_gates), st.board_gates);
+    println!("module supply: {}, laser detector: {}", st.module, st.detector);
 }
 
 fn step(client: &mut Client<Netlink>, text: &str) -> Result<(), String> {
@@ -120,7 +137,10 @@ fn main() -> ExitCode {
             }
         },
         Some("dark") => match client.status() {
-            Ok(st) if st.dark() => println!("dark"),
+            Ok(st) if st.dark() => {
+                println!("dark");
+                print_board(&st);
+            }
             Ok(st) => {
                 println!("NOT DARK: gates open: {}", gates(st.audit));
                 return ExitCode::FAILURE;

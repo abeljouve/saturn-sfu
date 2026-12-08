@@ -8,6 +8,12 @@
  * one, measure on a bench that no light leaves its optical module with this
  * device tree.
  *
+ * The gates of the driver are register fields. Three of them do not drive
+ * the optical module: they release an output of the SoC, and the line then
+ * takes the level the board gives it. With this file the driver keeps the
+ * supply of the optical module off and says so, because nobody has measured
+ * that level on this board. See the comments of the port node.
+ *
  * The serdes of the PON needs analog settings, which are tuning data of the
  * board and are not part of this file: give them in the port node as
  *
@@ -15,7 +21,9 @@
  *
  * (offsets in the register page of the PON serdes, below 0x200, written in
  * order), or as the firmware file cortina/ca8271a-pon-epon-10g-1g.bin
- * holding the same pairs as little-endian 32-bit words.
+ * holding the same pairs as little-endian 32-bit words. The driver refuses a
+ * list that touches a test mode, an override or the stage of the serdes
+ * that drives the burst-enable line.
  */
 /dts-v1/;
 
@@ -24,6 +32,8 @@
 / {
 	sfp_uni: sfp-uni {
 		compatible = "sff,sfp";
+		pinctrl-names = "default";
+		pinctrl-0 = <&uni_sfp_pins>;
 		i2c-bus = <&i2c_uni>;
 		mod-def0-gpios = <&gpio 9 GPIO_ACTIVE_LOW>;
 		tx-disable-gpios = <&gpio 4 GPIO_ACTIVE_HIGH>;
@@ -35,6 +45,9 @@
 };
 
 &ne {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pon_power_pins>;
+
 	ethernet-ports {
 		/*
 		 * Two network devices: "pon", the link (LLID index 0), and
@@ -51,22 +64,44 @@
 			cortina,broadcast-llid-index = <31>;
 
 			/*
-			 * Polarity of the burst-enable output of the serdes,
-			 * which is wired to the optical module: the value the
-			 * vendor configuration of this board uses. A wrong
-			 * polarity would hold the laser on.
+			 * Which signal the serdes puts on the burst-enable
+			 * line of the optical module, a two-bit field: the
+			 * value the vendor configuration of this board uses,
+			 * which is also the reset value. The driver writes
+			 * the whole field and the rest of that output stage;
+			 * a wrong value could hold the laser on.
 			 */
-			cortina,burst-polarity = <1>;
+			cortina,burst-enable-select = <2>;
 
 			/*
-			 * Supply of the optical module. The driver only
-			 * switches it on once the transmit gates are closed
-			 * and read back, and cuts it if one is ever found
-			 * open.
+			 * Supply of the optical module. The driver switches
+			 * it on last, once every transmit gate is closed and
+			 * read back, and cuts it if one is ever found open.
+			 *
+			 * It does so only if the board vouches for the level
+			 * of the burst-enable and TX_DISABLE lines while the
+			 * SoC does not drive them, which is their state from
+			 * reset on:
+			 *
+			 *	cortina,pon-dark-when-released;
+			 *
+			 * Add it once it has been measured, module supply
+			 * off, that these two lines of the module rest at
+			 * the level that keeps the laser off. Without it the
+			 * port comes up with the module unpowered: registers
+			 * can be read, nothing is received.
 			 */
 			module-power-gpios = <&gpio 10 GPIO_ACTIVE_HIGH>;
 
 			/*
+			 * The driver also arms the stuck-laser detector of
+			 * the SoC as an observer and trips the port when it
+			 * fires. If it fires with the module unpowered it is
+			 * not trusted and the log says so. Where it cannot
+			 * be used at all:
+			 *
+			 *	cortina,pon-no-laser-detector;
+			 *
 			 * The TX_DISABLE pin of the module is not routed to a
 			 * GPIO on this board. Where it is:
 			 *

@@ -1,7 +1,7 @@
-From 24a50407f695244a3bf8fb4f392ee02c4b49ec14 Mon Sep 17 00:00:00 2001
+From c591b78b97a86e28c7721b2140cd1094284cf27e Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Sat, 5 Dec 2026 08:34:39 +0100
-Subject: [PATCH 25/27] rust: net: set a station address, read and write a
+Date: Tue, 8 Dec 2026 02:10:28 +0100
+Subject: [PATCH 26/28] rust: net: set a station address, read and write a
  syscon register
 
 Two small additions to the network device abstractions: a device can be

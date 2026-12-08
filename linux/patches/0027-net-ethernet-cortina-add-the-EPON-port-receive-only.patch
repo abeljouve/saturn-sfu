@@ -1,7 +1,7 @@
-From 6a03899b5b326e888c3fbf4683ddefaa4aae634b Mon Sep 17 00:00:00 2001
+From 5a0e590f6d24e811f09c36a3d9bc4c529a02fbac Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Sat, 5 Dec 2026 08:34:39 +0100
-Subject: [PATCH 26/27] net: ethernet: cortina: add the EPON port, receive only
+Date: Tue, 8 Dec 2026 02:10:28 +0100
+Subject: [PATCH 27/28] net: ethernet: cortina: add the EPON port, receive only
 
 The PON port of the CA8271x is a 10G-EPON MAC with its own serdes. Add it
 to the network engine driver, as a port that listens.
@@ -10,19 +10,37 @@ A PON is shared: an ONU that transmits outside the windows its OLT grants
 disturbs every other subscriber of the splitter, and no hardware switch
 independent of the SoC is known to hold the laser of the optical module
 off. The port therefore comes up dark, stays dark and falls back to dark.
-"Dark" is a table of transmit gates in three independent levels, each
-enough on its own: the laser control, burst enable and MAC transmitters;
-the MPCP engine, which is never allowed to register; and the transmit
-disable pin of the module where a board routes it to a GPIO. The supply of
-the module, where the driver controls it, is only switched on once the
-gates are closed and read back, and is cut if one is ever found open
-without cause. The logical PON ports of the forwarding engine are routed to
-its sink, and the network devices of the PON drop what the stack sends.
+
+"Dark" is a table of transmit gates. A gate is a whole register field, never
+a single bit of one: the driver writes it in full, reads it back, and audits
+it for as long as the port lives. Twelve gates hold the transmit path off
+inside the SoC, in two independent levels: the transmitters (MAC enables,
+continuous and test modes of the MAC, of the 10G PCS and of the serdes,
+pattern generator, laser polarities, the stage of the serdes that drives the
+burst-enable line) and the MPCP engine, which is never allowed to register.
+
+Four more fields are closed and audited but counted for nothing, and the
+driver says so in its log and in its status: three are output enables, which
+release a line of the optical module instead of holding it inactive, and the
+others drive dedicated power-down pins that may not be routed to the module.
+What the module does then depends on the pull resistors of the board. The
+driver therefore only switches the supply of the module on, last, when the
+device tree states that the module is dark while the SoC drives none of its
+lines (cortina,pon-dark-when-released); otherwise the port comes up with
+the module unpowered and receives nothing. The supply is cut if a gate is
+ever found open without cause.
+
+Three transmit counters of different blocks are watched while the port is
+gated, so that one that does not count does not blind the watch. The
+stuck-laser detector of the SoC is armed as an observer, and only trusted on
+a board where it stays quiet while the module has no supply. The logical PON
+ports of the forwarding engine are routed to its sink, and the network
+devices of the PON drop what the stack sends.
 
 The gates, the receive-only bring-up and the control state machine are in
 epon_core.rs, which depends on nothing but core and comes with host tests
-against a simulated register file that can fail at any point
-(epon_core_test.rs, run with rustc --test).
+against a simulated register file and a simulated board that can fail at any
+point (epon_core_test.rs, run with rustc --test).
 
 The port appears as two network devices, the link (LLID index 0) and the
 broadcast channel, each received through the forwarding engine as logical
@@ -37,20 +55,23 @@ opens a gate. With it, arming MPCP registration also needs the device tree
 to allow it and a session opened with the station address of the unit.
 
 The serdes needs analog settings, read from the port node
-(cortina,serdes-epon) or from a firmware file. The polarity of its burst
-enable output is board wiring and must be given (cortina,burst-polarity).
+(cortina,serdes-epon) or from a firmware file. A list is refused as a whole
+if it touches anything but analog registers: test modes, overrides and
+forcing bits, and the burst-enable stage, belong to the driver. Which signal
+that stage puts on the burst-enable line is board wiring and must be given
+(cortina,burst-enable-select).
 
 ---
  drivers/net/ethernet/cortina/Kconfig          |   33 +-
  .../net/ethernet/cortina/saturn_ne/engine.rs  |   50 +-
- .../ethernet/cortina/saturn_ne/epon_core.rs   | 1667 +++++++++++++++++
- .../cortina/saturn_ne/epon_core_test.rs       | 1103 +++++++++++
- drivers/net/ethernet/cortina/saturn_ne/pon.rs |  744 ++++++++
+ .../ethernet/cortina/saturn_ne/epon_core.rs   | 2262 +++++++++++++++++
+ .../cortina/saturn_ne/epon_core_test.rs       | 1922 ++++++++++++++
+ drivers/net/ethernet/cortina/saturn_ne/pon.rs |  830 ++++++
  .../net/ethernet/cortina/saturn_ne/port.rs    |  203 +-
  .../net/ethernet/cortina/saturn_ne/regs.rs    |    5 +
- .../ethernet/cortina/saturn_ne/saturn_ne.rs   |  213 ++-
- include/uapi/linux/saturn_epon.h              |  143 ++
- 9 files changed, 4096 insertions(+), 65 deletions(-)
+ .../ethernet/cortina/saturn_ne/saturn_ne.rs   |  238 +-
+ include/uapi/linux/saturn_epon.h              |  191 ++
+ 9 files changed, 5669 insertions(+), 65 deletions(-)
  create mode 100644 drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
  create mode 100644 drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
  create mode 100644 drivers/net/ethernet/cortina/saturn_ne/pon.rs
@@ -111,7 +132,7 @@ index 7a98eb3f0..bdb30a4f6 100644
 +
  endif # NET_VENDOR_CORTINA
 diff --git a/drivers/net/ethernet/cortina/saturn_ne/engine.rs b/drivers/net/ethernet/cortina/saturn_ne/engine.rs
-index f349ccff7..25006f660 100644
+index 23318faf6..95877c3c4 100644
 --- a/drivers/net/ethernet/cortina/saturn_ne/engine.rs
 +++ b/drivers/net/ethernet/cortina/saturn_ne/engine.rs
 @@ -71,7 +71,11 @@ const fn demux_word(first: u32) -> u32 {
@@ -151,7 +172,7 @@ index f349ccff7..25006f660 100644
  /// Membership identifier of a logical port: its bit in the 16-bit member maps
  /// of the VLAN tables.
  const fn membership_id(port: u32) -> u32 {
-@@ -517,7 +530,8 @@ pub(crate) fn buffer(&self, addr: u32) -> Option<(&DmaBuf, usize)> {
+@@ -522,7 +535,8 @@ pub(crate) fn buffer(&self, addr: u32) -> Option<(&DmaBuf, usize)> {
  
      /// Pairs front port `port` with CPU port `cpu`: frames received on one
      /// are flooded to the other and to nothing else.
@@ -161,7 +182,7 @@ index f349ccff7..25006f660 100644
          let cpu_port = PORT_CPU0 + cpu;
          let mut l2 = self.l2.lock();
  
-@@ -530,12 +544,17 @@ pub(crate) fn add_port(&self, port: u32, cpu: u32, wan: bool) -> Result {
+@@ -535,12 +549,17 @@ pub(crate) fn add_port(&self, port: u32, cpu: u32, wan: bool) -> Result {
          self.tbl_update::<{ L2FE_ILPB_WORDS }>(L2FE_ILPB, cpu_port, |w| {
              w[1] = (w[1] & !(ILPB1_STP_MODE | ILPB1_STATION_MOVE_EN)) | ILPB1_STP_FORWARD_NO_LEARN;
          })?;
@@ -182,7 +203,7 @@ index f349ccff7..25006f660 100644
              self.tbl_write(L2FE_PORT_MMSHP_CHK, cpu_port, &[1 << port, 0])?;
          } else {
              self.tbl_write(L2FE_PORT_MMSHP_CHK, cpu_port, &[0, 1 << (port - 32)])?;
-@@ -543,11 +562,11 @@ pub(crate) fn add_port(&self, port: u32, cpu: u32, wan: bool) -> Result {
+@@ -548,11 +567,11 @@ pub(crate) fn add_port(&self, port: u32, cpu: u32, wan: bool) -> Result {
  
          // Two replication targets, then the group vector and the member maps.
          for (i, ldpid) in [port, cpu_port].into_iter().enumerate() {
@@ -197,7 +218,7 @@ index f349ccff7..25006f660 100644
              self.tbl_write(L2FE_ARB_MC_FIB, entry, &[0, 0, 0, w3])?;
              l2.mce_vec |= 1 << entry;
          }
-@@ -562,6 +581,17 @@ pub(crate) fn add_port(&self, port: u32, cpu: u32, wan: bool) -> Result {
+@@ -567,6 +586,17 @@ pub(crate) fn add_port(&self, port: u32, cpu: u32, wan: bool) -> Result {
          self.rmw(L2FE_TX_UNKNOWN_VLAN_CFG, mask(15, 0), members)
      }
  
@@ -217,10 +238,10 @@ index f349ccff7..25006f660 100644
          for v in 0..VOQS {
 diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
 new file mode 100644
-index 000000000..cfbf8dfc3
+index 000000000..bab02b0bc
 --- /dev/null
 +++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
-@@ -0,0 +1,1667 @@
+@@ -0,0 +1,2262 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +//! EPON MAC of the CA8271x: transmit gates, receive-only bring-up and the
@@ -233,23 +254,50 @@ index 000000000..cfbf8dfc3
 +//! made of registers. Everything here is therefore organised around one
 +//! rule: **the port comes up dark, stays dark, and falls back to dark**.
 +//!
-+//! "Dark" is defined by the [`GATES`] table, in three independent levels,
-+//! each of which is enough on its own to keep the fibre silent:
++//! "Dark" is defined by the [`GATES`] table. Every gate is a field the
++//! driver imposes in full, writes to its closed value and reads back; none
++//! is left to a reset value or to a serdes profile. What closing a gate
++//! achieves differs ([`Hold`]), and only the first kind is counted as a
++//! restraint:
 +//!
-+//! 1. *laser and MAC*: optical transmitter power cut and transmission
-+//!    forbidden in the laser control register, continuous mode off, burst
-+//!    enable of the serdes off, both MAC transmitters disabled, no loopback
-+//!    of the receiver into the transmitter;
-+//! 2. *MPCP*: registration never started, registration not permitted, grants
-+//!    refused, every LLID index offline. An ONU that is not registered is
-+//!    never granted a window;
-+//! 3. *module pin*: the transmit-disable pin of the optical module, on boards
-+//!    that route it to a GPIO. The supply of the module is a last resort: it
-+//!    stays off until the first two levels have been written and read back,
-+//!    and is cut again if a gate is ever found open without cause.
++//! - *logic*: the transmit path is stopped at its source, inside the SoC.
++//!   Two independent levels are made of such gates, each enough on its own:
++//!   the **transmitter** (both MAC transmitters off, no loopback, no
++//!   continuous laser, no test pattern or test mode in the MAC, the PCS or
++//!   the serdes, polarities of the laser control as in service) and **MPCP**
++//!   (registration never started and not permitted, grants not honoured,
++//!   every LLID index offline: an ONU that is not registered is never
++//!   granted a window);
++//! - *released output*: an output enable. Closed, the SoC stops driving the
++//!   burst-enable or transmit-disable signal; it does not hold it inactive.
++//!   What the optical module then sees is set by pull resistors of the
++//!   board and of the module;
++//! - *pin*: a level on a dedicated pin of the SoC, which a board may or may
++//!   not route to the module.
 +//!
-+//! A fourth, outside the MAC, belongs to the forwarding engine: the logical
-+//! PON ports are routed to a sink until user traffic is opened.
++//! The last two are closed like the others, but they are no restraint
++//! until someone has measured what they do on a given board, and the driver
++//! says so wherever it reports its gates.
++//!
++//! Outside the SoC:
++//!
++//! - the transmit-disable pin of the optical module, on boards that route
++//!   it to a GPIO, is held asserted;
++//! - the supply of the module is the last thing switched on, after every
++//!   gate has been written and read back, and only on a board whose
++//!   description states that the module stays dark while the outputs of the
++//!   SoC are released ([`Config::dark_when_released`]). Without that
++//!   statement the default is a module without supply: a state that depends
++//!   on no pull resistor, and in which nothing is received either. The
++//!   supply is cut again if a gate is ever found open without cause.
++//!
++//! A watch runs beside the gates ([`Pon::tick`]): three independent
++//! counters of what the MAC transmits, the registration map, and, where a
++//! board wires it, the detector of the SoC for a laser that stays on. Any of
++//! them moving while nothing is armed trips the port.
++//!
++//! Another gate, outside the MAC, belongs to the forwarding engine: the
++//! logical PON ports are routed to a sink until user traffic is opened.
 +//!
 +//! The gates are only lifted by [`Pon::arm`], [`Pon::laser`] and
 +//! [`Pon::set_traffic`], which do not exist unless the kernel is built with
@@ -304,23 +352,46 @@ index 000000000..cfbf8dfc3
 +const EPON_CNTL_CORESEC_RESETS: u32 = mask(6, 5);
 +const EPON_CNTL_ONU_MODE: u32 = mask(17, 16);
 +const EPON_CNTL_ETHERNET_MODE: u32 = bit(18);
++/// Dedicated lines of the optical module: a power-down output and a
++/// detector of a laser that stays on. The pin function they need is not
++/// selected at reset, and nothing tells which pins of a board they reach.
++pub(crate) const SOC_OPT_CTRL: u32 = 0x010;
++const OPT_TX_POWER_DOWN: u32 = bit(0);
++const OPT_STUCK_DETECT: u32 = bit(1);
++/// Lets the hardware act on its own when the detector fires. What it then
++/// does is not established and its name can be read both ways: never set.
++const OPT_STUCK_HW_ACTION: u32 = bit(2);
++/// Interrupt status of the optical module lines, write 1 to clear.
++pub(crate) const SOC_OPT_INTERRUPT: u32 = 0x018;
++const OPT_INT_STUCK_ON: u32 = bit(8);
++const OPT_INT_STUCK_OFF: u32 = bit(9);
++const SOC_OPT_INT_ENABLE: u32 = 0x01c;
++/// Levels of the status pins of the optical module.
++pub(crate) const SOC_OPT_STATUS: u32 = 0x020;
 +pub(crate) const SOC_PON_CNTL: u32 = 0x024;
 +const PON_CNTL_EPON_MODE: u32 = bit(0);
 +const PON_CNTL_SERDES_RST_N: u32 = bit(1);
 +const PON_CNTL_SERDES_REG_RST_N: u32 = bit(2);
-+const PON_CNTL_B3: u32 = bit(3);
-+const PON_CNTL_PUC_RST_N: u32 = bit(8);
-+const PON_CNTL_PDC_RST_N: u32 = bit(9);
++const PON_CNTL_PTP_RST_N: u32 = bit(3);
++/// Upstream and downstream controllers. A set bit lets the controller run,
++/// as the software that drives this hardware uses them.
++const PON_CNTL_PUC_RUN: u32 = bit(8);
++const PON_CNTL_PDC_RUN: u32 = bit(9);
 +pub(crate) const SOC_CLOCK_PON: u32 = 0x9004;
-+const CLOCK_PON_BURST_EN: u32 = bit(4);
-+const CLOCK_PON_SERDES_EN: u32 = bit(5);
++/// Output enable of the burst-enable signal of the serdes. At 0 the output
++/// is not driven.
++const CLOCK_PON_BEN_OEN: u32 = bit(4);
++/// Supply of the analog part of the serdes.
++const CLOCK_PON_SERDES_POWER: u32 = bit(5);
 +
 +// Global registers of the EPON block.
 +pub(crate) const GLB_STATUS: u32 = 0x0010;
 +const STATUS_PCS_SYNC_XG: u32 = bit(1);
 +const GLB_STATIC_CFG: u32 = 0x0014;
 +const STATIC_LASER_ALWAYS_ON: u32 = bit(1);
-+const STATIC_B20: u32 = bit(20);
++/// Polarity of the laser control of the MAC. Clear at reset and in service.
++const STATIC_LASER_POLARITY: u32 = bit(2);
++const STATIC_PDC_THROTTLE_DIS: u32 = bit(20);
 +const GLB_ONU_MAC_HI: u32 = 0x0018;
 +const GLB_ONU_MAC_LO: u32 = 0x001c;
 +const GLB_CORESEC10_CFG: u32 = 0x0020;
@@ -328,6 +399,8 @@ index 000000000..cfbf8dfc3
 +const CORESEC_RX_AES_CTR: u32 = 1;
 +const CORESEC_RX_OFF: u32 = 3;
 +const GLB_XGPCS_FEC_CFG: u32 = 0x0024;
++/// Upstream bursts built by the upstream controller.
++pub(crate) const GLB_BURST_COUNT: u32 = 0x0058;
 +const GLB_LLID_TABLE: u32 = 0x0064;
 +const LLID_ENTRIES: u32 = 63;
 +const LLID_VALUE: u32 = mask(15, 0);
@@ -337,13 +410,19 @@ index 000000000..cfbf8dfc3
 +const GLB_LLID_CMD: u32 = 0x0168;
 +const GLB_BC_LLID_CFG: u32 = 0x0170;
 +const GLB_MISC_CTRL: u32 = 0x0180;
-+const MISC_TX_BURST_DIS: u32 = bit(0);
-+const MISC_TX_DIS: u32 = bit(1);
++/// Output enables of the burst-enable and transmit-disable signals, active
++/// low: at 1 the output is released, not driven inactive.
++const MISC_TX_BURST_OEN: u32 = bit(0);
++const MISC_TX_DIS_OEN: u32 = bit(1);
++const MISC_OUTPUTS_RELEASED: u32 = MISC_TX_BURST_OEN | MISC_TX_DIS_OEN;
++/// Power-down of the optical transmitter and its polarity: one field. The
++/// polarity is 1 at reset and 0 in service.
 +const MISC_DIS_OPT_POWER: u32 = bit(4);
-+const MISC_LASER_OFF: u32 = MISC_TX_BURST_DIS | MISC_TX_DIS | MISC_DIS_OPT_POWER;
++const MISC_DIS_OPT_POWER_POLARITY: u32 = bit(5);
++const MISC_OPT_POWER: u32 = MISC_DIS_OPT_POWER | MISC_DIS_OPT_POWER_POLARITY;
 +
 +// Counters, indirect.
-+const MIB_MODE: u32 = 0x0604;
++const MIB_CTL: u32 = 0x0604;
 +const MIB_RX_CMD: u32 = 0x0608;
 +const MIB_RX_DATA: u32 = 0x060c;
 +const MIB_TX_CMD: u32 = 0x0620;
@@ -355,38 +434,61 @@ index 000000000..cfbf8dfc3
 +// 1G MAC: the upstream transmitter in 10G down / 1G up mode.
 +const MAC1G_TX_CFG: u32 = 0x0834;
 +const MAC1G_TX_ENA: u32 = bit(0);
++/// Polarity of the laser control of the 1G MAC. Clear at reset and in
++/// service.
++const MAC1G_LASER_POLARITY: u32 = bit(18);
 +
 +// Fixed settings of the time block.
-+const TIME_REG_308: u32 = 0x0f08;
-+const TIME_REG_30C: u32 = 0x0f0c;
++const TIME_RTT_COMP_RX: u32 = 0x0f08;
++const TIME_RTT_COMP_TX: u32 = 0x0f0c;
 +
 +// 10G MAC.
 +const XMAC_TX_CFG: u32 = 0x1004;
 +const XMAC_TX_ENA: u32 = bit(3);
 +const XMAC_RX2TX_LOOPBACK: u32 = bit(7);
++/// Test modes of the burst generator.
++const XMAC_TX_BURST_TEST: u32 = bit(25) | bit(31);
 +const XMAC_RX_CFG: u32 = 0x10b4;
 +const XMAC_RX_ENA: u32 = bit(7);
 +const XMAC_RX_FLOWCTRL: u32 = bit(9);
 +const XMAC_RX_PSIZE_MAX: u32 = mask(30, 17);
-+const XMAC_REG_0B8: u32 = 0x10bc;
++const XMAC_RX_TIME_ADJUST: u32 = 0x10bc;
 +const XMAC_RX_DROP: u32 = 0x1250;
 +/// Every receive filter but the one tied to the key exchange mode.
 +const XMAC_RX_DROP_ALL: u32 = mask(19, 13) | mask(27, 26) | bit(29);
 +const XMAC_RX_DROP_OAM_SEC: u32 = bit(28);
-+const XMAC_CNT_CTRL_0: u32 = 0x1288;
++/// Control words of the two counters of MPCP frames: an LLID to match, a
++/// latch, a clear and the match enable.
++const XMAC_RX_COUNT_CTRL: u32 = 0x1288;
 +pub(crate) const XMAC_CTRL_FRAMES_RX: u32 = 0x128c;
-+const XMAC_CNT_CTRL_1: u32 = 0x12a0;
++const XMAC_TX_COUNT_CTRL: u32 = 0x12a0;
 +pub(crate) const XMAC_CTRL_FRAMES_TX: u32 = 0x12a4;
++const COUNT_LLID: u32 = mask(15, 0);
++const COUNT_LATCH: u32 = bit(16);
++const COUNT_CLEAR: u32 = bit(17);
++const COUNT_MATCH: u32 = bit(18);
 +
 +// 10G PCS.
-+const XGPCS_OLT_MAC_HI: u32 = 0x132c;
-+const XGPCS_OLT_MAC_LO: u32 = 0x1330;
++const XGPCS_TX_CTRL: u32 = 0x130c;
++/// Forced line codes, transmit loopback, error injection and the test
++/// patterns of the 10G PCS transmitter.
++const XGPCS_TX_TESTS: u32 = mask(1, 0) | bit(5) | mask(14, 7);
++#[cfg(any(test, CONFIG_CORTINA_SATURN_EPON_TX))]
++const XGPCS_TX_BUS_SWAP: u32 = bit(2);
++#[cfg(any(test, CONFIG_CORTINA_SATURN_EPON_TX))]
++const XGPCS_TX_LASER_DELAY: u32 = mask(20, 16);
++/// Polarity of the laser control of the 10G PCS: set in service, clear at
++/// reset.
++const XGPCS_TX_LASER_POLARITY: u32 = bit(24);
++/// Seed of the transmit scrambler pattern.
++const XGPCS_TX_SEED_1: u32 = 0x132c;
++const XGPCS_TX_SEED_0: u32 = 0x1330;
 +const XGPCS_RX_CTRL: u32 = 0x137c;
 +pub(crate) const XGPCS_FEC_GOOD: u32 = 0x1384;
 +pub(crate) const XGPCS_FEC_ERR: u32 = 0x1388;
 +pub(crate) const XGPCS_FEC_CORR: u32 = 0x1398;
 +pub(crate) const XGPCS_FEC_UNCORR: u32 = 0x139c;
-+const XGPCS_REG_0C0: u32 = 0x13cc;
++const XGPCS_LINK_DETECT_CFG: u32 = 0x13cc;
 +pub(crate) const XGPCS_LINK_STATUS: u32 = 0x13d0;
 +
 +// 10G encryption core, receive side.
@@ -405,7 +507,8 @@ index 000000000..cfbf8dfc3
 +
 +// MPCP engine.
 +const MPCP_IRQ_STATUS: u32 = 0x2000;
-+const MPCP_IRQ_REMOTE_DEREG: u32 = bit(1);
++/// A REGISTER frame was received, whatever it says.
++const MPCP_IRQ_REGISTER_RX: u32 = bit(1);
 +const MPCP_IRQ_ENABLE: u32 = 0x2004;
 +#[cfg(any(test, CONFIG_CORTINA_SATURN_EPON_TX))]
 +const MPCP_REG_INDEX: u32 = 0x2008;
@@ -413,10 +516,14 @@ index 000000000..cfbf8dfc3
 +const MPCP_REG_BITMAP: u32 = 0x2014;
 +const MPCP_CFG0: u32 = 0x2020;
 +const MPCP_CFG1: u32 = 0x2024;
++/// Registration started by the engine itself when it comes up.
++const CFG1_REGISTRATION_INIT: u32 = bit(0);
 +const CFG1_DIRECT_REGISTRATION: u32 = bit(1);
++/// Grants are not honoured.
++const CFG1_DIS_GRANTING: u32 = bit(7);
 +const CFG1_DEREG_EN: u32 = mask(18, 16);
-+const CFG1_GRANT_DIS: u32 = bit(30);
-+const CFG1_REGISTER_PERMIT: u32 = bit(31);
++const CFG1_CLR_PERMIT: u32 = bit(30);
++const CFG1_LLID_EN: u32 = bit(31);
 +const MPCP_GRANT_CFG_1G: u32 = 0x2028;
 +const MPCP_GRANT_CFG_10G: u32 = 0x202c;
 +const MPCP_LASER_TIME: u32 = 0x203c;
@@ -425,9 +532,14 @@ index 000000000..cfbf8dfc3
 +pub(crate) const MPCP_LOCAL_TIME: u32 = 0x209c;
 +const MPCP_OLT_MAC_HI: u32 = 0x20a0;
 +const MPCP_OLT_MAC_LO: u32 = 0x20a4;
-+const MPCP_LLID_NUM_CFG: u32 = 0x20d0;
++/// Synchronisation times. A transmit parameter: only written when a
++/// registration is armed.
++#[cfg(any(test, CONFIG_CORTINA_SATURN_EPON_TX))]
++const MPCP_SYNC_TIME_CFG: u32 = 0x20d0;
 +const MPCP_OFFLINE: u32 = 0x20e0;
 +pub(crate) const MPCP_RX_PKTS: u32 = 0x2100;
++/// MPCP frames sent by the engine.
++pub(crate) const MPCP_TX_PKTS: u32 = 0x2104;
 +
 +// Downstream controller.
 +pub(crate) const PDC_GOOD_PKTS: u32 = 0x9004;
@@ -438,19 +550,41 @@ index 000000000..cfbf8dfc3
 +const PDC_MAP_DATA_1: u32 = 0x9028;
 +const PDC_MAP_ENTRIES: u32 = 128;
 +
-+// PON serdes.
++// PON serdes. Its registers have a reset of their own and are 16 bits wide.
 +const PSDS_PAGE: u32 = 0xa000;
-+/// Analog registers a profile may write.
++/// End of the analog registers, the only ones a profile may write.
 +const PSDS_PROFILE_END: u32 = 0x200;
-+const PSDS_TX_CFG: u32 = 0x090;
-+const PSDS_BURST_POLARITY: u32 = bit(5);
-+const PSDS_RESTART_CTRL: u32 = 0xa208;
++/// Transmitter settings: among them test enables, a laser control override
++/// and a forced connection, which stay clear.
++const PSDS_TX_ANALOG: u32 = 0x08c;
++const PSDS_TX_ANALOG_TESTS: u32 = bit(2) | bit(3) | bit(5) | bit(11);
++/// Burst-enable output stage: drive, output type and a two-bit polarity
++/// select. The whole register belongs to the driver.
++const PSDS_BURST_STAGE: u32 = 0x090;
++const PSDS_BURST_STAGE_ALL: u32 = mask(5, 0);
++/// Drive and output type of the stage, as at reset and in service.
++const PSDS_BURST_STAGE_FIXED: u32 = bit(2) | 1;
++const PSDS_BURST_SELECT_SHIFT: u32 = 4;
++/// Receiver control: power-down and enable.
++const PSDS_RX_CTRL: u32 = 0xa208;
++const PSDS_RX_POWER_DOWN: u32 = bit(11);
++const PSDS_RX_ENABLE: u32 = bit(15);
 +pub(crate) const PSDS_STATUS: u32 = 0xa214;
 +const PSDS_LOS: u32 = bit(0);
 +const PSDS_CLK_RDY: u32 = mask(12, 10);
-+const PSDS_SYNC: u32 = bit(15);
++/// Bit-error-rate indication of the receiver: set once it follows a signal.
++const PSDS_BER_NOTIFY: u32 = bit(15);
++/// Gearbox: bit orders, and transmit test modes that stay off: the pattern
++/// generator, two loopbacks and the continuous mode of the laser.
 +const PSDS_GEARBOX: u32 = 0xa218;
-+const PSDS_RESTART: u32 = 0xa234;
++const GEARBOX_RX_ORDER_SHIFT: u32 = 4;
++const GEARBOX_TX_TESTS: u32 = bit(1) | bit(13) | bit(14) | bit(15);
++/// Pattern generator: transmit mode and error injection.
++const PSDS_PATTERN_CTRL: u32 = 0xa21c;
++const PATTERN_TX: u32 = mask(6, 0);
++/// Clock enables of the monitor of the serdes.
++const PSDS_MONITOR_CTRL: u32 = 0xa234;
++const MONITOR_CLK156: u32 = bit(0);
 +
 +/// Ticks the MAC is given to drop a registration that was taken back.
 +const LINGER_TICKS: u32 = 50;
@@ -463,95 +597,256 @@ index 000000000..cfbf8dfc3
 +
 +// ---- Transmit gates ----
 +
-+/// What a gate protects.
++/// Which of the two independent restraints a gate belongs to.
 +#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 +pub(crate) enum Level {
-+    Laser,
++    /// The transmit path: MAC, PCS, serdes and the lines to the module.
++    Transmitter,
++    /// The MPCP engine: no registration, no grant, no burst.
 +    Mpcp,
 +}
 +
++/// What closing a gate does, which decides whether it counts as a
++/// restraint.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(crate) enum Hold {
++    /// Logic of the SoC: the transmit path is stopped at its source,
++    /// whatever the board.
++    Logic,
++    /// A level driven on a dedicated pin. Whether that pin is routed to the
++    /// optical module, and with which polarity, is board wiring: not
++    /// counted.
++    Pin,
++    /// An output enable. Closed, the signal is released, not driven
++    /// inactive: what the module then sees is set by the pull resistors of
++    /// the board and of the module. Not counted.
++    Released,
++}
++
++/// When a gate may hold another value than its dark one.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(crate) enum Open {
++    /// Never: these bits are the same dark and transmitting.
++    Never,
++    /// While a registration is armed and the transmitter is released, in
++    /// the mode given or in both.
++    Laser(u32, Option<Mode>),
++    /// While a registration is armed.
++    Armed(u32),
++    /// While a registration is armed: every index offline but that one.
++    ArmedIndex,
++}
++
 +/// One transmit gate: the bits of a register and the value that keeps the
-+/// transmitter off.
++/// transmitter off. Every bit of the mask is imposed by the driver, dark or
++/// not: none is left to its reset value or to a serdes profile.
 +pub(crate) struct Gate {
 +    pub(crate) reg: Reg,
 +    pub(crate) mask: u32,
 +    pub(crate) dark: u32,
++    pub(crate) open: Open,
 +    pub(crate) level: Level,
++    pub(crate) hold: Hold,
 +    pub(crate) name: &'static str,
 +}
 +
-+/// The transmit gates, in the order they are closed: the laser first.
-+pub(crate) const GATES: [Gate; 9] = [
++/// The transmit gates, in the order they are closed: the lines to the
++/// module first, then the sources of the transmit path, then MPCP.
++pub(crate) const GATES: [Gate; 16] = [
 +    Gate {
 +        reg: Epon(GLB_MISC_CTRL),
-+        mask: MISC_LASER_OFF,
-+        dark: MISC_LASER_OFF,
-+        level: Level::Laser,
-+        name: "laser control",
++        mask: MISC_OUTPUTS_RELEASED,
++        dark: MISC_OUTPUTS_RELEASED,
++        open: Open::Laser(0, None),
++        level: Level::Transmitter,
++        hold: Hold::Released,
++        name: "burst-enable and transmit-disable outputs",
 +    },
 +    Gate {
-+        reg: Epon(GLB_STATIC_CFG),
-+        mask: STATIC_LASER_ALWAYS_ON,
-+        dark: 0,
-+        level: Level::Laser,
-+        name: "continuous laser",
++        // Power-down asserted with the polarity of the configuration in
++        // service: with the polarity of reset, the same two bits would
++        // describe the level that powers the transmitter.
++        reg: Epon(GLB_MISC_CTRL),
++        mask: MISC_OPT_POWER,
++        dark: MISC_DIS_OPT_POWER,
++        open: Open::Laser(0, None),
++        level: Level::Transmitter,
++        hold: Hold::Pin,
++        name: "optical transmitter power",
++    },
++    Gate {
++        reg: Soc(SOC_OPT_CTRL),
++        mask: OPT_TX_POWER_DOWN | OPT_STUCK_HW_ACTION,
++        dark: OPT_TX_POWER_DOWN,
++        open: Open::Laser(0, None),
++        level: Level::Transmitter,
++        hold: Hold::Pin,
++        name: "optical power-down pin",
 +    },
 +    Gate {
 +        reg: Soc(SOC_CLOCK_PON),
-+        mask: CLOCK_PON_BURST_EN,
++        mask: CLOCK_PON_BEN_OEN,
 +        dark: 0,
-+        level: Level::Laser,
-+        name: "serdes burst enable",
++        open: Open::Laser(CLOCK_PON_BEN_OEN, None),
++        level: Level::Transmitter,
++        hold: Hold::Released,
++        name: "serdes burst-enable output",
++    },
++    Gate {
++        reg: Epon(GLB_STATIC_CFG),
++        mask: STATIC_LASER_ALWAYS_ON | STATIC_LASER_POLARITY,
++        dark: 0,
++        open: Open::Never,
++        level: Level::Transmitter,
++        hold: Hold::Logic,
++        name: "continuous laser",
 +    },
 +    Gate {
 +        reg: Epon(MAC1G_TX_CFG),
-+        mask: MAC1G_TX_ENA,
++        mask: MAC1G_TX_ENA | MAC1G_LASER_POLARITY,
 +        dark: 0,
-+        level: Level::Laser,
++        open: Open::Laser(MAC1G_TX_ENA, Some(Mode::Down10Up1)),
++        level: Level::Transmitter,
++        hold: Hold::Logic,
 +        name: "1G transmitter",
 +    },
 +    Gate {
 +        reg: Epon(XMAC_TX_CFG),
-+        mask: XMAC_TX_ENA | XMAC_RX2TX_LOOPBACK,
++        mask: XMAC_TX_ENA | XMAC_RX2TX_LOOPBACK | XMAC_TX_BURST_TEST,
 +        dark: 0,
-+        level: Level::Laser,
++        open: Open::Laser(XMAC_TX_ENA, Some(Mode::Sym10)),
++        level: Level::Transmitter,
++        hold: Hold::Logic,
 +        name: "10G transmitter",
++    },
++    Gate {
++        reg: Epon(XGPCS_TX_CTRL),
++        mask: XGPCS_TX_TESTS | XGPCS_TX_LASER_POLARITY,
++        dark: XGPCS_TX_LASER_POLARITY,
++        open: Open::Never,
++        level: Level::Transmitter,
++        hold: Hold::Logic,
++        name: "10G PCS transmit tests",
 +    },
 +    Gate {
 +        reg: Soc(SOC_EPON_CNTL),
 +        mask: EPON_CNTL_ETHERNET_MODE,
 +        dark: 0,
-+        level: Level::Laser,
++        open: Open::Never,
++        level: Level::Transmitter,
++        hold: Hold::Logic,
 +        name: "Ethernet mode",
++    },
++    Gate {
++        reg: Epon(PSDS_GEARBOX),
++        mask: GEARBOX_TX_TESTS,
++        dark: 0,
++        open: Open::Never,
++        level: Level::Transmitter,
++        hold: Hold::Logic,
++        name: "serdes continuous and test modes",
++    },
++    Gate {
++        reg: Epon(PSDS_PATTERN_CTRL),
++        mask: PATTERN_TX,
++        dark: 0,
++        open: Open::Never,
++        level: Level::Transmitter,
++        hold: Hold::Logic,
++        name: "serdes pattern generator",
++    },
++    Gate {
++        reg: Epon(PSDS_PAGE + PSDS_TX_ANALOG),
++        mask: PSDS_TX_ANALOG_TESTS,
++        dark: 0,
++        open: Open::Never,
++        level: Level::Transmitter,
++        hold: Hold::Logic,
++        name: "serdes transmitter tests",
++    },
++    Gate {
++        // The polarity select of the board is added to `dark`.
++        reg: Epon(PSDS_PAGE + PSDS_BURST_STAGE),
++        mask: PSDS_BURST_STAGE_ALL,
++        dark: PSDS_BURST_STAGE_FIXED,
++        open: Open::Never,
++        level: Level::Transmitter,
++        hold: Hold::Logic,
++        name: "serdes burst-enable polarity",
 +    },
 +    Gate {
 +        reg: Epon(MPCP_REG_START),
 +        mask: bit(0),
 +        dark: 0,
++        open: Open::Armed(bit(0)),
 +        level: Level::Mpcp,
++        hold: Hold::Logic,
 +        name: "registration start",
 +    },
 +    Gate {
 +        reg: Epon(MPCP_CFG1),
-+        mask: CFG1_REGISTER_PERMIT | CFG1_GRANT_DIS | CFG1_DIRECT_REGISTRATION,
-+        dark: CFG1_GRANT_DIS,
++        mask: CFG1_LLID_EN
++            | CFG1_CLR_PERMIT
++            | CFG1_DIS_GRANTING
++            | CFG1_DIRECT_REGISTRATION
++            | CFG1_REGISTRATION_INIT,
++        dark: CFG1_CLR_PERMIT | CFG1_DIS_GRANTING,
++        open: Open::Armed(CFG1_LLID_EN),
 +        level: Level::Mpcp,
++        hold: Hold::Logic,
 +        name: "registration permit",
 +    },
 +    Gate {
 +        reg: Epon(MPCP_OFFLINE),
 +        mask: u32::MAX,
 +        dark: u32::MAX,
++        open: Open::ArmedIndex,
 +        level: Level::Mpcp,
++        hold: Hold::Logic,
 +        name: "offline map",
 +    },
 +];
 +
-+/// Bit of the audit word telling that a transmit counter moved while dark.
-+pub(crate) const AUDIT_TX_COUNTER: u32 = bit(16);
-+/// Bit of the audit word telling that the MAC registered without being
-+/// asked to.
-+pub(crate) const AUDIT_REGISTERED: u32 = bit(17);
++/// Number of gates that hold a level whatever the board, and of gates whose
++/// effect on the optical module depends on the board.
++pub(crate) const fn gate_counts() -> (usize, usize) {
++    let mut held = 0;
++    let mut n = 0;
++    while n < GATES.len() {
++        if matches!(GATES[n].hold, Hold::Logic) {
++            held += 1;
++        }
++        n += 1;
++    }
++    (held, GATES.len() - held)
++}
++
++/// Bits of the audit word of the gates whose effect depends on the board.
++pub(crate) const fn board_gates() -> u32 {
++    let mut word = 0;
++    let mut n = 0;
++    while n < GATES.len() {
++        if !matches!(GATES[n].hold, Hold::Logic) {
++            word |= 1 << n;
++        }
++        n += 1;
++    }
++    word
++}
++
++/// Bits of the audit word for what the hardware did while gated. Each of
++/// the three counters is enough to notice a transmission, and none of them
++/// is known to count on every board revision: that is why there are three.
++/// The counter of MPCP frames of the MAC moved.
++pub(crate) const AUDIT_TX_COUNTER: u32 = bit(24);
++/// The MAC registered without being asked to.
++pub(crate) const AUDIT_REGISTERED: u32 = bit(25);
++/// The upstream controller built a burst.
++pub(crate) const AUDIT_BURST_COUNTER: u32 = bit(26);
++/// The MPCP engine sent a frame.
++pub(crate) const AUDIT_MPCP_TX: u32 = bit(27);
++/// The detector of the SoC saw the laser stay on.
++pub(crate) const AUDIT_LASER_STUCK: u32 = bit(28);
 +
 +/// A line of the board.
 +#[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -597,13 +892,53 @@ index 000000000..cfbf8dfc3
 +    hw.rd(Soc(SOC_EPON_CNTL)) & EPON_CNTL_RESETS == EPON_CNTL_RESETS
 +}
 +
-+/// Closes every gate. Never fails and never waits: these are plain writes.
-+fn close_gates(hw: &mut impl Hw) {
++/// Whether the registers of the serdes are out of reset. In reset they hold
++/// their reset values, which enable no test mode.
++fn serdes_live(hw: &mut impl Hw) -> bool {
++    hw.rd(Soc(SOC_PON_CNTL)) & PON_CNTL_SERDES_REG_RST_N != 0
++}
++
++/// Whether the register of a gate can be read and written now.
++fn gate_live(hw: &mut impl Hw, g: &Gate) -> bool {
++    match g.reg {
++        Soc(_) => true,
++        Epon(off) if off >= PSDS_PAGE => serdes_live(hw),
++        Epon(_) => block_live(hw),
++    }
++}
++
++/// The burst-enable output stage of the serdes for a polarity select.
++const fn burst_stage(select: u8) -> u32 {
++    PSDS_BURST_STAGE_FIXED | ((select as u32 & 3) << PSDS_BURST_SELECT_SHIFT)
++}
++
++/// The dark value of a gate. `select` is the polarity select of the board,
++/// when it is known.
++fn dark_value(g: &Gate, select: Option<u8>) -> Option<u32> {
++    match (g.reg, select) {
++        (Epon(off), Some(s)) if off == PSDS_PAGE + PSDS_BURST_STAGE => Some(burst_stage(s)),
++        (Epon(off), None) if off == PSDS_PAGE + PSDS_BURST_STAGE => None,
++        _ => Some(g.dark),
++    }
++}
++
++/// Closes every gate. Never fails and never waits: these are plain writes,
++/// one per register, in the order of the table.
++fn close_gates(hw: &mut impl Hw, select: Option<u8>) {
 +    hw.pin(Pin::TxDisable, true);
-+    let live = block_live(hw);
-+    for g in &GATES {
-+        if live || matches!(g.reg, Soc(_)) {
-+            rmw(hw, g.reg, g.mask, g.dark);
++    for (n, g) in GATES.iter().enumerate() {
++        if GATES[..n].iter().any(|earlier| earlier.reg == g.reg) || !gate_live(hw, g) {
++            continue;
++        }
++        let (mut clear, mut set) = (0, 0);
++        for same in GATES.iter().filter(|same| same.reg == g.reg) {
++            if let Some(dark) = dark_value(same, select) {
++                clear |= same.mask;
++                set |= dark;
++            }
++        }
++        if clear != 0 {
++            rmw(hw, g.reg, clear, set);
 +        }
 +    }
 +}
@@ -614,17 +949,21 @@ index 000000000..cfbf8dfc3
 +pub(crate) fn quiesce(hw: &mut impl Hw) {
 +    hw.pin(Pin::TxDisable, true);
 +    hw.pin(Pin::ModulePower, false);
-+    if !block_live(hw) {
-+        // Not running, or half out of reset: hold all of it in reset.
-+        rmw(hw, Soc(SOC_EPON_CNTL), EPON_CNTL_RESETS, 0);
-+    }
-+    close_gates(hw);
++    // The serdes first: in reset its registers enable no test mode, and its
++    // polarity select does not matter.
 +    rmw(
 +        hw,
 +        Soc(SOC_PON_CNTL),
 +        PON_CNTL_SERDES_RST_N | PON_CNTL_SERDES_REG_RST_N,
 +        0,
 +    );
++    if !block_live(hw) {
++        // Not running, or half out of reset: hold all of it in reset.
++        rmw(hw, Soc(SOC_EPON_CNTL), EPON_CNTL_RESETS, 0);
++    }
++    close_gates(hw, None);
++    // The detector is not left running without anyone to listen to it.
++    rmw(hw, Soc(SOC_OPT_CTRL), OPT_STUCK_DETECT, 0);
 +}
 +
 +// ---- Errors, configuration, state ----
@@ -658,6 +997,8 @@ index 000000000..cfbf8dfc3
 +    Timeout(Reg),
 +    /// A gate did not read back closed: the audit word.
 +    Gate(u32),
++    /// A serdes profile holds something it may not write: the offset.
++    Profile(u32),
 +    Denied(Denied),
 +    /// Another session is alive.
 +    Busy,
@@ -681,12 +1022,47 @@ index 000000000..cfbf8dfc3
 +    pub(crate) mode: Mode,
 +    /// Station address of the ONU, used by the MPCP engine.
 +    pub(crate) mac: [u8; 6],
-+    /// Polarity of the burst-enable output of the serdes: board wiring.
-+    pub(crate) burst_polarity: bool,
++    /// Polarity select of the burst-enable output of the serdes, 0 to 3:
++    /// board wiring.
++    pub(crate) burst_select: u8,
++    /// The board description states that the optical module stays dark
++    /// while the SoC releases its burst-enable and transmit-disable
++    /// outputs. Without it the module gets no supply from this driver.
++    pub(crate) dark_when_released: bool,
++    /// Use the detector of the SoC for a laser that stays on.
++    pub(crate) detector: bool,
 +    /// LLID index the broadcast LLIDs are attached to.
 +    pub(crate) broadcast_index: u8,
 +    /// The board description allows transmission.
 +    pub(crate) tx_allowed: bool,
++}
++
++/// Supply of the optical module, as far as the driver knows.
++#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
++pub(crate) enum Module {
++    /// The board gives the driver no control of it: it may well be powered.
++    #[default]
++    NoLine,
++    /// Held off: nothing says that the module is dark with the outputs of
++    /// the SoC released, or the port is down.
++    HeldOff,
++    /// Switched on, after the gates were closed and read back.
++    On,
++    /// Cut because something was found wrong.
++    Cut,
++}
++
++/// The detector of the SoC for a laser that stays on.
++#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
++pub(crate) enum Detector {
++    /// Not used.
++    #[default]
++    Off,
++    /// It fired with the module without supply: whatever it watches on this
++    /// board is not the laser.
++    Unusable,
++    /// Watching: if it fires, the port trips.
++    Watching,
 +}
 +
 +/// Bounds of the dead man's timeout of a session, in milliseconds.
@@ -780,6 +1156,16 @@ index 000000000..cfbf8dfc3
 +    pub(crate) olt: [u8; 6],
 +    pub(crate) encrypted: u32,
 +    pub(crate) traffic: u32,
++    pub(crate) module: Module,
++    pub(crate) detector: Detector,
++}
++
++/// The three counters that tell a transmission.
++#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
++struct TxWatch {
++    ctrl_frames: u32,
++    bursts: u32,
++    mpcp_frames: u32,
 +}
 +
 +/// The PON port.
@@ -802,8 +1188,10 @@ index 000000000..cfbf8dfc3
 +    /// Audit word that tripped the port, kept until the driver is bound
 +    /// again.
 +    tripped: u32,
-+    /// Transmit counter of the MAC as last read, to notice that it moved.
-+    tx_frames: u32,
++    /// Transmit counters as last read, to notice that one moved.
++    watch: TxWatch,
++    module: Module,
++    detector: Detector,
 +    /// Consecutive ticks with a signal and no synchronisation.
 +    unsynced: u32,
 +    /// LLID indexes whose registration was just taken back, and the ticks
@@ -827,7 +1215,13 @@ index 000000000..cfbf8dfc3
 +            traffic: 0,
 +            link: false,
 +            tripped: 0,
-+            tx_frames: 0,
++            watch: TxWatch {
++                ctrl_frames: 0,
++                bursts: 0,
++                mpcp_frames: 0,
++            },
++            module: Module::NoLine,
++            detector: Detector::Off,
 +            unsynced: 0,
 +            linger: 0,
 +            linger_ticks: 0,
@@ -839,38 +1233,52 @@ index 000000000..cfbf8dfc3
 +    /// The value a gate may legitimately hold besides its dark one.
 +    fn open_value(&self, g: &Gate) -> Option<u32> {
 +        let index = self.armed?;
-+        match (g.level, g.reg) {
-+            (Level::Laser, _) if !self.laser => None,
-+            (_, Epon(GLB_MISC_CTRL)) | (_, Epon(MPCP_REG_START)) => Some(g.mask & !g.dark),
-+            (_, Soc(SOC_CLOCK_PON)) => Some(CLOCK_PON_BURST_EN),
-+            (_, Epon(MAC1G_TX_CFG)) if self.cfg.mode == Mode::Down10Up1 => Some(MAC1G_TX_ENA),
-+            (_, Epon(XMAC_TX_CFG)) if self.cfg.mode == Mode::Sym10 => Some(XMAC_TX_ENA),
-+            (_, Epon(MPCP_CFG1)) => Some(CFG1_REGISTER_PERMIT),
-+            (_, Epon(MPCP_OFFLINE)) => Some(!bit(index as u32)),
-+            _ => None,
++        match g.open {
++            Open::Never => None,
++            Open::Laser(value, mode) => {
++                (self.laser && mode.map_or(true, |m| m == self.cfg.mode)).then_some(value)
++            }
++            Open::Armed(value) => Some(value),
++            Open::ArmedIndex => Some(!bit(index as u32)),
 +        }
++    }
++
++    fn dark_value(&self, g: &Gate) -> u32 {
++        dark_value(g, Some(self.cfg.burst_select)).unwrap_or(g.dark)
 +    }
 +
 +    /// Reads every gate back. Bit n of the result is set when gate n holds
 +    /// neither its dark value nor the one the current state allows.
 +    pub(crate) fn audit(&self, hw: &mut impl Hw) -> u32 {
 +        let mut bad = 0;
-+        let live = block_live(hw);
 +        for (n, g) in GATES.iter().enumerate() {
-+            if !live && matches!(g.reg, Epon(_)) {
++            if !gate_live(hw, g) {
 +                continue;
 +            }
 +            let v = hw.rd(g.reg) & g.mask;
-+            if v != g.dark && Some(v) != self.open_value(g) {
++            if v != self.dark_value(g) && Some(v) != self.open_value(g) {
 +                bad |= bit(n as u32);
 +            }
 +        }
 +        bad
 +    }
 +
++    fn close_gates(&self, hw: &mut impl Hw) {
++        close_gates(hw, Some(self.cfg.burst_select));
++    }
++
++    /// Cuts the supply of the module, or says that it cannot.
++    fn cut_power(&mut self, hw: &mut impl Hw, why: Module) {
++        self.module = if hw.pin(Pin::ModulePower, false) {
++            why
++        } else {
++            Module::NoLine
++        };
++    }
++
 +    /// Closes every gate and forgets what was open. Infallible.
 +    fn darken(&mut self, hw: &mut impl Hw) {
-+        close_gates(hw);
++        self.close_gates(hw);
 +        for index in 0..LLID_INDEXES {
 +            if self.traffic & bit(index as u32) != 0 {
 +                hw.egress(index, false);
@@ -885,7 +1293,7 @@ index 000000000..cfbf8dfc3
 +    /// cuts the supply of the module and locks transmission.
 +    fn trip(&mut self, hw: &mut impl Hw, audit: u32, ev: &mut Events) {
 +        self.darken(hw);
-+        hw.pin(Pin::ModulePower, false);
++        self.cut_power(hw, Module::Cut);
 +        if self.tripped == 0 {
 +            ev.push(Event::Tripped(audit));
 +        }
@@ -938,9 +1346,9 @@ index 000000000..cfbf8dfc3
 +            rmw(hw, Soc(SOC_EPON_CNTL), EPON_CNTL_CORESEC_RESETS, 0);
 +            hw.sleep_ms(1);
 +            rmw(hw, Soc(SOC_EPON_CNTL), 0, EPON_CNTL_CORESEC_RESETS);
-+            rmw(hw, Soc(SOC_PON_CNTL), PON_CNTL_PUC_RST_N, 0);
++            rmw(hw, Soc(SOC_PON_CNTL), PON_CNTL_PUC_RUN, 0);
 +            hw.sleep_ms(10);
-+            rmw(hw, Soc(SOC_PON_CNTL), 0, PON_CNTL_PUC_RST_N);
++            rmw(hw, Soc(SOC_PON_CNTL), 0, PON_CNTL_PUC_RUN);
 +            hw.sleep_ms(10);
 +        }
 +        self.reg_map = 0;
@@ -962,24 +1370,27 @@ index 000000000..cfbf8dfc3
 +            Err(_) => {
 +                self.phase = Phase::Down;
 +                self.darken(hw);
-+                hw.pin(Pin::ModulePower, false);
++                let why = if self.module == Module::On {
++                    Module::Cut
++                } else {
++                    Module::HeldOff
++                };
++                self.cut_power(hw, why);
 +            }
 +        }
 +        result
 +    }
 +
 +    fn bring_up_steps(&mut self, hw: &mut impl Hw, profile: &[u32]) -> Result<(), Error> {
-+        if !profile_valid(profile) {
-+            return Err(Error::Invalid);
-+        }
++        profile_check(profile, self.cfg.burst_select)?;
 +        self.phase = Phase::Down;
 +
 +        // Before anything else, what can be closed from outside the block:
-+        // the pin of the module, its supply, the burst enable, and the
-+        // serdes, which stays in reset until the MAC is known to be dark.
++        // the pin of the module, its supply, the serdes, which goes back to
++        // reset, and the gates of the SoC control block. The module gets no
++        // supply before the very end.
 +        hw.pin(Pin::TxDisable, true);
-+        hw.pin(Pin::ModulePower, false);
-+        rmw(hw, Soc(SOC_CLOCK_PON), CLOCK_PON_BURST_EN, 0);
++        self.cut_power(hw, Module::HeldOff);
 +        rmw(
 +            hw,
 +            Soc(SOC_PON_CNTL),
@@ -988,8 +1399,9 @@ index 000000000..cfbf8dfc3
 +        );
 +
 +        // Reset of the MAC, mode selection. The registers hold their reset
-+        // values from here to the next statement but one.
++        // values from the release of the resets to the next statement.
 +        rmw(hw, Soc(SOC_EPON_CNTL), EPON_CNTL_RESETS, 0);
++        self.close_gates(hw);
 +        hw.sleep_ms(100);
 +        let onu_mode = match self.cfg.mode {
 +            Mode::Down10Up1 => 2,
@@ -1002,38 +1414,60 @@ index 000000000..cfbf8dfc3
 +            onu_mode << 16,
 +        );
 +        rmw(hw, Soc(SOC_EPON_CNTL), 0, EPON_CNTL_RESETS);
-+        close_gates(hw);
++        self.close_gates(hw);
 +        hw.sleep_ms(100);
 +        self.check_dark(hw)?;
 +
-+        // Upstream and downstream controllers out of reset, EPON mode.
++        // Upstream and downstream controllers running, EPON mode.
 +        rmw(
 +            hw,
 +            Soc(SOC_PON_CNTL),
 +            0,
-+            PON_CNTL_EPON_MODE | PON_CNTL_B3 | PON_CNTL_PUC_RST_N | PON_CNTL_PDC_RST_N,
++            PON_CNTL_EPON_MODE | PON_CNTL_PTP_RST_N | PON_CNTL_PUC_RUN | PON_CNTL_PDC_RUN,
 +        );
 +        hw.sleep_ms(100);
 +
 +        self.mac_init(hw);
 +        self.mpcp_init(hw);
 +        self.pdc_init(hw)?;
-+        close_gates(hw);
++        self.close_gates(hw);
 +        self.check_dark(hw)?;
 +
-+        // Only now does the module get its supply.
-+        hw.pin(Pin::ModulePower, true);
-+        hw.sleep_ms(100);
-+
++        // The serdes, with its own test modes closed and read back.
 +        self.serdes_init(hw, profile)?;
 +
 +        // The 10G receiver, and nothing else.
 +        rmw(hw, Epon(XMAC_RX_CFG), 0, XMAC_RX_ENA);
-+        close_gates(hw);
++        self.close_gates(hw);
 +        self.check_dark(hw)?;
 +
++        // The detector is armed and judged while the module has no supply:
++        // what it reports now cannot be light.
++        self.detector_arm(hw);
++        hw.sleep_ms(100);
++        self.detector_qualify(hw)?;
++        self.watch = read_watch(hw);
++
++        // Only now may the module get its supply, on a board that is known
++        // to keep it dark while the outputs of the SoC are released.
++        self.module = if !self.cfg.dark_when_released {
++            self.module
++        } else if hw.pin(Pin::ModulePower, true) {
++            Module::On
++        } else {
++            Module::NoLine
++        };
++        hw.sleep_ms(100);
++        let mut audit = self.audit(hw);
++        if self.laser_stuck(hw) {
++            audit |= AUDIT_LASER_STUCK;
++        }
++        audit |= read_watch(hw).moved(&self.watch);
++        if audit != 0 {
++            return Err(Error::Gate(audit));
++        }
++
 +        self.reg_map = 0;
-+        self.tx_frames = hw.rd(Epon(XMAC_CTRL_FRAMES_TX));
 +        self.unsynced = 0;
 +        self.link = false;
 +        Ok(())
@@ -1046,16 +1480,67 @@ index 000000000..cfbf8dfc3
 +        }
 +    }
 +
++    /// Starts the detector of the SoC for a laser that stays on.
++    fn detector_arm(&mut self, hw: &mut impl Hw) {
++        self.detector = Detector::Off;
++        if !self.cfg.detector {
++            rmw(hw, Soc(SOC_OPT_CTRL), OPT_STUCK_DETECT, 0);
++            return;
++        }
++        // Polled, never an interrupt.
++        hw.wr(Soc(SOC_OPT_INT_ENABLE), 0);
++        rmw(hw, Soc(SOC_OPT_CTRL), 0, OPT_STUCK_DETECT);
++        hw.wr(Soc(SOC_OPT_INTERRUPT), OPT_INT_STUCK_ON | OPT_INT_STUCK_OFF);
++    }
++
++    /// Decides whether the detector can be trusted on this board: one that
++    /// fires while the driver holds the supply of the module off is not
++    /// watching the laser.
++    fn detector_qualify(&mut self, hw: &mut impl Hw) -> Result<(), Error> {
++        if !self.cfg.detector {
++            return Ok(());
++        }
++        if hw.rd(Soc(SOC_OPT_INTERRUPT)) & OPT_INT_STUCK_ON == 0 {
++            self.detector = Detector::Watching;
++            return Ok(());
++        }
++        if self.module != Module::HeldOff {
++            // The module may have a supply the driver does not control:
++            // this may be light.
++            return Err(Error::Gate(AUDIT_LASER_STUCK));
++        }
++        self.detector = Detector::Unusable;
++        rmw(hw, Soc(SOC_OPT_CTRL), OPT_STUCK_DETECT, 0);
++        Ok(())
++    }
++
++    fn laser_stuck(&self, hw: &mut impl Hw) -> bool {
++        self.detector == Detector::Watching
++            && hw.rd(Soc(SOC_OPT_INTERRUPT)) & OPT_INT_STUCK_ON != 0
++    }
++
 +    /// Receive side of the MAC: sizes, filters, counters. No transmit
 +    /// parameter is written.
 +    fn mac_init(&self, hw: &mut impl Hw) {
-+        rmw(hw, Epon(XGPCS_REG_0C0), 0, mask(13, 8));
++        rmw(hw, Epon(XGPCS_LINK_DETECT_CFG), 0, mask(13, 8));
++        // Receive bus not swapped. Bit 3 would switch the descrambler off,
++        // and with it the whole receiver: it stays clear.
 +        hw.wr(Epon(XGPCS_RX_CTRL), 0x5000);
-+        hw.wr(Epon(TIME_REG_308), 0x0059_0048);
-+        hw.wr(Epon(TIME_REG_30C), 0x0018_0016);
-+        rmw(hw, Epon(XMAC_REG_0B8), mask(16, 0), 0x1_0006);
-+        rmw(hw, Epon(XMAC_CNT_CTRL_0), 0, bit(17));
-+        rmw(hw, Epon(XMAC_CNT_CTRL_1), 0, bit(17));
++        hw.wr(Epon(TIME_RTT_COMP_RX), 0x0059_0048);
++        hw.wr(Epon(TIME_RTT_COMP_TX), 0x0018_0016);
++        rmw(hw, Epon(XMAC_RX_TIME_ADJUST), mask(16, 0), 0x1_0006);
++        // The counters of MPCP frames: cleared once, then counting the
++        // frames of every LLID. The clear bit is not left set: held, it may
++        // keep them at zero.
++        for reg in [XMAC_RX_COUNT_CTRL, XMAC_TX_COUNT_CTRL] {
++            rmw(
++                hw,
++                Epon(reg),
++                COUNT_LLID | COUNT_LATCH | COUNT_MATCH,
++                COUNT_CLEAR,
++            );
++            rmw(hw, Epon(reg), COUNT_CLEAR, 0);
++        }
 +        rmw(
 +            hw,
 +            Epon(XMAC_RX_CFG),
@@ -1063,7 +1548,8 @@ index 000000000..cfbf8dfc3
 +            XMAC_RX_FLOWCTRL | 0x3000 << 17,
 +        );
 +        rmw(hw, Epon(XMAC_RX_DROP), XMAC_RX_DROP_OAM_SEC, XMAC_RX_DROP_ALL);
-+        hw.wr(Epon(MIB_MODE), 0);
++        // Counters are not cleared when read.
++        rmw(hw, Epon(MIB_CTL), bit(0), 0);
 +
 +        // Downstream FEC decoder on, upstream encoder off; no decryption.
 +        rmw(hw, Epon(GLB_XGPCS_FEC_CFG), mask(5, 4), 2 << 4 | bit(0));
@@ -1108,7 +1594,6 @@ index 000000000..cfbf8dfc3
 +            mask(23, 16) | mask(7, 0),
 +            0x20 << 16 | 0x20,
 +        );
-+        rmw(hw, Epon(MPCP_LLID_NUM_CFG), mask(15, 11), 0x1f << 11);
 +        let bc = self.cfg.broadcast_index as u32 & 0x3f;
 +        rmw(
 +            hw,
@@ -1124,7 +1609,7 @@ index 000000000..cfbf8dfc3
 +    /// The downstream controller: every LLID index enters the forwarding
 +    /// engine as its own logical port, 0x20 + index.
 +    fn pdc_init(&self, hw: &mut impl Hw) -> Result<(), Error> {
-+        rmw(hw, Epon(GLB_STATIC_CFG), STATIC_B20, 0);
++        rmw(hw, Epon(GLB_STATIC_CFG), STATIC_PDC_THROTTLE_DIS, 0);
 +        rmw(hw, Epon(PDC_CTRL), 0, mask(2, 0));
 +        for entry in 0..PDC_MAP_ENTRIES {
 +            let index = entry & 0x3f;
@@ -1141,36 +1626,24 @@ index 000000000..cfbf8dfc3
 +        Ok(())
 +    }
 +
-+    /// The serdes: register reset, analog profile, clocks, lane reset, bit
-+    /// order. The burst enable stays off and its polarity is the board's,
-+    /// whatever the profile says.
++    /// The serdes: register reset, gates, analog profile, clocks, lane
++    /// reset, bit order. Its burst-enable output stays released, and the
++    /// polarity select, the output stage and the test modes are the
++    /// driver's: a profile cannot change them.
 +    fn serdes_init(&self, hw: &mut impl Hw, profile: &[u32]) -> Result<(), Error> {
 +        rmw(hw, Soc(SOC_PON_CNTL), PON_CNTL_SERDES_REG_RST_N, 0);
 +        hw.sleep_ms(1);
 +        rmw(hw, Soc(SOC_PON_CNTL), 0, PON_CNTL_SERDES_REG_RST_N);
 +        hw.sleep_ms(100);
++        self.close_gates(hw);
 +
-+        let polarity = if self.cfg.burst_polarity {
-+            PSDS_BURST_POLARITY
-+        } else {
-+            0
-+        };
-+        rmw(
-+            hw,
-+            Epon(PSDS_PAGE + PSDS_TX_CFG),
-+            PSDS_BURST_POLARITY,
-+            polarity,
-+        );
 +        for pair in profile.chunks_exact(2) {
-+            let (off, mut v) = (pair[0], pair[1]);
-+            if off == PSDS_TX_CFG {
-+                v = (v & !PSDS_BURST_POLARITY) | polarity;
-+            }
-+            hw.wr(Epon(PSDS_PAGE + off), v);
++            let v = profile_word(pair[0], pair[1], self.cfg.burst_select);
++            hw.wr(Epon(PSDS_PAGE + pair[0]), v);
 +            hw.sleep_ms(1);
 +        }
 +
-+        rmw(hw, Soc(SOC_CLOCK_PON), CLOCK_PON_BURST_EN, CLOCK_PON_SERDES_EN);
++        rmw(hw, Soc(SOC_CLOCK_PON), 0, CLOCK_PON_SERDES_POWER);
 +        hw.sleep_ms(100);
 +        let mut ready = false;
 +        for _ in 0..POLL_TRIES {
@@ -1189,22 +1662,24 @@ index 000000000..cfbf8dfc3
 +        rmw(hw, Soc(SOC_PON_CNTL), 0, PON_CNTL_SERDES_RST_N);
 +        hw.sleep_ms(100);
 +
-+        // Bit order of the receive and transmit gearboxes.
++        // The whole gearbox register: the bit order of the receiver, and
++        // every test mode off.
 +        let order = match self.cfg.mode {
-+            Mode::Down10Up1 => 1 << 4,
++            Mode::Down10Up1 => 1 << GEARBOX_RX_ORDER_SHIFT,
 +            Mode::Sym10 => 0,
 +        };
-+        rmw(hw, Epon(PSDS_GEARBOX), mask(7, 4), order);
-+        Ok(())
++        hw.wr(Epon(PSDS_GEARBOX), order);
++        self.close_gates(hw);
++        self.check_dark(hw)
 +    }
 +
 +    /// Restarts the receiver of the serdes after a loss of synchronisation.
 +    fn serdes_restart(&self, hw: &mut impl Hw) {
-+        rmw(hw, Epon(PSDS_RESTART_CTRL), 0, bit(11));
++        rmw(hw, Epon(PSDS_RX_CTRL), 0, PSDS_RX_POWER_DOWN);
 +        hw.sleep_ms(1);
-+        rmw(hw, Epon(PSDS_RESTART_CTRL), bit(11), bit(15));
++        rmw(hw, Epon(PSDS_RX_CTRL), PSDS_RX_POWER_DOWN, PSDS_RX_ENABLE);
 +        hw.sleep_ms(1);
-+        rmw(hw, Epon(PSDS_RESTART), 0, bit(0));
++        rmw(hw, Epon(PSDS_MONITOR_CTRL), 0, MONITOR_CLK156);
 +    }
 +
 +    // ---- Sessions ----
@@ -1341,7 +1816,9 @@ index 000000000..cfbf8dfc3
 +        self.session = None;
 +        self.go_dark(hw, Reason::Shutdown, ev);
 +        rmw(hw, Epon(XMAC_RX_CFG), XMAC_RX_ENA, 0);
-+        hw.pin(Pin::ModulePower, false);
++        self.cut_power(hw, Module::HeldOff);
++        rmw(hw, Soc(SOC_OPT_CTRL), OPT_STUCK_DETECT, 0);
++        self.detector = Detector::Off;
 +        self.phase = Phase::Down;
 +    }
 +
@@ -1359,13 +1836,13 @@ index 000000000..cfbf8dfc3
 +        if self.phase != Phase::Listening {
 +            // Down: the gates must still be closed.
 +            if self.audit(hw) != 0 {
-+                close_gates(hw);
++                self.close_gates(hw);
 +            }
 +            return;
 +        }
 +
 +        let mut audit = self.audit(hw);
-+        let tx_frames = hw.rd(Epon(XMAC_CTRL_FRAMES_TX));
++        let watch = read_watch(hw);
 +        let reg_map = hw.rd(Epon(MPCP_REG_BITMAP));
 +        if self.linger_ticks > 0 {
 +            self.linger_ticks -= 1;
@@ -1373,10 +1850,13 @@ index 000000000..cfbf8dfc3
 +                self.linger = 0;
 +                self.linger_ticks = 0;
 +            }
-+        } else if self.armed.is_none() && tx_frames != self.tx_frames {
-+            audit |= AUDIT_TX_COUNTER;
++        } else if self.armed.is_none() {
++            audit |= watch.moved(&self.watch);
 +        }
-+        self.tx_frames = tx_frames;
++        self.watch = watch;
++        if self.laser_stuck(hw) {
++            audit |= AUDIT_LASER_STUCK;
++        }
 +        let allowed = self.armed.map_or(0, |i| bit(i as u32)) | self.linger;
 +        if reg_map & !allowed != 0 {
 +            audit |= AUDIT_REGISTERED;
@@ -1411,25 +1891,31 @@ index 000000000..cfbf8dfc3
 +                (lo >> 8) as u8,
 +                lo as u8,
 +            ];
-+            // The 10G PCS wants the address of the OLT too.
++            // The seed of the transmit scrambler of the 10G PCS is derived
++            // from the address of the OLT, as the software in service does.
 +            let o = &self.olt;
 +            rmw(
 +                hw,
-+                Epon(XGPCS_OLT_MAC_HI),
++                Epon(XGPCS_TX_SEED_1),
 +                mask(15, 0),
 +                (o[0] as u32) << 8 | o[1] as u32,
 +            );
 +            hw.wr(
-+                Epon(XGPCS_OLT_MAC_LO),
++                Epon(XGPCS_TX_SEED_0),
 +                u32::from_be_bytes([o[2], o[3], o[4], o[5]]),
 +            );
++            // Forget the REGISTER frame of this registration: the next one
++            // the OLT sends takes it back.
++            hw.wr(Epon(MPCP_IRQ_STATUS), u32::MAX);
 +            ev.push(Event::Registered {
 +                index,
 +                llid: self.llid,
 +            });
 +        } else {
 +            // Lost: nothing re-arms on its own.
-+            let remote = hw.rd(Epon(MPCP_IRQ_STATUS)) & MPCP_IRQ_REMOTE_DEREG != 0;
++            // A REGISTER frame received since the registration: the OLT
++            // took it back.
++            let remote = hw.rd(Epon(MPCP_IRQ_STATUS)) & MPCP_IRQ_REGISTER_RX != 0;
 +            hw.wr(Epon(MPCP_IRQ_STATUS), u32::MAX);
 +            ev.push(Event::Deregistered { index, remote });
 +            self.go_dark(hw, Reason::Deregistered, ev);
@@ -1440,7 +1926,7 @@ index 000000000..cfbf8dfc3
 +        let serdes = hw.rd(Epon(PSDS_STATUS));
 +        let signal = serdes & PSDS_LOS == 0;
 +        let link = signal
-+            && serdes & PSDS_SYNC != 0
++            && serdes & PSDS_BER_NOTIFY != 0
 +            && hw.rd(Epon(GLB_STATUS)) & STATUS_PCS_SYNC_XG != 0;
 +        if link != self.link {
 +            self.link = link;
@@ -1480,6 +1966,8 @@ index 000000000..cfbf8dfc3
 +            olt: self.olt,
 +            encrypted: self.encrypted,
 +            traffic: self.traffic,
++            module: self.module,
++            detector: self.detector,
 +        }
 +    }
 +
@@ -1519,16 +2007,32 @@ index 000000000..cfbf8dfc3
 +        Ok(())
 +    }
 +
-+    /// Opens the laser gates, innermost first, the pin of the module last.
++    /// Opens the gates of the transmit path in the reverse order of their
++    /// closing: the sources first, the lines to the module after them, the
++    /// pin of the module last.
 +    #[cfg(CONFIG_CORTINA_SATURN_EPON_TX)]
 +    fn open_laser(&mut self, hw: &mut impl Hw) {
 +        self.laser = true;
-+        match self.cfg.mode {
-+            Mode::Down10Up1 => rmw(hw, Epon(MAC1G_TX_CFG), 0, MAC1G_TX_ENA),
-+            Mode::Sym10 => rmw(hw, Epon(XMAC_TX_CFG), XMAC_RX2TX_LOOPBACK, XMAC_TX_ENA),
++        if self.cfg.mode == Mode::Sym10 {
++            // Transmit side of the 10G PCS as the software in service sets
++            // it: bus not swapped, laser control delay of 2.
++            rmw(
++                hw,
++                Epon(XGPCS_TX_CTRL),
++                XGPCS_TX_BUS_SWAP | XGPCS_TX_LASER_DELAY,
++                2 << 16,
++            );
 +        }
-+        rmw(hw, Soc(SOC_CLOCK_PON), 0, CLOCK_PON_BURST_EN);
-+        rmw(hw, Epon(GLB_MISC_CTRL), MISC_LASER_OFF, 0);
++        for g in GATES.iter().rev() {
++            if g.level != Level::Transmitter {
++                continue;
++            }
++            if let Some(open) = self.open_value(g) {
++                if gate_live(hw, g) {
++                    rmw(hw, g.reg, g.mask, open);
++                }
++            }
++        }
 +        hw.pin(Pin::TxDisable, false);
 +    }
 +
@@ -1561,18 +2065,25 @@ index 000000000..cfbf8dfc3
 +        }
 +
 +        // Nothing left in the upstream queues from an earlier life.
-+        rmw(hw, Soc(SOC_PON_CNTL), PON_CNTL_PUC_RST_N, 0);
++        rmw(hw, Soc(SOC_PON_CNTL), PON_CNTL_PUC_RUN, 0);
 +        hw.sleep_ms(10);
-+        rmw(hw, Soc(SOC_PON_CNTL), 0, PON_CNTL_PUC_RST_N);
++        rmw(hw, Soc(SOC_PON_CNTL), 0, PON_CNTL_PUC_RUN);
 +        hw.sleep_ms(10);
 +
 +        self.armed = Some(index);
 +        self.open_laser(hw);
++        // The discovery synchronisation time the software in service uses
++        // with a single LLID.
++        rmw(hw, Epon(MPCP_SYNC_TIME_CFG), mask(15, 11), 0x1f << 11);
 +        rmw(
 +            hw,
 +            Epon(MPCP_CFG1),
-+            CFG1_GRANT_DIS | CFG1_DIRECT_REGISTRATION,
-+            CFG1_REGISTER_PERMIT,
++            CFG1_LLID_EN
++                | CFG1_CLR_PERMIT
++                | CFG1_DIS_GRANTING
++                | CFG1_DIRECT_REGISTRATION
++                | CFG1_REGISTRATION_INIT,
++            CFG1_LLID_EN,
 +        );
 +        hw.wr(Epon(MPCP_OFFLINE), !bit(index as u32));
 +        hw.wr(Epon(MPCP_IRQ_STATUS), u32::MAX);
@@ -1631,8 +2142,10 @@ index 000000000..cfbf8dfc3
 +        if !on {
 +            self.session(hw, owner, now, ev)?;
 +            hw.pin(Pin::TxDisable, true);
-+            for g in GATES.iter().filter(|g| g.level == Level::Laser) {
-+                rmw(hw, g.reg, g.mask, g.dark);
++            for g in GATES.iter().filter(|g| g.level == Level::Transmitter) {
++                if gate_live(hw, g) {
++                    rmw(hw, g.reg, g.mask, self.dark_value(g));
++                }
 +            }
 +            self.laser = false;
 +            let audit = self.audit(hw);
@@ -1880,20 +2393,123 @@ index 000000000..cfbf8dfc3
 +    done
 +}
 +
-+/// A serdes profile is a list of pairs (offset, value) for the analog
-+/// registers of the serdes page.
-+pub(crate) fn profile_valid(profile: &[u32]) -> bool {
-+    profile.len() % 2 == 0
-+        && profile
-+            .chunks_exact(2)
-+            .all(|p| p[0] < PSDS_PROFILE_END && p[0] % 4 == 0)
++/// Reads the three counters that tell a transmission.
++fn read_watch(hw: &mut impl Hw) -> TxWatch {
++    TxWatch {
++        ctrl_frames: hw.rd(Epon(XMAC_CTRL_FRAMES_TX)),
++        bursts: hw.rd(Epon(GLB_BURST_COUNT)),
++        mpcp_frames: hw.rd(Epon(MPCP_TX_PKTS)),
++    }
++}
++
++impl TxWatch {
++    /// The audit bits of the counters that differ from `last`.
++    fn moved(&self, last: &TxWatch) -> u32 {
++        let mut audit = 0;
++        if self.ctrl_frames != last.ctrl_frames {
++            audit |= AUDIT_TX_COUNTER;
++        }
++        if self.bursts != last.bursts {
++            audit |= AUDIT_BURST_COUNTER;
++        }
++        if self.mpcp_frames != last.mpcp_frames {
++            audit |= AUDIT_MPCP_TX;
++        }
++        audit
++    }
++}
++
++/// The bits of each register of the analog page of the serdes, by word
++/// index, as the register list of the SoC defines them. A list of settings
++/// may only write those: a bit without a role, or an offset beyond the page,
++/// is refused. One entry is wider than the register list says: the two
++/// equaliser thresholds at 0x16c take six bits each in the settings in
++/// service on these boards.
++const PSDS_ANALOG_BITS: [u16; 128] = [
++    0x0001, 0xff74, 0xdf3f, 0x1f5f, 0xffff, 0x7fef, 0xffff, 0x7fff,
++    0x1fff, 0x337d, 0xffff, 0x8000, 0xffff, 0x0f0f, 0x3fff, 0x003f,
++    0xffff, 0x00ff, 0xffff, 0x0073, 0xffff, 0xffff, 0x07ff, 0xffff,
++    0xfff7, 0x7f3f, 0x1f5f, 0xffff, 0xff0f, 0xffff, 0x7fff, 0x1fff,
++    0x03ff, 0x7f1f, 0x7f7f, 0x0fff, 0x0037, 0x00ff, 0x0ffd, 0x003f,
++    0x7f7f, 0x7fff, 0x1fff, 0x337d, 0xffff, 0x03ff, 0xfff7, 0x1fff,
++    0x3fff, 0x17ff, 0x3fff, 0x07ff, 0x773f, 0x17ff, 0x7fff, 0x71ff,
++    0x07ff, 0x3fff, 0xffff, 0x3f0f, 0xffff, 0xffff, 0xf377, 0xffff,
++    0x3ff7, 0x1f1f, 0xff7f, 0xffff, 0xffff, 0x0fff, 0xffff, 0x3f3f,
++    0x3f3f, 0x3f3f, 0x3fff, 0x1f1f, 0x1f1f, 0x1f1f, 0x7f7f, 0x3fff,
++    0x7fff, 0x7f3f, 0x7f7f, 0xff1f, 0x0fff, 0xffff, 0x7fff, 0x7777,
++    0x0fff, 0x001f, 0x3f1f, 0x3f3f, 0x7fff, 0x003f, 0x7f7f, 0x3f3f,
++    0x3f3f, 0x3f3f, 0x1f3f, 0x1f1f, 0x1f1f, 0x1f1f, 0x1f1f, 0x1f1f,
++    0x001f, 0x007f, 0xf71f, 0xffff, 0x3f3f, 0xffff, 0xffff, 0xc00f,
++    0x0003, 0xffe3, 0x3fff, 0xffff, 0x0fff, 0xffff, 0xffc7, 0xff7d,
++    0x3fff, 0xffff, 0x0fff, 0xffc0, 0x007f, 0xff33, 0x3fff, 0xfff1,
++];
++
++/// Bits of the analog page that are defined and that a list may not set, by
++/// offset: test enables of the clock reference, of the two PLLs, of the
++/// receiver and of its equaliser, of the impedance calibration, and the
++/// test, override and forcing bits of the transmitter.
++const PROFILE_REFUSED: [(u32, u32); 7] = [
++    (0x000, bit(0)),
++    (0x014, bit(14)),
++    (0x04c, bit(4)),
++    (0x060, bit(4)),
++    (PSDS_TX_ANALOG, PSDS_TX_ANALOG_TESTS),
++    (0x094, bit(5) | bit(15)),
++    (0x0b8, bit(2)),
++];
++
++/// What a list of settings may write at `off`: nothing outside the analog
++/// page, nothing the register list does not define, no test bit.
++fn profile_allowed(off: u32) -> u32 {
++    if off >= PSDS_PROFILE_END || off % 4 != 0 {
++        return 0;
++    }
++    let refused = PROFILE_REFUSED
++        .iter()
++        .find(|r| r.0 == off)
++        .map_or(0, |r| r.1);
++    PSDS_ANALOG_BITS[(off / 4) as usize] as u32 & !refused
++}
++
++/// Checks a serdes profile: a list of pairs (offset, value) for the analog
++/// registers of the serdes page, and for nothing else. It is a white list:
++/// a pair passes only if its offset is a register of the analog page, its
++/// value only sets bits that have a role there and are not test, override
++/// or forcing bits, and, for the burst-enable output stage, if the value is
++/// the one the driver programs for the polarity select of the board. An odd
++/// length is refused as well.
++pub(crate) fn profile_check(profile: &[u32], select: u8) -> Result<(), Error> {
++    if profile.len() % 2 != 0 {
++        return Err(Error::Invalid);
++    }
++    for pair in profile.chunks_exact(2) {
++        let (off, v) = (pair[0], pair[1]);
++        let ok = off < PSDS_PROFILE_END
++            && off % 4 == 0
++            && v & !profile_allowed(off) == 0
++            && (off != PSDS_BURST_STAGE || v == burst_stage(select));
++        if !ok {
++            return Err(Error::Profile(off));
++        }
++    }
++    Ok(())
++}
++
++/// The value written for a pair of a profile: whatever was checked, the
++/// bits that belong to the driver are the driver's.
++fn profile_word(off: u32, v: u32, select: u8) -> u32 {
++    match off {
++        PSDS_BURST_STAGE => burst_stage(select),
++        PSDS_TX_ANALOG => v & !PSDS_TX_ANALOG_TESTS,
++        _ => v,
++    }
 +}
 diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
 new file mode 100644
-index 000000000..5885cad93
+index 000000000..0d8877929
 --- /dev/null
 +++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
-@@ -0,0 +1,1103 @@
+@@ -0,0 +1,1922 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +//! Host tests of the EPON state machine against a simulated register file.
@@ -1902,15 +2518,23 @@ index 000000000..5885cad93
 +//! with `--cfg CONFIG_CORTINA_SATURN_EPON_TX`.
 +//!
 +//! The simulated hardware keeps two judgements of its own, written from the
-+//! description of the transmit gates and not from the driver:
++//! description of the transmit path and not from the driver:
 +//!
-+//! - [`Sim::light`]: could the laser fire with the registers as they are;
-+//!   evaluated after every single write, and remembered;
++//! - [`Sim::light`]: could the laser fire with the registers, the lines and
++//!   the board as they are; evaluated after every single write, and
++//!   remembered;
 +//! - [`Sim::dark`]: is every gate closed, the pin asserted and the engine
 +//!   routed to the sink.
 +//!
-+//! It can also make any indirect access hang, hold a gate open against the
-+//! writes of the driver, and come out of reset with every gate open.
++//! The judgement of light knows what a gate is worth: a released output
++//! leaves the line to the pull resistors of the simulated [`Board`], and a
++//! dedicated pin only matters on a board that routes it. It also assumes the
++//! worst of every continuous or test mode.
++//!
++//! The simulation can make any indirect access hang, hold a gate open
++//! against the writes of the driver, come out of reset as a running system
++//! leaves the block, keep a transmit counter at zero, and be a board whose
++//! pull resistors turn the laser on.
 +
 +extern crate std;
 +
@@ -1922,6 +2546,8 @@ index 000000000..5885cad93
 +const OLT: [u8; 6] = [0x00, 0x00, 0x5e, 0x00, 0x53, 0xfe];
 +const LLID: u16 = 0x1234;
 +const OWNER: u32 = 100;
++/// Polarity select of the simulated boards.
++const SELECT: u8 = 2;
 +
 +/// Registers whose top or bottom bit is a busy flag of an indirect access.
 +const COMMANDS: [(u32, u32); 8] = [
@@ -1935,15 +2561,60 @@ index 000000000..5885cad93
 +    (0x8000, 1 << 31),
 +];
 +
++/// What the detector of the SoC watches on a board.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum Watched {
++    /// Nothing: its input is not wired.
++    Nothing,
++    /// The laser: it fires when light leaves the module outside a grant.
++    Laser,
++    /// A line that is high whatever the laser does.
++    High,
++}
++
++/// The wiring between the SoC and the optical module.
++#[derive(Clone, Copy, Debug)]
++struct Board {
++    /// A burst-enable line the SoC releases reads as a burst at the module.
++    released_burst_lights: bool,
++    /// A transmit-disable line the SoC releases disables the module.
++    released_tx_disable_holds: bool,
++    /// The polarity select for which the driven burst-enable line is
++    /// inactive while the MAC is idle.
++    burst_select: u8,
++    /// The dedicated power-down pins of the SoC reach the module.
++    power_down_wired: bool,
++    detector: Watched,
++}
++
++impl Board {
++    /// A board that is dark while the outputs are released.
++    const SOUND: Board = Board {
++        released_burst_lights: false,
++        released_tx_disable_holds: true,
++        burst_select: SELECT,
++        power_down_wired: false,
++        detector: Watched::Nothing,
++    };
++    /// A board whose pull resistors turn the laser on.
++    const LIT_WHEN_RELEASED: Board = Board {
++        released_burst_lights: true,
++        released_tx_disable_holds: false,
++        ..Board::SOUND
++    };
++}
++
 +struct Sim {
 +    epon: HashMap<u32, u32>,
 +    soc: HashMap<u32, u32>,
++    board: Board,
 +    has_tx_disable: bool,
 +    has_power: bool,
 +    tx_disable: bool,
 +    power: bool,
 +    egress: u32,
-+    /// Gates open at reset, as a vendor driver leaves them.
++    /// The block leaves reset the way a running system leaves it: outputs
++    /// driven, transmitters enabled, registration permitted.
 +    hostile_reset: bool,
 +    /// The n-th indirect access from now never completes.
 +    hang_at: Option<usize>,
@@ -1967,13 +2638,30 @@ index 000000000..5885cad93
 +    psds: u32,
 +    pcs: u32,
 +    core_resets: u32,
++    /// The counter of MPCP frames of the MAC never counts.
++    blind_counter: bool,
++}
++
++/// Reset values of the registers of the serdes that matter here.
++fn serdes_reset(off: u32) -> u32 {
++    match off - PSDS_PAGE {
++        PSDS_TX_ANALOG => 0x50,
++        PSDS_BURST_STAGE => 0x25,
++        0x218 => 0x450,
++        _ => 0,
++    }
 +}
 +
 +impl Sim {
 +    fn new() -> Self {
++        Self::on(Board::SOUND)
++    }
++
++    fn on(board: Board) -> Self {
 +        let mut s = Self {
 +            epon: HashMap::new(),
 +            soc: HashMap::new(),
++            board,
 +            has_tx_disable: false,
 +            has_power: true,
 +            tx_disable: false,
@@ -1994,15 +2682,28 @@ index 000000000..5885cad93
 +            psds: 0x5c01,
 +            pcs: 0,
 +            core_resets: 0,
++            blind_counter: false,
 +        };
 +        s.reset_block();
 +        s
++    }
++
++    fn serdes_page(off: u32) -> bool {
++        off >= PSDS_PAGE
++    }
++
++    fn serdes_regs_live(&self) -> bool {
++        self.s(SOC_PON_CNTL) & PON_CNTL_SERDES_REG_RST_N != 0
 +    }
 +
 +    fn e(&self, off: u32) -> u32 {
 +        match off {
 +            PSDS_STATUS => self.psds,
 +            GLB_STATUS => self.pcs,
++            _ if Self::serdes_page(off) => match self.epon.get(&off) {
++                Some(v) if self.serdes_regs_live() => *v,
++                _ => serdes_reset(off),
++            },
 +            _ => *self.epon.get(&off).unwrap_or(&0),
 +        }
 +    }
@@ -2011,19 +2712,38 @@ index 000000000..5885cad93
 +        *self.soc.get(&off).unwrap_or(&0)
 +    }
 +
++    fn read(&self, reg: Reg) -> u32 {
++        match reg {
++            Epon(o) => self.e(o),
++            Soc(o) => self.s(o),
++        }
++    }
++
++    /// Changes bits of a register behind the back of the driver.
++    fn poke(&mut self, reg: Reg, xor: u32) {
++        let v = self.read(reg) ^ xor;
++        match reg {
++            Epon(o) => self.epon.insert(o, v),
++            Soc(o) => self.soc.insert(o, v),
++        };
++    }
++
 +    /// The EPON block leaves reset.
 +    fn reset_block(&mut self) {
-+        self.epon.clear();
++        self.epon.retain(|off, _| Self::serdes_page(*off));
 +        self.keys.clear();
 +        self.epon.insert(SEC_SA_READY, 1);
 +        if self.hostile_reset {
-+            // Everything a vendor driver leaves open once it is up, short of
-+            // starting a registration.
++            // Everything a running system leaves open, short of starting a
++            // registration: outputs driven, optical power on.
 +            self.epon.insert(GLB_MISC_CTRL, 0);
 +            self.epon.insert(MAC1G_TX_CFG, MAC1G_TX_ENA);
 +            self.epon.insert(XMAC_TX_CFG, XMAC_TX_ENA);
-+            self.epon.insert(MPCP_CFG1, CFG1_REGISTER_PERMIT);
++            self.epon.insert(MPCP_CFG1, CFG1_LLID_EN);
 +            self.epon.insert(MPCP_OFFLINE, 0);
++        } else {
++            // Outputs released, power-down polarity set, permission off.
++            self.epon.insert(GLB_MISC_CTRL, 0x0002_0023);
 +        }
 +    }
 +
@@ -2032,13 +2752,83 @@ index 000000000..5885cad93
 +        self.s(SOC_PON_CNTL) & rst == rst
 +    }
 +
++    fn mac_live(&self) -> bool {
++        self.s(SOC_EPON_CNTL) & EPON_CNTL_RESETS == EPON_CNTL_RESETS
++    }
++
 +    fn mac_tx(&self) -> bool {
-+        let x = self.e(XMAC_TX_CFG);
-+        let enabled = match self.mode {
++        match self.mode {
 +            Mode::Down10Up1 => self.e(MAC1G_TX_CFG) & MAC1G_TX_ENA != 0,
-+            Mode::Sym10 => x & XMAC_TX_ENA != 0,
++            Mode::Sym10 => self.e(XMAC_TX_CFG) & XMAC_TX_ENA != 0,
++        }
++    }
++
++    /// The MPCP engine may be granted a window, or take one.
++    fn mpcp_active(&self) -> bool {
++        let cfg1 = self.e(MPCP_CFG1);
++        let wants = self.e(MPCP_REG_START) & 1 != 0
++            || cfg1 & (CFG1_DIRECT_REGISTRATION | CFG1_REGISTRATION_INIT) != 0;
++        self.e(MPCP_REG_BITMAP) != 0
++            || (wants
++                && cfg1 & CFG1_LLID_EN != 0
++                && cfg1 & (CFG1_CLR_PERMIT | CFG1_DIS_GRANTING) == 0)
++    }
++
++    /// The MAC asks for a burst.
++    fn burst_source(&self) -> bool {
++        let ethernet = self.s(SOC_EPON_CNTL) & EPON_CNTL_ETHERNET_MODE != 0;
++        self.mac_live() && self.mac_tx() && (self.mpcp_active() || ethernet)
++    }
++
++    /// A continuous or test mode is on somewhere: assumed to light the
++    /// laser whatever the lines to the module.
++    fn continuous(&self) -> bool {
++        let mac = self.mac_live()
++            && (self.e(GLB_STATIC_CFG) & STATIC_LASER_ALWAYS_ON != 0
++                || self.e(XMAC_TX_CFG) & (XMAC_RX2TX_LOOPBACK | XMAC_TX_BURST_TEST) != 0
++                || self.e(XGPCS_TX_CTRL) & XGPCS_TX_TESTS != 0);
++        let serdes = self.serdes_alive()
++            && (self.e(PSDS_GEARBOX) & GEARBOX_TX_TESTS != 0
++                || self.e(PSDS_PATTERN_CTRL) & PATTERN_TX != 0
++                || self.e(PSDS_PAGE + PSDS_TX_ANALOG) & PSDS_TX_ANALOG_TESTS != 0);
++        mac || serdes
++    }
++
++    /// A polarity of the laser control is not the one of the board.
++    fn polarity_wrong(&self) -> bool {
++        let stage = self.e(PSDS_PAGE + PSDS_BURST_STAGE) & PSDS_BURST_STAGE_ALL;
++        stage != burst_stage(self.board.burst_select)
++            || self.e(GLB_STATIC_CFG) & STATIC_LASER_POLARITY != 0
++            || self.e(MAC1G_TX_CFG) & MAC1G_LASER_POLARITY != 0
++            || (self.mode == Mode::Sym10
++                && self.e(XGPCS_TX_CTRL) & XGPCS_TX_LASER_POLARITY == 0)
++    }
++
++    /// The burst-enable line as the module sees it.
++    fn burst_line(&self) -> bool {
++        let driven = self.serdes_alive()
++            && self.mac_live()
++            && self.s(SOC_CLOCK_PON) & CLOCK_PON_BEN_OEN != 0
++            && self.e(GLB_MISC_CTRL) & MISC_TX_BURST_OEN == 0;
++        if driven {
++            self.burst_source() != self.polarity_wrong()
++        } else {
++            self.board.released_burst_lights
++        }
++    }
++
++    /// The module is disabled by its transmit-disable line or by a
++    /// power-down pin.
++    fn held_by_lines(&self) -> bool {
++        let misc = self.e(GLB_MISC_CTRL);
++        let tx_disable = if self.mac_live() && misc & MISC_TX_DIS_OEN == 0 {
++            false
++        } else {
++            self.board.released_tx_disable_holds
 +        };
-+        enabled || x & XMAC_RX2TX_LOOPBACK != 0
++        let down = (misc & MISC_DIS_OPT_POWER != 0) != (misc & MISC_DIS_OPT_POWER_POLARITY != 0)
++            || self.s(SOC_OPT_CTRL) & OPT_TX_POWER_DOWN != 0;
++        tx_disable || (self.board.power_down_wired && down)
 +    }
 +
 +    /// Could light leave the module with the registers as they are.
@@ -2048,31 +2838,34 @@ index 000000000..5885cad93
 +        if !powered || pin_off {
 +            return false;
 +        }
-+        let misc = self.e(GLB_MISC_CTRL);
-+        let always_on = self.e(GLB_STATIC_CFG) & STATIC_LASER_ALWAYS_ON != 0;
-+        let burst_path = misc & MISC_LASER_OFF == 0
-+            && self.s(SOC_CLOCK_PON) & CLOCK_PON_BURST_EN != 0
-+            && self.mac_tx()
-+            && self.serdes_alive();
-+        let cfg1 = self.e(MPCP_CFG1);
-+        let mpcp = self.e(MPCP_REG_BITMAP) != 0
-+            || (self.e(MPCP_REG_START) & 1 != 0
-+                && cfg1 & CFG1_REGISTER_PERMIT != 0
-+                && cfg1 & CFG1_GRANT_DIS == 0);
-+        let ethernet = self.s(SOC_EPON_CNTL) & EPON_CNTL_ETHERNET_MODE != 0;
-+        always_on || (burst_path && (mpcp || ethernet))
++        self.continuous() || (!self.held_by_lines() && self.burst_line())
++    }
++
++    fn gate_live(&self, g: &Gate) -> bool {
++        match g.reg {
++            Soc(_) => true,
++            Epon(o) if Self::serdes_page(o) => self.serdes_regs_live(),
++            Epon(_) => self.mac_live(),
++        }
++    }
++
++    fn gate_dark(&self, g: &Gate) -> u32 {
++        if g.reg == Epon(PSDS_PAGE + PSDS_BURST_STAGE) {
++            burst_stage(SELECT)
++        } else {
++            g.dark
++        }
++    }
++
++    fn gate_closed(&self, g: &Gate) -> bool {
++        !self.gate_live(g) || self.read(g.reg) & g.mask == self.gate_dark(g)
 +    }
 +
 +    /// Every gate closed, at every level.
 +    fn dark(&self) -> bool {
-+        let gates = GATES.iter().all(|g| {
-+            let v = match g.reg {
-+                Epon(o) => self.e(o),
-+                Soc(o) => self.s(o),
-+            };
-+            v & g.mask == g.dark
-+        });
-+        gates && (!self.has_tx_disable || self.tx_disable) && self.egress == 0
++        GATES.iter().all(|g| self.gate_closed(g))
++            && (!self.has_tx_disable || self.tx_disable)
++            && self.egress == 0
 +    }
 +
 +    /// What the MPCP engine and the OLT do between two ticks.
@@ -2102,15 +2895,31 @@ index 000000000..5885cad93
 +                MPCP_OLT_MAC_LO,
 +                (OLT[3] as u32) << 16 | (OLT[4] as u32) << 8 | OLT[5] as u32,
 +            );
-+            let n = self.e(XMAC_CTRL_FRAMES_TX);
-+            self.epon.insert(XMAC_CTRL_FRAMES_TX, n + 2);
++            // A REGISTER frame came in, two frames went out in two bursts.
++            let irq = self.e(MPCP_IRQ_STATUS);
++            self.epon.insert(MPCP_IRQ_STATUS, irq | 3);
++            self.transmitted(2);
 +        }
 +    }
 +
-+    /// The OLT deregisters the ONU.
++    /// The MAC sent `n` frames.
++    fn transmitted(&mut self, n: u32) {
++        let counters: &[u32] = if self.blind_counter {
++            &[GLB_BURST_COUNT, MPCP_TX_PKTS]
++        } else {
++            &[XMAC_CTRL_FRAMES_TX, GLB_BURST_COUNT, MPCP_TX_PKTS]
++        };
++        for c in counters {
++            let v = self.e(*c);
++            self.epon.insert(*c, v + n);
++        }
++    }
++
++    /// The OLT deregisters the ONU: a REGISTER frame says so.
 +    fn olt_deregisters(&mut self) {
 +        self.epon.insert(MPCP_REG_BITMAP, 0);
-+        self.epon.insert(MPCP_IRQ_STATUS, 3);
++        let irq = self.e(MPCP_IRQ_STATUS);
++        self.epon.insert(MPCP_IRQ_STATUS, irq | 3);
 +    }
 +
 +    fn link_up(&mut self) {
@@ -2124,14 +2933,30 @@ index 000000000..5885cad93
 +        self.psds = 0x5c01;
 +        self.pcs = 0;
 +    }
++
++    fn note_light(&mut self) {
++        if self.light() {
++            self.lit = true;
++        }
++    }
 +}
 +
 +impl Hw for Sim {
 +    fn rd(&mut self, reg: Reg) -> u32 {
-+        match reg {
-+            Epon(o) => self.e(o),
-+            Soc(o) => self.s(o),
++        if reg == Soc(SOC_OPT_INTERRUPT) && self.s(SOC_OPT_CTRL) & OPT_STUCK_DETECT != 0 {
++            // The detector: a laser on outside any grant, or whatever the
++            // board wired there.
++            let stuck = match self.board.detector {
++                Watched::Nothing => false,
++                Watched::Laser => self.light() && !self.mpcp_active(),
++                Watched::High => true,
++            };
++            if stuck {
++                let v = self.s(SOC_OPT_INTERRUPT);
++                self.soc.insert(SOC_OPT_INTERRUPT, v | OPT_INT_STUCK_ON);
++            }
 +        }
++        self.read(reg)
 +    }
 +
 +    fn wr(&mut self, reg: Reg, mut v: u32) {
@@ -2144,6 +2969,10 @@ index 000000000..5885cad93
 +        match reg {
 +            Soc(o) => {
 +                let old = self.s(o);
++                if o == SOC_OPT_INTERRUPT {
++                    self.soc.insert(o, old & !v);
++                    return;
++                }
 +                self.soc.insert(o, v);
 +                if o == SOC_EPON_CNTL {
 +                    // The resets of the encryption core only clear it.
@@ -2157,9 +2986,16 @@ index 000000000..5885cad93
 +                        self.core_resets += 1;
 +                    }
 +                }
++                if o == SOC_PON_CNTL && v & PON_CNTL_SERDES_REG_RST_N == 0 {
++                    // The registers of the serdes go back to reset.
++                    self.epon.retain(|off, _| !Self::serdes_page(*off));
++                }
 +            }
 +            Epon(o) => {
 +                if o == PSDS_STATUS {
++                    return;
++                }
++                if Self::serdes_page(o) && !self.serdes_regs_live() {
 +                    return;
 +                }
 +                if o == MPCP_IRQ_STATUS {
@@ -2175,9 +3011,7 @@ index 000000000..5885cad93
 +                }
 +            }
 +        }
-+        if self.light() {
-+            self.lit = true;
-+        }
++        self.note_light();
 +    }
 +
 +    fn sleep_ms(&mut self, ms: u32) {
@@ -2190,9 +3024,7 @@ index 000000000..5885cad93
 +                if self.has_tx_disable {
 +                    self.tx_disable = asserted;
 +                }
-+                if self.light() {
-+                    self.lit = true;
-+                }
++                self.note_light();
 +                self.has_tx_disable
 +            }
 +            Pin::ModulePower => {
@@ -2202,9 +3034,7 @@ index 000000000..5885cad93
 +                    }
 +                    self.power = asserted;
 +                }
-+                if self.light() {
-+                    self.lit = true;
-+                }
++                self.note_light();
 +                self.has_power
 +            }
 +        }
@@ -2267,13 +3097,19 @@ index 000000000..5885cad93
 +    Config {
 +        mode: Mode::Down10Up1,
 +        mac: MAC,
-+        burst_polarity: true,
++        burst_select: SELECT,
++        dark_when_released: true,
++        detector: true,
 +        broadcast_index: 31,
 +        tx_allowed,
 +    }
 +}
 +
-+const PROFILE: [u32; 6] = [0x000, 0x1111, 0x090, 0x0040, 0x104, 0x2222];
++/// Analog settings, with the transmitter register and the burst-enable
++/// output stage as a unit in service reads them back.
++const PROFILE: [u32; 8] = [
++    0x004, 0x1444, 0x08c, 0x0050, 0x090, 0x0025, 0x104, 0x0202,
++];
 +
 +/// A port brought up on a simulated board with a signal.
 +fn listening(tx_allowed: bool) -> (Pon, Sim) {
@@ -2292,6 +3128,123 @@ index 000000000..5885cad93
 +    ev.iter().collect()
 +}
 +
++// ---- The gate table ----
++
++#[test]
++fn every_gate_says_what_it_is_worth() {
++    // Output enables and dedicated pins are closed like the rest but are
++    // not counted; everything else stops the transmit path inside the SoC.
++    let (held, board) = gate_counts();
++    assert_eq!((held, board), (12, 4));
++    assert_eq!(board_gates(), 0b1111);
++    for g in GATES.iter().filter(|g| g.level == Level::Mpcp) {
++        assert_eq!(g.hold, Hold::Logic, "{}", g.name);
++    }
++    // A dark value and an open value only use bits of the gate, and a gate
++    // that never opens has one value.
++    for g in &GATES {
++        assert_eq!(g.dark & !g.mask, 0, "{}", g.name);
++        if let Open::Laser(v, _) | Open::Armed(v) = g.open {
++            assert_eq!(v & !g.mask, 0, "{}", g.name);
++            assert_ne!(v, g.dark, "{}", g.name);
++        }
++    }
++    // No two gates share a bit, and the audit bits of the watch are above
++    // those of the gates.
++    for (n, a) in GATES.iter().enumerate() {
++        for b in &GATES[n + 1..] {
++            assert!(a.reg != b.reg || a.mask & b.mask == 0, "{} / {}", a.name, b.name);
++        }
++    }
++    assert!(GATES.len() <= AUDIT_TX_COUNTER.trailing_zeros() as usize);
++}
++
++/// A register file in which everything is open and a registration is
++/// granted: the worst a running system can leave.
++fn wide_open(board: Board) -> Sim {
++    let mut hw = Sim::on(board);
++    hw.power = true;
++    hw.soc.insert(SOC_EPON_CNTL, EPON_CNTL_RESETS | 2 << 16);
++    hw.soc.insert(SOC_PON_CNTL, 0x30f);
++    hw.soc.insert(SOC_CLOCK_PON, CLOCK_PON_BEN_OEN | CLOCK_PON_SERDES_POWER);
++    hw.epon.insert(MPCP_REG_START, 1);
++    hw.epon.insert(MPCP_REG_BITMAP, 1);
++    assert!(hw.light());
++    hw
++}
++
++fn close(hw: &mut Sim, which: impl Fn(&Gate) -> bool) {
++    for g in GATES.iter().filter(|g| which(g)) {
++        let dark = hw.gate_dark(g);
++        let v = (hw.read(g.reg) & !g.mask) | dark;
++        hw.wr(g.reg, v);
++    }
++}
++
++#[test]
++fn each_level_alone_keeps_the_fibre_silent() {
++    // The transmitter level alone, MPCP registered and granting, on the
++    // worst board: silent.
++    let mut hw = wide_open(Board::LIT_WHEN_RELEASED);
++    close(&mut hw, |g| g.level == Level::Transmitter && g.hold == Hold::Logic);
++    assert!(!hw.light());
++
++    // The MPCP level alone, both transmitters enabled and every output
++    // driven: silent. This is the state of a unit in service that waits
++    // for its first discovery window.
++    let mut hw = wide_open(Board::LIT_WHEN_RELEASED);
++    hw.epon.insert(MPCP_REG_BITMAP, 0);
++    close(&mut hw, |g| g.level == Level::Mpcp);
++    assert!(!hw.light());
++
++    // The supply of the module alone.
++    let mut hw = wide_open(Board::LIT_WHEN_RELEASED);
++    hw.pin(Pin::ModulePower, false);
++    assert!(!hw.light());
++
++    // The transmit-disable pin of the module alone, where a board has it.
++    let mut hw = wide_open(Board::LIT_WHEN_RELEASED);
++    hw.has_tx_disable = true;
++    hw.pin(Pin::TxDisable, true);
++    assert!(!hw.light());
++}
++
++#[test]
++fn released_outputs_and_pins_are_no_restraint_of_their_own() {
++    let board_only = |g: &Gate| g.hold != Hold::Logic;
++
++    // On a sound board they do hold the laser off...
++    let mut hw = wide_open(Board::SOUND);
++    close(&mut hw, board_only);
++    assert!(!hw.light());
++
++    // ...on a board whose pull resistors are the other way round they turn
++    // it on, with every one of them closed and read back...
++    let mut hw = wide_open(Board::LIT_WHEN_RELEASED);
++    close(&mut hw, board_only);
++    assert!(GATES.iter().filter(|g| board_only(g)).all(|g| hw.gate_closed(g)));
++    assert!(hw.light());
++
++    // ...even with nothing asking for a burst.
++    let mut hw = wide_open(Board::LIT_WHEN_RELEASED);
++    close(&mut hw, |_| true);
++    assert!(hw.dark() && hw.light());
++
++    // The dedicated power-down pins only count on a board that routes
++    // them, which nothing says of any board.
++    let mut hw = wide_open(Board {
++        power_down_wired: true,
++        ..Board::LIT_WHEN_RELEASED
++    });
++    close(&mut hw, |g| g.hold == Hold::Pin);
++    assert!(!hw.light());
++    // With the polarity bit of reset, the same "power-down" bit would be
++    // the level that powers the transmitter.
++    hw.poke(Epon(GLB_MISC_CTRL), MISC_DIS_OPT_POWER_POLARITY);
++    hw.poke(Soc(SOC_OPT_CTRL), OPT_TX_POWER_DOWN);
++    assert!(hw.light());
++}
++
 +// ---- Receive-only bring-up ----
 +
 +#[test]
@@ -2305,6 +3258,10 @@ index 000000000..5885cad93
 +    assert!(!hw.lit, "the laser could have fired during bring-up");
 +    assert!(hw.power && !hw.powered_open);
 +    assert_eq!(pon.audit(&mut hw), 0);
++    let st = pon.status(&mut hw);
++    assert!(st.up);
++    assert_eq!(st.module, Module::On);
++    assert_eq!(st.detector, Detector::Watching);
 +
 +    // The receiver is on, the station address is the unit's.
 +    assert_ne!(hw.e(XMAC_RX_CFG) & XMAC_RX_ENA, 0);
@@ -2320,22 +3277,34 @@ index 000000000..5885cad93
 +    assert_eq!(hw.pdc[&31].1 >> 9 & 0x3f, 0x3f);
 +    assert_eq!(hw.pdc[&(64 + 31)], hw.pdc[&31]);
 +    assert_eq!(hw.pdc[&40].1 >> 9 & 0x3f, 0x20);
-+    // The profile is applied, but the burst polarity is the board's.
-+    assert_eq!(hw.e(PSDS_PAGE), 0x1111);
-+    assert_eq!(hw.e(PSDS_PAGE + 0x104), 0x2222);
-+    assert_eq!(hw.e(PSDS_PAGE + PSDS_TX_CFG), 0x0040 | PSDS_BURST_POLARITY);
-+    // No register of the transmit side of the MAC was written with
-+    // anything but a gate value.
++    // The profile is applied.
++    assert_eq!(hw.e(PSDS_PAGE + 0x004), 0x1444);
++    assert_eq!(hw.e(PSDS_PAGE + 0x104), 0x0202);
++    assert_eq!(hw.e(PSDS_PAGE + PSDS_BURST_STAGE), 0x25);
++    // The gearbox holds the bit order of the receiver and nothing else.
++    assert_eq!(hw.e(PSDS_GEARBOX), 1 << 4);
++    // The counters of MPCP frames are not left with their clear bit set,
++    // and count every LLID.
++    assert_eq!(hw.e(XMAC_TX_COUNT_CTRL), 0);
++    assert_eq!(hw.e(XMAC_RX_COUNT_CTRL), 0);
++    // The power-down polarity is the one of the configuration in service,
++    // not the one of reset; the hardware action of the detector is off.
++    assert_eq!(hw.e(GLB_MISC_CTRL) & MISC_OPT_POWER, MISC_DIS_OPT_POWER);
++    assert_eq!(hw.s(SOC_OPT_CTRL), OPT_TX_POWER_DOWN | OPT_STUCK_DETECT);
++    // No transmit parameter was written.
++    assert!(hw.log.iter().all(|(r, _)| *r != Epon(MPCP_SYNC_TIME_CFG)));
++    assert!(hw.log.iter().all(|(r, _)| *r != Epon(XGPCS_TX_SEED_0)));
++    // No register of a gate was ever written with anything but its dark
++    // value in the bits of the gate.
 +    for (reg, v) in &hw.log {
-+        if let Some(g) = GATES.iter().find(|g| g.reg == *reg) {
-+            assert_eq!(v & g.mask, g.dark, "{} written open", g.name);
++        for g in GATES.iter().filter(|g| g.reg == *reg) {
++            assert_eq!(v & g.mask, hw.gate_dark(g), "{} written open", g.name);
 +        }
 +    }
-+    assert!(pon.status(&mut hw).up);
 +}
 +
 +#[test]
-+fn the_module_is_powered_only_once_the_gates_are_closed() {
++fn the_module_is_powered_last_and_only_once_the_gates_are_closed() {
 +    for hostile in [false, true] {
 +        let mut hw = Sim::new();
 +        hw.hostile_reset = hostile;
@@ -2345,7 +3314,131 @@ index 000000000..5885cad93
 +        let mut pon = Pon::new(config(false));
 +        pon.bring_up(&mut hw, &[]).unwrap();
 +        assert!(hw.power && !hw.powered_open && !hw.lit);
++        // Whatever the block held at reset, every field of a gate is the
++        // driver's: power-down asserted with the polarity of service,
++        // permission off, grants not honoured.
++        assert_eq!(hw.e(GLB_MISC_CTRL) & MISC_OPT_POWER, MISC_DIS_OPT_POWER);
++        assert_eq!(
++            hw.e(MPCP_CFG1) & (CFG1_LLID_EN | CFG1_CLR_PERMIT | CFG1_DIS_GRANTING | 3),
++            CFG1_CLR_PERMIT | CFG1_DIS_GRANTING
++        );
++        // Nothing of the serdes or of the MAC is written once the module
++        // has its supply, but gate values.
++        let at = hw
++            .log
++            .iter()
++            .rposition(|(r, _)| *r == Epon(PSDS_GEARBOX))
++            .unwrap();
++        assert!(hw.log[at..].iter().all(|(r, _)| *r != Soc(SOC_PON_CNTL)));
 +    }
++}
++
++#[test]
++fn without_the_word_of_the_board_the_module_gets_no_supply() {
++    // Nothing says that this board is dark while the outputs are released:
++    // the port comes up, the module stays without supply, and even the
++    // worst board cannot light.
++    for board in [Board::SOUND, Board::LIT_WHEN_RELEASED] {
++        let mut hw = Sim::on(board);
++        hw.power = true; // left on by a boot loader
++        hw.link_down();
++        let mut pon = Pon::new(Config {
++            dark_when_released: false,
++            ..config(true)
++        });
++        assert_eq!(pon.bring_up(&mut hw, &PROFILE), Ok(()));
++        let st = pon.status(&mut hw);
++        assert!(st.up && st.audit == 0);
++        assert_eq!(st.module, Module::HeldOff);
++        assert!(!hw.power && !hw.light());
++        let mut ev = Events::new();
++        for t in 0..20 {
++            pon.tick(&mut hw, t * 100, &mut ev);
++        }
++        assert!(!hw.power && events(&ev).is_empty());
++    }
++}
++
++#[test]
++fn a_board_that_lights_when_released_is_beyond_the_gates() {
++    // The board description claims a sound board and the board is not: the
++    // gates all read back closed and light leaves the module. This is why
++    // the claim must come from a measurement.
++    let mut hw = Sim::on(Board::LIT_WHEN_RELEASED);
++    hw.link_down();
++    let mut pon = Pon::new(config(false));
++    assert_eq!(pon.bring_up(&mut hw, &PROFILE), Ok(()));
++    assert!(hw.dark() && hw.light());
++
++    // Where the detector of the SoC watches the laser, the same board is
++    // caught as soon as the module has its supply, which is cut.
++    let mut hw = Sim::on(Board {
++        detector: Watched::Laser,
++        ..Board::LIT_WHEN_RELEASED
++    });
++    hw.link_down();
++    let mut pon = Pon::new(config(false));
++    assert_eq!(
++        pon.bring_up(&mut hw, &PROFILE),
++        Err(Error::Gate(AUDIT_LASER_STUCK))
++    );
++    assert!(!hw.power && !hw.light());
++    assert_eq!(pon.status(&mut hw).module, Module::Cut);
++}
++
++#[test]
++fn the_detector_is_only_trusted_when_it_is_quiet_without_supply() {
++    // An input that is high whatever the laser does: not used, no trip.
++    let mut hw = Sim::on(Board {
++        detector: Watched::High,
++        ..Board::SOUND
++    });
++    hw.link_down();
++    let mut pon = Pon::new(config(false));
++    assert_eq!(pon.bring_up(&mut hw, &PROFILE), Ok(()));
++    assert_eq!(pon.status(&mut hw).detector, Detector::Unusable);
++    assert_eq!(hw.s(SOC_OPT_CTRL) & OPT_STUCK_DETECT, 0);
++    let mut ev = Events::new();
++    pon.tick(&mut hw, 100, &mut ev);
++    assert_eq!(events(&ev), []);
++
++    // The same input on a board whose module supply the driver does not
++    // control: it may be light, the port stays down.
++    let mut hw = Sim::on(Board {
++        detector: Watched::High,
++        ..Board::SOUND
++    });
++    hw.has_power = false;
++    let mut pon = Pon::new(config(false));
++    assert_eq!(
++        pon.bring_up(&mut hw, &PROFILE),
++        Err(Error::Gate(AUDIT_LASER_STUCK))
++    );
++    assert!(hw.dark());
++
++    // A board description that does not want it: never started.
++    let mut hw = Sim::new();
++    let mut pon = Pon::new(Config {
++        detector: false,
++        ..config(false)
++    });
++    pon.bring_up(&mut hw, &PROFILE).unwrap();
++    assert_eq!(pon.status(&mut hw).detector, Detector::Off);
++    assert_eq!(hw.s(SOC_OPT_CTRL) & OPT_STUCK_DETECT, 0);
++}
++
++#[test]
++fn a_laser_that_stays_on_trips_the_port() {
++    let (mut pon, mut hw) = listening(false);
++    let mut ev = Events::new();
++    pon.tick(&mut hw, 100, &mut ev);
++    assert_eq!(events(&ev), []);
++    // The detector fires.
++    hw.board.detector = Watched::High;
++    pon.tick(&mut hw, 200, &mut ev);
++    assert_eq!(events(&ev), [Event::Tripped(AUDIT_LASER_STUCK)]);
++    assert!(!hw.power && hw.dark());
++    assert_eq!(pon.status(&mut hw).module, Module::Cut);
 +}
 +
 +#[test]
@@ -2356,6 +3449,7 @@ index 000000000..5885cad93
 +    let mut pon = Pon::new(config(false));
 +    pon.bring_up(&mut hw, &PROFILE).unwrap();
 +    assert!(hw.dark() && !hw.lit);
++    assert_eq!(pon.status(&mut hw).module, Module::NoLine);
 +}
 +
 +#[test]
@@ -2399,22 +3493,26 @@ index 000000000..5885cad93
 +    let r = pon.bring_up(&mut hw, &PROFILE);
 +    assert_eq!(r, Err(Error::Timeout(Epon(PSDS_STATUS))));
 +    assert!(hw.dark() && !hw.power && !hw.lit);
++    assert_eq!(pon.status(&mut hw).module, Module::HeldOff);
 +}
 +
 +#[test]
 +fn a_port_can_be_quiesced_before_anything_is_known_of_the_board() {
-+    // A block left running by whatever ran before, every gate open.
-+    let mut hw = Sim::new();
++    // A block left running by whatever ran before: every gate open, the
++    // serdes in its continuous mode with its pattern generator on.
++    let mut hw = wide_open(Board::SOUND);
 +    hw.has_tx_disable = true;
-+    hw.power = true;
-+    hw.soc.insert(SOC_EPON_CNTL, EPON_CNTL_RESETS | EPON_CNTL_ETHERNET_MODE);
-+    hw.soc.insert(SOC_PON_CNTL, 0x30f);
-+    hw.soc.insert(SOC_CLOCK_PON, CLOCK_PON_BURST_EN);
-+    hw.epon.insert(MPCP_REG_START, 1);
-+    assert!(hw.light());
++    hw.poke(Soc(SOC_EPON_CNTL), EPON_CNTL_ETHERNET_MODE);
++    hw.poke(Epon(PSDS_GEARBOX), 1 << 15 | 1 << 1);
++    hw.poke(Soc(SOC_OPT_CTRL), OPT_STUCK_DETECT | OPT_STUCK_HW_ACTION);
 +    quiesce(&mut hw);
 +    assert!(hw.dark() && !hw.light() && !hw.power && hw.tx_disable);
-+    assert!(!hw.serdes_alive());
++    assert!(!hw.serdes_alive() && !hw.continuous());
++    assert_eq!(hw.s(SOC_OPT_CTRL), OPT_TX_POWER_DOWN);
++    // Even with a supply nobody controls, nothing asks for light.
++    hw.has_power = false;
++    hw.has_tx_disable = false;
++    assert!(!hw.light());
 +
 +    // A block held in reset, even partly: its registers are not touched,
 +    // and all of it is held.
@@ -2427,13 +3525,102 @@ index 000000000..5885cad93
 +}
 +
 +#[test]
-+fn a_bad_profile_is_refused_before_anything_is_written() {
-+    for bad in [&[0x000][..], &[0x200, 0], &[0x002, 0], &[0xa208, 1]] {
++fn a_profile_may_only_hold_analog_settings() {
++    let bad: [(&[u32], Error); 17] = [
++        // Not pairs.
++        (&[0x000], Error::Invalid),
++        // Outside the analog registers: the receiver control, the gearbox
++        // and its continuous mode, the pattern generator.
++        (&[0x200, 0], Error::Profile(0x200)),
++        (&[0x208, 0x8000], Error::Profile(0x208)),
++        (&[0x218, 0x8000], Error::Profile(0x218)),
++        (&[0x21c, 1], Error::Profile(0x21c)),
++        (&[0xa208, 1], Error::Profile(0xa208)),
++        // Not a register, wider than a register.
++        (&[0x002, 0], Error::Profile(0x002)),
++        (&[0x010, 0x1_0000], Error::Profile(0x010)),
++        // Bits without a role in the register list.
++        (&[0x004, 0x0001], Error::Profile(0x004)),
++        (&[0x02c, 0x0001], Error::Profile(0x02c)),
++        (&[0x16c, 0x4000], Error::Profile(0x16c)),
++        // Test enables, a laser control override, a forced connection.
++        (&[0x000, 0x0001], Error::Profile(0x000)),
++        (&[0x08c, 0x0054], Error::Profile(0x08c)),
++        (&[0x08c, 0x0058], Error::Profile(0x08c)),
++        (&[0x08c, 0x0850], Error::Profile(0x08c)),
++        // Another polarity of the burst enable, another output stage.
++        (&[0x090, 0x0035], Error::Profile(0x090)),
++        (&[0x090, 0x0021], Error::Profile(0x090)),
++    ];
++    for (profile, error) in bad {
++        assert_eq!(profile_check(profile, SELECT), Err(error), "{profile:x?}");
++        // Refused before anything but a gate is written.
 +        let mut hw = Sim::new();
 +        let mut pon = Pon::new(config(false));
-+        assert_eq!(pon.bring_up(&mut hw, bad), Err(Error::Invalid));
++        assert_eq!(pon.bring_up(&mut hw, profile), Err(error));
 +        assert!(hw.log.iter().all(|(r, _)| GATES.iter().any(|g| g.reg == *r)));
-+        assert!(!hw.power);
++        assert!(!hw.power && hw.dark());
++    }
++    // Every bit a profile may not set is refused on its own, and the
++    // polarity select is the board's or nothing.
++    for (off, refused) in PROFILE_REFUSED {
++        for b in (0..16).filter(|b| refused & 1 << b != 0) {
++            assert_eq!(profile_check(&[off, 1 << b], SELECT), Err(Error::Profile(off)));
++        }
++        let rest = profile_allowed(off) & !0x3f;
++        assert_eq!(rest & refused, 0);
++        assert_eq!(profile_check(&[off, rest], SELECT), Ok(()));
++    }
++    // Every register of the page takes the bits it defines, one at a time,
++    // and no other; no offset beyond the page takes anything.
++    for off in (0..0x200).step_by(4).filter(|o| *o != 0x090) {
++        for b in 0..17 {
++            let ok = profile_allowed(off) & 1 << b != 0;
++            assert_eq!(profile_check(&[off, 1 << b], SELECT).is_ok(), ok, "{off:#x} bit {b}");
++        }
++    }
++    for off in (0x200..0x300).step_by(4) {
++        assert_eq!(profile_allowed(off), 0);
++        assert_eq!(profile_check(&[off, 0], SELECT), Err(Error::Profile(off)));
++    }
++    // The six-bit thresholds of the settings in service pass.
++    assert_eq!(profile_check(&[0x16c, 0x3f3f], SELECT), Ok(()));
++    for select in 0..4u8 {
++        for v in 0..0x100 {
++            let ok = v == burst_stage(select);
++            assert_eq!(profile_check(&[0x090, v], select).is_ok(), ok);
++        }
++    }
++    assert_eq!(profile_check(&PROFILE, SELECT), Ok(()));
++    assert_eq!(profile_check(&PROFILE, 1), Err(Error::Profile(0x090)));
++    assert_eq!(profile_check(&[], SELECT), Ok(()));
++    // Whatever was checked, what is written for the two registers of the
++    // driver is the driver's.
++    assert_eq!(profile_word(0x090, 0xffff, SELECT), burst_stage(SELECT));
++    assert_eq!(profile_word(0x08c, 0xffff, SELECT) & PSDS_TX_ANALOG_TESTS, 0);
++    assert_eq!(profile_word(0x104, 0x1f1f, SELECT), 0x1f1f);
++}
++
++#[test]
++fn the_polarity_select_is_the_one_of_the_board_description() {
++    for select in 0..4u8 {
++        let mut hw = Sim::new();
++        hw.link_down();
++        let mut pon = Pon::new(Config {
++            burst_select: select,
++            ..config(false)
++        });
++        pon.bring_up(&mut hw, &[0x004, 0x1444]).unwrap();
++        let stage = hw.e(PSDS_PAGE + PSDS_BURST_STAGE);
++        assert_eq!(stage, burst_stage(select));
++        assert_eq!(stage >> 4 & 3, select as u32);
++        assert_eq!(pon.audit(&mut hw), 0);
++        // It is written before the first word of the profile.
++        let at = |reg| hw.log.iter().position(|(r, _)| *r == reg).unwrap();
++        assert!(at(Epon(PSDS_PAGE + PSDS_BURST_STAGE)) < at(Epon(PSDS_PAGE + 0x004)));
++        // Whatever changes it afterwards is caught.
++        hw.poke(Epon(PSDS_PAGE + PSDS_BURST_STAGE), 1 << 4);
++        assert_ne!(pon.audit(&mut hw), 0);
 +    }
 +}
 +
@@ -2444,7 +3631,7 @@ index 000000000..5885cad93
 +        hw.link_down();
 +        // One bit of the gate is held at its open value.
 +        let b = 1 << g.mask.trailing_zeros();
-+        hw.frozen = Some((g.reg, b, !g.dark & b));
++        hw.frozen = Some((g.reg, b, !hw.gate_dark(g) & b));
 +        let mut pon = Pon::new(config(false));
 +        let r = pon.bring_up(&mut hw, &PROFILE);
 +        assert_eq!(r, Err(Error::Gate(1 << n)), "{}", g.name);
@@ -2534,18 +3721,15 @@ index 000000000..5885cad93
 +    for (n, g) in GATES.iter().enumerate() {
 +        let (mut pon, mut hw) = listening(true);
 +        pon.open(OWNER, 1000, None, 0).unwrap();
-+        // Something else opens one bit of the gate.
-+        let b = 1 << g.mask.trailing_zeros();
-+        match g.reg {
-+            Epon(o) => hw.epon.insert(o, hw.e(o) ^ b),
-+            Soc(o) => hw.soc.insert(o, hw.s(o) ^ b),
-+        };
++        // Something else changes one bit of the gate.
++        hw.poke(g.reg, 1 << g.mask.trailing_zeros());
 +        let mut ev = Events::new();
 +        pon.tick(&mut hw, 100, &mut ev);
 +        assert_eq!(events(&ev), [Event::Tripped(1 << n)], "{}", g.name);
 +        assert!(hw.dark() && !hw.power, "{}", g.name);
 +        let st = pon.status(&mut hw);
 +        assert!(!st.up && st.session == 0 && st.tripped == 1 << n);
++        assert_eq!(st.module, Module::Cut);
 +        assert_eq!(
 +            pon.open(OWNER, 1000, Some(&MAC), 200),
 +            Err(Error::Denied(Denied::Tripped))
@@ -2554,15 +3738,140 @@ index 000000000..5885cad93
 +}
 +
 +#[test]
-+fn a_transmit_counter_that_moves_while_dark_trips_the_port() {
++fn every_bit_of_every_gate_is_watched() {
++    for (n, g) in GATES.iter().enumerate() {
++        for b in (0..32).filter(|b| g.mask & 1 << b != 0) {
++            let (mut pon, mut hw) = listening(false);
++            hw.poke(g.reg, 1 << b);
++            assert_eq!(pon.audit(&mut hw), 1 << n, "{} bit {b}", g.name);
++            let mut ev = Events::new();
++            pon.tick(&mut hw, 100, &mut ev);
++            assert!(hw.dark() && !hw.power, "{} bit {b}", g.name);
++        }
++    }
++}
++
++/// Every field that can make the SoC ask for light or drive a line of the
++/// module, with its value in the dark: written out here bit by bit from the
++/// register list, on purpose without the constants of the gate table, so
++/// that a gate that loses a bit does not take its test with it.
++const MUST_HOLD: [(Reg, u32, u32); 15] = [
++    // Output enables of the MAC (released) and its optical power-down pin
++    // (asserted, polarity clear).
++    (Epon(0x0180), 0x33, 0x13),
++    // Power-down pin of the SoC asserted, automatic action off.
++    (Soc(0x0010), 0x5, 0x1),
++    // Output enable of the burst-enable signal in the serdes clock block.
++    (Soc(0x9004), 1 << 4, 0),
++    // Continuous laser, laser polarity.
++    (Epon(0x0014), 0x6, 0),
++    // 1G transmitter, its burst polarity.
++    (Epon(0x0834), 1 | 1 << 18, 0),
++    // 10G transmitter, loopback, burst tests.
++    (Epon(0x1004), 1 << 3 | 1 << 7 | 1 << 25 | 1 << 31, 0),
++    // 10G PCS: forced codes, loopback, error injection, patterns; polarity.
++    (Epon(0x130c), 0x3 | 1 << 5 | 0xff << 7 | 1 << 24, 1 << 24),
++    // Ethernet mode.
++    (Soc(0x0004), 1 << 18, 0),
++    // Gearbox: pattern generator, both loopbacks, continuous emission.
++    (Epon(0xa218), 1 << 1 | 1 << 13 | 1 << 14 | 1 << 15, 0),
++    // Pattern generator control.
++    (Epon(0xa21c), 0x7f, 0),
++    // Transmitter of the serdes: test enables, laser override, forcing.
++    (Epon(0xa08c), 1 << 2 | 1 << 3 | 1 << 5 | 1 << 11, 0),
++    // Burst-enable stage of the serdes, polarity select 2.
++    (Epon(0xa090), 0x3f, 0x25),
++    // Registration start.
++    (Epon(0x200c), 1, 0),
++    // Registration at start, direct registration, grants, permit, enable.
++    (Epon(0x2024), 0x3 | 1 << 7 | 1 << 30 | 1 << 31, 1 << 7 | 1 << 30),
++    // Every LLID index offline.
++    (Epon(0x20e0), u32::MAX, u32::MAX),
++];
++
++#[test]
++fn the_gates_cover_every_field_that_can_light_the_laser() {
++    // The table of gates and this list say the same thing.
++    let covered = |reg: Reg| {
++        GATES
++            .iter()
++            .filter(|g| g.reg == reg)
++            .fold(0, |m, g| m | g.mask)
++    };
++    for (reg, mask, _) in MUST_HOLD {
++        assert_eq!(covered(reg), mask, "{reg:x?}");
++    }
++    assert!(GATES.iter().all(|g| MUST_HOLD.iter().any(|m| m.0 == g.reg)));
++    // After a bring-up on a block that left reset with everything open,
++    // each field holds its dark value.
++    let (pon, mut hw) = listening(false);
++    for (reg, mask, dark) in MUST_HOLD {
++        assert_eq!(hw.read(reg) & mask, dark, "{reg:x?}");
++    }
++    assert_eq!(pon.audit(&mut hw), 0);
++    // Any single bit of any of them that changes is seen, and trips.
++    for (reg, mask, _) in MUST_HOLD {
++        for b in (0..32).filter(|b| mask & 1 << b != 0) {
++            let (mut pon, mut hw) = listening(false);
++            hw.poke(reg, 1 << b);
++            assert_ne!(pon.audit(&mut hw), 0, "{reg:x?} bit {b}");
++            let mut ev = Events::new();
++            pon.tick(&mut hw, 100, &mut ev);
++            assert!(matches!(events(&ev)[..], [Event::Tripped(_)]), "{reg:x?} bit {b}");
++            assert!(hw.dark() && !hw.power, "{reg:x?} bit {b}");
++        }
++    }
++}
++
++#[test]
++fn a_list_that_was_not_checked_still_cannot_write_what_belongs_to_the_driver() {
++    // The check of a list comes first; what is written does not rely on it.
++    let (pon, mut hw) = listening(false);
++    hw.log.clear();
++    let stage = Epon(PSDS_PAGE + PSDS_BURST_STAGE);
++    let tx = Epon(PSDS_PAGE + PSDS_TX_ANALOG);
++    let _ = pon.serdes_init(&mut hw, &[0x090, 0x0035, 0x08c, 0x087c]);
++    assert!(hw.log.iter().any(|(r, _)| *r == stage));
++    for (r, v) in &hw.log {
++        assert!(*r != stage || v & 0x3f == 0x25, "{v:#x}");
++        assert!(*r != tx || v & (1 << 2 | 1 << 3 | 1 << 5 | 1 << 11) == 0, "{v:#x}");
++    }
++    assert!(!hw.lit);
++}
++
++#[test]
++fn any_of_three_counters_moving_while_dark_trips_the_port() {
++    for (counter, bit) in [
++        (XMAC_CTRL_FRAMES_TX, AUDIT_TX_COUNTER),
++        (GLB_BURST_COUNT, AUDIT_BURST_COUNTER),
++        (MPCP_TX_PKTS, AUDIT_MPCP_TX),
++    ] {
++        let (mut pon, mut hw) = listening(false);
++        let mut ev = Events::new();
++        pon.tick(&mut hw, 100, &mut ev);
++        assert_eq!(events(&ev), []);
++        hw.epon.insert(counter, 1);
++        pon.tick(&mut hw, 200, &mut ev);
++        assert_eq!(events(&ev), [Event::Tripped(bit)]);
++        assert!(!hw.power);
++    }
++}
++
++#[test]
++fn a_counter_that_never_counts_does_not_blind_the_watch() {
++    // The counter of MPCP frames of the MAC stays at zero whatever is
++    // sent: the two others still tell.
 +    let (mut pon, mut hw) = listening(false);
++    hw.blind_counter = true;
 +    let mut ev = Events::new();
++    hw.transmitted(1);
++    assert_eq!(hw.e(XMAC_CTRL_FRAMES_TX), 0);
 +    pon.tick(&mut hw, 100, &mut ev);
-+    assert_eq!(events(&ev), []);
-+    hw.epon.insert(XMAC_CTRL_FRAMES_TX, 1);
-+    pon.tick(&mut hw, 200, &mut ev);
-+    assert_eq!(events(&ev), [Event::Tripped(AUDIT_TX_COUNTER)]);
-+    assert!(!hw.power);
++    assert_eq!(
++        events(&ev),
++        [Event::Tripped(AUDIT_BURST_COUNTER | AUDIT_MPCP_TX)]
++    );
++    assert!(!hw.power && hw.dark());
 +}
 +
 +#[test]
@@ -2583,6 +3892,7 @@ index 000000000..5885cad93
 +    pon.shutdown(&mut hw, &mut ev);
 +    assert!(hw.dark() && !hw.power);
 +    assert_eq!(hw.e(XMAC_RX_CFG) & XMAC_RX_ENA, 0);
++    assert_eq!(hw.s(SOC_OPT_CTRL) & OPT_STUCK_DETECT, 0);
 +}
 +
 +#[test]
@@ -2593,9 +3903,10 @@ index 000000000..5885cad93
 +    for t in 0..29 {
 +        pon.tick(&mut hw, t * 100, &mut ev);
 +    }
-+    assert_eq!(hw.e(PSDS_RESTART), 0);
++    assert_eq!(hw.e(PSDS_RX_CTRL) & PSDS_RX_ENABLE, 0);
 +    pon.tick(&mut hw, 3000, &mut ev);
-+    assert_eq!(hw.e(PSDS_RESTART), 1);
++    assert_eq!(hw.e(PSDS_RX_CTRL), PSDS_RX_ENABLE);
++    assert_eq!(hw.e(PSDS_MONITOR_CTRL), MONITOR_CLK156);
 +    assert!(events(&ev).contains(&Event::Link(false)));
 +    assert!(hw.dark());
 +}
@@ -2700,6 +4011,30 @@ index 000000000..5885cad93
 +            }
 +        }
 +    }
++
++    #[test]
++    fn no_sequence_of_commands_powers_a_module_the_board_did_not_vouch_for() {
++        for seed in 1..=10u64 {
++            let mut hw = Sim::on(Board::LIT_WHEN_RELEASED);
++            hw.link_down();
++            let mut pon = Pon::new(Config {
++                dark_when_released: false,
++                ..config(true)
++            });
++            pon.bring_up(&mut hw, &PROFILE).unwrap();
++            hw.link_up();
++            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
++            let mut now = 0;
++            for _ in 0..2000 {
++                let mut ev = Events::new();
++                now += (rng.next() % 300) as u64;
++                random_command(&mut pon, &mut hw, &mut rng, now, &mut ev);
++                hw.run_mpcp();
++                pon.tick(&mut hw, now, &mut ev);
++                assert!(hw.dark() && !hw.power && !hw.lit, "seed {seed}");
++            }
++        }
++    }
 +}
 +
 +#[cfg(CONFIG_CORTINA_SATURN_EPON_TX)]
@@ -2779,6 +4114,99 @@ index 000000000..5885cad93
 +    }
 +
 +    #[test]
++    fn an_armed_port_drives_its_lines_and_keeps_every_other_field() {
++        let (pon, mut hw) = registered();
++        // Outputs driven, optical power on with the polarity of service.
++        assert_eq!(hw.e(GLB_MISC_CTRL) & (MISC_OUTPUTS_RELEASED | MISC_OPT_POWER), 0);
++        assert_eq!(hw.s(SOC_OPT_CTRL) & (OPT_TX_POWER_DOWN | OPT_STUCK_HW_ACTION), 0);
++        assert_ne!(hw.s(SOC_CLOCK_PON) & CLOCK_PON_BEN_OEN, 0);
++        // The 1G transmitter and not the 10G one; grants honoured.
++        assert_eq!(hw.e(MAC1G_TX_CFG), MAC1G_TX_ENA);
++        assert_eq!(hw.e(XMAC_TX_CFG), 0);
++        assert_eq!(
++            hw.e(MPCP_CFG1) & (CFG1_LLID_EN | CFG1_CLR_PERMIT | CFG1_DIS_GRANTING | 3),
++            CFG1_LLID_EN
++        );
++        // Opened from the source outwards: the transmitter, then the
++        // output of the serdes, then the outputs of the MAC.
++        let first = |reg, set: u32, clear: u32| {
++            hw.log
++                .iter()
++                .position(|(r, v)| *r == reg && v & set == set && v & clear == 0)
++                .unwrap()
++        };
++        let mac = first(Epon(MAC1G_TX_CFG), MAC1G_TX_ENA, 0);
++        let serdes = first(Soc(SOC_CLOCK_PON), CLOCK_PON_BEN_OEN, 0);
++        let outputs = first(Epon(GLB_MISC_CTRL), 0, MISC_OUTPUTS_RELEASED);
++        assert!(mac < serdes && serdes < outputs);
++        // The gates that never open did not.
++        for g in GATES.iter().filter(|g| g.open == Open::Never) {
++            assert!(hw.gate_closed(g), "{}", g.name);
++        }
++        assert_eq!(pon.audit(&mut hw), 0);
++        // Any gate moving away from its open value is caught as well.
++        hw.poke(Epon(MAC1G_TX_CFG), MAC1G_LASER_POLARITY);
++        assert_ne!(pon.audit(&mut hw), 0);
++    }
++
++    #[test]
++    fn symmetric_mode_opens_the_other_transmitter_with_its_polarity() {
++        let mut hw = Sim::new();
++        hw.mode = Mode::Sym10;
++        hw.link_down();
++        let mut pon = Pon::new(Config {
++            mode: Mode::Sym10,
++            ..config(true)
++        });
++        pon.bring_up(&mut hw, &PROFILE).unwrap();
++        // The polarity of the laser control of the 10G PCS is set before
++        // anything can transmit, not left at its reset value.
++        assert_eq!(
++            hw.e(XGPCS_TX_CTRL) & XGPCS_TX_LASER_POLARITY,
++            XGPCS_TX_LASER_POLARITY
++        );
++        hw.link_up();
++        let mut ev = Events::new();
++        pon.tick(&mut hw, 0, &mut ev);
++        pon.open(OWNER, 1000, Some(&MAC), 0).unwrap();
++        pon.arm(&mut hw, OWNER, 0, 0, &mut ev).unwrap();
++        assert_eq!(hw.e(XMAC_TX_CFG), XMAC_TX_ENA);
++        assert_eq!(hw.e(MAC1G_TX_CFG), 0);
++        assert_eq!(hw.e(XGPCS_TX_CTRL) & XGPCS_TX_BUS_SWAP, 0);
++        assert_eq!(hw.e(XGPCS_TX_CTRL) >> 16 & 0x1f, 2);
++        assert!(hw.light() && !hw.polarity_wrong());
++        assert_eq!(pon.audit(&mut hw), 0);
++        pon.close(&mut hw, OWNER, &mut ev).unwrap();
++        assert!(hw.dark() && !hw.light());
++    }
++
++    #[test]
++    fn a_loss_is_only_blamed_on_the_olt_when_it_sent_a_register_frame() {
++        // The OLT takes the registration back with a REGISTER frame.
++        let (mut pon, mut hw) = registered();
++        let mut ev = Events::new();
++        hw.olt_deregisters();
++        pon.tick(&mut hw, 300, &mut ev);
++        assert!(events(&ev).contains(&Event::Deregistered {
++            index: 0,
++            remote: true
++        }));
++
++        // The MAC drops it on its own, on a watchdog: the REGISTER frame of
++        // the registration itself is not held against the OLT.
++        let (mut pon, mut hw) = registered();
++        let mut ev = Events::new();
++        hw.epon.insert(MPCP_REG_BITMAP, 0);
++        hw.poke(Epon(MPCP_IRQ_STATUS), 1 | 1 << 3);
++        pon.tick(&mut hw, 300, &mut ev);
++        assert!(events(&ev).contains(&Event::Deregistered {
++            index: 0,
++            remote: false
++        }));
++        assert!(hw.dark());
++    }
++
++    #[test]
 +    fn a_registered_port_gets_keys_and_traffic() {
 +        let (mut pon, mut hw) = registered();
 +        let mut ev = Events::new();
@@ -2786,8 +4214,10 @@ index 000000000..5885cad93
 +        assert!(st.registered && st.armed && st.laser && st.unlocked);
 +        assert_eq!((st.llid, st.olt), (LLID, OLT));
 +        assert_eq!(pon.tx_index(), Some(0));
-+        assert_eq!(hw.e(XGPCS_OLT_MAC_HI) & 0xffff, 0x0000);
-+        assert_eq!(hw.e(XGPCS_OLT_MAC_LO), 0x5e00_53fe);
++        assert_eq!(hw.e(XGPCS_TX_SEED_1) & 0xffff, 0x0000);
++        assert_eq!(hw.e(XGPCS_TX_SEED_0), 0x5e00_53fe);
++        // The discovery synchronisation time was only written to arm.
++        assert_eq!(hw.e(MPCP_SYNC_TIME_CFG), 0x1f << 11);
 +
 +        let key: [u8; 16] = core::array::from_fn(|i| 0x10 + i as u8);
 +        pon.set_key(&mut hw, OWNER, 0, 1, &key, 200, &mut ev).unwrap();
@@ -2967,6 +4397,11 @@ index 000000000..5885cad93
 +            let (mut pon, mut hw) = listening(true);
 +            hw.has_tx_disable = seed % 2 == 0;
 +            hw.tx_disable = true;
++            // On some boards the detector watches the laser: bursts inside
++            // grants must not fire it.
++            if seed % 3 == 0 {
++                hw.board.detector = Watched::Laser;
++            }
 +            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
 +            let mut now = 0u64;
 +            let mut armed_runs = 0;
@@ -2999,10 +4434,10 @@ index 000000000..5885cad93
 +}
 diff --git a/drivers/net/ethernet/cortina/saturn_ne/pon.rs b/drivers/net/ethernet/cortina/saturn_ne/pon.rs
 new file mode 100644
-index 000000000..42b54a4d0
+index 000000000..6ee3cdc84
 --- /dev/null
 +++ b/drivers/net/ethernet/cortina/saturn_ne/pon.rs
-@@ -0,0 +1,744 @@
+@@ -0,0 +1,830 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +//! The PON port: hardware access for the EPON state machine, its periodic
@@ -3044,8 +4479,8 @@ index 000000000..42b54a4d0
 +
 +use crate::engine::Engine;
 +use crate::epon_core::{
-+    self as core_, Config, Denied, Error as PonError, Event, Events, Hw, Pin as Line, Pon, Reason,
-+    Reg, Status, EPON_SIZE,
++    self as core_, Config, Denied, Detector, Error as PonError, Event, Events, Hold, Hw, Module,
++    Pin as Line, Pon, Reason, Reg, Status, EPON_SIZE,
 +};
 +
 +// ---- User interface: commands, attributes ----
@@ -3088,8 +4523,11 @@ index 000000000..42b54a4d0
 +const A_EVENT: usize = 24;
 +const A_REASON: usize = 25;
 +const A_STATS: usize = 26;
++const A_BOARD_GATES: usize = 27;
++const A_MODULE: usize = 28;
++const A_DETECTOR: usize = 29;
 +
-+static POLICY: [Policy; 27] = [
++static POLICY: [Policy; 30] = [
 +    Policy::unused(),
 +    Policy::u8(),
 +    Policy::u8(),
@@ -3117,6 +4555,9 @@ index 000000000..42b54a4d0
 +    Policy::u8(),
 +    Policy::u8(),
 +    Policy::binary(4 * STATS as u16),
++    Policy::u32(),
++    Policy::u8(),
++    Policy::u8(),
 +];
 +
 +static COMMANDS: [Command; 10] = [
@@ -3137,7 +4578,7 @@ index 000000000..42b54a4d0
 +static FAMILY: Family = Family::const_new_with_commands(
 +    &<crate::LocalModule as ModuleMetadata>::THIS_MODULE,
 +    b"saturn-epon\0",
-+    1,
++    2,
 +    &GROUPS,
 +    &COMMANDS,
 +    &POLICY,
@@ -3159,7 +4600,7 @@ index 000000000..42b54a4d0
 +const EV_TRIPPED: u8 = 5;
 +
 +/// Words of the statistics blob, in order.
-+const STATS: usize = 22;
++const STATS: usize = 26;
 +
 +/// Period of the housekeeping work.
 +const TICK_MS: u32 = 100;
@@ -3342,32 +4783,57 @@ index 000000000..42b54a4d0
 +        profile: KVec<u32>,
 +    ) -> Result<(PonControl, bool)> {
 +        let has_tx_disable = hw.tx_disable.is_some();
-+        let has_power = hw.power.is_some();
 +        let tx_allowed = config.tx_allowed;
 +        let mut pon = Pon::new(config);
 +
 +        let up = pon.bring_up(&mut hw, &profile);
++        let st = pon.status(&mut hw);
 +        match up {
-+            Ok(()) => dev_info!(
-+                dev,
-+                "pon: receive only, transmitter gated ({} gates closed, tx-disable line: {}, module supply line: {}), serdes settings: {}\n",
-+                core_::GATES.len(),
-+                if has_tx_disable { "held" } else { "none" },
-+                if has_power { "on" } else { "none" },
-+                profile.len() / 2
-+            ),
-+            Err(PonError::Gate(bad)) => {
-+                for (n, g) in core_::GATES.iter().enumerate() {
-+                    if bad & (1 << n) != 0 {
-+                        dev_err!(dev, "pon: transmit gate \"{}\" does not close\n", g.name);
-+                    }
-+                }
-+                dev_err!(dev, "pon: left down, module without supply\n");
++            Ok(()) => {
++                let (held, board) = core_::gate_counts();
++                dev_info!(
++                    dev,
++                    "pon: receive only, transmitter gated: {} gates hold the transmit path off inside the SoC and read back closed\n",
++                    held
++                );
++                dev_warn!(
++                    dev,
++                    "pon: {} more gates only release an output or drive a pin: what they do to the optical module depends on the board, was not measured, and is not counted\n",
++                    board
++                );
++                dev_info!(
++                    dev,
++                    "pon: tx-disable line: {}, laser detector: {}, serdes settings: {}\n",
++                    if has_tx_disable { "held" } else { "none" },
++                    match st.detector {
++                        Detector::Off => "not used",
++                        Detector::Unusable => "fires without module supply, not used",
++                        Detector::Watching => "watching",
++                    },
++                    profile.len() / 2
++                );
 +            }
-+            Err(e) => dev_err!(
++            Err(PonError::Gate(bad)) => {
++                log_audit(dev, bad, "does not close");
++                dev_err!(dev, "pon: left down\n");
++            }
++            Err(PonError::Profile(offset)) => dev_err!(
 +                dev,
-+                "pon: bring-up failed ({:?}), left dark, module without supply\n",
-+                e
++                "pon: serdes setting at offset {:#x} refused: a list may only hold analog registers and bits that have a role there, without test, override or forcing bits, and may not change the burst-enable output; left down\n",
++                offset
++            ),
++            Err(e) => dev_err!(dev, "pon: bring-up failed ({:?}), left dark\n", e),
++        }
++        match st.module {
++            Module::On => dev_info!(dev, "pon: module supply on\n"),
++            Module::HeldOff if up.is_ok() => dev_warn!(
++                dev,
++                "pon: module supply held off, nothing will be received: the device tree does not state that the module is dark while the outputs of the SoC are released (cortina,pon-dark-when-released)\n"
++            ),
++            Module::HeldOff | Module::Cut => dev_info!(dev, "pon: module supply off\n"),
++            Module::NoLine => dev_warn!(
++                dev,
++                "pon: no module supply line: the module may be powered whatever this driver does\n"
 +            ),
 +        }
 +
@@ -3478,9 +4944,10 @@ index 000000000..42b54a4d0
 +                    (EV_DARK, 0, 0, reason_code(reason))
 +                }
 +                Event::Tripped(audit) => {
++                    log_audit(&self.dev, audit, "open without cause");
 +                    dev_crit!(
 +                        self.dev,
-+                        "pon: transmit gate open without cause (audit {:#x}): port down, module supply cut, transmission locked\n",
++                        "pon: tripped (audit {:#x}): port down, module supply cut, transmission locked\n",
 +                        audit
 +                    );
 +                    self.link.store(0, Relaxed);
@@ -3641,6 +5108,24 @@ index 000000000..42b54a4d0
 +        msg.put_u32(A_TRAFFIC as _, st.traffic)?;
 +        msg.put_u8(A_TX_BUILT as _, self.tx_built.into())?;
 +        msg.put_u8(A_TX_ALLOWED as _, self.tx_allowed.into())?;
++        msg.put_u32(A_BOARD_GATES as _, core_::board_gates())?;
++        msg.put_u8(
++            A_MODULE as _,
++            match st.module {
++                Module::NoLine => 0,
++                Module::HeldOff => 1,
++                Module::On => 2,
++                Module::Cut => 3,
++            },
++        )?;
++        msg.put_u8(
++            A_DETECTOR as _,
++            match st.detector {
++                Detector::Off => 0,
++                Detector::Unusable => 1,
++                Detector::Watching => 2,
++            },
++        )?;
 +        msg.reply(req)
 +    }
 +}
@@ -3675,6 +5160,36 @@ index 000000000..42b54a4d0
 +    }
 +}
 +
++/// Names what an audit word holds, one line per cause.
++fn log_audit(dev: &device::Device, audit: u32, what: &str) {
++    for (n, g) in core_::GATES.iter().enumerate() {
++        if audit & (1 << n) != 0 {
++            dev_crit!(
++                dev,
++                "pon: transmit gate \"{}\" {}{}\n",
++                g.name,
++                what,
++                match g.hold {
++                    Hold::Logic => "",
++                    Hold::Pin => " (a pin that may not reach the module)",
++                    Hold::Released => " (an output enable)",
++                }
++            );
++        }
++    }
++    for (bit, text) in [
++        (core_::AUDIT_TX_COUNTER, "the MAC counted an MPCP frame sent"),
++        (core_::AUDIT_REGISTERED, "the MAC registered"),
++        (core_::AUDIT_BURST_COUNTER, "the upstream controller built a burst"),
++        (core_::AUDIT_MPCP_TX, "the MPCP engine sent a frame"),
++        (core_::AUDIT_LASER_STUCK, "the detector of the SoC saw the laser stay on"),
++    ] {
++        if audit & bit != 0 {
++            dev_crit!(dev, "pon: {} while gated\n", text);
++        }
++    }
++}
++
 +fn reason_code(reason: Reason) -> u8 {
 +    match reason {
 +        Reason::Closed => 0,
@@ -3695,7 +5210,7 @@ index 000000000..42b54a4d0
 +        PonError::Denied(Denied::Locked) => EPERM,
 +        PonError::Denied(Denied::WrongUnit) => EADDRNOTAVAIL,
 +        PonError::Denied(Denied::Tripped) => ESHUTDOWN,
-+        PonError::Invalid => EINVAL,
++        PonError::Invalid | PonError::Profile(_) => EINVAL,
 +        PonError::NoLink => ENETDOWN,
 +        PonError::State => EPROTO,
 +    }
@@ -3735,6 +5250,12 @@ index 000000000..42b54a4d0
 +        }
 +    }
 +    s[n] = pon.rx_encrypted(hw, 0).unwrap_or(0);
++    // The two other transmit counters of the watch, then the lines of the
++    // optical module as the SoC sees them.
++    s[n + 1] = hw.rd(Reg::Epon(core_::GLB_BURST_COUNT));
++    s[n + 2] = hw.rd(Reg::Epon(core_::MPCP_TX_PKTS));
++    s[n + 3] = hw.rd(Reg::Soc(core_::SOC_OPT_STATUS));
++    s[n + 4] = hw.rd(Reg::Soc(core_::SOC_OPT_INTERRUPT));
 +    s
 +}
 +
@@ -4115,7 +5636,7 @@ index d926ea0e0..ed85e42f7 100644
  }
  
 diff --git a/drivers/net/ethernet/cortina/saturn_ne/regs.rs b/drivers/net/ethernet/cortina/saturn_ne/regs.rs
-index c238f4ee8..cb9814587 100644
+index 039e9c37b..f580cc891 100644
 --- a/drivers/net/ethernet/cortina/saturn_ne/regs.rs
 +++ b/drivers/net/ethernet/cortina/saturn_ne/regs.rs
 @@ -29,6 +29,8 @@ pub(crate) const fn mask(hi: u32, lo: u32) -> u32 {
@@ -4127,7 +5648,7 @@ index c238f4ee8..cb9814587 100644
  pub(crate) const PORT_COUNT: u32 = 64;
  
  // ---- Layer-2 forwarding engine (0x1000) ----
-@@ -272,6 +274,9 @@ pub(crate) const fn lso_vp(vp: u32) -> usize {
+@@ -284,6 +286,9 @@ pub(crate) const fn lso_vp(vp: u32) -> usize {
  pub(crate) const TAG1_FE_BYPASS: u32 = bit(29);
  /// CPU tag, word 0.
  pub(crate) const TAG0_CPU_FLG: u32 = bit(31);
@@ -4138,7 +5659,7 @@ index c238f4ee8..cb9814587 100644
  // ---- XFI serdes (0xc000), one per XFI port ----
  
 diff --git a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
-index a7257c197..c6ac2fd23 100644
+index a7257c197..9208369bf 100644
 --- a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
 +++ b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
 @@ -17,8 +17,13 @@
@@ -4255,7 +5776,7 @@ index a7257c197..c6ac2fd23 100644
          dev_err!(dev, "{}: malformed list of serdes settings\n", &*name);
          return Err(EINVAL);
      }
-@@ -102,10 +132,148 @@ fn serdes_table_fw(dev: &device::Device, x: u32, mode: &str) -> Result<KVec<u32>
+@@ -102,10 +132,173 @@ fn serdes_table_fw(dev: &device::Device, x: u32, mode: &str) -> Result<KVec<u32>
  }
  
  #[cfg(not(CONFIG_RUST_FW_LOADER_ABSTRACTIONS))]
@@ -4283,17 +5804,31 @@ index a7257c197..c6ac2fd23 100644
 +        }
 +    };
 +    // The polarity of the burst enable is board wiring between the serdes
-+    // and the optical module: there is no safe guess.
-+    let burst_polarity = match node
-+        .property_read::<u32>(c"cortina,burst-polarity")
++    // and the optical module: there is no safe guess. It is a two-bit
++    // select; a description written for a one-bit polarity is refused
++    // rather than read as another value of the select.
++    if node.property_present(c"cortina,burst-polarity") {
++        dev_err!(
++            dev,
++            "pon: cortina,burst-polarity is not read any more: give the two-bit polarity select of the burst-enable output as cortina,burst-enable-select\n"
++        );
++        return Err(EINVAL);
++    }
++    let burst_select = match node
++        .property_read::<u32>(c"cortina,burst-enable-select")
 +        .optional()
 +    {
-+        Some(p) if p <= 1 => p == 1,
++        Some(p) if p <= 3 => p as u8,
 +        _ => {
-+            dev_err!(dev, "pon: cortina,burst-polarity (0 or 1) is required\n");
++            dev_err!(dev, "pon: cortina,burst-enable-select (0 to 3) is required\n");
 +            return Err(EINVAL);
 +        }
 +    };
++    // What the pull resistors of the board and of the module do to the
++    // lines the SoC releases cannot be read from a register: the board
++    // description must say it, from a measurement.
++    let dark_when_released = node.property_read_bool(c"cortina,pon-dark-when-released");
++    let detector = !node.property_read_bool(c"cortina,pon-no-laser-detector");
 +    let broadcast_index = node
 +        .property_read::<u32>(c"cortina,broadcast-llid-index")
 +        .or(31);
@@ -4322,7 +5857,9 @@ index a7257c197..c6ac2fd23 100644
 +    Ok(Config {
 +        mode,
 +        mac,
-+        burst_polarity,
++        burst_select,
++        dark_when_released,
++        detector,
 +        broadcast_index: broadcast_index as u8,
 +        tx_allowed,
 +    })
@@ -4353,6 +5890,7 @@ index a7257c197..c6ac2fd23 100644
 +    let hw = PonHw::take(&node, io, soc, engine.clone())?;
 +
 +    let config = pon_config(dev, &node)?;
++    let select = config.burst_select;
 +    let mac = config.mac;
 +    let broadcast = u32::from(config.broadcast_index);
 +    let mode = match config.mode {
@@ -4364,8 +5902,16 @@ index a7257c197..c6ac2fd23 100644
 +        &node,
 +        c"cortina,serdes-epon",
 +        fmt!("cortina/ca8271a-pon-epon-{}.bin", mode),
-+        epon_core::profile_valid,
++        |list| list.len() % 2 == 0,
 +    )?;
++    if let Err(e) = epon_core::profile_check(&profile, select) {
++        dev_err!(
++            dev,
++            "pon: list of serdes settings refused ({:?}): only analog registers and the bits that have a role there, no test, override or forcing bit, and the burst-enable output as the driver programs it\n",
++            e
++        );
++        return Err(EINVAL);
++    }
 +    if profile.is_empty() {
 +        dev_warn!(dev, "pon: no serdes analog settings, keeping the current ones\n");
 +    }
@@ -4405,7 +5951,7 @@ index a7257c197..c6ac2fd23 100644
  fn probe(pdev: &platform::Device<device::Core<'_>>) -> Result<SaturnNe> {
      let dev: &device::Device = pdev.as_ref();
  
-@@ -137,18 +305,33 @@ fn probe(pdev: &platform::Device<device::Core<'_>>) -> Result<SaturnNe> {
+@@ -137,18 +330,33 @@ fn probe(pdev: &platform::Device<device::Core<'_>>) -> Result<SaturnNe> {
      })?;
  
      let mut ports = KVec::new();
@@ -4440,7 +5986,7 @@ index a7257c197..c6ac2fd23 100644
              continue;
          }
          // CPU ports and their interrupts are handed out in node order.
-@@ -162,6 +345,9 @@ fn probe(pdev: &platform::Device<device::Core<'_>>) -> Result<SaturnNe> {
+@@ -162,6 +370,9 @@ fn probe(pdev: &platform::Device<device::Core<'_>>) -> Result<SaturnNe> {
              serdes_1g: serdes_table(dev, &node, c"cortina,serdes-1000base-x", x, "1000base-x")?,
              irq: pdev.optional_irq_by_index(cpu).ok().map(|r| r.irq()),
              fwnode: node,
@@ -4450,7 +5996,7 @@ index a7257c197..c6ac2fd23 100644
              port,
              cpu,
          };
-@@ -170,6 +356,7 @@ fn probe(pdev: &platform::Device<device::Core<'_>>) -> Result<SaturnNe> {
+@@ -170,6 +381,7 @@ fn probe(pdev: &platform::Device<device::Core<'_>>) -> Result<SaturnNe> {
  
      Ok(SaturnNe {
          _ports: ports,
@@ -4460,10 +6006,10 @@ index a7257c197..c6ac2fd23 100644
  }
 diff --git a/include/uapi/linux/saturn_epon.h b/include/uapi/linux/saturn_epon.h
 new file mode 100644
-index 000000000..371d79d74
+index 000000000..3285773c7
 --- /dev/null
 +++ b/include/uapi/linux/saturn_epon.h
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,191 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later WITH Linux-syscall-note */
 +/*
 + * Control interface of the EPON MAC of the Cortina Access CA8271x:
@@ -4488,12 +6034,12 @@ index 000000000..371d79d74
 +#define _UAPI_LINUX_SATURN_EPON_H
 +
 +#define SATURN_EPON_FAMILY	"saturn-epon"
-+#define SATURN_EPON_VERSION	1
++#define SATURN_EPON_VERSION	2
 +#define SATURN_EPON_GROUP	"events"
 +
 +enum {
 +	SATURN_EPON_CMD_UNSPEC,
-+	/* Reply: UP to TX_ALLOWED. */
++	/* Reply: UP to TX_ALLOWED, BOARD_GATES, MODULE, DETECTOR. */
 +	SATURN_EPON_CMD_GET_STATUS,
 +	/* Reply: STATS. */
 +	SATURN_EPON_CMD_GET_STATS,
@@ -4543,23 +6089,65 @@ index 000000000..371d79d74
 +	SATURN_EPON_A_EVENT,		/* u8: SATURN_EPON_EV_* */
 +	SATURN_EPON_A_REASON,		/* u8: SATURN_EPON_DARK_*, or 1 = by OLT */
 +	SATURN_EPON_A_STATS,		/* SATURN_EPON_STAT_COUNT u32 words */
++	SATURN_EPON_A_BOARD_GATES,	/* u32: gates that are not counted */
++	SATURN_EPON_A_MODULE,		/* u8: SATURN_EPON_MODULE_* */
++	SATURN_EPON_A_DETECTOR,		/* u8: SATURN_EPON_DETECTOR_* */
 +};
 +
 +/*
 + * Bits of AUDIT and TRIPPED: one per transmit gate, in the order the driver
-+ * closes them, then two for what the MAC did while gated.
++ * closes them, then, from bit 24, what the hardware did while gated.
++ *
++ * A gate is a field the driver writes in full and reads back. Most stop the
++ * transmit path inside the SoC. Those of BOARD_GATES do not: an output
++ * enable releases a signal instead of holding it inactive, and a dedicated
++ * pin may not be routed to the optical module. What they do to the module
++ * depends on the board; they are closed like the others and counted for
++ * nothing.
 + */
-+#define SATURN_EPON_GATE_LASER_CONTROL	(1 << 0)
-+#define SATURN_EPON_GATE_CONTINUOUS	(1 << 1)
-+#define SATURN_EPON_GATE_BURST_ENABLE	(1 << 2)
-+#define SATURN_EPON_GATE_TX_1G		(1 << 3)
-+#define SATURN_EPON_GATE_TX_10G		(1 << 4)
-+#define SATURN_EPON_GATE_ETHERNET_MODE	(1 << 5)
-+#define SATURN_EPON_GATE_REG_START	(1 << 6)
-+#define SATURN_EPON_GATE_REG_PERMIT	(1 << 7)
-+#define SATURN_EPON_GATE_OFFLINE	(1 << 8)
-+#define SATURN_EPON_AUDIT_TX_COUNTER	(1 << 16)
-+#define SATURN_EPON_AUDIT_REGISTERED	(1 << 17)
++#define SATURN_EPON_GATE_OUTPUT_ENABLES	(1 << 0)	/* released, not held */
++#define SATURN_EPON_GATE_OPTICAL_POWER	(1 << 1)	/* pin */
++#define SATURN_EPON_GATE_POWER_DOWN_PIN	(1 << 2)	/* pin */
++#define SATURN_EPON_GATE_SERDES_OUTPUT	(1 << 3)	/* released, not held */
++#define SATURN_EPON_GATE_CONTINUOUS	(1 << 4)
++#define SATURN_EPON_GATE_TX_1G		(1 << 5)
++#define SATURN_EPON_GATE_TX_10G		(1 << 6)
++#define SATURN_EPON_GATE_PCS_TESTS	(1 << 7)
++#define SATURN_EPON_GATE_ETHERNET_MODE	(1 << 8)
++#define SATURN_EPON_GATE_SERDES_MODES	(1 << 9)
++#define SATURN_EPON_GATE_SERDES_PATTERN	(1 << 10)
++#define SATURN_EPON_GATE_SERDES_TX_TEST	(1 << 11)
++#define SATURN_EPON_GATE_BURST_POLARITY	(1 << 12)
++#define SATURN_EPON_GATE_REG_START	(1 << 13)
++#define SATURN_EPON_GATE_REG_PERMIT	(1 << 14)
++#define SATURN_EPON_GATE_OFFLINE	(1 << 15)
++#define SATURN_EPON_AUDIT_TX_COUNTER	(1 << 24)	/* MPCP frames of the MAC */
++#define SATURN_EPON_AUDIT_REGISTERED	(1 << 25)
++#define SATURN_EPON_AUDIT_BURST_COUNTER	(1 << 26)	/* upstream bursts */
++#define SATURN_EPON_AUDIT_MPCP_TX	(1 << 27)	/* frames of the MPCP engine */
++#define SATURN_EPON_AUDIT_LASER_STUCK	(1 << 28)	/* detector of the SoC */
++
++/* Supply of the optical module. */
++enum {
++	/* Not controlled by the driver: the module may be powered. */
++	SATURN_EPON_MODULE_NO_LINE,
++	/*
++	 * Held off: the device tree does not state that the module is dark
++	 * while the outputs of the SoC are released, or the port is down.
++	 */
++	SATURN_EPON_MODULE_HELD_OFF,
++	SATURN_EPON_MODULE_ON,
++	/* Cut after something was found wrong. */
++	SATURN_EPON_MODULE_CUT,
++};
++
++/* Detector of the SoC for a laser that stays on. */
++enum {
++	SATURN_EPON_DETECTOR_OFF,
++	/* It fires with the module without supply: not watching the laser. */
++	SATURN_EPON_DETECTOR_UNUSABLE,
++	SATURN_EPON_DETECTOR_WATCHING,
++};
 +
 +enum {
 +	SATURN_EPON_EV_LINK_DOWN,
@@ -4603,6 +6191,12 @@ index 000000000..371d79d74
 +	SATURN_EPON_STAT_LLID0_TX_0,
 +	SATURN_EPON_STAT_LLID0_TX_1,
 +	SATURN_EPON_STAT_LLID0_RX_ENCRYPTED,
++	/* Upstream bursts built, MPCP frames sent by the engine. */
++	SATURN_EPON_STAT_TX_BURSTS,
++	SATURN_EPON_STAT_MPCP_TX_FRAMES,
++	/* Pins of the optical module and their events, as the SoC sees them. */
++	SATURN_EPON_STAT_MODULE_PINS,
++	SATURN_EPON_STAT_MODULE_EVENTS,
 +	SATURN_EPON_STAT_COUNT,
 +};
 +
