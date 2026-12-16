@@ -22,6 +22,7 @@ use sfu_onboard::isa::{self, Arg, Expect, PROBES, Verdict, Where};
 use sfu_onboard::out::Out;
 use sfu_onboard::regs::REGS;
 use sfu_onboard::user::{self, Args, Stdout, sys};
+use sfu_payload_common::byte_wide;
 use sfu_payload_common::crc32::{Crc32, crc32};
 use sfu_payload_common::dumpline::{LINE_BYTES, LineBuf};
 use sfu_payload_common::netdump::{self, FrameType};
@@ -195,8 +196,18 @@ impl PhysMap {
         Ok(PhysMap { fd, base, addr, len })
     }
 
+    /// Reads the word at `phys`; byte by byte where the memory is addressed
+    /// by byte.
     fn read(&self, phys: u32) -> Result<u32, u32> {
-        user::read32(self.addr + (phys - self.base) as usize)
+        let at = self.addr + (phys - self.base) as usize;
+        if !byte_wide(phys) {
+            return user::read32(at);
+        }
+        let mut b = [0u8; 4];
+        for (k, x) in b.iter_mut().enumerate() {
+            *x = user::read8(at + k)?;
+        }
+        Ok(u32::from_le_bytes(b))
     }
 }
 

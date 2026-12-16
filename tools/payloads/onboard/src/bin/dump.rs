@@ -8,7 +8,9 @@
 //!
 //! Addresses and lengths are hexadecimal. Each range is read one 32-bit word
 //! at a time (aligned `lw`, under the trap handler: a word whose read faults
-//! is reported, not fatal) and printed in the line format of
+//! is reported, not fatal), except the one-time-programmable memory, which is
+//! addressed by byte and read with `lbu`. The result is printed in the line
+//! format of
 //! `common/src/dumpline.rs`: 32 bytes per line, each line with its CRC-32.
 //! `sfu-payload dump` on the host checks the lines and rebuilds the files;
 //! a missing or damaged range can be read again with a narrower `go` line.
@@ -43,7 +45,7 @@ use sfu_onboard::bare::{Args, cp0, trap, uart::{self, Uart}};
 use sfu_onboard::out::Out;
 use sfu_payload_common::crc32::Crc32;
 use sfu_payload_common::dumpline::{LINE_BYTES, LineBuf};
-use sfu_payload_common::parse_hex_u32;
+use sfu_payload_common::{byte_wide, parse_hex_u32};
 
 const PRESETS: [(&[u8], u32, u32); 5] = [
     (b"rom", 0xbfc0_0000, 0x2_0000),
@@ -67,6 +69,15 @@ struct Totals {
     aborted: bool,
 }
 
+/// Four bytes read one at a time, as the little-endian word they form.
+fn read_bytes(addr: u32) -> Result<u32, trap::Trap> {
+    let mut b = [0u8; 4];
+    for (k, x) in b.iter_mut().enumerate() {
+        *x = trap::read8(addr + k as u32)?;
+    }
+    Ok(u32::from_le_bytes(b))
+}
+
 fn dump_range(u: &mut Uart, lb: &mut LineBuf, start: u32, len: u32, tot: &mut Totals) {
     u.bytes(lb.range_start(start, len));
     let mut crc = Crc32::new();
@@ -79,7 +90,14 @@ fn dump_range(u: &mut Uart, lb: &mut LineBuf, start: u32, len: u32, tot: &mut To
         let mut fault = None;
         let mut i = 0;
         while i < n {
-            match trap::read32(addr + i) {
+            // KSEG0 and KSEG1 addresses: the physical address is the low
+            // 29 bits.
+            let word = if byte_wide((addr + i) & 0x1fff_ffff) {
+                read_bytes(addr + i)
+            } else {
+                trap::read32(addr + i)
+            };
+            match word {
                 Ok(w) => buf[i as usize..i as usize + 4].copy_from_slice(&w.to_le_bytes()),
                 Err(t) => {
                     fault = Some(t);

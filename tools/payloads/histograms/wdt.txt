@@ -1,6 +1,6 @@
 wdt
-code (instruction set of the vendor firmware required): 3006 words
-  MIPS I     2968
+code (instruction set of the vendor firmware required): 3010 words
+  MIPS I     2972
   MIPS IV/32 21
   CP0        17
     MIPS I     addiu          575
@@ -14,8 +14,8 @@ code (instruction set of the vendor firmware required): 3006 words
     MIPS I     divu           8
     MIPS I     j              30
     MIPS I     jal            68
-    MIPS I     jr             26
-    MIPS I     lbu            69
+    MIPS I     jr             27
+    MIPS I     lbu            70
     MIPS I     lui            264
     MIPS I     lw             190
     MIPS I     lwl            5
@@ -25,7 +25,7 @@ code (instruction set of the vendor firmware required): 3006 words
     MIPS I     mthi           1
     MIPS I     mtlo           1
     MIPS I     multu          3
-    MIPS I     nop            202
+    MIPS I     nop            204
     MIPS I     nor            4
     MIPS I     or             218
     MIPS I     ori            250

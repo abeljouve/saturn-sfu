@@ -236,17 +236,29 @@ global_asm!(
     "nop",
     "jr $31",
     "nop",
+    ".globl __read8_probe",
+    "__read8_probe:",
+    "lbu $2, 0($4)",
+    "nop",
+    "jr $31",
+    "nop",
     ".set pop",
     ".popsection",
 );
 
 unsafe extern "C" {
     fn __read32_probe(addr: u32, a1: u32, a2: u32, a3: u32) -> u32;
+    fn __read8_probe(addr: u32, a1: u32, a2: u32, a3: u32) -> u32;
 }
 
 /// Reads a word, catching the exception if the read faults.
 pub fn read32(addr: u32) -> Result<u32, Trap> {
     probe(__read32_probe, [addr, 0, 0, 0])
+}
+
+/// Reads a byte, catching the exception if the read faults.
+pub fn read8(addr: u32) -> Result<u8, Trap> {
+    probe(__read8_probe, [addr, 0, 0, 0]).map(|v| v as u8)
 }
 
 pub fn exc_name(code: u32) -> &'static str {

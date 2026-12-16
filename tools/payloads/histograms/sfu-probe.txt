@@ -1,26 +1,26 @@
 sfu-probe
-code (instruction set of the vendor firmware required): 4841 words
-  MIPS I     4814
-  MIPS IV/32 27
-    MIPS I     addiu          1186
-    MIPS I     addu           160
+code (instruction set of the vendor firmware required): 4878 words
+  MIPS I     4852
+  MIPS IV/32 26
+    MIPS I     addiu          1193
+    MIPS I     addu           158
     MIPS I     and            31
     MIPS I     andi           62
     MIPS I     b              1
-    MIPS I     beq            164
+    MIPS I     beq            163
     MIPS I     bgez           2
     MIPS I     bgtz           1
     MIPS I     bltz           11
-    MIPS I     bne            155
+    MIPS I     bne            157
     MIPS I     divu           8
-    MIPS I     j              74
-    MIPS I     jal            315
+    MIPS I     j              78
+    MIPS I     jal            317
     MIPS I     jalr           2
-    MIPS I     jr             43
-    MIPS I     lbu            80
+    MIPS I     jr             45
+    MIPS I     lbu            81
     MIPS I     lhu            2
-    MIPS I     lui            174
-    MIPS I     lw             502
+    MIPS I     lui            175
+    MIPS I     lw             503
     MIPS I     lwl            4
     MIPS I     lwr            4
     MIPS I     mfhi           13
@@ -29,29 +29,29 @@ code (instruction set of the vendor firmware required): 4841 words
     MIPS I     mtlo           1
     MIPS I     mult           1
     MIPS I     multu          3
-    MIPS I     nop            279
+    MIPS I     nop            283
     MIPS I     nor            10
-    MIPS I     or             415
-    MIPS I     ori            39
-    MIPS I     sb             48
+    MIPS I     or             424
+    MIPS I     ori            40
+    MIPS I     sb             49
     MIPS I     sh             7
     MIPS I     sll            79
     MIPS I     sllv           9
     MIPS I     slti           3
     MIPS I     sltiu          62
-    MIPS I     sltu           38
+    MIPS I     sltu           39
     MIPS I     sra            7
-    MIPS I     srl            88
+    MIPS I     srl            89
     MIPS I     srlv           6
     MIPS I     subu           56
-    MIPS I     sw             593
+    MIPS I     sw             597
     MIPS I     swl            14
     MIPS I     swr            14
     MIPS I     syscall        1
     MIPS I     xor            35
     MIPS I     xori           2
-    MIPS IV/32 movn           13
-    MIPS IV/32 movz           14
+    MIPS IV/32 movn           14
+    MIPS IV/32 movz           12
 .isaprobe (instructions under test, not checked): 268 words
   MIPS I     222
   MIPS II    8
@@ -122,6 +122,6 @@ code (instruction set of the vendor firmware required): 4841 words
     FPU        cop1           1
     unknown    op?            2
 instruction-set check: PASS
-store census: 7 stores through a constant address, 669 through a computed one
+store census: 8 stores through a constant address, 673 through a computed one
 I/O addresses formed by the code (loads, arguments of the checked write helpers): 
 store census: PASS

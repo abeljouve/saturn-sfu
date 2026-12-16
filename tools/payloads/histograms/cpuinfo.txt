@@ -1,6 +1,6 @@
 cpuinfo
-code (instruction set of the vendor firmware required): 4746 words
-  MIPS I     4711
+code (instruction set of the vendor firmware required): 4750 words
+  MIPS I     4715
   MIPS IV/32 18
   CP0        17
     MIPS I     addiu          1021
@@ -15,8 +15,8 @@ code (instruction set of the vendor firmware required): 4746 words
     MIPS I     j              35
     MIPS I     jal            114
     MIPS I     jalr           10
-    MIPS I     jr             28
-    MIPS I     lbu            122
+    MIPS I     jr             29
+    MIPS I     lbu            123
     MIPS I     lui            475
     MIPS I     lw             364
     MIPS I     mfhi           16
@@ -25,7 +25,7 @@ code (instruction set of the vendor firmware required): 4746 words
     MIPS I     mtlo           1
     MIPS I     mult           3
     MIPS I     multu          8
-    MIPS I     nop            288
+    MIPS I     nop            290
     MIPS I     nor            4
     MIPS I     or             261
     MIPS I     ori            377

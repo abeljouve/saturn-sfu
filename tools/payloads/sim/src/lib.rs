@@ -506,8 +506,9 @@ impl Model {
                 }
             }
             a if (OTP_PHYS..OTP_PHYS + 0x800).contains(&a) => {
-                let n = a - OTP_PHYS;
-                u32::from_le_bytes([otp_byte(n), otp_byte(n + 1), otp_byte(n + 2), otp_byte(n + 3)])
+                // Addressed by byte: the addressed byte comes back on every
+                // byte lane, whatever the width of the read.
+                u32::from_ne_bytes([otp_byte(a - OTP_PHYS); 4])
             }
             _ => *self.io.get(&a).unwrap_or(&0),
         }

@@ -46,9 +46,23 @@ pub fn parse_hex_u32(s: &[u8]) -> Option<u32> {
     Some(v)
 }
 
+/// Whether the physical address `phys` lies in a memory that must be read
+/// one byte at a time. The data area of the one-time-programmable memory is
+/// addressed by byte: a wider read returns the addressed byte on every byte
+/// lane, not the bytes that follow it.
+pub const fn byte_wide(phys: u32) -> bool {
+    phys >= 0x1a00_0000 && phys < 0x1a00_0800
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_wide_ranges() {
+        assert!(byte_wide(0x1a00_0000) && byte_wide(0x1a00_07ff));
+        assert!(!byte_wide(0x1a00_0800) && !byte_wide(0x19ff_ffff) && !byte_wide(0x1807_fc00));
+    }
 
     #[test]
     fn hex_parsing() {

@@ -1,34 +1,34 @@
 dump
-code (instruction set of the vendor firmware required): 2600 words
-  MIPS I     2561
+code (instruction set of the vendor firmware required): 2658 words
+  MIPS I     2619
   MIPS IV/32 16
   CP0        23
-    MIPS I     addiu          507
+    MIPS I     addiu          510
     MIPS I     addu           103
-    MIPS I     and            21
+    MIPS I     and            22
     MIPS I     andi           82
     MIPS I     b              3
     MIPS I     beq            89
     MIPS I     bltz           3
-    MIPS I     bne            152
+    MIPS I     bne            155
     MIPS I     divu           9
-    MIPS I     j              34
-    MIPS I     jal            81
-    MIPS I     jr             28
-    MIPS I     lbu            54
+    MIPS I     j              36
+    MIPS I     jal            83
+    MIPS I     jr             29
+    MIPS I     lbu            55
     MIPS I     lhu            1
-    MIPS I     lui            160
-    MIPS I     lw             219
+    MIPS I     lui            163
+    MIPS I     lw             233
     MIPS I     mfhi           13
     MIPS I     mflo           12
     MIPS I     mthi           1
     MIPS I     mtlo           1
     MIPS I     multu          5
-    MIPS I     nop            198
+    MIPS I     nop            204
     MIPS I     nor            6
-    MIPS I     or             169
-    MIPS I     ori            133
-    MIPS I     sb             25
+    MIPS I     or             178
+    MIPS I     ori            134
+    MIPS I     sb             26
     MIPS I     sh             4
     MIPS I     sll            41
     MIPS I     sllv           9
@@ -38,7 +38,7 @@ code (instruction set of the vendor firmware required): 2600 words
     MIPS I     srl            60
     MIPS I     srlv           6
     MIPS I     subu           32
-    MIPS I     sw             185
+    MIPS I     sw             196
     MIPS I     swl            1
     MIPS I     swr            1
     MIPS I     xor            8
@@ -48,6 +48,6 @@ code (instruction set of the vendor firmware required): 2600 words
     CP0        mfc0           17
     CP0        mtc0           6
 instruction-set check: PASS
-store census: 32 stores through a constant address, 184 through a computed one
+store census: 33 stores through a constant address, 195 through a computed one
 I/O addresses formed by the code (loads, arguments of the checked write helpers): b2224148 b2224150 b2224158 b2224160
 store census: PASS

@@ -187,17 +187,29 @@ global_asm!(
     "nop",
     "jr $31",
     "nop",
+    ".globl __user_read8",
+    "__user_read8:",
+    "lbu $2, 0($4)",
+    "nop",
+    "jr $31",
+    "nop",
     ".set pop",
     ".popsection",
 );
 
 unsafe extern "C" {
     fn __user_read32(addr: u32, a1: u32, a2: u32, a3: u32) -> u32;
+    fn __user_read8(addr: u32, a1: u32, a2: u32, a3: u32) -> u32;
 }
 
 /// Reads a word of a mapping, catching SIGBUS and SIGSEGV.
 pub fn read32(addr: usize) -> Result<u32, u32> {
     probe(__user_read32, [addr as u32, 0, 0, 0])
+}
+
+/// Reads a byte of a mapping, catching SIGBUS and SIGSEGV.
+pub fn read8(addr: usize) -> Result<u8, u32> {
+    probe(__user_read8, [addr as u32, 0, 0, 0]).map(|v| v as u8)
 }
 
 /// Defines the entry point and the panic handler of a Linux program.

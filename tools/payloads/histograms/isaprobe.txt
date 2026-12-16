@@ -1,6 +1,6 @@
 isaprobe
-code (instruction set of the vendor firmware required): 2436 words
-  MIPS I     2409
+code (instruction set of the vendor firmware required): 2440 words
+  MIPS I     2413
   MIPS IV/32 15
   CP0        12
     MIPS I     addiu          474
@@ -15,8 +15,8 @@ code (instruction set of the vendor firmware required): 2436 words
     MIPS I     j              24
     MIPS I     jal            70
     MIPS I     jalr           1
-    MIPS I     jr             24
-    MIPS I     lbu            57
+    MIPS I     jr             25
+    MIPS I     lbu            58
     MIPS I     lui            209
     MIPS I     lw             211
     MIPS I     mfhi           9
@@ -24,7 +24,7 @@ code (instruction set of the vendor firmware required): 2436 words
     MIPS I     mthi           1
     MIPS I     mtlo           1
     MIPS I     multu          1
-    MIPS I     nop            169
+    MIPS I     nop            171
     MIPS I     nor            4
     MIPS I     or             144
     MIPS I     ori            155

@@ -117,7 +117,7 @@ log.
 | # | Commands | Time | What to see |
 | --- | --- | --- | --- |
 | 1 | `version`, `bdinfo`, `coninfo`, `printenv` | 10 s | U-Boot banner, memory layout, console, environment |
-| 2 | `md.l ba000030 8` | 1 s | The root key digest in OTP, if programmed (eight words). Plain read, no payload needed |
+| 2 | `md.b ba000030 20` | 1 s | The root key digest in OTP, if programmed (32 bytes). Plain read, no payload needed; the OTP is addressed by byte, `md.l` returns each byte four times |
 | 3 | `loadx a2000000`, send `hello.bin`, `crc32 a2000000 <size>`, `go a2000000 x` | 5 s | `hello from the payload at a2000000`, `arguments: 1`, Status and Count, then `rc = 0x600D` |
 | 4 | `loadx a2030000`, send `dump.bin`, `go a2030000 otp otpcopy global` | 5 s | `#R`, `:`, `#E` record lines, then `dump: 2560 bytes read, 0 unreadable`, `rc = 0x0` |
 | 5 | `go a2030000 rom` | 35 s | Boot ROM, 128 KiB: about 4100 lines |
@@ -145,7 +145,9 @@ Notes:
 - `dump` presets: `rom`, `otp`, `otpcopy`, `sram`, `global`, `all`; or up to
   eight `<addr> <len>` pairs in hexadecimal, multiples of 4. Each word is read
   under the exception handler: an address that faults gives a `!` record
-  instead of stopping the program.
+  instead of stopping the program. The OTP data area is read one byte at a
+  time, by `dump` and by `sfu-probe mem` alike: its controller is addressed
+  by byte.
 - `baud=<rate>` (`dump` only) switches the console for the data, after a
   two-second notice, and restores it at the end. Switch the terminal at the
   notice and back after the `#E` line.
