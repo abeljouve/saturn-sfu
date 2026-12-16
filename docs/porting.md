@@ -2,7 +2,7 @@
 
 The goal is a firmware for the CA8271A built from source only: a current kernel, then an OpenWrt target, with the user port at 10G and the 10G-EPON MAC driven by free code. This page lists the steps, what exists in this repository and upstream, and what has to be written. The facts it relies on are in [cpu.md](cpu.md), [soc.md](soc.md), [network.md](network.md) and [pon.md](pon.md).
 
-On the board, only the bare-metal probes of [`tools/payloads/`](../tools/payloads/README.md) have run, from the U-Boot prompt; nothing else in this repository has. "Emulated" below means run under QEMU, on models written from the same understanding of the hardware as the code.
+On the board, two things have run, both from the U-Boot prompt: the bare-metal probes of [`tools/payloads/`](../tools/payloads/README.md), and the kernel of [`linux/`](../linux/README.md) with its built-in device tree, which boots to the shell of its initramfs; its console does not receive there, and transmits from user space only when a kernel message follows, so the UART interrupt path is not working on the hardware. "Emulated" below means run under QEMU, on models written from the same understanding of the hardware as the code.
 
 ## What exists
 
