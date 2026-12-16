@@ -2,7 +2,7 @@
 
 The CA8271A runs Linux on one Realtek "Taroko" core. This page describes what the vendor firmware assumes about it and what that means for a compiler and for a current kernel. Clocks and caches are summarised in [soc.md](soc.md#cpu).
 
-Evidence levels: **static** means read in the vendor binaries; **emulated** means run under emulation (QEMU in user mode, or a full-system model of the platform), not on the board. Nothing on this page has been checked by running code on the board yet.
+Evidence levels: **static** means read in the vendor binaries; **emulated** means run under emulation (QEMU in user mode, or a full-system model of the platform), not on the board; **measured** means obtained by running the probes of [`tools/payloads/`](../tools/payloads/README.md) on the board, in kernel mode, from the U-Boot prompt. User mode has not been probed on the board.
 
 ## What the core is
 
@@ -11,9 +11,9 @@ Evidence levels: **static** means read in the vendor binaries; **emulated** mean
 | Family | Realtek RLX5281 lineage, derived from Lexra. "Taroko" is Realtek's name for the RLX4281/RLX5281 generation. | static, public Realtek SDK sources |
 | Processor ID | `0x0000dc02`: legacy company field, implementation `0xdc`, revision 2. The same value is printed by another Realtek SoC with a "Taroko" core | console, public boot log |
 | Byte order | Little-endian | static |
-| Exception model | R3000: return from exception by `jr k0; rfe`, KU/IE stack in the low six bits of `Status`, no `EXL`/`ERL`, no `eret` | static |
-| TLB | R3000 style, 64 entries; the size is hard-coded by the vendor kernel, not read from the hardware | static |
-| Caches | 64 kB instruction, 32 kB data, 32-byte lines, no L2; not described by `Config1` | console, static |
+| Exception model | R3000: return from exception by `jr k0; rfe`, KU/IE stack in the low six bits of `Status`, no `EXL`/`ERL`, no `eret` | static, measured |
+| TLB | R3000 style, 64 entries; the size is hard-coded by the vendor kernel, not read from the hardware | static, measured |
+| Caches | 64 kB instruction, 32 kB data, 32-byte lines, no L2; not described by `Config1` | console, static, measured |
 | FPU | None used: the vendor kernel removes FPU support and the userspace is soft-float | static |
 | SMP | One core for Linux. A second core of the same family exists as a packet engine, see [network.md](network.md#packet-engine) | static |
 
@@ -35,7 +35,7 @@ Cache maintenance goes through the CCTL register (CP0 register 20): one write in
 
 Interrupts arrive at three levels: the eight standard lines of `Status`/`Cause` (line 7 being the CP0 timer), eight vectored lines in ESTATUS/ECAUSE, and two-register aggregators of the SoC. See [soc.md](soc.md#interrupts).
 
-The CP0 counter runs at the CPU clock, 666 MHz, not at half of it.
+The CP0 counter runs at the CPU clock, 666 MHz, not at half of it (**measured**: 667 MHz against the UART bit time, within 1 %).
 
 ## Instruction set used by the firmware
 
@@ -61,7 +61,41 @@ Counted on about nine million code words: kernel, modules, the 256 ELF files of 
 | `rdhwr` | Two occurrences in a kernel path that is not taken on this core |
 | MIPS16, FPU instructions | FPU context save code is present in the kernel but dead |
 
-The firmware has more than 40 000 places in the kernel, and more than 300 000 in userspace, where a register is used by the instruction that immediately follows its load, and several `mflo` followed at once by a division. Code built for a MIPS I core without interlocks would break there. **Inferred, strong:** the core interlocks loads and HI/LO, and code generated for MIPS II runs on it.
+The firmware has more than 40 000 places in the kernel, and more than 300 000 in userspace, where a register is used by the instruction that immediately follows its load, and several `mflo` followed at once by a division. Code built for a MIPS I core without interlocks would break there: the core interlocks loads and HI/LO (**measured**, see below), and code generated for MIPS II runs on it.
+
+## Measured on the board
+
+Results of `isaprobe` and `cpuinfo`, run through `go` at the U-Boot prompt: kernel mode, code fetched uncached, each instruction executed under the probe's own exception handler. **measured**
+
+| Instruction | Result |
+| --- | --- |
+| `break`, `syscall`, `rfe`, `lwl`/`lwr` | Work as on an R3000 |
+| Load followed at once by a use of the register; `mflo` followed at once by a division | Correct result: the core interlocks loads and HI/LO |
+| `movn`, `movz` | Execute |
+| `ll`, `sc`, `sync` | Execute |
+| `cache` (operation `0x10`), `synci`, `jr.hb` | Execute without exception |
+| `madd`, `maddu`, `msub`, `msubu` | Execute, correct result |
+| `mflxc0`; Radiax `absr`, `cls`, `min`, `max` | Execute |
+| MIPS16 (entered with `jalr`) | Executes, correct result |
+| `teq`, `tne` | Reserved instruction |
+| `teqi` | Executes and does **not** trap |
+| `beql`, `bnel` | Reserved instruction |
+| `mul`, `clz`, `clo` | Reserved instruction |
+| `ext`, `wsbh`, `seb`, `seh`, `di` | Reserved instruction |
+| `ins` | Executes, **wrong result**, no exception |
+| `rotr`, `rotrv` | Execute as a logical right shift: **wrong result**, no exception |
+| `pref`, `cfc1` | Coprocessor unusable |
+
+`rotr`, `rotrv`, `ins` and `teqi` are the dangerous ones: code built for MIPS32r2 does not stop on them, it computes something else.
+
+Other measurements:
+
+- `Status` is `0x10400000` when U-Boot starts a program (`BEV` set). With `BEV` cleared, exceptions go to the RAM vectors at `0x80000000`, general vector at `+0x80`.
+- `Config`, `Config1` to `Config3`, `EBase` and `HWREna` read as zero. `Random` reads `0x700` and the index wraps at 64 entries. CP0 register 20 (CCTL) reads `0x202`.
+- Lexra registers: `$3` reads `0x000d2182`, `$4` reads `0x38`, `$10` reads `0x55855555`; ESTATUS, ECAUSE, INTVEC and TLPTR read zero at the U-Boot prompt.
+- A cached loop of three instructions takes two counter ticks per iteration: the core issues more than one instruction per cycle.
+- Cache probes: the data cache knee is between 32 and 64 KiB with 32-byte lines, the instruction cache knee between 64 and 128 KiB.
+- An uncached `nop` loop costs about 210 counter ticks per iteration.
 
 ## Original toolchain and ABI
 
@@ -78,7 +112,7 @@ The firmware has more than 40 000 places in the kernel, and more than 300 000 in
 
 ## Consequences for a compiler
 
-A safe target is **MIPS II plus `movn`/`movz`, soft-float, o32, little-endian**, without branch-likely instructions and without conditional traps:
+A safe target is **MIPS II plus `movn`/`movz`, soft-float, o32, little-endian**, without branch-likely instructions and without conditional traps. The board confirms each part of it (**measured**, kernel mode): `ll`/`sc`, `sync`, `movn`/`movz` and the interlocks are there; branch-likely, `teq`, `mul` and `clz` are not.
 
 - **LLVM** needs no patch for that: with `cpu=mips2` and the features `+mips2,+mips4_32,+soft-float`, it emits only MIPS I, `ll/sc`, `sync` and `movn/movz`, never branch-likely instructions, and `-mno-check-zero-division` removes `teq`. **static** on the generated code.
 - **GCC** needs `-march=mips2 -mno-branch-likely -mdivide-breaks -msoft-float`. The `libgcc` of the common cross-compiler packages is built for MIPS32r2 with a hard-float ABI and cannot be linked; compiler-rt builtins replace it.
@@ -121,8 +155,8 @@ Two drivers are in Rust: the SoC identification (also available in C) and the bu
 
 ## Open questions
 
-- Which of the instructions listed above the core decodes: `sync`, `teq`, branch-likely, `mul`, `clz`, `madd`, `wait`, `rdhwr`, MIPS16, and whether user mode can read TLPTR. The probes of [`tools/payloads/`](../tools/payloads/README.md) (`isaprobe`, `cpuinfo`) and of the toolchain answer these on the board.
-- Whether the core interlocks loads and HI/LO, as inferred above.
-- Content of `Config0` to `Config3`, presence of `EBase`, effective exception vector once `BEV` is cleared.
-- Whether `rdhwr $29` faults as a page fault.
+- User mode: whether it can read TLPTR with `mflxc0 $8`, whether `rdhwr $29` faults as a page fault, and whether `sync` and MIPS16 behave there as in kernel mode. `sfu-probe isa` answers these on the vendor Linux.
+- What `ins` and `teqi` decode to on this core, and what `synci` and `jr.hb` do beyond not faulting.
+- `wait` has not been probed.
+- The meaning of the Lexra registers `$3`, `$4` and `$10`.
 - The CCTL semantics, which follow the analysis of the vendor kernel.
