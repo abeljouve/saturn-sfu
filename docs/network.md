@@ -152,7 +152,7 @@ What forces 10G on the user port: a module or cable whose byte 12 is 103 or 105 
 ### Cage
 
 - Power, TX_DISABLE and presence of the user port module are GPIOs handled by the init scripts, not by the kernel. Its loss of signal and transmit fault pins are not on GPIOs.
-- Its EEPROM is on channel 2 of the I2C multiplexer. The vendor kernel reads only the PON module EEPROM; the init scripts read byte 12 of the user port one.
+- Its EEPROM is on channel 1 of the I2C multiplexer. The vendor kernel reads only the PON module EEPROM; the init scripts read byte 12 of the user port one.
 - The XFI section of the SerDes configuration files shipped in the initramfs is not used by the driver.
 
 ## EPON MAC

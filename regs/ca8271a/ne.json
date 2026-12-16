@@ -2684,7 +2684,7 @@
           "width": 32,
           "access": "R",
           "count": 16,
-          "description": "Descriptive name.",
+          "description": "Descriptive name. Free buffer slots of a pool filled by the CPU. Measured on a pool of 256 buffers: VALID is set and COUNT goes down by one per buffer pushed until 248 are in; the word then reads 8 with VALID clear, and stays so. Software pushes for as long as VALID is set and treats a clear flag as a full pool.",
           "fields": [
             {
               "name": "COUNT",
@@ -2695,7 +2695,8 @@
             {
               "name": "VALID",
               "hi": 31,
-              "lo": 31
+              "lo": 31,
+              "description": "The pool asks for buffers. Clear once the pool is a few buffers short of its size."
             }
           ]
         },

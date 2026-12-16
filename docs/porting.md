@@ -2,7 +2,7 @@
 
 The goal is a firmware for the CA8271A built from source only: a current kernel, then an OpenWrt target, with the user port at 10G and the 10G-EPON MAC driven by free code. This page lists the steps, what exists in this repository and upstream, and what has to be written. The facts it relies on are in [cpu.md](cpu.md), [soc.md](soc.md), [network.md](network.md) and [pon.md](pon.md).
 
-On the board, two things have run, both from the U-Boot prompt: the bare-metal probes of [`tools/payloads/`](../tools/payloads/README.md), and the kernel of [`linux/`](../linux/README.md) with its built-in device tree, which boots to the shell of its initramfs. Two defects show there that emulation did not: the UART driver does not prime the transmit FIFO, so output from user space only leaves when a kernel message follows, and the vDSO is built with branch-likely instructions, which the core rejects, so a program that reads the time through the C library dies with an illegal instruction. "Emulated" below means run under QEMU, on models written from the same understanding of the hardware as the code.
+On the board, started from the U-Boot prompt ([secure-boot.md](secure-boot.md)): the bare-metal probes of [`tools/payloads/`](../tools/payloads/README.md), and the kernel of [`linux/`](../linux/README.md) with its built-in device tree. The kernel boots to the shell of its initramfs, with the console working in both directions. Its serial NAND driver finds the vendor bad block table and reads partitions back as they were written; the I2C master, its multiplexer and the GPIO lines answer; the network engine driver comes up and opens the user port at 10GBASE-R on an empty cage. No frame has crossed a port: the cage was empty and port 3 has no socket. "Emulated" below means run under QEMU, on models written from the same understanding of the hardware as the code; "on the board" means measured there.
 
 ## What exists
 
@@ -21,15 +21,15 @@ The project also has a full-system QEMU machine for the platform, described in [
 
 | # | Step | Exists | To write | Risk |
 | --- | --- | --- | --- | --- |
-| 0 | Run own code on the board | Ways in found by analysis, none tried: the vendor U-Boot prompt and a root shell in factory mode, the BL2 partition table defect ([secure-boot.md](secure-boot.md)) | Nothing; a way in has to be confirmed on hardware | Blocking |
-| 1 | Validate the instruction set | `isaprobe` and `cpuinfo` payloads, the toolchain's user-mode probe | Run them; adjust the toolchain and the kernel to the answers (`sync`, `wait`, `rdhwr`, TLPTR from user mode) | Low |
+| 0 | Run own code on the board | Done from the console: the BL2 partition table defect leads to the vendor U-Boot prompt, where programs and a kernel are loaded over the serial line and started with `go` ([secure-boot.md](secure-boot.md)) | A start that needs no operator on the console | Medium |
+| 1 | Validate the instruction set | `isaprobe`, `cpuinfo` and `sfu-probe isa` run on the board ([cpu.md](cpu.md#measured-on-the-board)) | `wait` is not probed | Low |
 | 2 | Toolchain | [`toolchain/`](../toolchain/README.md) | Nothing blocking; an upstream submission of the LLVM fix | Low |
-| 3 | First kernel messages | [`linux/`](../linux/README.md): Taroko CPU, CCTL caches, early console, timer, device tree | Confirmation on the board | Medium: no JTAG |
-| 4 | Shell on an initramfs | Interrupt aggregators, Lexra vectored interrupts, UART, GPIO watchdog | Confirmation on the board | Medium |
-| 5 | Flash and UBI | spi-mem driver of the flash controller, read-only use of the vendor bad block table, I2C | Confirmation on the board; flash writes on a clone first. Never write `ssb`, `image0` or `fbxserial` | Medium |
-| 6 | Both SFP cages visible | EEPROMs through `at24` behind the multiplexer | `sff,sfp` cages, which need phylink on the XFI port | Low |
+| 3 | First kernel messages | [`linux/`](../linux/README.md): Taroko CPU, CCTL caches, early console, timer, device tree; on the board | Nothing | Low |
+| 4 | Shell on an initramfs | Interrupt aggregators, Lexra vectored interrupts, UART, GPIO watchdog; on the board | Whether the external watchdog can reset the board ([hardware.md](hardware.md#reset-and-watchdog)) | Low |
+| 5 | Flash and UBI | spi-mem driver of the flash controller, read-only use of the vendor bad block table, I2C; reads on the board | UBI; flash writes, on a clone first. Never write `ssb`, `image0` or `fbxserial` | Medium |
+| 6 | Both SFP cages visible | `sff,sfp` cage of the user port through the I2C multiplexer; an empty cage is reported as such on the board | A module in the cage; the cage of the PON side | Low |
 | 7 | First frame on Ethernet | Port 3 through the XRAM path, emulated | Confirmation on the board; port 3 has no socket on this board ([hardware.md](hardware.md#test-point-row)) | Medium |
-| 8 | User port at 10G | Register description of the XGE MAC, PCS and SerDes, speed change sequence ([network.md](network.md#xfi-and-the-user-port)) | Second network driver: QM receive path, DMA LSO transmit rings, common base of the forwarding engine, PCS and SerDes bring-up with the analogue tables, phylink | High: undocumented analogue settings |
+| 8 | User port at 10G | Network engine driver ([`linux/`](../linux/README.md#user-port)): forwarding engine, queue manager, transmit DMA, PCS and SerDes bring-up, phylink. On the board it comes up and opens the port at 10GBASE-R on an empty cage; frames are emulated | A link and frames with a module in the cage; the analogue settings of the SerDes, which are board tuning data | High: undocumented analogue settings |
 | 9 | Switching between the user port and the PON | Table formats of the forwarding engine | Forwarding engine as a DSA switch using the CPU tag | High |
 | 10 | 10G-EPON link | Register description of the MAC, MPCP block, encryption core, PON SerDes ([pon.md](pon.md)) | MAC driver: listen-only first, transmission behind an explicit permission, no automatic re-arming; OAM frames on a network device; registration, keys, queues and traffic commands for the daemon | Very high |
 | 11 | Registration on the operator's network | [`oamd/`](../oamd/README.md) | Its `Platform` implementation on the MAC driver; the optical module reads; a first capture of this ONU on the line | Very high, and operational: measure the optical silence first |
@@ -83,8 +83,8 @@ The second core is not needed: the vendor firmware does not start it on this boa
 
 ## What remains
 
-- A way in, confirmed on the board, and a backup of the boot ROM and of the OTP.
-- The instruction set probes on the board, then the first boot of the kernel of [`linux/`](../linux/README.md) and its list of assumptions.
-- The second network driver for the user port at 10G (QM, DMA LSO, forwarding engine, XFI), and its emulation model.
+- A start that needs no operator on the console.
+- The list of assumptions of the kernel of [`linux/`](../linux/README.md#status) that the board has not answered yet.
+- A link and frames on the user port at 10G: a module in the cage and the analogue settings of the SerDes.
 - The EPON MAC driver, the `Platform` implementation of `oamd`, the optical silence measurement, then a first registration.
 - OpenWrt, then a boot chain without the vendor bootloaders where the OTP allows it.

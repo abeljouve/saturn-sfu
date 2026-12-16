@@ -169,10 +169,10 @@
         },
         {
           "offset": "0x5c", "name": "LINKSPDCTL", "width": 32, "access": "RW",
-          "description": "Link-speed / mode select. Written 0x80000000 for 10GBASE-R, 0x1 for 1G (1000BASE-X/SGMII) and 0x11 for 2.5G. During reconfiguration bit 31 is held set for about 30 ms.",
+          "description": "Link-speed / mode select. Final value 0x80000000 for 10GBASE-R, 0x1 for 1G (1000BASE-X/SGMII) and 0x11 for 2.5G. A reconfiguration pulses bit 31: it is written set together with the final MODE_1G value, held for about 30 ms, then cleared; at 10G it is set again at the end of the sequence and stays set.",
           "fields": [
             {"name": "MODE_1G", "hi": 0, "lo": 0, "description": "Enables the 1G PCS: 1 selects the 1G/2.5G status path (read STATUS_1G); 0 selects the 10G status path (read STATUS_10G). Bit 4 is set with it for 2.5G."},
-            {"name": "PCS1G_RESET", "hi": 31, "lo": 31, "description": "Reset of the 1G PCS, set at reset. Held set for about 30 ms while the mode is being reconfigured.", "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"]}
+            {"name": "PCS1G_RESET", "hi": 31, "lo": 31, "description": "Reset of the 1G PCS, set at reset. Held set for about 30 ms while the mode is being reconfigured, and left set at 10G. With LINKSPDCTL at 0x80000000 the registers of the 1G PCS (0x400 and up) do not answer: a read of STATUS_1G or a write of MODE_45C never completes and the CPU stays stalled on the access (measured on the board).", "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"]}
           ]
         },
         {
@@ -217,12 +217,12 @@
         },
         {
           "offset": "0x404", "name": "STATUS_1G", "width": 32, "access": "R",
-          "description": "1G / 2.5G link status.",
+          "description": "1G / 2.5G link status. Only read while the 1G PCS is enabled and out of reset (see LINKSPDCTL).",
           "fields": [{"name": "LINK", "hi": 2, "lo": 2, "description": "1 = 1G/2.5G link up."}]
         },
         {"offset": "0x454", "name": "DEC_ERR_454", "width": 32, "access": "R", "description": "Count of 8b/10b decoding errors of the 1G PCS (one of two words), read in 1G mode.", "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"]},
         {"offset": "0x458", "name": "DEC_ERR_458", "width": 32, "access": "R", "description": "Count of 8b/10b decoding errors of the 1G PCS (other word), read in 1G mode.", "confidence": "observed", "sources": ["vendor-kernel", "published-vendor-header"]},
-        {"offset": "0x45c", "name": "MODE_45C", "width": 32, "access": "RW", "description": "Written 0 for 1G and 10G and 0x14 for 2.5G."}
+        {"offset": "0x45c", "name": "MODE_45C", "width": 32, "access": "RW", "description": "Written 0 for 1G and 0x14 for 2.5G, after the reset of the 1G PCS is released. Not written at 10G (see LINKSPDCTL)."}
       ],
       "notes": [
         "One PCS per XFI port, stride 0x800. XFI0 (UNI, port 5) is the base.",

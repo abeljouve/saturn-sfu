@@ -15,8 +15,8 @@ Unless stated otherwise, everything on this page is **found by static analysis, 
 
 | Step | What is verified | Key | Anchor | Evidence |
 | --- | --- | --- | --- | --- |
-| Boot ROM (BL1) → BL2 | Presumably `tb-fw-cert` and the digest of BL2 | Root key, RSA 2048 | Presumably the same OTP digest as BL2 uses | Not determined: the ROM has not been read |
-| BL2 → U-Boot | `trusted-key-cert`, `nt-fw-key-cert`, `nt-fw-cert`, digest of U-Boot | Root key, then the keys carried by the certificates, RSA 2048 | SHA-256 digest of the root key in the OTP | Static; OTP content inferred |
+| Boot ROM (BL1) → BL2 | `tb-fw-cert` and the digest of BL2 | Root key, RSA 2048 | SHA-256 digest of the root key in the OTP, the field that BL2 uses | Static, on the ROM read back from the board; OTP content measured |
+| BL2 → U-Boot | `trusted-key-cert`, `nt-fw-key-cert`, `nt-fw-cert`, digest of U-Boot | Root key, then the keys carried by the certificates, RSA 2048 | SHA-256 digest of the root key in the OTP | Static; OTP content measured |
 | U-Boot → kernel | Whole image bank: tag, device tree, kernel, initramfs | RSA 4096 key built into U-Boot | U-Boot itself | Static, recomputed |
 | U-Boot → serial data | Serial data structure | Second RSA 4096 key built into U-Boot | U-Boot itself | Static, recomputed; failure not fatal |
 | Linux → bank 1 update | Image received from the OLT | Same key as the image tag, as a PEM file in the initramfs | Signed initramfs | Static, recomputed |
@@ -34,7 +34,7 @@ BL2 is a Cortina Access port of Trusted Firmware-A with the TBBR chain of trust 
 | 3 | `nt-fw-cert` | 2 | signature with the key of the parent; non-trusted counter |
 | 4 | U-Boot | 3 | SHA-256 digest compared with the one in `nt-fw-cert` |
 
-`tb-fw-cert` (BL2 itself) is signed by the same root key but is not read by BL2. The SoC firmware descriptors are present and unused: the package has no BL31.
+`tb-fw-cert` (BL2 itself) is signed by the same root key but is not read by BL2: the boot ROM uses it. BL1 is a build of the same Trusted Firmware-A port. It loads `tb-fw-cert`, checks its signature with the key that the certificate carries, compares the digest of that key with the OTP, checks the non-volatile counter, then loads BL2 and compares its SHA-256 digest with the one in the certificate. **static**, on the ROM read back from the board ([boot.md](boot.md#bl1)). The SoC firmware descriptors are present and unused: the package has no BL31.
 
 The package as a whole has no digest: BL2 only checks the package name (`0xaa640001`) and a non-zero serial number. The MBR and the GPT are not signed.
 
@@ -42,27 +42,41 @@ The package as a whole has no digest: BL2 only checks the package name (`0xaa640
 
 - BL2 reads a 256-bit field of the OTP (bytes `0x30` to `0x4f`). If every bit is zero, it prints `NOTICE:  ROTPK undeployed` and accepts any self-consistent chain. Otherwise it compares the field with the SHA-256 digest of the `SubjectPublicKeyInfo` of the root certificate.
 - No RSA key is built into BL2: the OTP digest is the only anchor.
-- The check runs at every boot. `ROTPK undeployed` never appears on the console of the reference unit, which prints the other notices of BL2. **Inferred, strong:** the OTP of this unit holds the digest of the operator's root key, and a package re-signed with other keys is rejected. Reading the OTP from a running system, or booting a re-signed package on a clone, would settle it.
+- The check runs at every boot. On the reference unit the field is programmed and equals the SHA-256 digest of the root key of the factory certificates (**bench**, recomputed; see [below](#otp-layout-used-by-bl2)), and `ROTPK undeployed` never appears on its console. A package re-signed with other keys is rejected: shown in emulation, not tested on the board.
+- BL1 applies the same rule to `tb-fw-cert`, with one more case: an authentication override flag of the OTP makes it treat the digest as not deployed (**static**). The flag is clear on the reference unit (**bench**).
 - On a rejection BL2 prints `Multiboot: Auth failure detected`, tries the boot tuples of the OTP, then stops without resetting (see [boot.md](boot.md#medium-selection-and-fallback)).
 
 ### OTP layout used by BL2
 
-The OTP controller is at physical `0x1a000000`. The fuse array reads directly at its base; a command register at `+0x800` and a status register at `+0x804` program it. BL2 copies the array to SRAM at start. The eFuse block that the vendor device tree declares in GLOBAL is not touched by BL2.
+The OTP controller is at physical `0x1a000000`. The fuse array reads directly at its base; a command register at `+0x800` and a status register at `+0x804` program it. BL1 and BL2 each copy the array to SRAM at start and read their fields from the copy. The eFuse block that the vendor device tree declares in GLOBAL is not touched by BL2.
+
+- The controller is byte-addressed: a 32-bit read returns the addressed byte repeated on its four byte lanes. The array has to be read one byte at a time (`md.b` at the U-Boot prompt, not `md.l`). **bench**
+- The array is `0x3e0` bytes long (**static**). The SRAM copy read through the BL2 monitor and the controller read byte by byte from U-Boot hold the same `0x3e0` bytes (**bench**).
+- Treat any write into the array window as a fuse write: in the boot ROM, programming a bit is a plain byte store into that window. **static**
+
+The table also lists the fields that only BL1 reads (**static**).
 
 | Bytes | Content |
 | --- | --- |
 | `0x30`-`0x4f` | SHA-256 digest of the root public key; all zero means not deployed |
+| `0x80`-`0x87` | JTAG password, loaded by BL1 into GLOBAL |
+| `0x88`, bits 0-4 | Flags read by BL1: `programmed`, JTAG password inhibit, secure watchdog enable, counter writes by BL1 allowed, authentication override |
 | `0x89`, bit 2 | Reduced boot pattern flag |
 | `0x89`-`0x92` | Serial NAND settings |
+| `0x8a`, bit 1 | Manufacturing flag: opens the BL1 monitor on a programmed unit |
 | `0x8c`-`0x8f` | Eight 4-bit boot tuples (`OTP Boot Index`): bit 0 active or standby partition, bits 1-3 medium, `7` skip, `0` empty |
+| `0x94`-`0x9f` | Boot ROM patch table: eight 12-bit entries, each a checkpoint number and an offset into the SRAM copy, where BL1 calls patch code at that checkpoint |
 | `0x3a0`-`0x3cf` | Non-trusted non-volatile counter: number of bits set, 384 at most |
 | `0x3d0`-`0x3df` | Trusted non-volatile counter: number of bits set, 128 at most |
+
+On the reference unit only the root digest is programmed. Every other byte of the array reads zero: `programmed` flag clear, both counters at zero, no boot tuple, no JTAG password, empty patch table, authentication override clear, counter writes by BL1 not allowed. **bench**, assuming that no field is masked on read. With `programmed` clear, BL1 loads an all-zero JTAG password whatever the OTP holds (**static**); the JTAG port is not located on the board.
 
 ### Non-volatile counters
 
 - A certificate whose counter is lower than the OTP value is rejected with `Invalid NV-counter`.
 - A root certificate whose signature checks and whose counter is higher than the OTP value makes BL2 program the corresponding OTP bits. In BL2 this concerns `trusted-key-cert` only. This is the only OTP write path in BL2.
-- The six factory certificates carry a counter of zero and are accepted, so the OTP counters are presumably zero as well.
+- BL1 makes the same comparison on `tb-fw-cert`, but programs the counter only when an OTP flag allows it (`0x88`, bit 3). This is the only fuse-programming path in BL1 (**static**). The flag is clear on the reference unit (**bench**): BL1 programs nothing there, as long as its SRAM copy of the OTP is intact.
+- The six factory certificates carry a counter of zero and are accepted, and both OTP counters read zero on the reference unit (**bench**).
 - Consequence: on a unit whose root digest is blank, or whenever the authentication is bypassed, a certificate with a non-zero counter burns fuses. `tools/sfu-flash fip-resign` always writes zero counters and refuses an input certificate whose counter is not zero.
 
 ### Size constraint on U-Boot
@@ -72,9 +86,9 @@ U-Boot is loaded and entered at `0x84000000`; BL2 accepts load addresses in `[0x
 ## BL2 partition table parser
 
 > [!CAUTION]
-> A partition table written to the flash is read by the boot ROM before BL2 ever runs, and the reaction of the boot ROM to a table with extra entries is not known. There is no recovery on the board if neither stage finds `fip0` any more: the only way back is reprogramming the flash off board from a verified dump. Experiment on a cloned flash chip only.
+> A partition table written to the flash is read by the boot ROM before BL2 ever runs, and the boot ROM has the same defect with another memory layout: extra entries overwrite its own variables first, and can be sent to any address (see [below](#the-boot-rom-and-the-result-on-the-board)). There is no recovery on the board if neither stage finds `fip0` any more: the only way back is reprogramming the flash off board from a verified dump. Experiment on a cloned flash chip only.
 
-Found by static analysis of the vendor BL2 and shown in emulation of the unmodified binary, with two independently written harnesses. Not exercised on hardware.
+Found by static analysis of the vendor BL2 and shown in emulation of the unmodified binary, with two independently written harnesses. Exercised on the board with a cloned flash chip, to the extent stated [below](#the-boot-rom-and-the-result-on-the-board).
 
 ### The defect
 
@@ -88,19 +102,27 @@ Found by static analysis of the vendor BL2 and shown in emulation of the unmodif
 
 - A table of eight entries makes the first image load of BL2 call the serial monitor of BL2 (below). No byte taken from the flash is executed: BL2 jumps into its own code, so cache coherency plays no part. The data area that the overflow reaches is zeroed by BL2 itself at start, so the result does not depend on the initial memory content of the emulator.
 - Every OTP read made during authentication goes to a copy of the fuse array that BL2 makes in SRAM at start; the controller is not read again. From the monitor, before any certificate is read, the root digest can be made to look blank in that copy. In emulation, BL2 then prints `ROTPK undeployed`, accepts a package re-signed with other keys (all counters zero) and jumps to a modified U-Boot, without any OTP write. Without the crafted table, the same re-signed package is rejected, which confirms the OTP anchoring once more.
-- A shorter variant, found statically and not emulated end to end, disables the authentication function itself: no re-signing is needed, and the counter-programming path becomes unreachable whatever the counters of the certificates. Blanking the root digest leaves that path reachable, so it is only safe with zero counters.
+- A shorter variant disables the authentication function itself: no re-signing is needed, and the counter-programming path becomes unreachable whatever the counters of the certificates. It is the variant run on the board (below). Blanking the root digest leaves that path reachable, so it is only safe with zero counters.
 - Overflowing much further sets the "heap initialised" flag of the cryptographic library, after which every authentication fails: the overflow alone cannot reach the OTP copy.
 - The BL2 of every other CA8271 device examined, from several vendors and builds several years apart, contains the same function, instruction for instruction.
 
-### The boot ROM is the unknown
+### The boot ROM and the result on the board
 
-- BL1 prints the same serial NAND messages, from the same source tree, and has to read the partition table to find `fip0`: it presumably runs the same parser. Its data layout is different, so what extra entries overwrite there is unknown. Plausible outcomes: BL1 is not affected and loads BL2, which then overflows its own table; or BL1 stops on an exception, as it does on a flash read fault. Reading the ROM, or trying tables of increasing length on a clone, will tell.
-- An OTP write caused by this overflow alone is judged very unlikely: the only OTP write path needs an accepted certificate with a higher counter, long after the table is parsed. It is not proven impossible.
+Every **bench** result here was obtained with a cloned flash chip; the original chip was not written.
+
+- BL1 runs the same parser, with the same missing bound and no CRC check. Its data layout differs: the entry counter directly follows the three-entry table, so the offset field of the first extra entry lands on the counter. **static**, on the ROM read back from the board.
+- An extra entry whose offset is zero clears the counter. BL1 does not find `fip0`: it prints `failed to find Active partition` and stops on `Failed to load BL2 firmware.` **bench**
+- An extra entry with a non-zero offset sets the counter to that offset plus one. BL1 still finds `fip0` and boots BL2, and it stores each further entry at `table + counter × 0x58`, modulo 2^32, away from its own variables. **bench**: the counter read back from the data area of BL1 holds the computed value.
+- That destination is chosen by the table. It can be any address that is a multiple of 8, the peripheral registers and the OTP window included (**static**). Both stages read the OTP from their SRAM copy, which such a table can reach as well (not exercised). Compute where every entry lands, in BL1 and in BL2, before writing a table.
+- With a table whose further entries fall in the SRAM area where BL1 loads BL2 afterwards, BL1 boots BL2 and BL2 enters its serial monitor at the first image load: its serial NAND lines, then `Total 8 command provided` and the prompt. **bench**
+- From the prompt, the boot is resumed with three word writes into the SRAM (two make the authentication function of BL2 return success at once, one restores the device handle), a call to each of the two cache functions and a call to the main function of BL2. BL2 loads U-Boot and the unit starts as usual, up to the login prompt. **bench**
+- The same sequence starts a U-Boot that BL2 rejects otherwise: a copy of the factory U-Boot with one byte changed, stored in place of the original under the unchanged certificates, runs on the board and gives its command prompt (**bench**). Without the two writes BL2 refuses it with `Multiboot: Auth failure detected` (shown in emulation).
+- Nothing is written to the OTP on this path: the array read afterwards holds the root digest and nothing else (**bench**). In both stages the only fuse-programming path needs an accepted root certificate with a higher counter, and in BL1 an OTP flag that is clear on the reference unit.
 - A crafted table fits in the first erase block of the flash; the packages and the image banks stay untouched.
 
 ### Image sizes
 
-The sizes in the table of the firmware image package are not bounded by the partition or by the flash. In BL2 every image, certificates included, is loaded into DDR from `0x84000000`, so a large size is harmless up to the end of the DDR; a size that wraps around 32 bits sweeps the DDR and then the peripheral register space. This is dangerous and gives nothing: never try it. In BL1, which loads BL2 into the SRAM, the same missing bound may let a package overwrite BL1 data before any authentication; this needs the ROM to be examined.
+The sizes in the table of the firmware image package are not bounded by the partition or by the flash. In BL2 every image, certificates included, is loaded into DDR from `0x84000000`, so a large size is harmless up to the end of the DDR; a size that wraps around 32 bits sweeps the DDR and then the peripheral register space. This is dangerous and gives nothing: never try it. In BL1, which loads BL2 into the SRAM, the same missing bound may let a package overwrite BL1 data before any authentication; this point has not been examined in the ROM.
 
 ### Audited without finding
 
@@ -108,7 +130,7 @@ The ASN.1 and X.509 parsers, the bad block table (bounded to 16 entries), the pa
 
 ## BL2 serial monitor
 
-BL2 contains a debug monitor on UART0 (115200 8N1). The command loop was run in emulation on the vendor binary; nothing here has been exercised on hardware.
+BL2 contains a debug monitor on UART0 (115200 8N1). The command loop was run in emulation on the vendor binary. On the board it was reached through the partition table defect ([above](#the-boot-rom-and-the-result-on-the-board)), where `r`, `w` and `j` behave as described (**bench**); the two callers below and the other commands have not been exercised on hardware.
 
 ### Entry
 
@@ -149,8 +171,10 @@ There is no file transfer and no flash write command. BL2 has its own functions 
 
 - With `w` and `j`, code runs in SRAM with the privileges of BL2, before the root of trust is consulted. Whoever reaches the prompt controls what BL2 does next, including what it authenticates and whether it programs the OTP. The first precaution in any such experiment is to make sure the counter-programming path cannot run.
 - `c` returns to the caller. When the monitor was reached through the partition table defect, resuming needs the real device handle back first; the medium selection must not be run again, since it is the function that writes the one-shot register (below).
-- BL1 has no such monitor. A flash made unreadable from power-on makes BL1 stop on an exception (**bench**).
-- The external watchdog is not handled by BL2, which leaves GPIO3 configured as an input: the watchdog input floats (**static**). A boot without any reset across the BL1, BL2 and U-Boot stages suggests that the watchdog is inactive until Linux drives it, but a long stay at the prompt has not been observed.
+- BL1 contains the same monitor, with the same commands (**static**). Its only caller runs before the flash is read. With the `programmed` flag of the OTP clear, the straps select it: bits 5:4 of `GLOBAL_STRAP` both set, or bits 30 and 31 both set. With the flag set, only the manufacturing flag of the OTP opens it.
+- Nothing else leads to the BL1 monitor: no character received on the UART, no missing MBR signature, no load failure, no exception (**static**). A flash made unreadable from power-on makes BL1 stop on an exception (**bench**).
+- The reference unit has `programmed` clear and straps that read `0x8888`: the monitor is not selected, and BL1 does not enter it (**bench**). Whether forcing those straps opens it is not tested: their pins are not located on the board, and the ROM code moves its console to UART1 in that case (**static**).
+- The external watchdog is not handled by BL2, which leaves GPIO3 configured as an input: the watchdog input floats (**static**). A boot without any reset across the BL1, BL2 and U-Boot stages suggests that the watchdog is inactive until Linux drives it. The BL2 monitor prompt was held for about ten minutes, and the U-Boot prompt for five, without a reset (**bench**); longer stays are not tested.
 
 ## One-shot boot register and flash rewrite by U-Boot
 
@@ -237,7 +261,8 @@ From public flash dumps and boot logs of other CA8271 ONUs:
 
 ## Open questions
 
-- Content of the OTP of the reference unit: root digest, counters, boot tuples.
-- What BL1 verifies, and how it reacts to a partition table with extra entries.
-- Whether the external watchdog bites during a long stay in the BL2 monitor or at the U-Boot prompt.
+- Whether any field of the OTP is masked on read.
+- Whether the BL1 monitor opens when its straps are forced, and where those straps and UART1 come out on the board.
+- Where the JTAG port is, and whether it opens with the all-zero password that BL1 loads on the reference unit.
+- Whether the external watchdog bites during a longer stay in the BL2 monitor or at the U-Boot prompt.
 - Physical location and pull resistor of GPIO6 and GPIO7, and the reset state of the multiplexer of GPIO6.

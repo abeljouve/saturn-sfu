@@ -11,20 +11,20 @@ Open-source Linux support for the Cortina Access "Saturn SFU" PON SoC family (CA
 
 ## Status
 
-Documentation, tooling and code under emulation. Nothing has run on the board yet.
+Documentation, tooling and code. On the board: the probes and the kernel of this repository run from the vendor bootloader prompt, loaded over the console; nothing is written to the flash. The rest runs under emulation.
 
 | Area | State |
 | --- | --- |
 | Vendor firmware | Boot chain, on-flash structures, signatures and the bank 0 system described from a flash dump and the boot console |
 | Chain of trust | Every signature located and its coverage known; the root of trust is a digest in the OTP |
-| Running own code | Three candidate ways in, found by static analysis and run in emulation (factory mode with the U-Boot prompt and a root shell, a BL2 partition table defect); none tried on hardware |
+| Running own code | A BL2 partition table defect, used on the board on a cloned flash chip, leads to the BL2 monitor and from there to the vendor U-Boot prompt, where programs and a kernel are loaded and started; factory mode and its root shell are described, not tried |
 | Registers | Machine-readable database for GLOBAL, PER, interrupts, packet engine, network engine, XFI, EPON and the board wiring |
 | Serial NAND | Chip behaviour, read modes and what a cloned chip has to reproduce; raw dump and clone tooling |
-| CPU and toolchain | Core identified as an RLX5281 derivative in R3000 mode; reproducible LLVM, musl and Rust toolchain with Lexra thread pointer support, tests pass under a Taroko CPU model |
-| Kernel | Mainline series: CPU, platform, console, interrupts, GPIO, serial NAND, I2C, management Ethernet, Rust; boots to a shell with networking under emulation |
-| Network engine | CPU paths, CPU tag, forwarding tables and XFI described from the vendor driver; 10G user port and switching drivers not written |
-| PON | EPON MAC, MPCP, encryption core and laser switches described; OAM daemon written and run against a simulated OLT; no MAC driver yet |
-| Payloads | Read-only probes for the vendor U-Boot prompt and a root shell, tested in a simulator |
+| CPU and toolchain | Core identified as an RLX5281 derivative in R3000 mode, instruction set measured on the board in kernel and user mode; reproducible LLVM, musl and Rust toolchain with Lexra thread pointer support, tests pass under a Taroko CPU model |
+| Kernel | Mainline series: CPU, platform, console, interrupts, GPIO, serial NAND, I2C, management Ethernet, network engine, Rust. On the board it boots to a shell, reads the flash and brings the network engine up; networking runs under emulation only |
+| Network engine | CPU paths, CPU tag, forwarding tables and XFI described from the vendor driver; driver for the 10G user port written, opened on the board on an empty cage, no frame exchanged there; switching between ports not written |
+| PON | EPON MAC, MPCP, encryption core and laser switches described; OAM daemon written and run against a simulated OLT; receive-only MAC driver, run under emulation, not started on the board |
+| Payloads | Read-only probes for the vendor U-Boot prompt and a root shell, tested in a simulator and run on the board |
 
 ## Documentation
 

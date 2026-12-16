@@ -21,10 +21,14 @@ Sources are marked as follows:
 ## BL1
 
 - BL1 is not stored in the flash: its banner is on the console but not in the dump, and its exception program counter lies in the ROM range (`0x9fc0xxxx`). **console, bench**
+- The ROM reads back from the board: 128 KiB at physical `0x1fc00000` from the U-Boot prompt, of which the image fills about the first 96 KiB; the rest reads zero, apart from the last word. The first 96 KiB read through the BL2 monitor are identical. **bench**
+- It is a build of the Cortina Access port of Trusted Firmware-A, from the same tree as BL2, with the same serial monitor. It authenticates BL2 against the OTP ([secure-boot.md](secure-boot.md#certificate-chain)). **static**
 - The same BL1 version string and build stamp appear on ONUs of other vendors built on the CA8271A. It is the mask ROM of the family, common to all its users. **public boot logs**
 - BL1 does not recognise the W25N01GV and falls back to a default serial NAND profile (64-byte OOB, 2048-byte pages, 128 KiB blocks). **console**
-- BL1 needs a readable flash. With a flash line held faulty from power-on, it reads a null identification and a null geometry, then stops on a breakpoint exception and prints `EPC`, `CAUSE`, `GLOBAL_STRAP`, `GLOBAL_SYSTEM_INTERRUPT`, `GLOBAL_JTAG_TAP_CONTROL`, `GLOBAL_SOFTWARE`, `GLOBAL_SOFTWARE2`, `FLASH_STATUS` and `FLASH_FLASH_INTERRUPT`. It has no recovery prompt. **bench**
-- How BL1 parses the partition table, and whether it tries `fip1` when `fip0` fails, is not determined: the ROM has not been read. BL1 presumably runs the same partition table parser as BL2, defect included (see [secure-boot.md](secure-boot.md#bl2-partition-table-parser)).
+- BL1 needs a readable flash. With a flash line held faulty from power-on, it reads a null identification and a null geometry, then stops on a breakpoint exception and prints `EPC`, `CAUSE`, `GLOBAL_STRAP`, `GLOBAL_SYSTEM_INTERRUPT`, `GLOBAL_JTAG_TAP_CONTROL`, `GLOBAL_SOFTWARE`, `GLOBAL_SOFTWARE2`, `FLASH_STATUS` and `FLASH_FLASH_INTERRUPT`. It has no recovery prompt. **bench** The exception is the trap of a division by the null page size, and BL1 loops forever after the report, without a reset. **static**
+- The monitor of BL1 is not entered on the reference unit: neither its straps nor its OTP select it, and no failure leads to it ([secure-boot.md](secure-boot.md#consequences)). **static, bench**
+- BL1 runs the same partition table parser as BL2, defect included; its effect in BL1 is in [secure-boot.md](secure-boot.md#the-boot-rom-and-the-result-on-the-board). **static, bench**
+- When the package check or the authentication of BL2 fails, BL1 walks the eight boot tuples of the OTP, as BL2 does (**static**). They read zero on the reference unit (**bench**): BL1 does not try `fip1`. It prints `OTP Boot Index: No more devices to try 7`, then `Failed to load BL2 firmware.`, and loops forever. **console**, on a partition table in which BL1 does not find `fip0`.
 
 ## BL2
 
@@ -43,13 +47,13 @@ On a definitive failure (`Failed to load BL33`), BL2 loops forever: it does not 
 **static**
 
 - The partition is chosen by bit 48 of the GPT entry attributes: `fip0` is marked active, `fip1` standby. Both hold the same package.
-- On an authentication failure, BL2 prints `Multiboot: Auth failure detected` and walks a list of eight 4-bit boot tuples stored in the OTP (active or standby partition, medium). With no tuple programmed it prints `No more devices to try` and stops. A fallback to `fip1` therefore only exists if the OTP provides it. The content of the OTP of the reference unit is not known.
+- On an authentication failure, BL2 prints `Multiboot: Auth failure detected` and walks a list of eight 4-bit boot tuples stored in the OTP (active or standby partition, medium). With no tuple programmed it prints `No more devices to try` and stops. A fallback to `fip1` therefore only exists if the OTP provides it. On the reference unit the eight tuples read zero (**bench**, see [secure-boot.md](secure-boot.md#otp-layout-used-by-bl2)): there is no fallback.
 - A one-shot boot register in GLOBAL (`0x1c1000fc`, physical) makes BL2 boot once from another medium and partition when its low 24 bits hold a magic value; BL2 then replaces the magic with a second one, which makes U-Boot rewrite the bootloader partition at its next start ([secure-boot.md](secure-boot.md#one-shot-boot-register-and-flash-rewrite-by-u-boot)). Never write this register. Medium codes seen in the code: 5 serial NAND (normal case), 6 serial NAND variant, 3 SD/eMMC, 2 serial NOR. The same authentication applies on every medium.
 - Drivers for SD/eMMC and serial NOR are present in BL2. Nothing on this board is known to use them.
 
 ### Other facts
 
-- BL2 reads version strings of BL1 from the ROM to deduce the chip sub-revision (`Chip Sub-Revision D`): the ROM is readable at least while BL2 runs. **console, static**
+- BL2 reads version strings of BL1 from the ROM to deduce the chip sub-revision (`Chip Sub-Revision D`). **console, static** The ROM stays readable after BL1: it reads back from the BL2 monitor and from the U-Boot prompt. **bench**
 - BL2 contains no watchdog handling. **static**
 
 ## U-Boot

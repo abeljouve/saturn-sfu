@@ -66,4 +66,4 @@ The vendor driver brings the PON MAC up in 10G EPON mode, with the SerDes in asy
 
 ## Boot ROM and OTP
 
-The boot ROM (BL1) is mapped at physical `0x1fc00000` and is readable at least while BL2 runs. The OTP controller is at physical `0x1a000000`; the layout that BL2 uses is in [secure-boot.md](secure-boot.md#otp-layout-used-by-bl2).
+The boot ROM (BL1) is mapped at physical `0x1fc00000`: 128 KiB read back, of which the image fills about the first 96 KiB. It stays readable from BL2 and from U-Boot; see [boot.md](boot.md#bl1). The OTP controller is at physical `0x1a000000`. It is byte-addressed: a 32-bit read returns the addressed byte four times, so the fuse array is read one byte at a time. Its layout and the content of the reference unit are in [secure-boot.md](secure-boot.md#otp-layout-used-by-bl2).

@@ -97,6 +97,12 @@ Other measurements:
 - Cache probes: the data cache knee is between 32 and 64 KiB with 32-byte lines, the instruction cache knee between 64 and 128 KiB.
 - An uncached `nop` loop costs about 210 counter ticks per iteration.
 
+User mode, measured with `sfu-probe isa` as a process of the kernel of [`linux/`](../linux/README.md): **measured**
+
+- Every instruction of the table above behaves as in kernel mode: the same ones execute, the same ones give a wrong result, and the reserved ones end in `SIGILL`, as do `pref` and `cfc1`. `sync`, `ll`/`sc` and MIPS16 code work.
+- `mflxc0 $x, $8` is not privileged: it returns the thread pointer in about 4 ns, the time of a `nop` loop iteration.
+- `rdhwr` does not raise a reserved instruction exception. `rdhwr $29` returns the thread pointer through the emulation in the page fault path of the kernel, in about 390 ns per read; `rdhwr $0` and `rdhwr $2`, which the kernel does not emulate, end in `SIGSEGV`, not `SIGILL`.
+
 ## Original toolchain and ABI
 
 | Item | Value | Evidence |
@@ -116,7 +122,7 @@ A safe target is **MIPS II plus `movn`/`movz`, soft-float, o32, little-endian**,
 
 - **LLVM** needs no patch for that: with `cpu=mips2` and the features `+mips2,+mips4_32,+soft-float`, it emits only MIPS I, `ll/sc`, `sync` and `movn/movz`, never branch-likely instructions, and `-mno-check-zero-division` removes `teq`. **static** on the generated code.
 - **GCC** needs `-march=mips2 -mno-branch-likely -mdivide-breaks -msoft-float`. The `libgcc` of the common cross-compiler packages is built for MIPS32r2 with a hard-float ABI and cannot be linked; compiler-rt builtins replace it.
-- **Thread pointer.** Compilers read it with `rdhwr $29`. On a Radiax core this encoding coincides with a Radiax store through register zero, so it is expected to fault as a page fault rather than as a reserved instruction (**inferred** from the Lexra opcode table and from the behaviour reported on the LX5280; not tested). The vendor kernel does not emulate `rdhwr` (**inferred, strong**: its reserved instruction handler has no decoding for it and there is no fast path), so a binary that reads its thread pointer with `rdhwr` does not work on the vendor Linux. The vendor C library reads TLPTR with `mflxc0 $x, $8` instead.
+- **Thread pointer.** Compilers read it with `rdhwr $29`. On a Radiax core this encoding coincides with a Radiax store through register zero, so it faults as a page fault rather than as a reserved instruction (**measured**: see [Measured on the board](#measured-on-the-board)). The vendor kernel does not emulate `rdhwr` (**inferred, strong**: its reserved instruction handler has no decoding for it and there is no fast path), so a binary that reads its thread pointer with `rdhwr` does not work on the vendor Linux. The vendor C library reads TLPTR with `mflxc0 $x, $8` instead.
 - **LLVM defect.** LLVM 23 crashes when it expands atomic minimum and maximum for MIPS II (the branch expansion pass meets an unconditional jump it cannot size). Rust code for this target must avoid `fetch_max` and `fetch_min` as long as `rustc` embeds an unpatched LLVM.
 - **System calls.** The vendor kernel 4.4 knows the o32 calls up to 4359. The only newer calls that musl and the Rust standard library make (`statx`, `clock_gettime64`) fall back to older ones.
 
@@ -155,7 +161,6 @@ Two drivers are in Rust: the SoC identification (also available in C) and the bu
 
 ## Open questions
 
-- User mode: whether it can read TLPTR with `mflxc0 $8`, whether `rdhwr $29` faults as a page fault, and whether `sync` and MIPS16 behave there as in kernel mode. `sfu-probe isa` answers these on the vendor Linux.
 - What `ins` and `teqi` decode to on this core, and what `synci` and `jr.hb` do beyond not faulting.
 - `wait` has not been probed.
 - The meaning of the Lexra registers `$3`, `$4` and `$10`.

@@ -81,9 +81,9 @@
     {"bus": "i2c", "address": "0x70", "device": "PCA9544 4-channel I2C multiplexer", "confidence": "confirmed", "sources": ["vendor-userspace", "console"]},
     {"bus": "mux channel 0", "address": "0x50", "device": "PON module EEPROM, identification page", "confidence": "confirmed", "sources": ["vendor-userspace", "console"]},
     {"bus": "mux channel 0", "address": "0x51", "device": "PON module EEPROM, diagnostics page", "confidence": "confirmed", "sources": ["vendor-userspace", "console"]},
-    {"bus": "mux channel 2", "address": "0x50", "device": "User port SFP+ module EEPROM, identification page", "confidence": "observed", "sources": ["vendor-userspace"]},
-    {"bus": "mux channel 2", "address": "0x51", "device": "User port SFP+ module EEPROM, diagnostics page", "confidence": "observed", "sources": ["vendor-userspace"]},
-    {"bus": "mux channel 3", "address": "0x59", "device": "LED controller: user port red and green, PON red and green, RJ45 green", "confidence": "observed", "sources": ["vendor-userspace"]}
+    {"bus": "mux channel 1", "address": "0x50", "device": "User port SFP+ module EEPROM, identification page", "confidence": "observed", "sources": ["vendor-userspace"]},
+    {"bus": "mux channel 1", "address": "0x51", "device": "User port SFP+ module EEPROM, diagnostics page", "confidence": "observed", "sources": ["vendor-userspace"]},
+    {"bus": "mux channel 2", "address": "0x59", "device": "LED controller: user port red and green, PON red and green, RJ45 green", "confidence": "confirmed", "sources": ["vendor-userspace", "console"]}
   ],
   "notes": [
     "GPIO numbers are those of the vendor kernel: 32 x bank + bit, single controller.",
