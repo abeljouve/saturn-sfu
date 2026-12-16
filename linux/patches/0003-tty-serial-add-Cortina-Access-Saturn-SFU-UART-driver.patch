@@ -1,4 +1,4 @@
-From c5598678ff513aba6d2e52fa2302ac5c38c0ce9c Mon Sep 17 00:00:00 2001
+From a137e5fcb9a3885cfe85c07e19f9dd2c65af22f1 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Tue, 8 Dec 2026 02:10:23 +0100
 Subject: [PATCH 03/28] tty: serial: add Cortina Access Saturn SFU UART driver
@@ -6,13 +6,15 @@ Subject: [PATCH 03/28] tty: serial: add Cortina Access Saturn SFU UART driver
 Add a serial driver and earlycon for the UART in the Cortina Access Saturn SFU
 (CA8271x). It is not an 8250: it has a configuration word with the baud count,
 separate TX and RX data words, a status word and write-1-to-clear interrupt
-registers. Compatible "cortina,saturn-uart".
+registers. The transmit interrupt is raised when the FIFO drains, not while
+it is empty, so starting a transmission fills the FIFO directly. Compatible
+"cortina,saturn-uart".
 
 ---
  drivers/tty/serial/Kconfig          |  19 ++
  drivers/tty/serial/Makefile         |   1 +
- drivers/tty/serial/cortina-saturn.c | 392 ++++++++++++++++++++++++++++
- 3 files changed, 412 insertions(+)
+ drivers/tty/serial/cortina-saturn.c | 405 ++++++++++++++++++++++++++++
+ 3 files changed, 425 insertions(+)
  create mode 100644 drivers/tty/serial/cortina-saturn.c
 
 diff --git a/drivers/tty/serial/Kconfig b/drivers/tty/serial/Kconfig
@@ -59,10 +61,10 @@ index d63b126f4..78374fa01 100644
  obj-$(CONFIG_SERIAL_ST_ASC)		+= st-asc.o
 diff --git a/drivers/tty/serial/cortina-saturn.c b/drivers/tty/serial/cortina-saturn.c
 new file mode 100644
-index 000000000..10ae36e90
+index 000000000..dbac894af
 --- /dev/null
 +++ b/drivers/tty/serial/cortina-saturn.c
-@@ -0,0 +1,392 @@
+@@ -0,0 +1,405 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +/*
 + * Serial driver for the Cortina Access Saturn SFU (CA8271x) UART.
@@ -138,11 +140,28 @@ index 000000000..10ae36e90
 +	saturn_wr(port, UART_INT_EN0, ie & ~INT0_TX_EMPTY);
 +}
 +
++static void saturn_tx_chars(struct uart_port *port)
++{
++	u8 ch;
++
++	uart_port_tx(port, ch,
++		     !(saturn_rd(port, UART_INFO) & INFO_TX_FIFO_FULL),
++		     saturn_wr(port, UART_TX_DATA, ch));
++}
++
++/*
++ * The transmit interrupt is raised when the FIFO drains, not while it is
++ * empty: enabling it with an idle transmitter raises nothing. Starting a
++ * transmission therefore fills the FIFO here, and the interrupt takes over
++ * from the next drain on.
++ */
 +static void saturn_start_tx(struct uart_port *port)
 +{
 +	u32 ie = saturn_rd(port, UART_INT_EN0);
 +
 +	saturn_wr(port, UART_INT_EN0, ie | INT0_TX_EMPTY);
++	if (saturn_rd(port, UART_INFO) & INFO_TX_FIFO_EMPTY)
++		saturn_tx_chars(port);
 +}
 +
 +static void saturn_stop_rx(struct uart_port *port)
@@ -164,15 +183,6 @@ index 000000000..10ae36e90
 +	tty_flip_buffer_push(&port->state->port);
 +}
 +
-+static void saturn_tx_chars(struct uart_port *port)
-+{
-+	u8 ch;
-+
-+	uart_port_tx(port, ch,
-+		     !(saturn_rd(port, UART_INFO) & INFO_TX_FIFO_FULL),
-+		     saturn_wr(port, UART_TX_DATA, ch));
-+}
-+
 +static irqreturn_t saturn_interrupt(int irq, void *dev_id)
 +{
 +	struct uart_port *port = dev_id;
@@ -182,9 +192,14 @@ index 000000000..10ae36e90
 +	status = saturn_rd(port, UART_INT0);
 +	saturn_wr(port, UART_INT0, status);	/* write 1 to clear */
 +
-+	if (status & INT0_RX_NON_EMPTY)
++	/*
++	 * Both directions are served from the state of the FIFOs, whatever
++	 * the latched causes say: a cause cleared above may belong to data
++	 * that arrived since, and would not be raised again.
++	 */
++	if (!(saturn_rd(port, UART_INFO) & INFO_RX_FIFO_EMPTY))
 +		saturn_rx_chars(port);
-+	if (status & INT0_TX_EMPTY)
++	if (saturn_rd(port, UART_INT_EN0) & INT0_TX_EMPTY)
 +		saturn_tx_chars(port);
 +	uart_port_unlock(port);
 +

@@ -1,4 +1,4 @@
-From 4601b21b3d806f4535fb32bdb8a6a12c3f55eb3d Mon Sep 17 00:00:00 2001
+From 2d81a7e8813ef2af9bf98560328e5e924a2925ea Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Tue, 8 Dec 2026 02:10:27 +0100
 Subject: [PATCH 22/28] MIPS: dts: add CA8271A and Free F-MDONU05A device trees
@@ -499,7 +499,7 @@ index 000000000..b14056ce5
 +};
 diff --git a/arch/mips/boot/dts/cortina/f-mdonu05a.dtsi b/arch/mips/boot/dts/cortina/f-mdonu05a.dtsi
 new file mode 100644
-index 000000000..65119f211
+index 000000000..b7634fda8
 --- /dev/null
 +++ b/arch/mips/boot/dts/cortina/f-mdonu05a.dtsi
 @@ -0,0 +1,192 @@
@@ -681,15 +681,15 @@ index 000000000..65119f211
 +		};
 +
 +		/* SFP+ cage of the user port */
-+		i2c_uni: i2c@2 {
-+			reg = <2>;
++		i2c_uni: i2c@1 {
++			reg = <1>;
 +			#address-cells = <1>;
 +			#size-cells = <0>;
 +		};
 +
 +		/* LED controller at 0x59, no driver */
-+		i2c@3 {
-+			reg = <3>;
++		i2c@2 {
++			reg = <2>;
 +			#address-cells = <1>;
 +			#size-cells = <0>;
 +		};

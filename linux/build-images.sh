@@ -23,6 +23,7 @@
 #   f-mdonu05a-uni-10g.dtb  the user port forced to 10GBASE-R
 #   f-mdonu05a-pon.dtb  the user port and the PON port, listening
 #   isacheck.txt        instruction set report of the kernel
+#   isacheck-vdso.txt   instruction set report of the vDSO
 set -eu
 
 tree=${1:?kernel tree}
@@ -63,4 +64,11 @@ mkimage -A mips -O linux -T kernel -C none -a $LOADADDR -e "$entry" \
 isacheck check --profile kernel --deny sync "$out/vmlinux" \
 	> "$out/isacheck.txt" 2>&1 || true
 head -n 1 "$out/isacheck.txt"
+
+# The vDSO is built with its own flags and runs in user space: it is checked
+# apart, against the user profile. Its cycle counter read ("rdhwr $2") is
+# accepted: it belongs to a clock mode the kernel never selects on this core.
+isacheck check --profile user --allow 'rdhwr $2' arch/mips/vdso/vdso.so.dbg \
+	> "$out/isacheck-vdso.txt" 2>&1 || true
+head -n 1 "$out/isacheck-vdso.txt"
 ls -l "$out"

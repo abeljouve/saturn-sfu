@@ -1,4 +1,4 @@
-From a7a0060d720b229be721795ebd1c3a0ec74f4bf9 Mon Sep 17 00:00:00 2001
+From 7ce0ecfbb601dafed395aa0384c80a7a7883326e Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Tue, 8 Dec 2026 02:10:27 +0100
 Subject: [PATCH 21/28] net: ethernet: cortina: add CA8271x network engine
@@ -23,7 +23,9 @@ front port of the device tree a network device:
 - CPU transmit DMA: one descriptor ring per port, frames tagged to bypass the
   forwarding decision;
 - XFI ports: 10G MAC, PCS and serdes at 10GBASE-R or 1000BASE-X, managed by
-  phylink, with or without an SFP cage.
+  phylink, with or without an SFP cage. The registers of the 1G PCS are
+  only touched while it is enabled and out of reset: an access at any other
+  time stalls the bus.
 
 Both directions copy the frame, into and out of coherent memory: the CPU path
 carries the traffic of the device itself, not the forwarded traffic.
@@ -40,12 +42,12 @@ driver: a device tree enables one of the two.
  drivers/net/ethernet/cortina/Kconfig          |  20 +
  drivers/net/ethernet/cortina/Makefile         |   1 +
  .../net/ethernet/cortina/saturn_ne/Makefile   |   2 +
- .../net/ethernet/cortina/saturn_ne/engine.rs  | 617 +++++++++++++++
- .../net/ethernet/cortina/saturn_ne/port.rs    | 724 ++++++++++++++++++
+ .../net/ethernet/cortina/saturn_ne/engine.rs  | 624 +++++++++++++++
+ .../net/ethernet/cortina/saturn_ne/port.rs    | 718 ++++++++++++++++++
  .../net/ethernet/cortina/saturn_ne/regs.rs    | 309 ++++++++
  .../ethernet/cortina/saturn_ne/saturn_ne.rs   | 195 +++++
- drivers/net/ethernet/cortina/saturn_ne/xfi.rs | 210 +++++
- 8 files changed, 2078 insertions(+)
+ drivers/net/ethernet/cortina/saturn_ne/xfi.rs | 249 ++++++
+ 8 files changed, 2118 insertions(+)
  create mode 100644 drivers/net/ethernet/cortina/saturn_ne/Makefile
  create mode 100644 drivers/net/ethernet/cortina/saturn_ne/engine.rs
  create mode 100644 drivers/net/ethernet/cortina/saturn_ne/port.rs
@@ -101,10 +103,10 @@ index 000000000..cedefa13b
 +obj-$(CONFIG_CORTINA_SATURN_NE) += saturn_ne.o
 diff --git a/drivers/net/ethernet/cortina/saturn_ne/engine.rs b/drivers/net/ethernet/cortina/saturn_ne/engine.rs
 new file mode 100644
-index 000000000..23318faf6
+index 000000000..f3260858e
 --- /dev/null
 +++ b/drivers/net/ethernet/cortina/saturn_ne/engine.rs
-@@ -0,0 +1,617 @@
+@@ -0,0 +1,624 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +//! The part of the network engine every port shares: register access, the
@@ -563,7 +565,9 @@ index 000000000..23318faf6
 +        Ok(())
 +    }
 +
-+    /// Number of buffers pool `e` can still take.
++    /// Number of buffers pool `e` asks for. The hardware stops asking
++    /// (the flag of the counter clears) while a few slots are still free:
++    /// that reads as no room, not as a failure.
 +    fn pool_room(&self, e: usize) -> Result<u32> {
 +        for _ in 0..100 {
 +            let v = self.rd(QM_INACTIVE_BID + 4 * e)?;
@@ -571,10 +575,12 @@ index 000000000..23318faf6
 +                return Ok(v & QM_INACTIVE_BID_COUNT);
 +            }
 +        }
-+        Err(ETIMEDOUT)
++        Ok(0)
 +    }
 +
-+    /// Hands every buffer of both pools to the hardware.
++    /// Hands the buffers of both pools to the hardware, eight at a time for
++    /// as long as it asks for more. It stops asking a few buffers short of
++    /// the size of the pool; those stay with the driver, unused.
 +    fn fill_pools(&self) -> Result {
 +        for e in 0..POOLS {
 +            let mut room = 0;
@@ -583,8 +589,11 @@ index 000000000..23318faf6
 +                    room = self.pool_room(e)?;
 +                }
 +                if room == 0 {
-+                    pr_err!("buffer pool {} is full after {} buffers\n", e, i);
-+                    return Err(ENOSPC);
++                    if i == 0 {
++                        pr_err!("buffer pool {} takes no buffer\n", e);
++                        return Err(ENOSPC);
++                    }
++                    break;
 +                }
 +                let addr = self.pools[e].dma_addr32(i * BUF_SIZE)?;
 +                if !self.push_buffer(0, addr, e as u32)? {
@@ -724,10 +733,10 @@ index 000000000..23318faf6
 +}
 diff --git a/drivers/net/ethernet/cortina/saturn_ne/port.rs b/drivers/net/ethernet/cortina/saturn_ne/port.rs
 new file mode 100644
-index 000000000..d926ea0e0
+index 000000000..2182e34db
 --- /dev/null
 +++ b/drivers/net/ethernet/cortina/saturn_ne/port.rs
-@@ -0,0 +1,724 @@
+@@ -0,0 +1,718 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +//! One front port as a network device.
@@ -1390,13 +1399,7 @@ index 000000000..d926ea0e0
 +                data.ne.counter(what)
 +            } as u64;
 +        }
-+        let off = match index - ENGINE_STATS.len() {
-+            0 => serdes(data.xfi) + SERDES_RG_STATUS,
-+            1 => pcs(data.xfi) + PCS_STATUS_10G,
-+            2 => pcs(data.xfi) + PCS_STATUS_1G,
-+            _ => return 0,
-+        };
-+        data.ne.counter(off) as u64
++        xfi::status(&data.ne, data.xfi, index - ENGINE_STATS.len()).unwrap_or(0) as u64
 +    }
 +}
 +
@@ -1970,10 +1973,10 @@ index 000000000..a7257c197
 +}
 diff --git a/drivers/net/ethernet/cortina/saturn_ne/xfi.rs b/drivers/net/ethernet/cortina/saturn_ne/xfi.rs
 new file mode 100644
-index 000000000..ab5b1bc7f
+index 000000000..99771975d
 --- /dev/null
 +++ b/drivers/net/ethernet/cortina/saturn_ne/xfi.rs
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,249 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +//! One XFI port: the 10G MAC, its PCS and its serdes.
@@ -2015,10 +2018,20 @@ index 000000000..ab5b1bc7f
 +        }
 +    }
 +
++    /// Final value of the link speed control: the 1G PCS enabled, or held
++    /// in reset at 10 Gbit/s.
 +    fn linkspdctl(self) -> u32 {
 +        match self {
 +            Rate::G1 => PCS_LINKSPDCTL_1G,
 +            Rate::G10 => PCS_LINKSPDCTL_PCS1G_RESET,
++        }
++    }
++
++    /// Enable of the 1G PCS alone, without its reset.
++    fn pcs1g_enable(self) -> u32 {
++        match self {
++            Rate::G1 => PCS_LINKSPDCTL_1G,
++            Rate::G10 => 0,
 +        }
 +    }
 +
@@ -2109,15 +2122,21 @@ index 000000000..ab5b1bc7f
 +    ne.wr(pcs + PCS_SERDES_LINES, PCS_LINES_OOB_RELEASED)?;
 +    ms(5);
 +
-+    // Mode of the MAC and of the PCS.
++    // Mode of the MAC and of the PCS: a pulse on the reset of the 1G PCS
++    // with the 1G enable in its final state. The registers of the 1G PCS
++    // only answer while it is enabled and out of reset: an access at any
++    // other time stalls the bus, so its mode register is left alone at
++    // 10 Gbit/s.
 +    ne.wr(mac + XGE_MISC_CONFIG, rate.misc())?;
 +    ne.wr(
 +        pcs + PCS_LINKSPDCTL,
-+        rate.linkspdctl() | PCS_LINKSPDCTL_PCS1G_RESET,
++        rate.pcs1g_enable() | PCS_LINKSPDCTL_PCS1G_RESET,
 +    )?;
 +    ms(30);
-+    ne.wr(pcs + PCS_LINKSPDCTL, rate.linkspdctl())?;
-+    ne.wr(pcs + PCS_MODE_45C, 0)?;
++    ne.wr(pcs + PCS_LINKSPDCTL, rate.pcs1g_enable())?;
++    if rate == Rate::G1 {
++        ne.wr(pcs + PCS_MODE_45C, 0)?;
++    }
 +    ms(10);
 +
 +    // Analog settings. Two registers of the list take time to settle, and
@@ -2156,7 +2175,9 @@ index 000000000..ab5b1bc7f
 +    ms(1);
 +    ne.rmw(pcs + PCS_SXG_INTR_CFG, 0, PCS_SXG_INTR_CFG_B31)?;
 +    ne.wr(pcs + PCS_LINKSPDCTL, rate.linkspdctl())?;
-+    ne.wr(pcs + PCS_MODE_45C, 0)?;
++    if rate == Rate::G1 {
++        ne.wr(pcs + PCS_MODE_45C, 0)?;
++    }
 +    ne.rmw(
 +        pcs + PCS_SPEED_CTRL,
 +        PCS_SPEED_CODE | PCS_SPEED_AN_COMPLETE,
@@ -2171,6 +2192,25 @@ index 000000000..ab5b1bc7f
 +    Ok(())
 +}
 +
++/// Raw status word `which` of XFI port `x` for the statistics: lane status
++/// of the serdes, status of the 10G PCS, status of the 1G PCS. A word of a
++/// block that is in reset reads as zero here, without touching it: the 1G
++/// PCS does not answer on the bus then.
++pub(crate) fn status(ne: &Engine, x: u32, which: usize) -> Result<u32> {
++    if ne.rd(NI_INTF_RST)? & ni_xfi_pcs_rst(x) != 0 {
++        return Ok(0);
++    }
++    let pcs = pcs(x);
++    let ctl = ne.rd(pcs + PCS_LINKSPDCTL)?;
++    let pcs1g = ctl & PCS_LINKSPDCTL_1G != 0 && ctl & PCS_LINKSPDCTL_PCS1G_RESET == 0;
++    match which {
++        0 => ne.rd(serdes(x) + SERDES_RG_STATUS),
++        1 => ne.rd(pcs + PCS_STATUS_10G),
++        2 if pcs1g => ne.rd(pcs + PCS_STATUS_1G),
++        _ => Ok(0),
++    }
++}
++
 +/// Whether the PCS of XFI port `x` reports a link, at the rate it is
 +/// programmed for.
 +pub(crate) fn link(ne: &Engine, x: u32) -> Result<bool> {
@@ -2178,8 +2218,10 @@ index 000000000..ab5b1bc7f
 +        return Ok(false);
 +    }
 +    let pcs = pcs(x);
-+    Ok(if ne.rd(pcs + PCS_LINKSPDCTL)? & PCS_LINKSPDCTL_1G != 0 {
-+        ne.rd(pcs + PCS_STATUS_1G)? & PCS_STATUS_1G_LINK != 0
++    let ctl = ne.rd(pcs + PCS_LINKSPDCTL)?;
++    Ok(if ctl & PCS_LINKSPDCTL_1G != 0 {
++        ctl & PCS_LINKSPDCTL_PCS1G_RESET == 0
++            && ne.rd(pcs + PCS_STATUS_1G)? & PCS_STATUS_1G_LINK != 0
 +    } else {
 +        ne.rd(pcs + PCS_STATUS_10G)? & PCS_STATUS_10G_LINK != 0
 +    })

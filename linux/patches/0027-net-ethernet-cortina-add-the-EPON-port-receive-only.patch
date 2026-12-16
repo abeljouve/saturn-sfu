@@ -1,4 +1,4 @@
-From 5a0e590f6d24e811f09c36a3d9bc4c529a02fbac Mon Sep 17 00:00:00 2001
+From e2377e545da9e464d3be5546df0a8584ffa90bc2 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Tue, 8 Dec 2026 02:10:28 +0100
 Subject: [PATCH 27/28] net: ethernet: cortina: add the EPON port, receive only
@@ -67,11 +67,11 @@ that stage puts on the burst-enable line is board wiring and must be given
  .../ethernet/cortina/saturn_ne/epon_core.rs   | 2262 +++++++++++++++++
  .../cortina/saturn_ne/epon_core_test.rs       | 1922 ++++++++++++++
  drivers/net/ethernet/cortina/saturn_ne/pon.rs |  830 ++++++
- .../net/ethernet/cortina/saturn_ne/port.rs    |  203 +-
+ .../net/ethernet/cortina/saturn_ne/port.rs    |  199 +-
  .../net/ethernet/cortina/saturn_ne/regs.rs    |    5 +
  .../ethernet/cortina/saturn_ne/saturn_ne.rs   |  238 +-
  include/uapi/linux/saturn_epon.h              |  191 ++
- 9 files changed, 5669 insertions(+), 65 deletions(-)
+ 9 files changed, 5667 insertions(+), 63 deletions(-)
  create mode 100644 drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
  create mode 100644 drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
  create mode 100644 drivers/net/ethernet/cortina/saturn_ne/pon.rs
@@ -132,7 +132,7 @@ index 7a98eb3f0..bdb30a4f6 100644
 +
  endif # NET_VENDOR_CORTINA
 diff --git a/drivers/net/ethernet/cortina/saturn_ne/engine.rs b/drivers/net/ethernet/cortina/saturn_ne/engine.rs
-index 23318faf6..95877c3c4 100644
+index f3260858e..f492b58f2 100644
 --- a/drivers/net/ethernet/cortina/saturn_ne/engine.rs
 +++ b/drivers/net/ethernet/cortina/saturn_ne/engine.rs
 @@ -71,7 +71,11 @@ const fn demux_word(first: u32) -> u32 {
@@ -172,7 +172,7 @@ index 23318faf6..95877c3c4 100644
  /// Membership identifier of a logical port: its bit in the 16-bit member maps
  /// of the VLAN tables.
  const fn membership_id(port: u32) -> u32 {
-@@ -522,7 +535,8 @@ pub(crate) fn buffer(&self, addr: u32) -> Option<(&DmaBuf, usize)> {
+@@ -529,7 +542,8 @@ pub(crate) fn buffer(&self, addr: u32) -> Option<(&DmaBuf, usize)> {
  
      /// Pairs front port `port` with CPU port `cpu`: frames received on one
      /// are flooded to the other and to nothing else.
@@ -182,7 +182,7 @@ index 23318faf6..95877c3c4 100644
          let cpu_port = PORT_CPU0 + cpu;
          let mut l2 = self.l2.lock();
  
-@@ -535,12 +549,17 @@ pub(crate) fn add_port(&self, port: u32, cpu: u32, wan: bool) -> Result {
+@@ -542,12 +556,17 @@ pub(crate) fn add_port(&self, port: u32, cpu: u32, wan: bool) -> Result {
          self.tbl_update::<{ L2FE_ILPB_WORDS }>(L2FE_ILPB, cpu_port, |w| {
              w[1] = (w[1] & !(ILPB1_STP_MODE | ILPB1_STATION_MOVE_EN)) | ILPB1_STP_FORWARD_NO_LEARN;
          })?;
@@ -203,7 +203,7 @@ index 23318faf6..95877c3c4 100644
              self.tbl_write(L2FE_PORT_MMSHP_CHK, cpu_port, &[1 << port, 0])?;
          } else {
              self.tbl_write(L2FE_PORT_MMSHP_CHK, cpu_port, &[0, 1 << (port - 32)])?;
-@@ -548,11 +567,11 @@ pub(crate) fn add_port(&self, port: u32, cpu: u32, wan: bool) -> Result {
+@@ -555,11 +574,11 @@ pub(crate) fn add_port(&self, port: u32, cpu: u32, wan: bool) -> Result {
  
          // Two replication targets, then the group vector and the member maps.
          for (i, ldpid) in [port, cpu_port].into_iter().enumerate() {
@@ -218,7 +218,7 @@ index 23318faf6..95877c3c4 100644
              self.tbl_write(L2FE_ARB_MC_FIB, entry, &[0, 0, 0, w3])?;
              l2.mce_vec |= 1 << entry;
          }
-@@ -567,6 +586,17 @@ pub(crate) fn add_port(&self, port: u32, cpu: u32, wan: bool) -> Result {
+@@ -574,6 +593,17 @@ pub(crate) fn add_port(&self, port: u32, cpu: u32, wan: bool) -> Result {
          self.rmw(L2FE_TX_UNKNOWN_VLAN_CFG, mask(15, 0), members)
      }
  
@@ -5269,7 +5269,7 @@ index 000000000..6ee3cdc84
 +    msg.reply(req)
 +}
 diff --git a/drivers/net/ethernet/cortina/saturn_ne/port.rs b/drivers/net/ethernet/cortina/saturn_ne/port.rs
-index d926ea0e0..ed85e42f7 100644
+index 2182e34db..d8cc0c8db 100644
 --- a/drivers/net/ethernet/cortina/saturn_ne/port.rs
 +++ b/drivers/net/ethernet/cortina/saturn_ne/port.rs
 @@ -13,6 +13,12 @@
@@ -5560,25 +5560,20 @@ index d926ea0e0..ed85e42f7 100644
      }
  
      fn tx_timeout(dev: &Device, data: &Self::Data, _txqueue: u32) {
-@@ -660,10 +764,14 @@ fn stat(data: &Self::Data, index: usize) -> u64 {
+@@ -660,7 +764,11 @@ fn stat(data: &Self::Data, index: usize) -> u64 {
                  data.ne.counter(what)
              } as u64;
          }
+-        xfi::status(&data.ne, data.xfi, index - ENGINE_STATS.len()).unwrap_or(0) as u64
 +        // The PON has its own counters, read through its control interface.
 +        let Kind::Xfi(x) = data.kind else {
 +            return 0;
 +        };
-         let off = match index - ENGINE_STATS.len() {
--            0 => serdes(data.xfi) + SERDES_RG_STATUS,
--            1 => pcs(data.xfi) + PCS_STATUS_10G,
--            2 => pcs(data.xfi) + PCS_STATUS_1G,
-+            0 => serdes(x) + SERDES_RG_STATUS,
-+            1 => pcs(x) + PCS_STATUS_10G,
-+            2 => pcs(x) + PCS_STATUS_1G,
-             _ => return 0,
-         };
-         data.ne.counter(off) as u64
-@@ -676,6 +784,9 @@ fn phylink(data: &Self::Data) -> &Phylink<Self> {
++        xfi::status(&data.ne, x, index - ENGINE_STATS.len()).unwrap_or(0) as u64
+     }
+ }
+ 
+@@ -670,6 +778,9 @@ fn phylink(data: &Self::Data) -> &Phylink<Self> {
      }
  
      fn pcs_config(dev: &Device, data: &Self::Data, interface: Interface) -> Result {
@@ -5588,7 +5583,7 @@ index d926ea0e0..ed85e42f7 100644
          let rate = if interface == Interface::BASER_10G {
              Rate::G10
          } else if interface == Interface::BASEX_1000 {
-@@ -692,14 +803,25 @@ fn pcs_config(dev: &Device, data: &Self::Data, interface: Interface) -> Result {
+@@ -686,14 +797,25 @@ fn pcs_config(dev: &Device, data: &Self::Data, interface: Interface) -> Result {
                  netdev_warn(dev, rate);
              }
          }
@@ -5616,7 +5611,7 @@ index d926ea0e0..ed85e42f7 100644
          LinkState {
              link,
              an_complete: link,
-@@ -708,11 +830,16 @@ fn pcs_get_state(_dev: &Device, data: &Self::Data, _interface: Interface) -> Lin
+@@ -702,11 +824,16 @@ fn pcs_get_state(_dev: &Device, data: &Self::Data, _interface: Interface) -> Lin
      }
  
      fn mac_link_down(_dev: &Device, data: &Self::Data, _interface: Interface) {

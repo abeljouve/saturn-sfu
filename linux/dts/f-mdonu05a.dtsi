@@ -176,15 +176,15 @@
 		};
 
 		/* SFP+ cage of the user port */
-		i2c_uni: i2c@2 {
-			reg = <2>;
+		i2c_uni: i2c@1 {
+			reg = <1>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 		};
 
 		/* LED controller at 0x59, no driver */
-		i2c@3 {
-			reg = <3>;
+		i2c@2 {
+			reg = <2>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 		};

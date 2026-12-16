@@ -84,7 +84,8 @@ docker run --rm -v <kernel tree>:/linux -v <output>:/out -v "$PWD":/saturn \
 | `f-mdonu05a-uni.dtb` | Device tree, 10G user port following the module in its SFP cage |
 | `f-mdonu05a-uni-10g.dtb` | Device tree, user port forced to 10GBASE-R |
 | `f-mdonu05a-pon.dtb` | Device tree, user port and listening PON port |
-| `isacheck.txt` | Instruction set report |
+| `isacheck.txt` | Instruction set report of the kernel |
+| `isacheck-vdso.txt` | Instruction set report of the vDSO |
 
 `CONFIG_FRAGMENT=<file>` in the environment of `build-images.sh` merges a configuration fragment over the defconfig.
 
@@ -112,7 +113,7 @@ The flash controller driver sends single, dual and quad accesses. Data lines 2 a
 
 **PON port.** The 10G-EPON MAC is brought up as a receiver. Its transmitter is gated at several independent levels and the driver contains no code that opens a gate unless it is built for it. See [PON port](#pon-port) below.
 
-**I2C.** One bus with a PCA9544 multiplexer: channel 0 carries the EEPROM of the PON optical module, channel 2 the one of the SFP+ cage of the user port (`at24`, read-only), channel 3 an LED controller without driver.
+**I2C.** One bus with a PCA9544 multiplexer: channel 0 carries the EEPROM of the PON optical module, channel 1 the SFP+ cage of the user port, channel 2 an LED controller without driver.
 
 **Watchdog.** The external watchdog is kicked through GPIO 3 by `gpio_wdt`, from an early initcall and without waiting for user space. The pin controller and the GPIO controller are registered before the devices of the device tree are created, so the line is handed to the GPIO controller and toggled as soon as the watchdog device exists.
 
@@ -159,7 +160,7 @@ On the CPU side each port has the eight receive FIFOs and the interrupt of its C
 
 An XFI port is a 10G MAC, a PCS and a serdes. The driver runs it at 10GBASE-R or 1000BASE-X and leaves the choice to phylink:
 
-- with `sfp = <&...>` in the port node (`f-mdonu05a-uni.dts`), the kernel reads the module in the cage and asks for the rate it needs; modules can be swapped while the system runs. The cage is described by an `sff,sfp` node: I2C through channel 2 of the multiplexer, module presence on GPIO 9, transmit disable on GPIO 4. Its supply (GPIO 2) is switched on by a GPIO hog. The loss-of-signal and transmit-fault pins are not known to reach a GPIO; the link state comes from the PCS;
+- with `sfp = <&...>` in the port node (`f-mdonu05a-uni.dts`), the kernel reads the module in the cage and asks for the rate it needs; modules can be swapped while the system runs. The cage is described by an `sff,sfp` node: I2C through channel 1 of the multiplexer, module presence on GPIO 9, transmit disable on GPIO 4. Its supply (GPIO 2) is switched on by a GPIO hog. The loss-of-signal and transmit-fault pins are not known to reach a GPIO; the link state comes from the PCS;
 - without it (`f-mdonu05a-uni-10g.dts`), the port stays at the `phy-mode` of its node, 10GBASE-R, whatever the module or cable announces, and the carrier follows the PCS. This is the way to force 10G with a cable whose EEPROM says 1G. The transmitter of the cage is then enabled by a GPIO hog.
 
 Changing the rate holds the MAC in reset, takes the serdes lines of the PCS under register control, selects its mode with the 1G PCS held in reset for a while, writes the analog settings of the serdes with its receiver off, turns the equalisers and the receiver on, pulses the PCS reset and has the speed code taken.
@@ -337,6 +338,8 @@ go 0x80010000
 
 `go` does not pass a device tree: the kernel uses its built-in one and the command line in it (`console=ttyS0,115200 earlycon`).
 
+Over the console alone, `loadx 0x80010000 921600` takes the image with XMODEM and switches the line to 921600 baud for the transfer (the bootloader asks for a key at the new rate before, and for another at the end to come back): an 8 MiB image goes through in about 100 seconds. Compare `crc32 0x80010000 <size>` with the CRC-32 of the file before `go`.
+
 ### From a bootloader with `bootm`
 
 ```
@@ -361,12 +364,14 @@ The user port needs a QEMU that models the CPU queue manager and the CPU transmi
 
 ## Status
 
-Runs under emulation: the kernel boots to the shell with every driver above probed, reads the flash, finds the vendor bad block table, reads the EEPROMs behind the multiplexer and exchanges traffic on `eth0`. With the user port device trees it exchanges traffic on `uni` through the queue manager and the transmit DMA, interrupt driven; against a model of the XFI PCS and of an SFP module it follows the module (10GBASE-R, 1000BASE-X), keeps the carrier down with an empty cage or a far end at another rate, and holds 10GBASE-R when forced to. With `f-mdonu05a-pon` and a model of the EPON MAC and of the board it brings the PON up with the module unpowered; with the board vouched for it receives, delivers broadcast frames on `pon-bc`, refuses every command that would open a transmit gate, and ends dark with the module supply cut in each failure the model can inject. With a flash model that corrupts quad reads while data lines 2 and 3 are not routed, and a GPIO model that only drives pins handed to it, the flash, the watchdog line, the cage and the module supply work from the reset values of the multiplexer. Nothing has been run on hardware yet. To check on a board first:
+Runs on the board, started with `go` from the vendor bootloader prompt, with the management and the user port device trees: the kernel boots to the shell of the test initramfs in about one second, with the console working in both directions and the timer and UART interrupts counting. The serial NAND is identified, the vendor bad block table is found and the partitions read back as they were written. The I2C master and its multiplexer answer and the cage of the user port is seen empty. The network engine comes up from reset: both buffer pools fill, the port registers, and opening it programs the MAC, the PCS and the serdes for 10GBASE-R, after which the serdes reports its clock ready and no signal, as an empty cage gives. No frame has crossed a port on the board, and the PON device tree has not been started there.
 
-- the acknowledge polarity of the I2C controller and the interrupt semantics of the network interface block (the driver has a polling mode);
-- the encoding of a flash access without address (first identification attempt of the serial NAND layer) and of the block erase;
-- whether the core implements `wait` (the kernel does not use it for idle) and `sync`;
-- the `rdhwr` behaviour and the CCTL cache semantics, which follow the analysis of the vendor kernel;
+Runs under emulation: the kernel boots to the shell with every driver above probed, reads the flash, finds the vendor bad block table, reads the EEPROMs behind the multiplexer and exchanges traffic on `eth0`. With the user port device trees it exchanges traffic on `uni` through the queue manager and the transmit DMA, interrupt driven; against a model of the XFI PCS and of an SFP module it follows the module (10GBASE-R, 1000BASE-X), keeps the carrier down with an empty cage or a far end at another rate, and holds 10GBASE-R when forced to. With `f-mdonu05a-pon` and a model of the EPON MAC and of the board it brings the PON up with the module unpowered; with the board vouched for it receives, delivers broadcast frames on `pon-bc`, refuses every command that would open a transmit gate, and ends dark with the module supply cut in each failure the model can inject. With a flash model that corrupts quad reads while data lines 2 and 3 are not routed, and a GPIO model that only drives pins handed to it, the flash, the watchdog line, the cage and the module supply work from the reset values of the multiplexer. Still to check on a board:
+
+- the interrupt semantics of the network interface block (the driver has a polling mode), and an I2C transfer with a device that answers data;
+- the encoding of the block erase of the flash, and every flash write;
+- whether the core implements `wait` (the kernel does not use it for idle);
+- the CCTL cache semantics, which follow the analysis of the vendor kernel;
 - for the user port, everything the emulation cannot tell: that the tables of the forwarding engine read zero after reset, that a port pair isolated by the member maps floods to its CPU port with learning off, that the traffic manager forwards with its policers and thresholds left off, whether the path from the traffic manager to the CPU queue manager needs the layer-3 engine configured, whether the receive length counts the FCS, the byte order of the station address registers of the 10G MAC, whether the 1.25 GBd mode of the PCS is 1000BASE-X with clause 37 negotiation, and the serdes settings themselves. The counters of `ethtool -S` are there to tell these apart;
 - which value of a GPIO bank bit hands a pin to the GPIO controller, and what the boot chain leaves in the multiplexer;
 - for the PON port, before any fibre: the level of the burst-enable and transmit-disable lines of the module while the SoC does not drive them, that no light leaves the module then, which pin of the module the burst-enable output of the serdes drives and with which polarity select, whether the power-down outputs of the SoC reach the module, what the stuck-laser detector watches, that the block resets leave the laser off, and that every gate reads back as written (a gate that does not keeps the port down, and the log names it).

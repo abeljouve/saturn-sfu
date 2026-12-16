@@ -1,4 +1,4 @@
-From c3aeaefbf26af0610d4c41c6d4e8f02321bf00ea Mon Sep 17 00:00:00 2001
+From ba761652cd4b85a71a860d0b6b3065848f02b433 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Tue, 8 Dec 2026 02:10:23 +0100
 Subject: [PATCH 01/28] MIPS: add Taroko (Realtek RLX528x) CPU support
@@ -35,6 +35,11 @@ off unless CPU_TAROKO_SYNC is set, and barriers go through wbflush(). The
 EJTAG and R4000 virtual-coherency handlers are not built for cores with the
 R3000 exception model, which removes the last ERET and DERET instructions.
 
+The vDSO is built with flags of its own and runs in user space on the same
+core: give it -mno-branch-likely and -mdivide-breaks as well. Without them
+its time functions contain branch-likely instructions and every program
+that reads the clock through the C library is killed by SIGILL.
+
 ---
  arch/mips/Kconfig                  |  51 +++++++-
  arch/mips/Makefile                 |   3 +
@@ -59,7 +64,8 @@ R3000 exception model, which removes the last ERET and DERET instructions.
  arch/mips/mm/c-taroko.c            | 199 +++++++++++++++++++++++++++++
  arch/mips/mm/cache.c               |   4 +
  arch/mips/mm/fault.c               |  11 ++
- 23 files changed, 435 insertions(+), 15 deletions(-)
+ arch/mips/vdso/Makefile            |   2 +
+ 24 files changed, 437 insertions(+), 15 deletions(-)
  create mode 100644 arch/mips/include/asm/lexra.h
  create mode 100644 arch/mips/mm/c-taroko.c
 
@@ -895,3 +901,16 @@ index 37fedeaca..8e83ff8a2 100644
  	/*
  	 * We fault-in kernel-space virtual memory on-demand. The
  	 * 'reference' page table is init_mm.pgd.
+diff --git a/arch/mips/vdso/Makefile b/arch/mips/vdso/Makefile
+index 00d3ba2c4..6e324408a 100644
+--- a/arch/mips/vdso/Makefile
++++ b/arch/mips/vdso/Makefile
+@@ -12,6 +12,8 @@ ccflags-vdso := \
+ 	$(filter -E%,$(KBUILD_CFLAGS)) \
+ 	$(filter -mmicromips,$(KBUILD_CFLAGS)) \
+ 	$(filter -march=%,$(KBUILD_CFLAGS)) \
++	$(filter -mno-branch-likely,$(KBUILD_CFLAGS)) \
++	$(filter -mdivide-breaks,$(KBUILD_CFLAGS)) \
+ 	$(filter -m%-float,$(KBUILD_CFLAGS)) \
+ 	$(filter -mno-loongson-%,$(KBUILD_CFLAGS)) \
+ 	$(CLANG_FLAGS) \
