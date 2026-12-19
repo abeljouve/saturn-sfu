@@ -1,0 +1,150 @@
+From ed27921468d98ac36c4c1e6cd0e98ccabfab2fde Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 19 Dec 2026 20:38:11 +0100
+Subject: [PATCH 30/30] net: ethernet: cortina: search the rate of the far end
+ of the user port
+
+Neither 10GBASE-R nor 1000BASE-X negotiates the other rate, and the two
+ends of a cable or of a fibre may read its module differently: one runs a
+passive cable at 10G whatever it declares, another follows the bit rate of
+its EEPROM.
+
+When the user port is asked for 10GBASE-R and finds no link for four
+seconds, program the PCS and the serdes for 1000BASE-X, give that three
+seconds, and go on alternating until one of the two links. The link state
+reports the speed that was found. The two waits differ so that a far end
+that searches the same way does not stay in step. Asked for 1000BASE-X,
+by the module or by the user, the port stays there.
+
+---
+ .../net/ethernet/cortina/saturn_ne/port.rs    | 59 +++++++++++++++++--
+ drivers/net/ethernet/cortina/saturn_ne/xfi.rs |  8 +++
+ 2 files changed, 62 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/port.rs b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+index d8cc0c8db..5ed96d629 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/port.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+@@ -30,7 +30,7 @@
+ use kernel::prelude::*;
+ use kernel::sync::aref::ARef;
+ use kernel::sync::{new_spinlock_irq, Arc, SpinLockIrq};
+-use kernel::time::Delta;
++use kernel::time::{Delta, Instant, Monotonic};
+ use kernel::{bindings, device};
+ 
+ use crate::engine::{Engine, Pairing, BUF_SIZE, FIFO_BYTES, HEAD_ROOM, VOQS};
+@@ -62,6 +62,12 @@
+ /// Buffers waiting for the hardware to take them back.
+ const RET_MAX: usize = 32;
+ 
++/// Time a rate is given to find a link before the other one is tried. The
++/// two differ so that a far end that searches the same way does not stay in
++/// step.
++const SEARCH_10G_MS: i64 = 4000;
++const SEARCH_1G_MS: i64 = 3000;
++
+ // Private statistics.
+ const RX_NO_SOP: usize = 0;
+ const RX_BAD_ADDR: usize = 1;
+@@ -124,6 +130,10 @@ struct State {
+     ret: [u32; RET_MAX],
+     ret_n: usize,
+     rate: Option<Rate>,
++    /// Whether the port searches the rate of the far end.
++    search: bool,
++    /// When the current rate was programmed, or last had a link.
++    since: Option<Instant<Monotonic>>,
+     warned_no_table: bool,
+ }
+ 
+@@ -592,6 +602,8 @@ pub(crate) fn register(
+                     ret: [0; RET_MAX],
+                     ret_n: 0,
+                     rate: None,
++                    search: false,
++                    since: None,
+                     warned_no_table: false,
+                 }),
+             }))
+@@ -798,7 +810,14 @@ fn pcs_config(dev: &Device, data: &Self::Data, interface: Interface) -> Result {
+             }
+         }
+         xfi::set_rate(&data.ne, x, rate, table)?;
+-        data.state.lock().rate = Some(rate);
++        // Neither rate negotiates the other one. Asked for 10GBASE-R, the
++        // port also tries 1000BASE-X when no link comes: a far end that
++        // runs the same cable or fibre at the lower rate is found that way.
++        // Asked for 1000BASE-X, it stays there.
++        let mut st = data.state.lock();
++        st.rate = Some(rate);
++        st.search = rate == Rate::G10;
++        st.since = Some(Instant::now());
+         Ok(())
+     }
+ 
+@@ -814,12 +833,42 @@ fn pcs_get_state(_dev: &Device, data: &Self::Data, _interface: Interface) -> Lin
+                 };
+             }
+         };
+-        let rate = data.state.lock().rate;
+-        let link = rate.is_some() && xfi::link(&data.ne, x).unwrap_or(false);
++        let Some(rate) = data.state.lock().rate else {
++            return LinkState {
++                link: false,
++                an_complete: false,
++                speed: 0,
++            };
++        };
++        let link = xfi::link(&data.ne, x).unwrap_or(false);
++        let next = {
++            let mut st = data.state.lock();
++            let wait = match rate {
++                Rate::G10 => SEARCH_10G_MS,
++                Rate::G1 => SEARCH_1G_MS,
++            };
++            if link || !st.search {
++                st.since = Some(Instant::now());
++                None
++            } else if st.since.is_some_and(|t| t.elapsed().as_millis() >= wait) {
++                Some(rate.other())
++            } else {
++                None
++            }
++        };
++        // Programming the serdes sleeps: done outside the lock. The link is
++        // reported down for this poll, and read at the new rate at the next.
++        if let Some(next) = next {
++            if xfi::set_rate(&data.ne, x, next, data.table(next)).is_ok() {
++                let mut st = data.state.lock();
++                st.rate = Some(next);
++                st.since = Some(Instant::now());
++            }
++        }
+         LinkState {
+             link,
+             an_complete: link,
+-            speed: rate.map_or(0, Rate::speed),
++            speed: rate.speed(),
+         }
+     }
+ 
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/xfi.rs b/drivers/net/ethernet/cortina/saturn_ne/xfi.rs
+index 99771975d..4d5d6b5ba 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/xfi.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/xfi.rs
+@@ -70,6 +70,14 @@ pub(crate) fn speed(self) -> i32 {
+             Rate::G10 => 10000,
+         }
+     }
++
++    /// The rate to try when this one finds no link.
++    pub(crate) fn other(self) -> Self {
++        match self {
++            Rate::G1 => Rate::G10,
++            Rate::G10 => Rate::G1,
++        }
++    }
+ }
+ 
+ fn ms(n: i64) {

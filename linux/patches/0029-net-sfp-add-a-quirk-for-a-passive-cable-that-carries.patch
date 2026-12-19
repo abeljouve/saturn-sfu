@@ -1,0 +1,50 @@
+From 26dfc6f20597169f9d8a3df4653779ce8ba0a563 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 19 Dec 2026 20:38:11 +0100
+Subject: [PATCH 29/30] net: sfp: add a quirk for a passive cable that carries
+ 10GBASE-R
+
+The TLE TUNG-LI OF001-003C is a one metre passive direct attach cable
+whose EEPROM declares 1.3 GBd and no 10G compliance, so that it is taken
+for a 1000BASE-X module. It carries 10GBASE-R as well: an Intel 82599,
+which runs every passive cable at 10G, links over it and exchanges
+traffic without a receive error.
+
+Add 10GBASE-R to what the cable is known for, beside 1000BASE-X.
+
+---
+ drivers/net/phy/sfp.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/drivers/net/phy/sfp.c b/drivers/net/phy/sfp.c
+index 85e57a16b..6f680de4d 100644
+--- a/drivers/net/phy/sfp.c
++++ b/drivers/net/phy/sfp.c
+@@ -490,6 +490,17 @@ static void sfp_quirk_2500basex(const struct sfp_eeprom_id *id,
+ 	__set_bit(PHY_INTERFACE_MODE_2500BASEX, caps->interfaces);
+ }
+ 
++/* A passive cable whose EEPROM declares 1.3 GBd and no 10G compliance,
++ * and that carries 10GBASE-R as well.
++ */
++static void sfp_quirk_10gbaser_cable(const struct sfp_eeprom_id *id,
++				     struct sfp_module_caps *caps)
++{
++	linkmode_set_bit(ETHTOOL_LINK_MODE_10000baseCR_Full_BIT,
++			 caps->link_modes);
++	__set_bit(PHY_INTERFACE_MODE_10GBASER, caps->interfaces);
++}
++
+ static void sfp_quirk_disable_autoneg(const struct sfp_eeprom_id *id,
+ 				      struct sfp_module_caps *caps)
+ {
+@@ -645,6 +656,9 @@ static const struct sfp_quirk sfp_quirks[] = {
+ 	// match the part as a prefix.
+ 	SFP_QUIRK_F_PREFIX("OEM", "XGSPONST2001", sfp_fixup_potron),
+ 
++	// One metre passive cable sold as a 1G cable; carries 10GBASE-R.
++	SFP_QUIRK_S("TLE TUNG-LI", "OF001-003C", sfp_quirk_10gbaser_cable),
++
+ 	SFP_QUIRK_S("TP-LINK", "TL-SM410U", sfp_quirk_oem_2_5g),
+ 
+ 	SFP_QUIRK_F("Turris", "RTSFP-2.5G", sfp_fixup_rollball),
