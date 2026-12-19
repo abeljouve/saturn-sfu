@@ -66,6 +66,18 @@ U-Boot is the vendor's 2015.04 port, modified by the operator. It is position in
 - Notable built-in values: `bootcmd=fbxboot`, `bootdelay` (set twice, `1` then `3`; the countdown of factory mode starts at 3), `ipaddr=192.168.1.1`, `serverip=192.168.1.254`, `active_port=3`, `image_addr=0x85000000`, `bootargs=console=ttyS0,115200`. **static**
 - U-Boot initialises Ethernet but sends nothing on its own: no network console, no `preboot`, no automatic TFTP. **static**
 
+### Hardware initialisation
+
+Every register write of the vendor U-Boot from its start to its prompt was logged in a full-system emulation of the platform (**emulated**: what the code does with the values the model returns). It writes 25 registers:
+
+- the UART divider and sampling point;
+- the serial flash controller: type, timing, then its accesses, the page reads being quad reads;
+- the function enables of the pin multiplexer (`0x1c100050` = `0x03000004`), which route data lines 2 and 3 of the flash;
+- for its Ethernet driver: the resets of the network interface block and of its transmit DMA, the pad drive of the gigabit port (`0x1c100054`, bits 8:0 = `0x89`), the reset of the built-in gigabit PHY (`0x1c100068` = 1) and one register of that PHY, the MDIO clock, the configuration of the network interface, its MAC address and port 3, and one register of the transmit DMA block (`0x1400ab94` = `0xff`, role not decoded);
+- the direction word of GPIO bank 0, all inputs.
+
+It sets no clock, no PLL and no watchdog, and drives no pin. On the board, the registers read at its prompt hold these values (**bench**). The kernel of [`../linux/`](../linux/README.md) writes all of them again itself, with the same values where they matter, except the transmit DMA register, which only the device trees of the user port use and initialise; a boot loader that replaces the vendor one has nothing to reproduce for it.
+
 ### Main loop
 
 The standard main loop is modified. It first checks the one-shot boot register ([secure-boot.md](secure-boot.md#one-shot-boot-register-and-flash-rewrite-by-u-boot)), then reads two GPIO lines of bank 0, GPIO6 and GPIO7, both active low, once each, without configuring a pull resistor or the pin multiplexer. **static**
