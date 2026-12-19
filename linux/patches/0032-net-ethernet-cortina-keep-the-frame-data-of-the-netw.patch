@@ -1,0 +1,97 @@
+From a2d9c053b46d51dce8ddbf406cd74decde593682 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 19 Dec 2026 20:57:02 +0100
+Subject: [PATCH 32/32] net: ethernet: cortina: keep the frame data of the
+ network engine in cached memory
+
+The buffer pools of the CPU ports and the transmit bounce area were
+coherent memory, uncached on this platform: a frame was copied word by
+word from the DDR, then to it. Routing between two networks behind the
+user port then carried 80 Mbit/s of 1400-byte datagrams and 68 Mbit/s of
+TCP, against 54000 small packets per second: the bytes, not the packets.
+
+Allocate them as cached memory. A receive buffer is handed back to the
+hardware over what was read of it, before it returns to its pool, so that
+the cache keeps nothing of a buffer the hardware owns; a transmit slot is
+written back before the ring moves. The same routing carries 340 Mbit/s of
+1400-byte datagrams, 196 Mbit/s of TCP and 81000 small packets per second,
+and data checked both ways arrives intact.
+
+---
+ drivers/net/ethernet/cortina/saturn_ne/engine.rs |  4 ++--
+ drivers/net/ethernet/cortina/saturn_ne/port.rs   | 15 ++++++++++++++-
+ 2 files changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/engine.rs b/drivers/net/ethernet/cortina/saturn_ne/engine.rs
+index f492b58f2..8a11c2419 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/engine.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/engine.rs
+@@ -143,8 +143,8 @@ pub(crate) fn new(
+         io: DevresIoMem<NE_SIZE>,
+     ) -> Result<impl PinInit<Self, Error>> {
+         let pools = [
+-            DmaBuf::alloc(dev, POOL_BUFS * BUF_SIZE)?,
+-            DmaBuf::alloc(dev, POOL_BUFS * BUF_SIZE)?,
++            DmaBuf::alloc_cached(dev, POOL_BUFS * BUF_SIZE, false)?,
++            DmaBuf::alloc_cached(dev, POOL_BUFS * BUF_SIZE, false)?,
+         ];
+         Ok(try_pin_init!(Self {
+             io,
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/port.rs b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+index 5ed96d629..3c8d840ae 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/port.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+@@ -62,6 +62,10 @@
+ /// Buffers waiting for the hardware to take them back.
+ const RET_MAX: usize = 32;
+ 
++/// Bytes of the first buffer of a frame read before its length is known:
++/// the CPU tag, the CPU header and the internal header of the PON.
++const RX_PEEK: usize = 32;
++
+ /// Time a rate is given to find a link before the other one is tried. The
+ /// two differ so that a far end that searches the same way does not stay in
+ /// step.
+@@ -254,7 +258,11 @@ fn rx_one(&self, dev: &Device, napi: &Napi, v: usize, deliver: bool) -> Result<b
+                 None => bad = bad.or(Some(RX_BAD_ADDR)),
+                 Some((pool, off)) => {
+                     let mut data = off + HEAD_ROOM;
++                    // What was read of this buffer, to hand it back.
++                    let mut end = data;
++                    pool.sync_for_cpu(off, BUF_SIZE)?;
+                     if first {
++                        end = data + RX_PEEK;
+                         if desc & RXD_SOP == 0 {
+                             bad = bad.or(Some(RX_NO_SOP));
+                         } else {
+@@ -297,9 +305,12 @@ fn rx_one(&self, dev: &Device, napi: &Napi, v: usize, deliver: bool) -> Result<b
+                             if n > 0 {
+                                 pool.copy_to(data, skb.put(n))?;
+                                 got += n;
++                                end = core::cmp::max(end, data + n);
+                             }
+                         }
+                     }
++                    // The cache keeps nothing of a buffer the hardware owns.
++                    pool.sync_for_device(off, core::cmp::min(end - off, BUF_SIZE))?;
+                     self.give_back(addr, desc & RXD_EQID);
+                 }
+             }
+@@ -445,6 +456,8 @@ fn xmit(&self, dev: &Device, skb: SkBuff) -> Result<TxResult> {
+                 .zero(slot + TX_DATA + head + len, flen - len - head)?;
+         }
+ 
++        self.tx_buf.sync_for_device(slot, TX_DATA + flen)?;
++
+         let d = 8 * wr as usize;
+         self.tx_ring.write32(self.tx_buf.dma_addr32(slot)?, d)?;
+         self.tx_ring.write32(TXD_HEADER_BLOCK, d + 4)?;
+@@ -540,7 +553,7 @@ pub(crate) fn register(
+ 
+             let rx_fifo = DmaBuf::alloc(dev, VOQS * FIFO_BYTES)?;
+             let tx_ring = DmaBuf::alloc(dev, 8 * TX_RING as usize)?;
+-            let tx_buf = DmaBuf::alloc(dev, TX_SLOTS as usize * TX_SLOT_SIZE)?;
++            let tx_buf = DmaBuf::alloc_cached(dev, TX_SLOTS as usize * TX_SLOT_SIZE, true)?;
+ 
+             ne.rx_irq_enable(cpu, false);
+             ne.cpu_enable(cpu, false);

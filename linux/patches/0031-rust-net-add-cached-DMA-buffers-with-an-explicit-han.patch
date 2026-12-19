@@ -1,0 +1,236 @@
+From 1933c63f71b9e999460088e82fbedad0125d5f87 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 19 Dec 2026 20:57:01 +0100
+Subject: [PATCH 31/32] rust: net: add cached DMA buffers with an explicit
+ hand-over
+
+Coherent memory is reached without the cache on the architectures whose
+DMA is not coherent, which makes every copy of a frame slow. Add a second
+kind of buffer, cached memory from dma_alloc_noncoherent() for one
+direction, with sync_for_device() and sync_for_cpu() to hand a range over;
+both do nothing on a coherent buffer.
+
+---
+ rust/helpers/net/dmabuf.c |  39 ++++++++++++-
+ rust/kernel/net/dmabuf.rs | 119 ++++++++++++++++++++++++++++++++++----
+ 2 files changed, 146 insertions(+), 12 deletions(-)
+
+diff --git a/rust/helpers/net/dmabuf.c b/rust/helpers/net/dmabuf.c
+index 66520868a..6aed6b8c7 100644
+--- a/rust/helpers/net/dmabuf.c
++++ b/rust/helpers/net/dmabuf.c
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0
+ 
+ /*
+- * Helpers for the coherent DMA buffer of the network abstractions.
++ * Helpers for the DMA buffers of the network abstractions.
+  */
+ 
+ #include <linux/device.h>
+@@ -20,6 +20,43 @@ __rust_helper void rust_helper_net_dma_free(struct device *dev, size_t size,
+ 	dma_free_coherent(dev, size, cpu, handle);
+ }
+ 
++static enum dma_data_direction net_dma_dir(bool to_device)
++{
++	return to_device ? DMA_TO_DEVICE : DMA_FROM_DEVICE;
++}
++
++__rust_helper void *rust_helper_net_dma_alloc_cached(struct device *dev,
++						     size_t size,
++						     dma_addr_t *handle,
++						     bool to_device)
++{
++	return dma_alloc_noncoherent(dev, size, handle, net_dma_dir(to_device),
++				     GFP_KERNEL);
++}
++
++__rust_helper void rust_helper_net_dma_free_cached(struct device *dev,
++						   size_t size, void *cpu,
++						   dma_addr_t handle,
++						   bool to_device)
++{
++	dma_free_noncoherent(dev, size, cpu, handle, net_dma_dir(to_device));
++}
++
++__rust_helper void rust_helper_net_dma_sync_for_device(struct device *dev,
++						       dma_addr_t addr,
++						       size_t len,
++						       bool to_device)
++{
++	dma_sync_single_for_device(dev, addr, len, net_dma_dir(to_device));
++}
++
++__rust_helper void rust_helper_net_dma_sync_for_cpu(struct device *dev,
++						    dma_addr_t addr,
++						    size_t len, bool to_device)
++{
++	dma_sync_single_for_cpu(dev, addr, len, net_dma_dir(to_device));
++}
++
+ __rust_helper void rust_helper_net_dma_copy(void *dst, const void *src,
+ 					    size_t len)
+ {
+diff --git a/rust/kernel/net/dmabuf.rs b/rust/kernel/net/dmabuf.rs
+index a01d2cb0b..0da3e34a3 100644
+--- a/rust/kernel/net/dmabuf.rs
++++ b/rust/kernel/net/dmabuf.rs
+@@ -1,6 +1,12 @@
+ // SPDX-License-Identifier: GPL-2.0
+ 
+-//! A coherent DMA buffer owned by a network driver.
++//! A DMA buffer owned by a network driver.
++//!
++//! Two kinds: coherent memory, which the driver and the device may touch at
++//! any time and which some architectures only reach without the cache, for
++//! rings and descriptor FIFOs; and cached memory with an explicit hand-over
++//! in one direction, for frame data, which is what makes copying a frame
++//! cheap where coherent memory is uncached.
+ //!
+ //! Rings, descriptor FIFOs and bounce buffers of a network device live as long
+ //! as the device's private data, which sits inside the C `net_device` and has
+@@ -16,17 +22,29 @@
+ use crate::{bindings, device, error::*, prelude::*, sync::aref::ARef};
+ use core::ptr::NonNull;
+ 
+-/// A zeroed, coherent DMA allocation.
++/// How the memory of a [`DmaBuf`] is shared with the device.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Kind {
++    /// `dma_alloc_coherent()`.
++    Coherent,
++    /// `dma_alloc_noncoherent()`, the device reads what the driver wrote.
++    ToDevice,
++    /// `dma_alloc_noncoherent()`, the driver reads what the device wrote.
++    FromDevice,
++}
++
++/// A zeroed DMA allocation.
+ ///
+ /// # Invariants
+ ///
+-/// `cpu` points at `size` bytes obtained from `dma_alloc_coherent()` for
+-/// `dev`, with bus address `dma`, until the value is dropped.
++/// `cpu` points at `size` bytes obtained for `dev` from the allocator `kind`
++/// names, with bus address `dma`, until the value is dropped.
+ pub struct DmaBuf {
+     dev: ARef<device::Device>,
+     cpu: NonNull<u8>,
+     dma: bindings::dma_addr_t,
+     size: usize,
++    kind: Kind,
+ }
+ 
+ // SAFETY: the buffer is plain memory; accesses are raw copies.
+@@ -49,9 +67,78 @@ pub fn alloc(dev: &device::Device, size: usize) -> Result<Self> {
+             cpu,
+             dma,
+             size,
++            kind: Kind::Coherent,
+         })
+     }
+ 
++    /// Allocates `size` bytes of cached memory for `dev`, for frame data that
++    /// goes to the device (`to_device`) or comes from it.
++    ///
++    /// The device owns the buffer from here on. The driver hands a range
++    /// over with [`DmaBuf::sync_for_device`] after it wrote it, or once it
++    /// has read it and before the device may write there again, and takes
++    /// it with [`DmaBuf::sync_for_cpu`] before it reads what the device
++    /// wrote.
++    pub fn alloc_cached(dev: &device::Device, size: usize, to_device: bool) -> Result<Self> {
++        let mut dma: bindings::dma_addr_t = 0;
++        // SAFETY: valid device; `dma` is a valid out pointer.
++        let cpu =
++            unsafe { bindings::net_dma_alloc_cached(dev.as_raw(), size, &mut dma, to_device) };
++        let cpu = NonNull::new(cpu.cast::<u8>()).ok_or(ENOMEM)?;
++        // SAFETY: `cpu` is valid for `size` bytes.
++        unsafe { bindings::net_dma_zero(cpu.as_ptr().cast(), size) };
++        let buf = Self {
++            dev: dev.into(),
++            cpu,
++            dma,
++            size,
++            kind: if to_device {
++                Kind::ToDevice
++            } else {
++                Kind::FromDevice
++            },
++        };
++        buf.sync_for_device(0, size)?;
++        Ok(buf)
++    }
++
++    /// Hands `len` bytes at `offset` over to the device. Nothing to do for
++    /// coherent memory.
++    pub fn sync_for_device(&self, offset: usize, len: usize) -> Result {
++        self.check(offset, len)?;
++        if self.kind != Kind::Coherent && len > 0 {
++            // SAFETY: a live mapping of `dev` by the invariant, in bounds by
++            // the check above.
++            unsafe {
++                bindings::net_dma_sync_for_device(
++                    self.dev.as_raw(),
++                    self.dma + offset as bindings::dma_addr_t,
++                    len,
++                    self.kind == Kind::ToDevice,
++                )
++            };
++        }
++        Ok(())
++    }
++
++    /// Takes `len` bytes at `offset` back from the device. Nothing to do for
++    /// coherent memory.
++    pub fn sync_for_cpu(&self, offset: usize, len: usize) -> Result {
++        self.check(offset, len)?;
++        if self.kind != Kind::Coherent && len > 0 {
++            // SAFETY: as in `sync_for_device`.
++            unsafe {
++                bindings::net_dma_sync_for_cpu(
++                    self.dev.as_raw(),
++                    self.dma + offset as bindings::dma_addr_t,
++                    len,
++                    self.kind == Kind::ToDevice,
++                )
++            };
++        }
++        Ok(())
++    }
++
+     /// The size of the buffer, in bytes.
+     pub fn size(&self) -> usize {
+         self.size
+@@ -169,14 +256,24 @@ pub fn copy_from_skb(
+ 
+ impl Drop for DmaBuf {
+     fn drop(&mut self) {
+-        // SAFETY: by the invariant this is a live allocation of `dev`.
++        // SAFETY: by the invariant this is a live allocation of `dev`, from
++        // the allocator `kind` names.
+         unsafe {
+-            bindings::net_dma_free(
+-                self.dev.as_raw(),
+-                self.size,
+-                self.cpu.as_ptr().cast(),
+-                self.dma,
+-            )
++            match self.kind {
++                Kind::Coherent => bindings::net_dma_free(
++                    self.dev.as_raw(),
++                    self.size,
++                    self.cpu.as_ptr().cast(),
++                    self.dma,
++                ),
++                kind => bindings::net_dma_free_cached(
++                    self.dev.as_raw(),
++                    self.size,
++                    self.cpu.as_ptr().cast(),
++                    self.dma,
++                    kind == Kind::ToDevice,
++                ),
++            }
+         };
+     }
+ }
