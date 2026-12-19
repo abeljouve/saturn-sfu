@@ -1,6 +1,6 @@
-From ee774e632fd3261020c67ba82af42617b36c6fff Mon Sep 17 00:00:00 2001
+From f8eb872f36c804a16252b1fe1abaf7421ba5bad9 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Sat, 19 Dec 2026 15:46:04 +0100
+Date: Sat, 19 Dec 2026 16:30:17 +0100
 Subject: [PATCH 4/4] mips: add the Cortina Access Saturn SFU platform
 
 The CA8271x ("Saturn SFU") is a 10G-EPON optical network unit SoC built on a
@@ -10,10 +10,14 @@ and the console, and enters U-Boot at 0x84000000.
 Add the platform with its reset through the peripheral watchdog, the device
 tree of the SoC (UART, serial flash controller) and a first board, the Free
 F-MDONU05A, with its 128 MiB serial NAND and the partitions of its firmware.
+The board code routes data lines 2 and 3 of the flash, which the SoC leaves
+unrouted at reset, for the four-wire reads the flash node asks for.
+
 The default boot command reads a raw kernel from the second image partition
-and enters it.
+and enters it. loadx and unzip are there to receive a kernel over the serial
+line and write it to that partition.
 ---
- arch/mips/Kconfig                     | 11 ++++
+ arch/mips/Kconfig                     | 12 ++++
  arch/mips/Makefile                    |  1 +
  arch/mips/dts/Makefile                |  1 +
  arch/mips/dts/ca8271a.dtsi            | 66 +++++++++++++++++++++
@@ -23,10 +27,10 @@ and enters it.
  arch/mips/mach-saturn/cpu.c           | 51 +++++++++++++++++
  board/cortina/saturn-sfu/MAINTAINERS  |  8 +++
  board/cortina/saturn-sfu/Makefile     |  3 +
- board/cortina/saturn-sfu/saturn-sfu.c | 14 +++++
- configs/cortina_saturn-sfu_defconfig  | 30 ++++++++++
+ board/cortina/saturn-sfu/saturn-sfu.c | 33 +++++++++++
+ configs/cortina_saturn-sfu_defconfig  | 31 ++++++++++
  include/configs/saturn-sfu.h          | 18 ++++++
- 13 files changed, 312 insertions(+)
+ 13 files changed, 333 insertions(+)
  create mode 100644 arch/mips/dts/ca8271a.dtsi
  create mode 100644 arch/mips/dts/f-mdonu05a.dts
  create mode 100644 arch/mips/mach-saturn/Kconfig
@@ -39,15 +43,16 @@ and enters it.
  create mode 100644 include/configs/saturn-sfu.h
 
 diff --git a/arch/mips/Kconfig b/arch/mips/Kconfig
-index 82ef0208..a248897a 100644
+index 82ef0208..d6a98d59 100644
 --- a/arch/mips/Kconfig
 +++ b/arch/mips/Kconfig
-@@ -88,6 +88,16 @@ config ARCH_MTMIPS
+@@ -88,6 +88,17 @@ config ARCH_MTMIPS
  	select SUPPORT_LITTLE_ENDIAN
  	select SUPPORT_SPL
  
 +config ARCH_CORTINA_SATURN
 +	bool "Support Cortina Access Saturn SFU (CA8271x)"
++	select BOARD_EARLY_INIT_R
 +	select DM
 +	select DM_SERIAL
 +	select HAS_FIXED_TIMER_FREQUENCY
@@ -59,7 +64,7 @@ index 82ef0208..a248897a 100644
  config ARCH_JZ47XX
  	bool "Support Ingenic JZ47xx"
  	select SUPPORT_SPL
-@@ -203,6 +213,7 @@ source "arch/mips/mach-jz47xx/Kconfig"
+@@ -203,6 +214,7 @@ source "arch/mips/mach-jz47xx/Kconfig"
  source "arch/mips/mach-pic32/Kconfig"
  source "arch/mips/mach-mtmips/Kconfig"
  source "arch/mips/mach-octeon/Kconfig"
@@ -165,7 +170,7 @@ index 00000000..0e02f815
 +};
 diff --git a/arch/mips/dts/f-mdonu05a.dts b/arch/mips/dts/f-mdonu05a.dts
 new file mode 100644
-index 00000000..97806bc3
+index 00000000..3eae87bf
 --- /dev/null
 +++ b/arch/mips/dts/f-mdonu05a.dts
 @@ -0,0 +1,82 @@
@@ -209,7 +214,7 @@ index 00000000..97806bc3
 +		compatible = "spi-nand";
 +		reg = <0>;
 +		spi-max-frequency = <50000000>;
-+		spi-rx-bus-width = <1>;
++		spi-rx-bus-width = <4>;
 +		spi-tx-bus-width = <1>;
 +
 +		partitions {
@@ -372,10 +377,10 @@ index 00000000..eda1fb36
 +obj-y := saturn-sfu.o
 diff --git a/board/cortina/saturn-sfu/saturn-sfu.c b/board/cortina/saturn-sfu/saturn-sfu.c
 new file mode 100644
-index 00000000..dfde831f
+index 00000000..1dee6fd9
 --- /dev/null
 +++ b/board/cortina/saturn-sfu/saturn-sfu.c
-@@ -0,0 +1,14 @@
+@@ -0,0 +1,33 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +/*
 + * Boards built on the Cortina Access Saturn SFU (CA8271x)
@@ -385,17 +390,36 @@ index 00000000..dfde831f
 +
 +#include <fdtdec.h>
 +#include <init.h>
++#include <asm/addrspace.h>
++#include <asm/io.h>
++#include <linux/bitops.h>
++
++/* Function enables of the pin multiplexer, in the SoC control block */
++#define SATURN_PIN_FUNCTIONS	0x1c100050
++#define PIN_FUNCTION_SFLASH_QUAD	BIT(24)
 +
 +int dram_init(void)
 +{
 +	return fdtdec_setup_mem_size_base();
 +}
++
++/*
++ * Data lines 2 and 3 of the serial flash are not routed to it when the SoC
++ * leaves reset. The flash node asks for four-wire reads.
++ */
++int board_early_init_r(void)
++{
++	setbits_le32((void __iomem *)CKSEG1ADDR(SATURN_PIN_FUNCTIONS),
++		     PIN_FUNCTION_SFLASH_QUAD);
++
++	return 0;
++}
 diff --git a/configs/cortina_saturn-sfu_defconfig b/configs/cortina_saturn-sfu_defconfig
 new file mode 100644
-index 00000000..62630efb
+index 00000000..5b032193
 --- /dev/null
 +++ b/configs/cortina_saturn-sfu_defconfig
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,31 @@
 +CONFIG_MIPS=y
 +CONFIG_SKIP_LOWLEVEL_INIT=y
 +CONFIG_ENV_SIZE=0x20000
@@ -414,6 +438,7 @@ index 00000000..62630efb
 +CONFIG_SYS_PROMPT="saturn# "
 +# CONFIG_CMD_ELF is not set
 +CONFIG_CMD_MEMINFO=y
++CONFIG_CMD_UNZIP=y
 +CONFIG_CMD_DM=y
 +CONFIG_CMD_MTD=y
 +CONFIG_CMD_SPI=y

@@ -18,9 +18,9 @@ Apply `patches/*.patch` in order onto the `v2026.10` tag (`git am patches/*.patc
 | Patch | Content |
 | --- | --- |
 | MIPS: Taroko CPU | `CPU_TAROKO`: MIPS II code without branch likely or conditional traps; a start-up path with an R3000 style `Status` register that masks the Lexra interrupts and leaves the caches coherent; cache functions through coprocessor 0 register 20 and the Hit operations; exception vectors at the bottom of KSEG0 |
-| Cortina UART | The driver of the Cortina Access UART, selectable on this platform, with the compatible string of the SoC |
+| Cortina UART | The driver of the Cortina Access UART, selectable on this platform, with the compatible string of the SoC; baud count rounded to the nearest value, and the transmitter drained before the count changes |
 | Serial flash controller | Every access described from the flash operation: opcode, address bytes, dummy clocks, up to four data bytes, longer data phases as a terminated burst. The serial NAND is identified and read |
-| Saturn SFU platform | `ARCH_CORTINA_SATURN`, reset through the peripheral watchdog, device tree of the SoC and of the F-MDONU05A with the partitions of its firmware, `cortina_saturn-sfu_defconfig` |
+| Saturn SFU platform | `ARCH_CORTINA_SATURN`, reset through the peripheral watchdog, device tree of the SoC and of the F-MDONU05A with the partitions of its firmware, routing of data lines 2 and 3 of the flash for four-wire reads, `cortina_saturn-sfu_defconfig` |
 
 The upstream tree has no other core of this kind: its MIPS support starts at MIPS32, with `Config` registers to size the caches, an `EBase` register and `eret`. None of that exists here ([docs/cpu.md](../docs/cpu.md)).
 
@@ -39,7 +39,7 @@ docker run --rm -v <U-Boot tree>:/u-boot -v <output>:/out -v "$PWD":/saturn \
 | `u-boot.bin` | Raw image with its device tree, loaded and entered at `0x84000000` |
 | `isacheck.txt` | Instruction set report |
 
-The image is about 285 KiB, smaller than the vendor boot loader it replaces in the firmware package. It stays within the instructions the core runs: `isacheck` reports nothing with the `kernel` profile.
+The image is about 287 KiB, smaller than the vendor boot loader it replaces in the firmware package, where it has to fit: the package has no room to grow in its partition. LZMA decompression, for instance, does not fit next to the rest. It stays within the instructions the core runs: `isacheck` reports nothing with the `kernel` profile.
 
 ## Start-up
 
@@ -67,6 +67,19 @@ mtd read image1 0x80010000 0 0xa00000; go 0x80010000
 
 The raw kernel image sits at the start of the `image1` partition and carries its own device tree. A key during the three seconds of the countdown gives the prompt `saturn# `. The environment is the built-in one; nothing is read from or written to the flash for it.
 
+## Updating the kernel over the serial line
+
+From the prompt, with the kernel padded to a flash page (2048 bytes) and gzip-compressed on the host:
+
+```
+loadx 0x82000000 3000000
+unzip 0x82000000 0x81000000
+mtd erase image1 0 0xa00000
+mtd write image1 0x81000000 0 <padded size>
+```
+
+`loadx` switches the line to the given rate for the transfer (XMODEM-1K) and back. The baud count divides the 125 MHz peripheral clock: 3 Mbaud is 0.8 % off, 2 Mbaud 0.8 %, 1.5 Mbaud 0.4 %, 921600 baud 0.3 %. There is no flow control.
+
 ## State
 
 Run on the board, loaded in RAM by the vendor boot loader:
@@ -74,9 +87,10 @@ Run on the board, loaded in RAM by the vendor boot loader:
 - banner, CPU and memory lines, prompt, commands;
 - `time sleep 20` lasts 20 seconds;
 - `reset` restarts the board;
-- the serial NAND is identified (W25N01GV), 8 MiB are read from `image1` in 4.6 seconds on one data line, and their CRC is the one of the image written there;
+- the serial NAND is identified (W25N01GV); 8 MiB are read from `image1` in 2.7 seconds with four-wire reads (4.6 seconds on one data line), and their CRC is the one of the image written there;
 - the boot command starts the kernel from the flash, which reaches its shell;
-- a kernel received with `loadx` (XMODEM-1K at 921600 baud, 8 MiB in 100 seconds) is written to `image1` with `mtd erase` and `mtd write`, reads back identical, and the board starts from it after a power cycle. A block written then erased elsewhere in the partition reads back blank, and the neighbouring blocks and the first block of the flash are unchanged.
+- a kernel of 8 MiB is received with `loadx` in 100 seconds at 921600 baud; gzip-compressed (4 MiB) and uncompressed with `unzip`, in 52 seconds at 921600 baud, 35 at 1.5 Mbaud, 28 at 2 Mbaud and 21 at 3 Mbaud, through a USB adapter and 20 cm of loose wires, the CRC of the result being right each time;
+- such a kernel is written to `image1` with `mtd erase` and `mtd write`, reads back identical, and the board starts from it after a power cycle. A block written then erased elsewhere in the partition reads back blank, and the neighbouring blocks and the first block of the flash are unchanged.
 
 Under emulation only:
 
@@ -86,5 +100,5 @@ Not written or not tried:
 
 - Ethernet, GPIO, I2C, a watchdog driver, an environment stored in the flash;
 - the bad block table the vendor firmware keeps in the last blocks: U-Boot only knows the block markers;
-- dual and quad accesses, and the pin function they need for data lines 2 and 3;
+- four-wire program loads: writes go out on one data line;
 - handing a device tree to the kernel (`bootm`).

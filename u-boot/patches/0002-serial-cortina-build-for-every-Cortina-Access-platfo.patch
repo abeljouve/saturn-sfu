@@ -1,15 +1,20 @@
-From 748477a66b863bc7e53b72d0fef852040b8583b3 Mon Sep 17 00:00:00 2001
+From 1b77a101dde2fb8954098d405aa6600095c16ac6 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Sat, 19 Dec 2026 15:46:03 +0100
+Date: Sat, 19 Dec 2026 16:30:16 +0100
 Subject: [PATCH 2/4] serial: cortina: build for every Cortina Access platform
 
 The UART of the CA8271x has the register layout this driver handles. Let the
 driver be selected on any Cortina Access platform, match the compatible string
 of that SoC, and include config.h, where the board gives the UART clock.
+
+Round the baud count to the nearest value: at 3 Mbaud the truncated count is
+1.6 % fast, the rounded one 0.8 % slow. Let the transmitter drain before the
+count changes, and keep the count the previous stage programmed until setbrg
+writes the new one: its last characters no longer come out garbled.
 ---
- drivers/serial/Kconfig          | 2 +-
- drivers/serial/serial_cortina.c | 2 ++
- 2 files changed, 3 insertions(+), 1 deletion(-)
+ drivers/serial/Kconfig          |  2 +-
+ drivers/serial/serial_cortina.c | 31 ++++++++++++++++++++++++++++---
+ 2 files changed, 29 insertions(+), 4 deletions(-)
 
 diff --git a/drivers/serial/Kconfig b/drivers/serial/Kconfig
 index ffc58d66..3bd7483a 100644
@@ -25,7 +30,7 @@ index ffc58d66..3bd7483a 100644
  	  Select this to enable UART support for Cortina-Access UART devices
  	  found on CAxxxx SoCs.
 diff --git a/drivers/serial/serial_cortina.c b/drivers/serial/serial_cortina.c
-index de8af5b0..7eee451d 100644
+index de8af5b0..e57a53ad 100644
 --- a/drivers/serial/serial_cortina.c
 +++ b/drivers/serial/serial_cortina.c
 @@ -5,6 +5,7 @@
@@ -36,7 +41,62 @@ index de8af5b0..7eee451d 100644
  #include <dm.h>
  #include <errno.h>
  #include <watchdog.h>
-@@ -152,6 +153,7 @@ static const struct dm_serial_ops ca_serial_ops = {
+@@ -12,6 +13,8 @@
+ #include <serial.h>
+ #include <linux/bitops.h>
+ #include <linux/compiler.h>
++#include <linux/delay.h>
++#include <linux/kernel.h>
+ 
+ /* Register definitions */
+ #define UCFG			0x00	/* UART config register */
+@@ -61,12 +64,30 @@ struct ca_uart_priv {
+ 	void __iomem *base;
+ };
+ 
++/*
++ * The baud count is shared by both directions: let the characters already
++ * queued leave at the rate they were written for before it changes.
++ */
++static void ca_serial_drain(struct ca_uart_priv *priv)
++{
++	unsigned int tries = 20000;
++
++	while (!(readl(priv->base + UINFO) & UINFO_TX_FIFO_EMPTY) && --tries)
++		udelay(1);
++
++	/* The character in the shift register */
++	udelay(3000);
++}
++
+ int ca_serial_setbrg(struct udevice *dev, int baudrate)
+ {
+ 	struct ca_uart_priv *priv = dev_get_priv(dev);
+ 	unsigned int uart_ctrl, baud, sample;
+ 
+-	baud = CORTINA_UART_CLOCK / baudrate;
++	baud = DIV_ROUND_CLOSEST(CORTINA_UART_CLOCK, baudrate);
++
++	ca_serial_drain(priv);
++
+ 
+ 	uart_ctrl = readl(priv->base + UCFG);
+ 	uart_ctrl &= ~UCFG_BAUD_COUNT_MASK;
+@@ -125,8 +146,11 @@ static int ca_serial_probe(struct udevice *dev)
+ 	struct ca_uart_priv *priv = dev_get_priv(dev);
+ 	u32 uart_ctrl;
+ 
+-	/* Set data, parity and stop bits */
+-	uart_ctrl = UCFG_EN | UCFG_TX_EN | UCFG_RX_EN | UCFG_CHAR_8;
++	ca_serial_drain(priv);
++
++	/* Set data, parity and stop bits, keep the baud count until setbrg */
++	uart_ctrl = readl(priv->base + UCFG) & UCFG_BAUD_COUNT_MASK;
++	uart_ctrl |= UCFG_EN | UCFG_TX_EN | UCFG_RX_EN | UCFG_CHAR_8;
+ 	writel(uart_ctrl, priv->base + UCFG);
+ 
+ 	return 0;
+@@ -152,6 +176,7 @@ static const struct dm_serial_ops ca_serial_ops = {
  
  static const struct udevice_id ca_serial_ids[] = {
  	{.compatible = "cortina,ca-uart"},
