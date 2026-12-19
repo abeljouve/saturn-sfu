@@ -75,7 +75,8 @@ Run on the board, loaded in RAM by the vendor boot loader:
 - `time sleep 20` lasts 20 seconds;
 - `reset` restarts the board;
 - the serial NAND is identified (W25N01GV), 8 MiB are read from `image1` in 4.6 seconds on one data line, and their CRC is the one of the image written there;
-- the boot command starts the kernel from the flash, which reaches its shell.
+- the boot command starts the kernel from the flash, which reaches its shell;
+- a kernel received with `loadx` (XMODEM-1K at 921600 baud, 8 MiB in 100 seconds) is written to `image1` with `mtd erase` and `mtd write`, reads back identical, and the board starts from it after a power cycle. A block written then erased elsewhere in the partition reads back blank, and the neighbouring blocks and the first block of the flash are unchanged.
 
 Under emulation only:
 
@@ -84,7 +85,6 @@ Under emulation only:
 Not written or not tried:
 
 - Ethernet, GPIO, I2C, a watchdog driver, an environment stored in the flash;
-- flash erase and write: the driver sends them the way the kernel driver does, none has been run from U-Boot;
 - the bad block table the vendor firmware keeps in the last blocks: U-Boot only knows the block markers;
 - dual and quad accesses, and the pin function they need for data lines 2 and 3;
 - handing a device tree to the kernel (`bootm`).
