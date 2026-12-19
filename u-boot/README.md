@@ -79,10 +79,12 @@ The boot command is `run boot_saturn`. It expects a FIT image ([`../linux/build-
 
 A kernel can pass its checks and still hang. The first copy is therefore started under the watchdog of the SoC (60 seconds), and U-Boot counts its starts in a word that survives a reset:
 
-- the count is the first word of the last 64 KiB of the RAM (`0x0fff0000`, as `0xb0010000 | count`). The DDR keeps its content through a reset, except one word every 256 KiB that BL2 rewrites, and loses it without power. U-Boot keeps these 64 KiB for itself: the memory it describes to the kernel ends below them;
+- the count is a word of the last 64 KiB of the RAM (`0x0fff0100`, as `0xb0010000 | count`). The DDR keeps its content through a reset, except what BL2 rewrites on its way: the first word of every 4 KiB page, and the last 2 KiB of every 16 KiB in these last 64 KiB. Without power the content is lost. U-Boot keeps these 64 KiB out of its own use, and the memory it describes to the kernel ends below them;
 - the system that was started confirms by stopping the watchdog (0 to `0x1222401c`) and writing `0xb0010000` to the count. The init of the [test initramfs](../linux/README.md#test-initramfs) does both;
 - a system that hangs before that is reset by the watchdog, and started again;
 - past three starts in a row without a confirmation, U-Boot runs `altbootcmd`, which starts the second copy, without the watchdog.
+
+The count starts again from zero after a power cut: a first copy that always hangs costs three watchdog periods at every power-on.
 
 At the prompt the watchdog is not running, and `wdt start` keeps it serviced as long as U-Boot runs: it only bites once the kernel has been entered.
 
@@ -125,7 +127,9 @@ On the board, entered by BL2 from the firmware package of the flash, from its pl
 - with the button of the board (`SW800`) held at power-on, the rescue line reads 0 and the second copy is started first;
 - the kernel log has no error, and its `/chosen` node carries the configuration name U-Boot adds;
 - the registers the vendor boot loader used to set for its Ethernet driver keep their reset values (resets of the network interface and of the transmit DMA, pad drive, PHY reset, MDIO clock), and the kernel runs from there;
-- the seven flash blocks that hold the firmware package were themselves rewritten from this U-Boot running in RAM, read back and compared before the board was restarted.
+- the seven flash blocks that hold the firmware package were themselves rewritten from this U-Boot running in RAM, read back and compared before the board was restarted;
+- with a first copy whose system never confirms, from power-on and with nothing sent on the console: three starts of the first copy, each one ended by the watchdog 60 seconds after the kernel is entered, then `Bootlimit (3) exceeded`, the second copy, and its shell 3 minutes 24 seconds after BL1; that system confirms and stays up;
+- with a system that confirms, four warm resets in a row start the first copy each time, and the board is up long after the watchdog period.
 
 At the prompt:
 
@@ -137,18 +141,17 @@ At the prompt:
 - `image.fit` (4 MiB) is received with `loadx` at 3 Mbaud in 20 seconds through a USB adapter and 20 cm of loose wires, with no block sent twice, written to `image1` and read back identical; the same transfer takes 52 seconds at 921600 baud, 35 at 1.5 Mbaud, 28 at 2 Mbaud;
 - a build loaded in RAM with `loadx` and entered with `go 0xa4000000` runs the same way.
 
-The count and the watchdog, with the build of this series loaded in RAM (the one in the flash is the same without them):
+The count and the watchdog, link by link:
 
-- a word written in the DDR is read back after `reset` and after a watchdog reset; the words at multiples of 256 KiB are not;
+- 64 KiB filled with a pattern, in the middle of the RAM and at its end, read back after `reset`: only the words BL2 rewrites differ, and no bit of the others has changed;
 - `wdt start 3000` followed by five seconds at the prompt does not reset the board, `wdt stop` stops the count-down, and a watchdog that nobody services resets the board;
-- a kernel that does not confirm is entered with the watchdog running (25 seconds for the test): from its shell the count reads `0xb0010001` and the memory ends at `0x0fff0000`; the board resets by itself when the time is up;
-- a kernel whose init confirms: the watchdog reads stopped, the count reads `0xb0010000`, and the board is still up long after the time is up;
+- a kernel that does not confirm is entered with the watchdog running: from its shell the watchdog reads running and the memory ends at `0x0fff0000`; the board resets by itself when the time is up;
+- a kernel whose init confirms: the watchdog reads stopped and the count reads `0xb0010000`;
 - entered by a boot loader that describes the whole RAM, the same init leaves the word alone.
 
 Under emulation only:
 
 - a first copy with one byte changed fails its checksum and the second copy is started; characters other than the word do not stop the countdown;
-- a count already past the limit when U-Boot starts: it says so and starts the second copy;
 - the environment saved with `saveenv` and loaded at the next start, with another configuration of the image selected through it;
 - a block that only the bad block table lists is skipped by a read that crosses it, and the blocks that hold the table refuse an erase.
 

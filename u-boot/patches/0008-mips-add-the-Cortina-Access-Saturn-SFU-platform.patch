@@ -1,4 +1,4 @@
-From 0f9f13089a2f6fdb5a1052614d15372a541f3fd2 Mon Sep 17 00:00:00 2001
+From 31e978eef587f1c7570c07599f0197c655367bda Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sat, 19 Dec 2026 17:02:43 +0100
 Subject: [PATCH 8/8] mips: add the Cortina Access Saturn SFU platform
@@ -25,7 +25,8 @@ receive an image over the serial line.
 
 The first copy is started under the watchdog of the SoC and the starts are
 counted in a word of the last 64 KiB of the RAM, kept out of the memory
-described to the kernel: the DDR keeps its content through a reset. The
+described to the kernel: the DDR keeps its content through a reset, except
+the first word of every page, which the previous stage rewrites. The
 system that was started stops the watchdog and clears the count; past three
 starts that nobody confirmed, the second copy is started instead, without
 the watchdog.
@@ -496,7 +497,7 @@ index 00000000..1dee6fd9
 +}
 diff --git a/configs/cortina_saturn-sfu_defconfig b/configs/cortina_saturn-sfu_defconfig
 new file mode 100644
-index 00000000..5975c1a5
+index 00000000..0083e29b
 --- /dev/null
 +++ b/configs/cortina_saturn-sfu_defconfig
 @@ -0,0 +1,61 @@
@@ -556,7 +557,7 @@ index 00000000..5975c1a5
 +CONFIG_BOOTCOUNT_GENERIC=y
 +CONFIG_BOOTCOUNT_BOOTLIMIT=3
 +CONFIG_SYS_BOOTCOUNT_SINGLEWORD=y
-+CONFIG_SYS_BOOTCOUNT_ADDR=0x8fff0000
++CONFIG_SYS_BOOTCOUNT_ADDR=0x8fff0100
 +CONFIG_SYS_BOOTCOUNT_LE=y
 +CONFIG_WDT=y
 +# CONFIG_WATCHDOG_AUTOSTART is not set
