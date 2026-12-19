@@ -50,7 +50,7 @@ The roles of the GPIO lines of bank 0 come from the vendor device tree and init 
 | 10, 12, 13 | PON module power, presence, loss of signal | Output, input, input |
 | 11 | Named `watchDog_enable` by the vendor software; effect on this board not determined | Output |
 
-No pull resistor is configured by software on GPIO6 and GPIO7. Their pins on the board are not determined.
+No pull resistor is configured by software on GPIO6 and GPIO7. GPIO7 is the push button `SW800`, pulled up on the board (10 kΩ to 3.3 V) and grounded while the button is held: the line reads 0 at the boot loader prompt with the button held and 1 with it released. The pin of GPIO6 on the board is not determined.
 
 No GPIO drives the TX_DISABLE pin of the PON module, and the loss of signal and transmit fault pins of the user port module are not wired to GPIOs either (**static**: vendor device tree and scripts). How the laser of the PON module is held off is described in [pon.md](pon.md#laser-and-safety-on-a-shared-pon).
 
@@ -58,7 +58,7 @@ No GPIO drives the TX_DISABLE pin of the PON module, and the loss of signal and 
 
 - Two SFP cages. Which one is the PON cage is not determined from the board alone.
 - Two DC barrel jacks (`J3` and a second one). The role of the second one is not determined.
-- One push button, `SW800`. Its function is not determined.
+- One push button, `SW800`: the rescue input, GPIO7.
 - One unpopulated 5-pin header (`TP64` to `TP68`) next to the flash: the serial console.
 - A row of six test points next to the SoC.
 - Isolated test pads, among them `TP6`, `TP7`, `TP20` and `TP35` on the top side, and a group of four, `TP31` to `TP34`, on the bottom side.
@@ -121,7 +121,7 @@ The user port speed follows the module EEPROM, see [network.md](network.md#xfi-a
 
 ## Open questions
 
-- Pins of GPIO6 and GPIO7. Pads to check first: `TP6`, `TP7`, `TP20`, `SW800`. A pad at 3.3 V through a pull-up is expected.
+- Pin of GPIO6. A pad at 3.3 V through a pull-up is expected.
 - Which cage is the PON cage.
 - Function of the test-point row and of `TP31` to `TP34`.
-- Role of the second barrel jack and of `SW800`.
+- Role of the second barrel jack.

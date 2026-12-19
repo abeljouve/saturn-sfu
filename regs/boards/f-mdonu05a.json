@@ -44,7 +44,7 @@
       "direction": "in", "active": "low",
       "description": "Low forces the bootloader to boot image bank 0 without trying bank 1.",
       "confidence": "confirmed", "sources": ["vendor-u-boot", "vendor-userspace", "console"],
-      "notes": ["No pull is configured by software; an external resistor is expected."]
+      "notes": ["No pull is configured by software; the board pulls the line up.", "Push button SW800: low while it is held."]
     },
     {
       "gpio": 9, "bank": 0, "bit": 9, "name": "UNI_SFP_PRESENT",

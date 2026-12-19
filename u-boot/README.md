@@ -71,7 +71,7 @@ The vendor boot loader itself ran at `0x84000000` before it relocated, and its `
 
 The boot command is `run boot_saturn`. It expects a FIT image ([`../linux/build-fit.sh`](../linux/build-fit.sh)) at the start of the `image1` partition and a second copy 24 MiB further in the same partition:
 
-1. If the rescue line of the board (GPIO 7, low when held) is low, the second copy is tried first.
+1. If the rescue line of the board (GPIO 7, the push button `SW800`, low while held) is low, the second copy is tried first.
 2. The first copy is read: one page for its header, which gives its size, then the whole image. `bootm` checks the CRC32 and the SHA-256 of the kernel and of the device tree of the configuration, uncompresses the kernel and enters it with the device tree.
 3. If the header is not one of a FIT image, or a checksum does not match, the second copy is read and started the same way.
 
@@ -110,6 +110,7 @@ On the board, entered by BL2 from the firmware package of the flash, from its pl
 - BL1 and BL2 follow the rewritten table of contents;
 - from power-on, with nothing sent on the console: BL1, BL2, U-Boot, the bad block table, the three seconds of the countdown, the image read in 1.2 seconds, its checksums in 0.4 second, the kernel uncompressed in 0.25 second and entered with its device tree, the shell of the kernel 7.2 seconds after BL1 hands over to BL2. Seen on four consecutive cold starts and after a warm reset;
 - with a first copy that is not a FIT image, the boot command says so, reads the second copy and starts it, from power-on as well;
+- with the button of the board (`SW800`) held at power-on, the rescue line reads 0 and the second copy is started first;
 - the kernel log has no error, and its `/chosen` node carries the configuration name U-Boot adds;
 - the registers the vendor boot loader used to set for its Ethernet driver keep their reset values (resets of the network interface and of the transmit DMA, pad drive, PHY reset, MDIO clock), and the kernel runs from there;
 - the seven flash blocks that hold the firmware package were themselves rewritten from this U-Boot running in RAM, read back and compared before the board was restarted.
@@ -126,7 +127,7 @@ At the prompt:
 
 Under emulation only:
 
-- a first copy with one byte changed fails its checksum and the second copy is started; the rescue line held low starts the second copy first; characters other than the word do not stop the countdown;
+- a first copy with one byte changed fails its checksum and the second copy is started; characters other than the word do not stop the countdown;
 - the environment saved with `saveenv` and loaded at the next start, with another configuration of the image selected through it;
 - a block that only the bad block table lists is skipped by a read that crosses it, and the blocks that hold the table refuse an erase.
 
@@ -134,7 +135,6 @@ Not written or not tried:
 
 - Ethernet;
 - starting the watchdog;
-- the rescue line with the button of the board actually held;
 - counting the attempts: a kernel that passes its checks and then hangs is started again at every power-on;
 - four-wire program loads: writes go out on one data line;
 - a write to the blocks that hold the bad block table is not refused when it addresses the whole device.
