@@ -1,0 +1,27 @@
+[package]
+name = "pe-probe"
+version = "0.1.0"
+edition = "2024"
+description = "Bring-up programs for the second Taroko core (packet engine) of the CA8271A."
+build = "build.rs"
+
+[workspace]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+
+[[bin]]
+name = "stub"
+path = "src/bin/stub.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "probe"
+path = "src/bin/probe.rs"
+test = false
+bench = false

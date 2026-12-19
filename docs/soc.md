@@ -58,7 +58,7 @@ The tree is in [`regs/ca8271a/interrupts.json`](../regs/ca8271a/interrupts.json)
 
 ## Packet engine
 
-A second core of the same family serves as a packet engine. The vendor userspace can load its firmware, under conditions that the F-MDONU05A does not meet: on this board it is never started. See [network.md](network.md#packet-engine).
+A second core of the same family serves as a packet engine. The vendor userspace can load its firmware, under conditions that the F-MDONU05A does not meet: on this board it is never started. It does start with a program loaded from the boot loader prompt: same core (PRId `0x0001dc02`), same clock, same caches. See [network.md](network.md#packet-engine) and [tools/payloads/second-core](../tools/payloads/second-core/README.md).
 
 ## PON
 

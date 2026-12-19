@@ -200,9 +200,11 @@ Register detail: [`regs/ca8271a/epon.json`](../regs/ca8271a/epon.json).
 
 ## Packet engine
 
-The SoC has a second core of the same family, used by the vendor software as a packet engine. It boots from a 40-byte loader written into the network engine SRAM, then runs a firmware loaded into DDR at `0x02000000` through an address translation unit; the reset bits are in GLOBAL. The firmware images in the initramfs are built on Zephyr and offload SRv6 tunnels or software FDB learning. A shared-memory mailbox with doorbell registers and a hardware semaphore links it to Linux.
+The SoC has a second core of the same family, used by the vendor software as a packet engine. It boots from a 40-byte loader written into the on-chip SRAM, where an address translation unit sends its reset vector, then runs a firmware loaded into DDR at `0x02000000` through the same unit; the reset bits are in GLOBAL. The firmware images in the initramfs are built on Zephyr and offload SRv6 tunnels or software FDB learning. A shared-memory mailbox with doorbell registers and a hardware semaphore links it to Linux.
 
 **On the F-MDONU05A the packet engine is never started**: the loading script requires the service bank and another board type, and the software learning mode is not selected. The console shows no packet engine activity, and the switching between the user port and the PON is done by the network engine alone. A port can ignore it, and give its reserved memory areas back to Linux if it does not start it.
+
+The core itself starts on this board with a program of one's own, and is identical to the first one as far as it has been measured: the sequence and the results are in [tools/payloads/second-core](../tools/payloads/second-core/README.md).
 
 ## Open questions
 

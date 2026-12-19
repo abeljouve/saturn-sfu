@@ -1,0 +1,93 @@
+# Starting the second core
+
+The CA8271A has two Taroko cores. Linux runs on the first one; the vendor software calls the second one the packet engine and never starts it on the F-MDONU05A ([docs/network.md](../../../docs/network.md#packet-engine)). The two programs here start it from the prompt of [the U-Boot of this repository](../../../u-boot/README.md), with nothing but `md`, `mw` and `loadx`, and make it report what it is. Nothing is checked or signed on the way: the second core runs whatever the first one puts in front of its reset vector.
+
+| Program | Language | Runs from | Purpose |
+| --- | --- | --- | --- |
+| `stub` | assembly, in a Rust crate | on-chip SRAM, at the reset vector | Proof of life: identifies the core, counts, catches exceptions, optionally jumps to a program |
+| `probe` | Rust `no_std`, leaf functions in assembly | DDR at physical `0x02000000` | Coprocessor 0 and Lexra registers, clock rate, cache sizes |
+
+Both are built for the `mipsel-taroko-none` target of [`../onboard/`](../onboard), and `isacheck` accepts them with the `kernel` profile.
+
+```sh
+ISACHECK=<isacheck> ./build.sh        # out/stub.bin, out/probe.bin
+```
+
+## What holds the core
+
+| Register | Bits | Role |
+| --- | --- | --- |
+| GLOBAL+0x28 | 19, 21 | Each one holds the second core in reset. It runs with both at 0, and restarts from its reset vector each time they come back to 0 |
+| GLOBAL+0x28 | 24 | Reset of the address translation unit (ATU) of the second core |
+| GLOBAL+0x34 | 3 | Strap: second core available. Set on this board. Forced to 0 through GLOBAL+0x38 and +0x3c, the core does not start |
+| `0x1c101200` | | ATU of the second core: command word, then compare, mask, output |
+
+The clock of the second core needs nothing: its clock generator words read the same as those of the first core.
+
+### Address translation unit
+
+The second core sees the bus through eight entries, each matching the top 16 bits of an address (compare, mask) and replacing them (output).
+
+- Read entry `n`: write `0x40000000 | n << 24 | enable mask` to the command word, then read +4 (compare), +8 (mask), +0xc (output).
+- Write entry `n`: set +4, +8, +0xc, then write `0x80000000 | n << 24 | enable mask`.
+
+The enable mask has one bit per entry. Out of reset it is `0x9f`:
+
+| Entry | Compare / mask | Output | Meaning |
+| --- | --- | --- | --- |
+| 0 | `0x1800` / `0xf800` | `0x4000` | `0x18000000`, 128 MiB: on-chip SRAM, OTP |
+| 1 | `0x1e00` / `0xffe0` | `0x6000` | |
+| 2 | `0x1420` / `0xff40` | `0xc000` | |
+| 3 | `0x1400` / `0xffe0` | `0xd000` | Network engine |
+| 4 | `0x1000` / `0xfc00` | `0x5000` | Peripherals |
+| 5, 6 | empty | | |
+| 7 | `0x1fc0` / `0xfffe` | `0x4204` | **Reset vector `0x1fc00000` to the boot ROM** |
+
+An address that matches no entry goes to the bus as it is (seen for the DDR).
+
+**Entry 7 must be rewritten before the core is released.** As it comes out of reset, it sends the reset vector of the second core to the boot ROM, next to a first core that is already running.
+
+## Sequence
+
+At the U-Boot prompt, addresses as the first core sees them through KSEG1:
+
+1. Release the ATU: clear bit 24 of `0xbc100028`.
+2. `loadx 0xb8000000` with `stub.bin` (on-chip SRAM), `loadx 0xa2000000` with `probe.bin` (DDR). Compare `crc32` with the files.
+3. Parameters of the stub: `0xb80003f8` = flags (0), `0xb80003fc` = address the stub jumps to, as the second core sees it (`0xa0000000` for the probe, 0 to stay in the stub).
+4. Flags of the probe at `0xa208002c`: 1 = Lexra registers, 2 = cache sizes.
+5. Entry 7, reset vector to the SRAM: compare `0x1fc0`, mask `0xfff0`, output `0x4000`, command `0x8700009f`.
+6. Entry 6, DDR window: compare `0x0000`, mask `0xffe0`, output `0x0200`, command `0x860000df`. The second core then sees physical `0x02000000` at its own address 0, over 2 MiB.
+7. Release the core: clear bits 19 and 21 of `0xbc100028`.
+8. Read the reports: `md.l 0xb8000400 0x18` (stub), `md.l 0xa2080000 0x28` (probe).
+9. Stop the core: set bits 19 and 21 again.
+
+The SRAM used here does not depend on the network engine: it is reachable with the network engine still in reset. Its first four words are left by the boot loaders and overwritten by the stub; a cold start writes them again.
+
+### Before a warm reset
+
+Set bits 19 and 21 before any `reset` or `reboot`. GLOBAL+0x28 keeps its value through a warm reset of the first core while the ATU goes back to its reset entries: a second core left running would restart on the boot ROM. Both facts are measured; the consequence has not been tried.
+
+## Measured on the board
+
+| | Second core | First core |
+| --- | --- | --- |
+| PRId | `0x0001dc02` | `0x0000dc02` |
+| Status, Cause, Count at reset | `0x00400000`, `0x08000000`, 0 | |
+| Coprocessor 0 register 20 at reset | 0 | |
+| Lexra registers 3, 4, 10 | `0x000d2182`, `0x38`, `0x55855555` | the same |
+| Count rate | 666.67 MHz | 666 MHz |
+| Data cache | 32 KiB | 32 KiB |
+| Instruction cache | 64 KiB | 64 KiB |
+| Three-instruction loop, cached | 2.0 counts a turn | the same |
+
+- The stub counts 0.3 seconds after the release, and the probe reaches its main loop; no exception is taken.
+- The cache sizes are the knees of the access time against the size walked, one access per 32-byte line: 3 counts a read up to 32 KiB and 30 beyond for data; 2 to 8 counts a line up to 64 KiB and 68 beyond for instructions.
+- Count is stopped at reset (the `Cause` bit that stops it is set) and starts when the stub clears `Cause`.
+- While the core runs, only GLOBAL+0x28 and the pending bits of the per-core interrupt word (GLOBAL+0xd8) change in the SoC control block.
+
+## Not tried
+
+- Starting it from Linux: the 2 MiB at `0x02000000` have to be kept out of the kernel memory, and the core put back in reset before a reboot.
+- Exceptions and interrupts on the second core (the handler of the stub exists and has never run), vectors in RAM.
+- The mailbox, the hardware semaphores, the local memories, the TLB, the second UART, any access to the network engine.
+- The vendor firmware images.

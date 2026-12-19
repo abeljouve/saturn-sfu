@@ -1,7 +1,7 @@
 From 1b77a101dde2fb8954098d405aa6600095c16ac6 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sat, 19 Dec 2026 16:30:16 +0100
-Subject: [PATCH 2/4] serial: cortina: build for every Cortina Access platform
+Subject: [PATCH 2/8] serial: cortina: build for every Cortina Access platform
 
 The UART of the CA8271x has the register layout this driver handles. Let the
 driver be selected on any Cortina Access platform, match the compatible string

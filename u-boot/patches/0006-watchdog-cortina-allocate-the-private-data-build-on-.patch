@@ -1,0 +1,59 @@
+From ff123c014028248e6eb82b2fb49f7fc321e07e40 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 19 Dec 2026 17:02:28 +0100
+Subject: [PATCH 6/8] watchdog: cortina: allocate the private data, build on
+ every Cortina platform
+
+The driver has no priv_auto: its probe writes through a null pointer. Give
+it its private data. Let it be selected on any Cortina Access platform,
+include config.h, where the board gives the peripheral clock, and match the
+compatible string of the CA8271x, which has the same timer.
+---
+ drivers/watchdog/Kconfig       | 2 +-
+ drivers/watchdog/cortina_wdt.c | 3 +++
+ 2 files changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/watchdog/Kconfig b/drivers/watchdog/Kconfig
+index 3c56c541..766fdbc5 100644
+--- a/drivers/watchdog/Kconfig
++++ b/drivers/watchdog/Kconfig
+@@ -177,7 +177,7 @@ config WDT_CDNS
+ 
+ config WDT_CORTINA
+ 	bool "Cortina Access CAxxxx watchdog timer support"
+-	depends on WDT && TARGET_PRESIDIO_ASIC
++	depends on WDT && CORTINA_PLATFORM
+ 	help
+ 	  Cortina Access CAxxxx watchdog timer support.
+ 	  This driver support all CPU ISAs supported by Cortina
+diff --git a/drivers/watchdog/cortina_wdt.c b/drivers/watchdog/cortina_wdt.c
+index 9f09ac0e..7641990e 100644
+--- a/drivers/watchdog/cortina_wdt.c
++++ b/drivers/watchdog/cortina_wdt.c
+@@ -4,6 +4,7 @@
+  *
+  */
+ 
++#include <config.h>
+ #include <dm.h>
+ #include <hang.h>
+ #include <asm/io.h>
+@@ -126,6 +127,7 @@ static const struct wdt_ops cortina_wdt_ops = {
+ 
+ static const struct udevice_id cortina_wdt_ids[] = {
+ 	{.compatible = "cortina,ca-wdt"},
++	{.compatible = "cortina,ca8271a-wdt"},
+ 	{}
+ };
+ 
+@@ -133,6 +135,7 @@ U_BOOT_DRIVER(cortina_wdt) = {
+ 	.name = "cortina_wdt",
+ 	.id = UCLASS_WDT,
+ 	.probe = cortina_wdt_probe,
++	.priv_auto = sizeof(struct ca_wdt_priv),
+ 	.of_match = cortina_wdt_ids,
+ 	.ops = &cortina_wdt_ops,
+ };
+-- 
+2.54.0 (Apple Git-157)
+

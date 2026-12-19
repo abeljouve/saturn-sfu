@@ -27,6 +27,7 @@ or to the one-time-programmable memory (OTP): see [What the programs write](#wha
 | `common/` | Wire formats shared by board and host: dump lines, backup frames, CRC-32, SHA-256 (`no_std`) |
 | `onboard/` | Code that runs on the board: bare-metal runtime (`src/bare/`), Linux runtime (`src/user/`), instruction probes (`src/isa.rs`), programs (`src/bin/`) |
 | `host/` | The `sfu-payload` tool and its library: instruction decoder and checks, dump decoder, backup receiver, XMODEM sender |
+| `second-core/` | Two programs that start the second core of the SoC from the boot loader prompt and identify it ([README](second-core/README.md)) |
 | `sim/` | Test bench: a Unicorn MIPS core with the Taroko exception model and simulated peripherals, and the tests of every bare-metal program |
 | `histograms/` | Instruction histogram of each image (`<name>.txt`) and of each simulated run (`<name>.executed.txt`) |
 | `build.sh` | Builds, checks and tests everything |

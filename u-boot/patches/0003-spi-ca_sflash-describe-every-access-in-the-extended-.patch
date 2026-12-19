@@ -1,7 +1,7 @@
 From b92b84712280936c14424d08df69a34837533129 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sat, 19 Dec 2026 15:46:04 +0100
-Subject: [PATCH 3/4] spi: ca_sflash: describe every access in the extended
+Subject: [PATCH 3/8] spi: ca_sflash: describe every access in the extended
  register
 
 A flash command with an address or data was sent with counts computed as

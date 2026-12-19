@@ -18,6 +18,9 @@
 #   vmlinux             ELF kernel, for an emulator or a debugger
 #   vmlinux.bin         raw kernel, loaded and entered at 0x80010000
 #   uImage              the same in a legacy U-Boot image, not signed
+#   image.fit           the kernel, compressed, and the device trees in one
+#                       FIT image with checksums (see build-fit.sh); its
+#                       default configuration follows BUILTIN_DTB
 #   f-mdonu05a.dtb      device tree of the board, management path
 #   f-mdonu05a-uni.dtb  the same with the 10G user port and its SFP cage
 #   f-mdonu05a-uni-10g.dtb  the user port forced to 10GBASE-R
@@ -56,6 +59,8 @@ ${CROSS_COMPILE}objcopy -O binary -R .note -R .comment -S vmlinux \
 entry=$(${CROSS_COMPILE}readelf -h vmlinux | awk '/Entry point/ { print $4 }')
 mkimage -A mips -O linux -T kernel -C none -a $LOADADDR -e "$entry" \
 	-n "Linux $(make -s kernelrelease)" -d "$out/vmlinux.bin" "$out/uImage"
+
+"$(dirname "$0")/build-fit.sh" "$out" "${BUILTIN_DTB:-f-mdonu05a}"
 
 # The kernel must stay within the instructions the core is known to run, and
 # without "sync". The report lists what is left: "wait", which the vendor

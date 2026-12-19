@@ -1,0 +1,146 @@
+From 86704997d471723fb2022ca9335fc517d5479682 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 19 Dec 2026 17:02:28 +0100
+Subject: [PATCH 4/8] gpio: cortina: honour the level, handle several banks and
+ the pin multiplexer
+
+The driver never clears an output: set_value() only sets the bit and
+direction_output() ignores the level it is given. Write the level in both,
+before the direction changes, and return 0 or 1 from get_value().
+
+The CA8271x has four banks of 32 lines, 0x24 apart, behind one node, and
+gives a pin to the GPIO controller only once a bit is set in its pin
+multiplexer. Let a node with more than 32 lines span consecutive banks, and
+when the node names the multiplexer words as a second region, hand the pin
+over when the line is requested.
+---
+ drivers/gpio/cortina_gpio.c | 60 ++++++++++++++++++++++++++++++-------
+ 1 file changed, 50 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/gpio/cortina_gpio.c b/drivers/gpio/cortina_gpio.c
+index e0ea14cc..673c6d18 100644
+--- a/drivers/gpio/cortina_gpio.c
++++ b/drivers/gpio/cortina_gpio.c
+@@ -24,55 +24,93 @@
+ #define CORTINA_GPIO_INT	0x1C
+ #define CORTINA_GPIO_STAT	0x20
+ 
++/* Lines per bank, and distance between the registers of two banks */
++#define CORTINA_GPIO_PER_BANK	32
++#define CORTINA_GPIO_BANK_STRIDE	0x24
++
+ struct cortina_gpio_bank {
+ 	void __iomem *base;
++	void __iomem *mux;
+ };
+ 
++/* A node with more than 32 lines describes consecutive banks. */
++static void __iomem *ca_gpio_bank(struct udevice *dev, unsigned int *offset)
++{
++	struct cortina_gpio_bank *priv = dev_get_priv(dev);
++	unsigned int bank = *offset / CORTINA_GPIO_PER_BANK;
++
++	*offset %= CORTINA_GPIO_PER_BANK;
++
++	return priv->base + bank * CORTINA_GPIO_BANK_STRIDE;
++}
++
+ #ifdef CONFIG_DM_GPIO
+-static int ca_gpio_direction_input(struct udevice *dev, unsigned int offset)
++/*
++ * Where the device tree gives the pin multiplexer words as a second region,
++ * one word per bank, a pin belongs to its other function until its bit is
++ * set there.
++ */
++static int ca_gpio_request(struct udevice *dev, unsigned int offset,
++			   const char *label)
+ {
+ 	struct cortina_gpio_bank *priv = dev_get_priv(dev);
+ 
+-	setbits_32(priv->base, BIT(offset));
++	if (priv->mux)
++		setbits_32(priv->mux + offset / CORTINA_GPIO_PER_BANK * 4,
++			   BIT(offset % CORTINA_GPIO_PER_BANK));
++
++	return 0;
++}
++
++static int ca_gpio_direction_input(struct udevice *dev, unsigned int offset)
++{
++	void __iomem *base = ca_gpio_bank(dev, &offset);
++
++	setbits_32(base + CORTINA_GPIO_CFG, BIT(offset));
+ 	return 0;
+ }
+ 
+ static int
+ ca_gpio_direction_output(struct udevice *dev, unsigned int offset, int value)
+ {
+-	struct cortina_gpio_bank *priv = dev_get_priv(dev);
++	void __iomem *base = ca_gpio_bank(dev, &offset);
+ 
+-	clrbits_32(priv->base, BIT(offset));
++	/* The level first: the line must not drive the other one meanwhile */
++	clrsetbits_32(base + CORTINA_GPIO_OUT, BIT(offset),
++		      value ? BIT(offset) : 0);
++	clrbits_32(base + CORTINA_GPIO_CFG, BIT(offset));
+ 	return 0;
+ }
+ 
+ static int ca_gpio_get_value(struct udevice *dev, unsigned int offset)
+ {
+-	struct cortina_gpio_bank *priv = dev_get_priv(dev);
++	void __iomem *base = ca_gpio_bank(dev, &offset);
+ 
+-	return readl(priv->base + CORTINA_GPIO_IN) & BIT(offset);
++	return !!(readl(base + CORTINA_GPIO_IN) & BIT(offset));
+ }
+ 
+ static int ca_gpio_set_value(struct udevice *dev, unsigned int offset,
+ 			     int value)
+ {
+-	struct cortina_gpio_bank *priv = dev_get_priv(dev);
++	void __iomem *base = ca_gpio_bank(dev, &offset);
+ 
+-	setbits_32(priv->base + CORTINA_GPIO_OUT, BIT(offset));
++	clrsetbits_32(base + CORTINA_GPIO_OUT, BIT(offset),
++		      value ? BIT(offset) : 0);
+ 	return 0;
+ }
+ 
+ static int ca_gpio_get_function(struct udevice *dev, unsigned int offset)
+ {
+-	struct cortina_gpio_bank *priv = dev_get_priv(dev);
++	void __iomem *base = ca_gpio_bank(dev, &offset);
+ 
+-	if (readl(priv->base) & BIT(offset))
++	if (readl(base + CORTINA_GPIO_CFG) & BIT(offset))
+ 		return GPIOF_INPUT;
+ 	else
+ 		return GPIOF_OUTPUT;
+ }
+ 
+ static const struct dm_gpio_ops gpio_cortina_ops = {
++	.request = ca_gpio_request,
+ 	.direction_input = ca_gpio_direction_input,
+ 	.direction_output = ca_gpio_direction_output,
+ 	.get_value = ca_gpio_get_value,
+@@ -88,6 +126,7 @@ static int ca_gpio_probe(struct udevice *dev)
+ 	priv->base = dev_remap_addr_index(dev, 0);
+ 	if (!priv->base)
+ 		return -EINVAL;
++	priv->mux = dev_remap_addr_index(dev, 1);
+ 
+ 	uc_priv->gpio_count = dev_read_u32_default(dev, "ngpios", 32);
+ 	uc_priv->bank_name = dev->name;
+@@ -98,6 +137,7 @@ static int ca_gpio_probe(struct udevice *dev)
+ 
+ static const struct udevice_id ca_gpio_ids[] = {
+ 	{.compatible = "cortina,ca-gpio"},
++	{.compatible = "cortina,ca8271a-gpio"},
+ 	{}
+ };
+ 
+-- 
+2.54.0 (Apple Git-157)
+

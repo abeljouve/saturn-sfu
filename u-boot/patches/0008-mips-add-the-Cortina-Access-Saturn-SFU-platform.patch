@@ -1,36 +1,42 @@
-From f8eb872f36c804a16252b1fe1abaf7421ba5bad9 Mon Sep 17 00:00:00 2001
+From ed5fe8a930eb3841ee5b09a81c4ce0e1a9e69777 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Sat, 19 Dec 2026 16:30:17 +0100
-Subject: [PATCH 4/4] mips: add the Cortina Access Saturn SFU platform
+Date: Sat, 19 Dec 2026 17:02:43 +0100
+Subject: [PATCH 8/8] mips: add the Cortina Access Saturn SFU platform
 
 The CA8271x ("Saturn SFU") is a 10G-EPON optical network unit SoC built on a
 Taroko core. The stage that runs before U-Boot trains the DDR, sets the clocks
 and the console, and enters U-Boot at 0x84000000.
 
 Add the platform with its reset through the peripheral watchdog, the device
-tree of the SoC (UART, serial flash controller) and a first board, the Free
-F-MDONU05A, with its 128 MiB serial NAND and the partitions of its firmware.
+tree of the SoC (UART, serial flash controller, GPIO, I2C, watchdog) and a
+first board, the Free F-MDONU05A, with its 128 MiB serial NAND, the
+partitions of its firmware and the bad block table that firmware keeps.
 The board code routes data lines 2 and 3 of the flash, which the SoC leaves
 unrouted at reset, for the four-wire reads the flash node asks for.
 
-The default boot command reads a raw kernel from the second image partition
-and enters it. loadx and unzip are there to receive a kernel over the serial
-line and write it to that partition.
+The default boot command reads a FIT image from the second image partition,
+checks it and starts it with bootm, which passes the device tree of the
+chosen configuration to the kernel. A second copy further in the partition
+is started when the first one does not pass its checks, or first when the
+rescue line of the board is held low. The countdown only stops on the word
+"saturn", so that noise on an unconnected console cannot stop it. The
+environment is kept in its own partition; loadx and unzip are there to
+receive an image over the serial line.
 ---
- arch/mips/Kconfig                     | 12 ++++
- arch/mips/Makefile                    |  1 +
- arch/mips/dts/Makefile                |  1 +
- arch/mips/dts/ca8271a.dtsi            | 66 +++++++++++++++++++++
- arch/mips/dts/f-mdonu05a.dts          | 82 +++++++++++++++++++++++++++
- arch/mips/mach-saturn/Kconfig         | 24 ++++++++
- arch/mips/mach-saturn/Makefile        |  3 +
- arch/mips/mach-saturn/cpu.c           | 51 +++++++++++++++++
- board/cortina/saturn-sfu/MAINTAINERS  |  8 +++
- board/cortina/saturn-sfu/Makefile     |  3 +
- board/cortina/saturn-sfu/saturn-sfu.c | 33 +++++++++++
- configs/cortina_saturn-sfu_defconfig  | 31 ++++++++++
- include/configs/saturn-sfu.h          | 18 ++++++
- 13 files changed, 333 insertions(+)
+ arch/mips/Kconfig                     |  12 +++
+ arch/mips/Makefile                    |   1 +
+ arch/mips/dts/Makefile                |   1 +
+ arch/mips/dts/ca8271a.dtsi            |  94 ++++++++++++++++++++
+ arch/mips/dts/f-mdonu05a.dts          | 121 ++++++++++++++++++++++++++
+ arch/mips/mach-saturn/Kconfig         |  24 +++++
+ arch/mips/mach-saturn/Makefile        |   3 +
+ arch/mips/mach-saturn/cpu.c           |  51 +++++++++++
+ board/cortina/saturn-sfu/MAINTAINERS  |   8 ++
+ board/cortina/saturn-sfu/Makefile     |   3 +
+ board/cortina/saturn-sfu/saturn-sfu.c |  33 +++++++
+ configs/cortina_saturn-sfu_defconfig  |  54 ++++++++++++
+ include/configs/saturn-sfu.h          |  45 ++++++++++
+ 13 files changed, 450 insertions(+)
  create mode 100644 arch/mips/dts/ca8271a.dtsi
  create mode 100644 arch/mips/dts/f-mdonu05a.dts
  create mode 100644 arch/mips/mach-saturn/Kconfig
@@ -98,10 +104,10 @@ index 7c4ee8b6..767b1996 100644
  dtb-$(CONFIG_BOARD_COMTREND_AR5387UN) += comtrend,ar-5387un.dtb
 diff --git a/arch/mips/dts/ca8271a.dtsi b/arch/mips/dts/ca8271a.dtsi
 new file mode 100644
-index 00000000..0e02f815
+index 00000000..89cbb315
 --- /dev/null
 +++ b/arch/mips/dts/ca8271a.dtsi
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,94 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +/*
 + * Cortina Access CA8271A ("Saturn SFU") SoC
@@ -153,6 +159,34 @@ index 00000000..0e02f815
 +			status = "disabled";
 +		};
 +
++		watchdog: watchdog@1222401c {
++			compatible = "cortina,ca8271a-wdt";
++			/* The timer, then the word that sets what it resets */
++			reg = <0x1222401c 0x24>, <0x1c100048 0x4>;
++			status = "disabled";
++		};
++
++		i2c: i2c@12224120 {
++			compatible = "cortina,ca8271a-i2c";
++			reg = <0x12224120 0x28>;
++			clock-frequency = <100000>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
++		/*
++		 * Four banks of 32 lines, then the words of the pin
++		 * multiplexer that hand a pin to this controller
++		 */
++		gpio: gpio@12224280 {
++			compatible = "cortina,ca8271a-gpio";
++			reg = <0x12224280 0x90>, <0x1c100054 0x10>;
++			gpio-controller;
++			#gpio-cells = <2>;
++			ngpios = <128>;
++		};
++
 +		uart0: serial@12224148 {
 +			compatible = "cortina,saturn-uart";
 +			reg = <0x12224148 0x30>;
@@ -170,10 +204,10 @@ index 00000000..0e02f815
 +};
 diff --git a/arch/mips/dts/f-mdonu05a.dts b/arch/mips/dts/f-mdonu05a.dts
 new file mode 100644
-index 00000000..3eae87bf
+index 00000000..37b8ea25
 --- /dev/null
 +++ b/arch/mips/dts/f-mdonu05a.dts
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,121 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +/*
 + * Free F-MDONU05A, a 10G-EPON optical network unit
@@ -206,6 +240,44 @@ index 00000000..3eae87bf
 +	status = "okay";
 +};
 +
++/* Not started by U-Boot: the wdt command drives it */
++&watchdog {
++	status = "okay";
++};
++
++&i2c {
++	status = "okay";
++
++	/*
++	 * Channel 0: PON optical module; channel 1: SFP+ cage of the user
++	 * port; channel 2: LED controller
++	 */
++	i2c-mux@70 {
++		compatible = "nxp,pca9544";
++		reg = <0x70>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		i2c@0 {
++			reg = <0>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++		};
++
++		i2c@1 {
++			reg = <1>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++		};
++
++		i2c@2 {
++			reg = <2>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++		};
++	};
++};
++
 +/* Winbond W25N01GV, 128 MiB serial NAND */
 +&sflash {
 +	status = "okay";
@@ -216,6 +288,7 @@ index 00000000..3eae87bf
 +		spi-max-frequency = <50000000>;
 +		spi-rx-bus-width = <4>;
 +		spi-tx-bus-width = <1>;
++		nand-on-flash-bbt;
 +
 +		partitions {
 +			compatible = "fixed-partitions";
@@ -416,10 +489,10 @@ index 00000000..1dee6fd9
 +}
 diff --git a/configs/cortina_saturn-sfu_defconfig b/configs/cortina_saturn-sfu_defconfig
 new file mode 100644
-index 00000000..5b032193
+index 00000000..febfca8b
 --- /dev/null
 +++ b/configs/cortina_saturn-sfu_defconfig
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,54 @@
 +CONFIG_MIPS=y
 +CONFIG_SKIP_LOWLEVEL_INIT=y
 +CONFIG_ENV_SIZE=0x20000
@@ -429,9 +502,14 @@ index 00000000..5b032193
 +# CONFIG_MIPS_BOOT_CMDLINE_LEGACY is not set
 +# CONFIG_MIPS_BOOT_ENV_LEGACY is not set
 +CONFIG_MIPS_BOOT_FDT=y
++CONFIG_FIT=y
++CONFIG_SYS_BOOTM_LEN=0x2000000
 +CONFIG_BOOTDELAY=3
++CONFIG_AUTOBOOT_KEYED=y
++CONFIG_AUTOBOOT_PROMPT="Autoboot in %d s, type 'saturn' to stop\n"
++CONFIG_AUTOBOOT_STOP_STR="saturn"
 +CONFIG_USE_BOOTCOMMAND=y
-+CONFIG_BOOTCOMMAND="mtd read image1 0x80010000 0 0xa00000; go 0x80010000"
++CONFIG_BOOTCOMMAND="run boot_saturn"
 +CONFIG_SYS_PBSIZE=1052
 +CONFIG_DISPLAY_CPUINFO=y
 +CONFIG_HUSH_PARSER=y
@@ -440,10 +518,25 @@ index 00000000..5b032193
 +CONFIG_CMD_MEMINFO=y
 +CONFIG_CMD_UNZIP=y
 +CONFIG_CMD_DM=y
++CONFIG_CMD_GPIO=y
++CONFIG_CMD_I2C=y
 +CONFIG_CMD_MTD=y
 +CONFIG_CMD_SPI=y
 +CONFIG_CMD_TIME=y
++CONFIG_CMD_WDT=y
++CONFIG_CMD_FDT=y
++CONFIG_ENV_IS_IN_MTD=y
++CONFIG_ENV_MTD_DEV="uboot-env"
++CONFIG_ENV_OFFSET=0x0
++CONFIG_ENV_SECT_SIZE=0x20000
 +# CONFIG_NET is not set
++CONFIG_GPIO=y
++CONFIG_DM_GPIO=y
++CONFIG_CORTINA_GPIO=y
++CONFIG_DM_I2C=y
++CONFIG_SYS_I2C_CA=y
++CONFIG_I2C_MUX=y
++CONFIG_I2C_MUX_PCA954x=y
 +CONFIG_MTD=y
 +CONFIG_DM_MTD=y
 +CONFIG_MTD_SPI_NAND=y
@@ -451,12 +544,15 @@ index 00000000..5b032193
 +CONFIG_SPI=y
 +CONFIG_DM_SPI=y
 +CONFIG_CORTINA_SFLASH=y
++CONFIG_WDT=y
++# CONFIG_WATCHDOG_AUTOSTART is not set
++CONFIG_WDT_CORTINA=y
 diff --git a/include/configs/saturn-sfu.h b/include/configs/saturn-sfu.h
 new file mode 100644
-index 00000000..9aec54d5
+index 00000000..f82db902
 --- /dev/null
 +++ b/include/configs/saturn-sfu.h
-@@ -0,0 +1,18 @@
+@@ -0,0 +1,45 @@
 +/* SPDX-License-Identifier: GPL-2.0+ */
 +/*
 + * Boards built on the Cortina Access Saturn SFU (CA8271x)
@@ -473,6 +569,33 @@ index 00000000..9aec54d5
 +/* Peripheral clock */
 +#define CORTINA_PER_IO_FREQ		125000000
 +#define CORTINA_UART_CLOCK		CORTINA_PER_IO_FREQ
++
++/*
++ * A FIT image sits at the start of the image1 partition and a second copy
++ * further in the same partition. A copy is read in two steps, its header
++ * giving its size. The second copy is started when the first one fails its
++ * checks, or first when the rescue line is held low.
++ */
++#define CFG_EXTRA_ENV_SETTINGS \
++	"loadaddr=0x81000000\0" \
++	"image_part=image1\0" \
++	"image_off=0\0" \
++	"rescue_off=0x1800000\0" \
++	"rescue_gpio=7\0" \
++	"read_image=mtd read ${image_part} ${loadaddr} ${off} 0x800 && " \
++		"fdt addr ${loadaddr} && " \
++		"fdt header get image_size totalsize && " \
++		"mtd read ${image_part} ${loadaddr} ${off} ${image_size}\0" \
++	"boot_image=run read_image && bootm ${loadaddr}${fit_conf}\0" \
++	"boot_main=setenv off ${image_off}; run boot_image\0" \
++	"boot_rescue=setenv off ${rescue_off}; run boot_image\0" \
++	"boot_saturn=if gpio input ${rescue_gpio}; then " \
++			"echo Rescue line held: second copy first; " \
++			"run boot_rescue; " \
++		"fi; " \
++		"run boot_main; " \
++		"echo First copy not started: second copy; " \
++		"run boot_rescue\0"
 +
 +#endif /* __CONFIG_SATURN_SFU_H */
 -- 

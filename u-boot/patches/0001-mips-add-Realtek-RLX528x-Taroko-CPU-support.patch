@@ -1,7 +1,7 @@
 From 458d175bd34a619902ffaf02d6bb5b70132cd5f7 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sat, 19 Dec 2026 15:46:03 +0100
-Subject: [PATCH 1/4] mips: add Realtek RLX528x (Taroko) CPU support
+Subject: [PATCH 1/8] mips: add Realtek RLX528x (Taroko) CPU support
 
 The Taroko cores (RLX4281/RLX5281 generation, processor ID 0x0000dc02) run
 MIPS II code plus movn/movz, without branch likely and without conditional

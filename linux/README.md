@@ -16,6 +16,7 @@ The Taroko core (processor ID `0x0000dc02`) keeps the R3000 exception model and 
 | `initramfs/` | Recipe for a static busybox test initramfs |
 | `Dockerfile` | Kernel build image: the [toolchain image](../toolchain) plus `bindgen` and the image tools |
 | `build-images.sh` | Builds the kernel and packages the boot images |
+| `build-fit.sh` | Wraps the kernel and the device trees of an output directory in one FIT image; called by `build-images.sh` |
 
 ## The series
 
@@ -80,6 +81,7 @@ docker run --rm -v <kernel tree>:/linux -v <output>:/out -v "$PWD":/saturn \
 | `vmlinux` | ELF kernel, for an emulator or a debugger |
 | `vmlinux.bin` | Raw kernel, loaded and entered at `0x80010000` |
 | `uImage` | The same in a legacy U-Boot image (no compression, not signed) |
+| `image.fit` | The kernel, gzip-compressed, and the four device trees in one FIT image, each with a CRC32 and a SHA-256, one configuration per device tree, the default one being the built-in device tree. Padded to a flash page. About 4 MiB |
 | `f-mdonu05a.dtb` | Device tree, management port (the default built-in one) |
 | `f-mdonu05a-uni.dtb` | Device tree, 10G user port following the module in its SFP cage |
 | `f-mdonu05a-uni-10g.dtb` | Device tree, user port forced to 10GBASE-R |
@@ -352,9 +354,16 @@ Over the console alone, `loadx 0x80010000 921600` takes the image with XMODEM an
 
 ### From a bootloader with `bootm`
 
+[The U-Boot of this repository](../u-boot/README.md) reads `image.fit` from the flash, checks it and starts it:
+
 ```
-tftpboot 0x85000000 uImage
-tftpboot 0x84f00000 f-mdonu05a.dtb
+bootm 0x81000000                      # default configuration
+bootm 0x81000000#f-mdonu05a-uni-10g   # another device tree of the same image
+```
+
+The kernel then uses the device tree it is given and ignores its built-in one: one image serves every variant of the board. With the legacy image and a separate device tree:
+
+```
 bootm 0x85000000 - 0x84f00000
 ```
 
