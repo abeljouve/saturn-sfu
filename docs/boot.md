@@ -76,6 +76,18 @@ Every register write of the vendor U-Boot from its start to its prompt was logge
 - for its Ethernet driver: the resets of the network interface block and of its transmit DMA, the pad drive of the gigabit port (`0x1c100054`, bits 8:0 = `0x89`), the reset of the built-in gigabit PHY (`0x1c100068` = 1) and one register of that PHY, the MDIO clock, the configuration of the network interface, its MAC address and port 3, and one register of the transmit DMA block (`0x1400ab94` = `0xff`, role not decoded);
 - the direction word of GPIO bank 0, all inputs.
 
+The disassembly gives the same list (**static**), and the order and the waits behind it:
+
+- start-up code: `Cause` cleared, which lets the counter run, `Status` with interrupts off, counter and compare cleared; the caches are left as BL2 set them;
+- UART: 3 ms before the configuration word is rewritten;
+- flash, at every probe: type, bit 24 of the function enables, timing, then a chip reset followed by 1 ms, a wait on the busy bit of the chip (800 ms at most) and 2 ms, the identification, the block protection cleared, and the ECC bit set if it is not;
+- network interface: its reset bit raised then lowered at once, then a wait on bit 1 of the register at offset `0x04` of the block (initialisation done). The interface reset word is then written from an uninitialised stack slot with only the bits of the port cleared; on the board it reads back zero;
+- gigabit PHY: pad drive, reset released, 50 ms, page register, 50 ms, register 20, 100 ms;
+- transmit DMA: its reset released, then the one register written at once;
+- the memory size comes from a word BL2 leaves in RAM.
+
+Branches that the built-in environment never takes handle other flash chips, other ports and external PHYs. The kernel of [`../linux/`](../linux/README.md) keeps the wait on the network interface and the delays of the PHY.
+
 It sets no clock, no PLL and no watchdog, and drives no pin. On the board, the registers read at its prompt hold these values (**bench**). The kernel of [`../linux/`](../linux/README.md) writes all of them again itself, with the same values where they matter, except the transmit DMA register, which only the device trees of the user port use and initialise; a boot loader that replaces the vendor one has nothing to reproduce for it.
 
 ### Main loop
