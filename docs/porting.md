@@ -75,7 +75,7 @@ Rust is the default for userspace: the OAM daemon, the tools, the payloads. In t
 
 - BL2 checks U-Boot against the root digest in the OTP, and U-Boot checks the kernel against its own key. A free U-Boot or kernel in the flash needs either a unit whose OTP root digest is blank, or a way past BL2 (see [secure-boot.md](secure-boot.md)).
 - Short of that, a free kernel is loaded in RAM by the vendor U-Boot from its prompt, with `loady` or `tftpboot`, and started with `go`. The vendor U-Boot has no `bootm` command and `go` passes no device tree: the kernel of [`linux/`](../linux/README.md) is built as a raw image with its device tree inside, and this path runs under emulation with the unmodified vendor U-Boot. From a root shell on the vendor system, a kernel module would be needed: there is no `kexec`.
-- A mainline U-Boot for this SoC is feasible: BL2 already trains the DDR. It needs a minimal Taroko CPU (MIPS II code, cache setup through CCTL) and the Cortina drivers of the Presidio board, adapted. Upstream U-Boot has no MIPS I or R3000 support.
+- [`u-boot/`](../u-boot/README.md) ports upstream U-Boot to this SoC: BL2 already trains the DDR, so the port is a minimal Taroko CPU (MIPS II code, R3000 exception vectors, caches through CCTL), the Cortina UART driver of the Presidio board and its serial flash driver with the accesses rewritten. Loaded in RAM by the vendor U-Boot, it reads the serial NAND and starts the kernel on the board. In the firmware package, in place of the vendor U-Boot, it runs under emulation; BL2 only loads it once its image check is passed ([secure-boot.md](secure-boot.md)).
 
 ## Packet engine
 

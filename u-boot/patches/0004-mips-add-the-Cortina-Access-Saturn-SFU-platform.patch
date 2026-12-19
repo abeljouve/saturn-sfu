@@ -1,0 +1,455 @@
+From ee774e632fd3261020c67ba82af42617b36c6fff Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 19 Dec 2026 15:46:04 +0100
+Subject: [PATCH 4/4] mips: add the Cortina Access Saturn SFU platform
+
+The CA8271x ("Saturn SFU") is a 10G-EPON optical network unit SoC built on a
+Taroko core. The stage that runs before U-Boot trains the DDR, sets the clocks
+and the console, and enters U-Boot at 0x84000000.
+
+Add the platform with its reset through the peripheral watchdog, the device
+tree of the SoC (UART, serial flash controller) and a first board, the Free
+F-MDONU05A, with its 128 MiB serial NAND and the partitions of its firmware.
+The default boot command reads a raw kernel from the second image partition
+and enters it.
+---
+ arch/mips/Kconfig                     | 11 ++++
+ arch/mips/Makefile                    |  1 +
+ arch/mips/dts/Makefile                |  1 +
+ arch/mips/dts/ca8271a.dtsi            | 66 +++++++++++++++++++++
+ arch/mips/dts/f-mdonu05a.dts          | 82 +++++++++++++++++++++++++++
+ arch/mips/mach-saturn/Kconfig         | 24 ++++++++
+ arch/mips/mach-saturn/Makefile        |  3 +
+ arch/mips/mach-saturn/cpu.c           | 51 +++++++++++++++++
+ board/cortina/saturn-sfu/MAINTAINERS  |  8 +++
+ board/cortina/saturn-sfu/Makefile     |  3 +
+ board/cortina/saturn-sfu/saturn-sfu.c | 14 +++++
+ configs/cortina_saturn-sfu_defconfig  | 30 ++++++++++
+ include/configs/saturn-sfu.h          | 18 ++++++
+ 13 files changed, 312 insertions(+)
+ create mode 100644 arch/mips/dts/ca8271a.dtsi
+ create mode 100644 arch/mips/dts/f-mdonu05a.dts
+ create mode 100644 arch/mips/mach-saturn/Kconfig
+ create mode 100644 arch/mips/mach-saturn/Makefile
+ create mode 100644 arch/mips/mach-saturn/cpu.c
+ create mode 100644 board/cortina/saturn-sfu/MAINTAINERS
+ create mode 100644 board/cortina/saturn-sfu/Makefile
+ create mode 100644 board/cortina/saturn-sfu/saturn-sfu.c
+ create mode 100644 configs/cortina_saturn-sfu_defconfig
+ create mode 100644 include/configs/saturn-sfu.h
+
+diff --git a/arch/mips/Kconfig b/arch/mips/Kconfig
+index 82ef0208..a248897a 100644
+--- a/arch/mips/Kconfig
++++ b/arch/mips/Kconfig
+@@ -88,6 +88,16 @@ config ARCH_MTMIPS
+ 	select SUPPORT_LITTLE_ENDIAN
+ 	select SUPPORT_SPL
+ 
++config ARCH_CORTINA_SATURN
++	bool "Support Cortina Access Saturn SFU (CA8271x)"
++	select DM
++	select DM_SERIAL
++	select HAS_FIXED_TIMER_FREQUENCY
++	select OF_CONTROL
++	select SUPPORTS_CPU_TAROKO
++	select SUPPORT_LITTLE_ENDIAN
++	select SYS_CACHE_SHIFT_5
++
+ config ARCH_JZ47XX
+ 	bool "Support Ingenic JZ47xx"
+ 	select SUPPORT_SPL
+@@ -203,6 +213,7 @@ source "arch/mips/mach-jz47xx/Kconfig"
+ source "arch/mips/mach-pic32/Kconfig"
+ source "arch/mips/mach-mtmips/Kconfig"
+ source "arch/mips/mach-octeon/Kconfig"
++source "arch/mips/mach-saturn/Kconfig"
+ 
+ if MIPS
+ 
+diff --git a/arch/mips/Makefile b/arch/mips/Makefile
+index 79aed579..3a3136c9 100644
+--- a/arch/mips/Makefile
++++ b/arch/mips/Makefile
+@@ -21,6 +21,7 @@ machine-$(CONFIG_MACH_PIC32) += pic32
+ machine-$(CONFIG_ARCH_MTMIPS) += mtmips
+ machine-$(CONFIG_ARCH_MSCC) += mscc
+ machine-${CONFIG_ARCH_OCTEON} += octeon
++machine-$(CONFIG_ARCH_CORTINA_SATURN) += saturn
+ 
+ machdirs := $(patsubst %,arch/mips/mach-%/,$(machine-y))
+ libs-y += $(machdirs)
+diff --git a/arch/mips/dts/Makefile b/arch/mips/dts/Makefile
+index 7c4ee8b6..767b1996 100644
+--- a/arch/mips/dts/Makefile
++++ b/arch/mips/dts/Makefile
+@@ -6,6 +6,7 @@ dtb-$(CONFIG_TARGET_AP152) += ap152.dtb
+ dtb-$(CONFIG_TARGET_MALTA) += mti,malta.dtb
+ dtb-$(CONFIG_TARGET_PIC32MZDASK) += pic32mzda_sk.dtb
+ dtb-$(CONFIG_TARGET_XILFPGA) += nexys4ddr.dtb
++dtb-$(CONFIG_ARCH_CORTINA_SATURN) += f-mdonu05a.dtb
+ dtb-$(CONFIG_BOARD_BROADCOM_BCM968380GERG) += brcm,bcm968380gerg.dtb
+ dtb-$(CONFIG_BOARD_COMTREND_AR5315U) += comtrend,ar-5315u.dtb
+ dtb-$(CONFIG_BOARD_COMTREND_AR5387UN) += comtrend,ar-5387un.dtb
+diff --git a/arch/mips/dts/ca8271a.dtsi b/arch/mips/dts/ca8271a.dtsi
+new file mode 100644
+index 00000000..0e02f815
+--- /dev/null
++++ b/arch/mips/dts/ca8271a.dtsi
+@@ -0,0 +1,66 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Cortina Access CA8271A ("Saturn SFU") SoC
++ *
++ * Realtek RLX528x "Taroko" core with Cortina Access peripherals. Addresses
++ * are physical.
++ */
++
++/ {
++	#address-cells = <1>;
++	#size-cells = <1>;
++	compatible = "cortina,ca8271a";
++
++	cpus {
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		cpu@0 {
++			device_type = "cpu";
++			compatible = "realtek,taroko";
++			reg = <0>;
++			clocks = <&cpu_clk>;
++		};
++	};
++
++	cpu_clk: cpu-clock {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <666666666>;
++	};
++
++	peri_clk: peri-clock {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <125000000>;
++	};
++
++	soc {
++		compatible = "simple-bus";
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		sflash: spi@12223000 {
++			compatible = "cortina,ca8271a-sflash";
++			reg = <0x12223000 0x44>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
++		uart0: serial@12224148 {
++			compatible = "cortina,saturn-uart";
++			reg = <0x12224148 0x30>;
++			clocks = <&peri_clk>;
++			status = "disabled";
++		};
++
++		uart1: serial@12224178 {
++			compatible = "cortina,saturn-uart";
++			reg = <0x12224178 0x30>;
++			clocks = <&peri_clk>;
++			status = "disabled";
++		};
++	};
++};
+diff --git a/arch/mips/dts/f-mdonu05a.dts b/arch/mips/dts/f-mdonu05a.dts
+new file mode 100644
+index 00000000..97806bc3
+--- /dev/null
++++ b/arch/mips/dts/f-mdonu05a.dts
+@@ -0,0 +1,82 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Free F-MDONU05A, a 10G-EPON optical network unit
++ */
++
++/dts-v1/;
++
++#include "ca8271a.dtsi"
++
++/ {
++	model = "Free F-MDONU05A";
++	compatible = "free,f-mdonu05a", "cortina,ca8271a";
++
++	aliases {
++		serial0 = &uart0;
++		spi0 = &sflash;
++	};
++
++	chosen {
++		stdout-path = "serial0:115200n8";
++	};
++
++	memory@0 {
++		device_type = "memory";
++		reg = <0x00000000 0x10000000>;	/* 256 MiB */
++	};
++};
++
++&uart0 {
++	status = "okay";
++};
++
++/* Winbond W25N01GV, 128 MiB serial NAND */
++&sflash {
++	status = "okay";
++
++	flash@0 {
++		compatible = "spi-nand";
++		reg = <0>;
++		spi-max-frequency = <50000000>;
++		spi-rx-bus-width = <1>;
++		spi-tx-bus-width = <1>;
++
++		partitions {
++			compatible = "fixed-partitions";
++			#address-cells = <1>;
++			#size-cells = <1>;
++
++			partition@0 {
++				label = "ssb";
++				reg = <0x0000000 0x0400000>;
++				read-only;
++			};
++
++			partition@400000 {
++				label = "uboot-env";
++				reg = <0x0400000 0x0100000>;
++			};
++
++			partition@500000 {
++				label = "image0";
++				reg = <0x0500000 0x2f00000>;
++			};
++
++			partition@3400000 {
++				label = "image1";
++				reg = <0x3400000 0x2f00000>;
++			};
++
++			partition@6300000 {
++				label = "userdata";
++				reg = <0x6300000 0x1400000>;
++			};
++
++			partition@7700000 {
++				label = "fbxserial";
++				reg = <0x7700000 0x0100000>;
++				read-only;
++			};
++		};
++	};
++};
+diff --git a/arch/mips/mach-saturn/Kconfig b/arch/mips/mach-saturn/Kconfig
+new file mode 100644
+index 00000000..3a181d5e
+--- /dev/null
++++ b/arch/mips/mach-saturn/Kconfig
+@@ -0,0 +1,24 @@
++menu "Cortina Access Saturn platforms"
++	depends on ARCH_CORTINA_SATURN
++
++config SYS_SOC
++	default "saturn"
++
++config SYS_VENDOR
++	default "cortina"
++
++config SYS_BOARD
++	default "saturn-sfu"
++
++config SYS_CONFIG_NAME
++	default "saturn-sfu"
++
++config TEXT_BASE
++	default 0x84000000
++
++config SYS_MIPS_TIMER_FREQ
++	default 666666666
++
++source "board/cortina/common/Kconfig"
++
++endmenu
+diff --git a/arch/mips/mach-saturn/Makefile b/arch/mips/mach-saturn/Makefile
+new file mode 100644
+index 00000000..297a85ac
+--- /dev/null
++++ b/arch/mips/mach-saturn/Makefile
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: GPL-2.0+
++
++obj-y += cpu.o
+diff --git a/arch/mips/mach-saturn/cpu.c b/arch/mips/mach-saturn/cpu.c
+new file mode 100644
+index 00000000..57e9bdf9
+--- /dev/null
++++ b/arch/mips/mach-saturn/cpu.c
+@@ -0,0 +1,51 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Cortina Access Saturn SFU (CA8271x) SoC support
++ */
++
++#include <cpu_func.h>
++#include <init.h>
++#include <stdio.h>
++#include <asm/addrspace.h>
++#include <asm/io.h>
++#include <asm/mipsregs.h>
++#include <asm/reboot.h>
++
++/*
++ * Configuration register of the SoC control block: scope of a watchdog reset.
++ * Subsystems (bit 4), every block (6), the remap logic (7) and the external
++ * reset output (8).
++ */
++#define SATURN_GLOBAL_CONFIG	0x1c100048
++#define GLOBAL_CONFIG_RESTART	0x3d0
++
++/* Peripheral watchdog */
++#define SATURN_WDT_BASE		0x1222401c
++#define WDT_CTRL		0x00
++#define WDT_LD			0x0c
++#define WDT_LOADE		0x10
++
++#if IS_ENABLED(CONFIG_DISPLAY_CPUINFO)
++int print_cpuinfo(void)
++{
++	printf("CPU:   Cortina Access CA8271x, Taroko core (PRId %08x)\n",
++	       read_c0_prid());
++
++	return 0;
++}
++#endif
++
++/* The chip restarts on the expiry of the peripheral watchdog. */
++void _machine_restart(void)
++{
++	void __iomem *wdt = (void __iomem *)CKSEG1ADDR(SATURN_WDT_BASE);
++
++	writel(GLOBAL_CONFIG_RESTART,
++	       (void __iomem *)CKSEG1ADDR(SATURN_GLOBAL_CONFIG));
++	writel(1, wdt + WDT_LD);
++	writel(3, wdt + WDT_LOADE);
++	writel(7, wdt + WDT_CTRL);
++
++	while (1)
++		;
++}
+diff --git a/board/cortina/saturn-sfu/MAINTAINERS b/board/cortina/saturn-sfu/MAINTAINERS
+new file mode 100644
+index 00000000..dfabe484
+--- /dev/null
++++ b/board/cortina/saturn-sfu/MAINTAINERS
+@@ -0,0 +1,8 @@
++CORTINA ACCESS SATURN SFU BOARDS
++S:	Maintained
++F:	arch/mips/dts/ca8271a.dtsi
++F:	arch/mips/dts/f-mdonu05a.dts
++F:	arch/mips/mach-saturn/
++F:	board/cortina/saturn-sfu/
++F:	configs/cortina_saturn-sfu_defconfig
++F:	include/configs/saturn-sfu.h
+diff --git a/board/cortina/saturn-sfu/Makefile b/board/cortina/saturn-sfu/Makefile
+new file mode 100644
+index 00000000..eda1fb36
+--- /dev/null
++++ b/board/cortina/saturn-sfu/Makefile
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: GPL-2.0+
++
++obj-y := saturn-sfu.o
+diff --git a/board/cortina/saturn-sfu/saturn-sfu.c b/board/cortina/saturn-sfu/saturn-sfu.c
+new file mode 100644
+index 00000000..dfde831f
+--- /dev/null
++++ b/board/cortina/saturn-sfu/saturn-sfu.c
+@@ -0,0 +1,14 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Boards built on the Cortina Access Saturn SFU (CA8271x)
++ *
++ * The stage that runs before U-Boot trains the DDR and sets the clocks.
++ */
++
++#include <fdtdec.h>
++#include <init.h>
++
++int dram_init(void)
++{
++	return fdtdec_setup_mem_size_base();
++}
+diff --git a/configs/cortina_saturn-sfu_defconfig b/configs/cortina_saturn-sfu_defconfig
+new file mode 100644
+index 00000000..62630efb
+--- /dev/null
++++ b/configs/cortina_saturn-sfu_defconfig
+@@ -0,0 +1,30 @@
++CONFIG_MIPS=y
++CONFIG_SKIP_LOWLEVEL_INIT=y
++CONFIG_ENV_SIZE=0x20000
++CONFIG_DEFAULT_DEVICE_TREE="f-mdonu05a"
++CONFIG_SYS_LOAD_ADDR=0x81000000
++CONFIG_ARCH_CORTINA_SATURN=y
++# CONFIG_MIPS_BOOT_CMDLINE_LEGACY is not set
++# CONFIG_MIPS_BOOT_ENV_LEGACY is not set
++CONFIG_MIPS_BOOT_FDT=y
++CONFIG_BOOTDELAY=3
++CONFIG_USE_BOOTCOMMAND=y
++CONFIG_BOOTCOMMAND="mtd read image1 0x80010000 0 0xa00000; go 0x80010000"
++CONFIG_SYS_PBSIZE=1052
++CONFIG_DISPLAY_CPUINFO=y
++CONFIG_HUSH_PARSER=y
++CONFIG_SYS_PROMPT="saturn# "
++# CONFIG_CMD_ELF is not set
++CONFIG_CMD_MEMINFO=y
++CONFIG_CMD_DM=y
++CONFIG_CMD_MTD=y
++CONFIG_CMD_SPI=y
++CONFIG_CMD_TIME=y
++# CONFIG_NET is not set
++CONFIG_MTD=y
++CONFIG_DM_MTD=y
++CONFIG_MTD_SPI_NAND=y
++CONFIG_CORTINA_UART=y
++CONFIG_SPI=y
++CONFIG_DM_SPI=y
++CONFIG_CORTINA_SFLASH=y
+diff --git a/include/configs/saturn-sfu.h b/include/configs/saturn-sfu.h
+new file mode 100644
+index 00000000..9aec54d5
+--- /dev/null
++++ b/include/configs/saturn-sfu.h
+@@ -0,0 +1,18 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * Boards built on the Cortina Access Saturn SFU (CA8271x)
++ */
++
++#ifndef __CONFIG_SATURN_SFU_H
++#define __CONFIG_SATURN_SFU_H
++
++#define CFG_SYS_SDRAM_BASE		0x80000000
++
++/* Initial stack, below the load address of U-Boot */
++#define CFG_SYS_INIT_SP_OFFSET		0x03f00000
++
++/* Peripheral clock */
++#define CORTINA_PER_IO_FREQ		125000000
++#define CORTINA_UART_CLOCK		CORTINA_PER_IO_FREQ
++
++#endif /* __CONFIG_SATURN_SFU_H */
+-- 
+2.54.0 (Apple Git-157)
+

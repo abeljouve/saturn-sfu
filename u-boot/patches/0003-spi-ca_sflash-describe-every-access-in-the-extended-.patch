@@ -1,0 +1,499 @@
+From d423bfb350d18b68bb5adbb2a304ff9d3fe0c832 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 19 Dec 2026 15:46:04 +0100
+Subject: [PATCH 3/4] spi: ca_sflash: describe every access in the extended
+ register
+
+A flash command with an address or data was sent with counts computed as
+"number - 1" even when the number was zero, and a data phase longer than four
+bytes was never terminated: a serial NAND is not identified.
+
+Build each access from the operation: opcode, address bytes, dummy clocks and
+up to four data bytes, the counts being all ones when a phase is absent. A
+longer data phase keeps the chip selected and is terminated at its end; the
+starts that send data in such a burst carry the write flag. A leading dummy
+byte without address goes out as a zero address byte. Report which
+operations the controller can do.
+
+Add the controller of the CA8271x, which drives a serial NAND on its flash
+pins, and take the registers from the first resource when it is not named.
+---
+ drivers/spi/ca_sflash.c | 388 +++++++++++++---------------------------
+ 1 file changed, 128 insertions(+), 260 deletions(-)
+
+diff --git a/drivers/spi/ca_sflash.c b/drivers/spi/ca_sflash.c
+index f00df93a..f844cd46 100644
+--- a/drivers/spi/ca_sflash.c
++++ b/drivers/spi/ca_sflash.c
+@@ -162,11 +162,6 @@ struct ca_sflash_regs {
+ #define CA_SF_ACCESS_MIO_DUAL		1
+ #define CA_SF_ACCESS_MIO_QUARD		2
+ 
+-enum access_type {
+-	RD_ACCESS,
+-	WR_ACCESS,
+-};
+-
+ struct ca_sflash_priv {
+ 	struct ca_sflash_regs *regs;
+ 	u8 rx_width;
+@@ -218,299 +213,167 @@ static int ca_sflash_set_mode(struct udevice *dev, uint mode)
+ 	return 0;
+ }
+ 
+-static int _ca_sflash_wait_for_not_busy(struct ca_sflash_priv *priv)
++/*
++ * One access is an opcode, up to five address bytes, dummy clocks and up to
++ * four data bytes. It is started through the start register and is over when
++ * the start bit reads back as zero.
++ */
++static int ca_sflash_start(struct ca_sflash_priv *priv, u32 flags)
+ {
+ 	u32 asr;
+ 
++	writel(CA_FLASH_ASR_IND_START_EN | flags, &priv->regs->asr);
++
+ 	if (readl_poll_timeout(&priv->regs->asr, asr,
+ 			       !(asr & CA_FLASH_ASR_IND_START_EN),
+ 			       CA_SFLASH_BUSY_TIMEOUT_US)) {
+ 		pr_err("busy timeout (stat:%#x)\n", asr);
+-		return -1;
++		return -ETIMEDOUT;
+ 	}
+ 
+ 	return 0;
+ }
+ 
+-static int _ca_sflash_wait_cmd(struct ca_sflash_priv *priv,
+-			       enum access_type type)
++static unsigned int ca_sflash_dummy_clocks(const struct spi_mem_op *op)
+ {
+-	if (type == WR_ACCESS) {
+-		/* Enable write access and start the sflash indirect access */
+-		clrsetbits_le32(&priv->regs->asr, GENMASK(31, 0),
+-				CA_FLASH_ASR_WR_ACCESS_EN
+-				| CA_FLASH_ASR_IND_START_EN);
+-	} else if (type == RD_ACCESS) {
+-		/* Start the sflash indirect access */
+-		clrsetbits_le32(&priv->regs->asr, GENMASK(31, 0),
+-				CA_FLASH_ASR_IND_START_EN);
+-	} else {
+-		printf("%s: !error access type.\n", __func__);
+-		return -1;
+-	}
++	if (!op->dummy.nbytes)
++		return 0;
+ 
+-	/* Wait til the action(rd/wr) completed */
+-	return _ca_sflash_wait_for_not_busy(priv);
++	return op->dummy.nbytes * 8 / op->dummy.buswidth;
+ }
+ 
+-static int _ca_sflash_read(struct ca_sflash_priv *priv,
+-			   u8 *buf, unsigned int data_len)
++static bool ca_sflash_supports_op(struct spi_slave *slave,
++				  const struct spi_mem_op *op)
+ {
+-	u32 reg_data;
+-	int len;
+-
+-	len = data_len;
+-	while (len >= 4) {
+-		if (_ca_sflash_wait_cmd(priv, RD_ACCESS))
+-			return -1;
+-		reg_data = readl(&priv->regs->dr);
+-		*buf++ = reg_data & 0xFF;
+-		*buf++ = (reg_data >> 8) & 0xFF;
+-		*buf++ = (reg_data >> 16) & 0xFF;
+-		*buf++ = (reg_data >> 24) & 0xFF;
+-		len -= 4;
+-		debug("%s: reg_data=%#08x\n",
+-		      __func__, reg_data);
+-	}
++	if (!spi_mem_default_supports_op(slave, op))
++		return false;
+ 
+-	if (len > 0) {
+-		if (_ca_sflash_wait_cmd(priv, RD_ACCESS))
+-			return -1;
+-		reg_data = readl(&priv->regs->dr);
+-		debug("%s: reg_data=%#08x\n",
+-		      __func__, reg_data);
+-	}
++	if (op->cmd.buswidth != 1)
++		return false;
+ 
+-	switch (len) {
+-	case 3:
+-		*buf++ = reg_data & 0xFF;
+-		*buf++ = (reg_data >> 8) & 0xFF;
+-		*buf++ = (reg_data >> 16) & 0xFF;
+-		break;
+-	case 2:
+-		*buf++ = reg_data & 0xFF;
+-		*buf++ = (reg_data >> 8) & 0xFF;
+-		break;
+-	case 1:
+-		*buf++ = reg_data & 0xFF;
+-		break;
+-	case 0:
+-		break;
+-	default:
+-		printf("%s: error data_length %d!\n", __func__, len);
+-	}
++	if (op->addr.nbytes > CA_SF_EAR_ADDR_CNT_MAX)
++		return false;
+ 
+-	return 0;
+-}
++	if (ca_sflash_dummy_clocks(op) > 2 * CA_SF_EAR_DUMY_CNT_MAX)
++		return false;
+ 
+-static int _ca_sflash_mio_set(struct ca_sflash_priv *priv,
+-			      u8 width)
+-{
+-	if (width == 4) {
+-		setbits_le32(&priv->regs->ar,
+-			     CA_SF_AR_MIO_INF_DC
+-			     | CA_SF_AR_MIO_INF(CA_SF_ACCESS_MIO_QUARD)
+-			     | CA_SF_AR_FORCE_BURST);
+-	} else if (width == 2) {
+-		setbits_le32(&priv->regs->ar,
+-			     CA_SF_AR_MIO_INF_DC
+-			     | CA_SF_AR_MIO_INF(CA_SF_ACCESS_MIO_DUAL)
+-			     | CA_SF_AR_FORCE_BURST);
+-	} else if (width == 1) {
+-		setbits_le32(&priv->regs->ar,
+-			     CA_SF_AR_MIO_INF(CA_SF_ACCESS_MIO_SINGLE)
+-			     | CA_SF_AR_FORCE_BURST);
+-	} else {
+-		printf("%s: error rx/tx width  %d!\n", __func__, width);
+-		return -1;
+-	}
++	/* A burst that sends data moves whole words */
++	if (op->data.dir == SPI_MEM_DATA_OUT && op->data.nbytes > 4 &&
++	    op->data.nbytes % 4)
++		return false;
+ 
+-	return 0;
+-}
++	/* One line mode for the address and data phases of an access */
++	if (op->addr.nbytes && op->data.nbytes &&
++	    op->addr.buswidth > 1 && op->addr.buswidth != op->data.buswidth)
++		return false;
+ 
+-static int _ca_sflash_write(struct ca_sflash_priv *priv,
+-			    u8 *buf, unsigned int data_len)
+-{
+-	u32 reg_data;
+-	int len;
+-
+-	len = data_len;
+-	while (len > 0) {
+-		reg_data = buf[0]
+-			| (buf[1] << 8)
+-			| (buf[2] << 16)
+-			| (buf[3] << 24);
+-
+-		debug("%s: reg_data=%#08x\n",
+-		      __func__, reg_data);
+-		/* Fill data */
+-		clrsetbits_le32(&priv->regs->dr, GENMASK(31, 0), reg_data);
+-
+-		if (_ca_sflash_wait_cmd(priv, WR_ACCESS))
+-			return -1;
+-
+-		len -= 4;
+-		buf += 4;
+-	}
+-
+-	return 0;
+-}
+-
+-static int _ca_sflash_access_data(struct ca_sflash_priv *priv,
+-				  struct spi_mem_op *op)
+-{
+-	int total_cnt;
+-	unsigned int len;
+-	unsigned int data_cnt = op->data.nbytes;
+-	u64 addr_offset = op->addr.val;
+-	u8 addr_cnt = op->addr.nbytes;
+-	u8 *data_buf = NULL;
+-	u8 *buf = NULL;
+-
+-	if (op->data.dir == SPI_MEM_DATA_IN)
+-		data_buf = (u8 *)op->data.buf.in;
+-	else
+-		data_buf = (u8 *)op->data.buf.out;
+-
+-	if (data_cnt > CA_SF_EAR_DATA_CNT_MAX)
+-		buf = malloc(CA_SF_EAR_DATA_CNT_MAX);
+-	else
+-		buf = malloc(data_cnt);
+-
+-	total_cnt = data_cnt;
+-	while (total_cnt > 0) {
+-		/* Fill address */
+-		if (addr_cnt > 0)
+-			clrsetbits_le32(&priv->regs->adr,
+-					GENMASK(31, 0), (u32)addr_offset);
+-
+-		if (total_cnt > CA_SF_EAR_DATA_CNT_MAX) {
+-			len = CA_SF_EAR_DATA_CNT_MAX;
+-			addr_offset += CA_SF_EAR_DATA_CNT_MAX;
+-			/* Clear start bit before next bulk read */
+-			clrbits_le32(&priv->regs->asr, GENMASK(31, 0));
+-		} else {
+-			len = total_cnt;
+-		}
+-
+-		memset(buf, 0, len);
+-		if (op->data.dir == SPI_MEM_DATA_IN) {
+-			if (_ca_sflash_read(priv, buf, len))
+-				break;
+-			memcpy(data_buf, buf, len);
+-		} else {
+-			memcpy(buf, data_buf, len);
+-			if (_ca_sflash_write(priv, buf, len))
+-				break;
+-		}
+-
+-		total_cnt -= len;
+-		data_buf += len;
+-	}
+-	if (buf)
+-		free(buf);
+-
+-	return total_cnt > 0 ? -1 : 0;
+-}
+-
+-static int _ca_sflash_issue_cmd(struct ca_sflash_priv *priv,
+-				struct spi_mem_op *op, u8 opcode)
+-{
+-	u8 dummy_cnt = op->dummy.nbytes;
+-	u8 addr_cnt = op->addr.nbytes;
+-	u8 mio_width;
+-	unsigned int data_cnt = op->data.nbytes;
+-	u64 addr_offset = op->addr.val;
+-
+-	/* Set the access register */
+-	clrsetbits_le32(&priv->regs->ar,
+-			GENMASK(31, 0), CA_SF_AR_ACCODE(opcode));
+-
+-	if (opcode == CA_SF_AC_OP_EXTEND) { /* read_data, write_data */
+-		if (data_cnt > 6) {
+-			if (op->data.dir == SPI_MEM_DATA_IN)
+-				mio_width = priv->rx_width;
+-			else
+-				mio_width = priv->tx_width;
+-			if (_ca_sflash_mio_set(priv, mio_width))
+-				return -1;
+-		}
+-		debug("%s: FLASH ACCESS reg=%#08x\n",
+-		      __func__, readl(&priv->regs->ar));
+-
+-		/* Use command in extend_access register */
+-		clrsetbits_le32(&priv->regs->ear,
+-				GENMASK(31, 0), CA_SF_EAR_OP(op->cmd.opcode)
+-				| CA_SF_EAR_DUMY_CNT(dummy_cnt * 8 - 1)
+-				| CA_SF_EAR_ADDR_CNT(addr_cnt - 1)
+-				| CA_SF_EAR_DATA_CNT(4 - 1)
+-				| CA_SF_EAR_DRD_CMD_EN);
+-		debug("%s: FLASH EXT ACCESS reg=%#08x\n",
+-		      __func__, readl(&priv->regs->ear));
+-
+-		if (_ca_sflash_access_data(priv, op))
+-			return -1;
+-	} else { /* reset_op, wr_enable, wr_disable */
+-		setbits_le32(&priv->regs->ar,
+-			     CA_SF_AR_OP(op->cmd.opcode));
+-		debug("%s: FLASH ACCESS reg=%#08x\n",
+-		      __func__, readl(&priv->regs->ar));
+-
+-		if (opcode == CA_SF_AC_OP_4_ADDR) { /* erase_op */
+-			/* Configure address length */
+-			if (addr_cnt > 3)	/* 4 Bytes address */
+-				setbits_le32(&priv->regs->tr,
+-					     CA_FLASH_TR_SIZE(2));
+-			else				/* 3 Bytes address */
+-				clrbits_le32(&priv->regs->tr,
+-					     CA_FLASH_TR_SIZE_MSK);
+-
+-			/* Fill address */
+-			if (addr_cnt > 0)
+-				clrsetbits_le32(&priv->regs->adr,
+-						GENMASK(31, 0),
+-						(u32)addr_offset);
+-		}
+-
+-		if (_ca_sflash_wait_cmd(priv, RD_ACCESS))
+-			return -1;
+-	}
+-	/* elapse 10us before issuing any other command */
+-	udelay(10);
+-
+-	return 0;
++	return true;
+ }
+ 
+ static int ca_sflash_exec_op(struct spi_slave *slave,
+ 			     const struct spi_mem_op *op)
+ {
+ 	struct ca_sflash_priv *priv = dev_get_priv(slave->dev->parent);
+-	u8 opcode;
++	unsigned int addr_bytes = op->addr.nbytes;
++	unsigned int dummy = ca_sflash_dummy_clocks(op);
++	unsigned int len = op->data.nbytes;
++	unsigned int width, chunk, i;
++	bool burst = len > 4;
++	u64 addr = op->addr.val;
++	u32 access, ext, word;
++	const u8 *out;
++	int ret = 0;
++	u8 *in;
+ 
+ 	debug("%s: cmd:%#02x addr.val:%#llx addr.len:%#x data.len:%#x data.dir:%#x\n",
+ 	      __func__, op->cmd.opcode, op->addr.val,
+ 	      op->addr.nbytes, op->data.nbytes, op->data.dir);
+ 
+-	if (op->data.nbytes == 0 && op->addr.nbytes == 0) {
+-		opcode = CA_SF_AC_OP;
+-	} else if (op->data.nbytes == 0 && op->addr.nbytes > 0) {
+-		opcode = CA_SF_AC_OP_4_ADDR;
+-	} else if (op->data.nbytes > 0) {
+-		opcode = CA_SF_AC_OP_EXTEND;
++	/* A bare opcode: reset, write enable, write disable */
++	if (!addr_bytes && !dummy && !len) {
++		writel(CA_SF_AR_ACCODE(CA_SF_AC_OP) |
++		       CA_SF_AR_OP(op->cmd.opcode), &priv->regs->ar);
++		return ca_sflash_start(priv, 0);
++	}
++
++	/*
++	 * Without an address, a leading dummy byte on a single line is sent
++	 * as a zero address byte: the same bits on the wire.
++	 */
++	if (!addr_bytes && op->dummy.nbytes && op->dummy.buswidth == 1) {
++		addr_bytes = 1;
++		addr = 0;
++		dummy -= 8;
++	}
++
++	access = CA_SF_AR_ACCODE(CA_SF_AC_OP_EXTEND);
++	width = len ? op->data.buswidth : op->addr.buswidth;
++	if (width == 4)
++		access |= CA_SF_AR_MIO_INF(CA_SF_ACCESS_MIO_QUARD);
++	else if (width == 2)
++		access |= CA_SF_AR_MIO_INF(CA_SF_ACCESS_MIO_DUAL);
++	if (len && op->data.buswidth > 1)
++		access |= CA_SF_AR_MIO_INF_DC;
++	if (addr_bytes && op->addr.buswidth > 1)
++		access |= CA_SF_AR_MIO_INF_AC;
++	if (burst)
++		access |= CA_SF_AR_FORCE_BURST;
++
++	/* The three counts hold "number - 1"; all ones means none */
++	chunk = min(len, 4U);
++	ext = CA_SF_EAR_DRD_CMD_EN |
++	      CA_SF_EAR_OP(op->cmd.opcode) |
++	      CA_SF_EAR_DUMY_CNT(dummy - 1) |
++	      CA_SF_EAR_ADDR_CNT(addr_bytes - 1) |
++	      CA_SF_EAR_DATA_CNT(chunk - 1);
++
++	writel(access, &priv->regs->ar);
++	writel(ext, &priv->regs->ear);
++	writel(lower_32_bits(addr), &priv->regs->adr);
++
++	if (!len) {
++		ret = ca_sflash_start(priv, 0);
++	} else if (op->data.dir == SPI_MEM_DATA_IN) {
++		in = op->data.buf.in;
++		do {
++			ret = ca_sflash_start(priv, 0);
++			if (ret)
++				break;
++			word = readl(&priv->regs->dr);
++			chunk = min(len, 4U);
++			for (i = 0; i < chunk; i++)
++				*in++ = word >> (8 * i);
++			len -= chunk;
++		} while (len);
+ 	} else {
+-		printf("%s: can't support cmd.opcode:(%#02x) type currently!\n",
+-		       __func__, op->cmd.opcode);
+-		return -1;
++		out = op->data.buf.out;
++		do {
++			chunk = min(len, 4U);
++			word = 0;
++			for (i = 0; i < chunk; i++)
++				word |= (u32)*out++ << (8 * i);
++			writel(word, &priv->regs->dr);
++			/* Starts that send data in a burst carry a flag */
++			ret = ca_sflash_start(priv, burst ?
++					      CA_FLASH_ASR_WR_ACCESS_EN : 0);
++			if (ret)
++				break;
++			len -= chunk;
++		} while (len);
+ 	}
+ 
+-	return _ca_sflash_issue_cmd(priv, (struct spi_mem_op *)op, opcode);
++	/* Release the chip select held by a burst */
++	if (burst)
++		writel((access & ~CA_SF_AR_FORCE_BURST) | CA_SF_AR_FORCE_TERM,
++		       &priv->regs->ar);
++
++	return ret;
+ }
+ 
+-static void ca_sflash_init(struct ca_sflash_priv *priv)
++static void ca_sflash_init(struct ca_sflash_priv *priv, u32 type)
+ {
+-	/* Set FLASH_TYPE as serial flash, value: 0x0400*/
+-	clrsetbits_le32(&priv->regs->tr,
+-			GENMASK(31, 0), CA_FLASH_TR_SIZE(2));
++	/* Set FLASH_TYPE as serial flash */
++	clrsetbits_le32(&priv->regs->tr, GENMASK(31, 0), type);
+ 	debug("%s: FLASH_TYPE reg=%#x\n",
+ 	      __func__, readl(&priv->regs->tr));
+ 
+@@ -533,6 +396,8 @@ static int ca_sflash_probe(struct udevice *dev)
+ 
+ 	/* Map the registers */
+ 	ret = dev_read_resource_byname(dev, "sflash-regs", &res);
++	if (ret)
++		ret = dev_read_resource(dev, 0, &res);
+ 	if (ret) {
+ 		dev_err(dev, "can't get regs base addresses(ret = %d)!\n", ret);
+ 		return ret;
+@@ -541,13 +406,14 @@ static int ca_sflash_probe(struct udevice *dev)
+ 	if (IS_ERR(priv->regs))
+ 		return PTR_ERR(priv->regs);
+ 
+-	ca_sflash_init(priv);
++	ca_sflash_init(priv, dev_get_driver_data(dev));
+ 
+ 	printf("SFLASH: Controller probed ready\n");
+ 	return 0;
+ }
+ 
+ static const struct spi_controller_mem_ops ca_sflash_mem_ops = {
++	.supports_op = ca_sflash_supports_op,
+ 	.exec_op = ca_sflash_exec_op,
+ };
+ 
+@@ -560,7 +426,9 @@ static const struct dm_spi_ops ca_sflash_ops = {
+ };
+ 
+ static const struct udevice_id ca_sflash_ids[] = {
+-	{.compatible = "cortina,ca-sflash"},
++	{.compatible = "cortina,ca-sflash", .data = CA_FLASH_TR_SIZE(2)},
++	/* Serial NAND on the flash pins */
++	{.compatible = "cortina,ca8271a-sflash", .data = CA_FLASH_TR_PIN},
+ 	{}
+ };
+ 
+-- 
+2.54.0 (Apple Git-157)
+

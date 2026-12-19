@@ -1,0 +1,394 @@
+From 458d175bd34a619902ffaf02d6bb5b70132cd5f7 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 19 Dec 2026 15:46:03 +0100
+Subject: [PATCH 1/4] mips: add Realtek RLX528x (Taroko) CPU support
+
+The Taroko cores (RLX4281/RLX5281 generation, processor ID 0x0000dc02) run
+MIPS II code plus movn/movz, without branch likely and without conditional
+traps. They keep the R3000 exception model: fixed vectors at the bottom of
+KSEG0 once BEV is clear, no EBase, Config or Watch register. A Lexra register
+file masks eight more interrupts.
+
+The caches are not described by any register: 64 KiB for instructions, 32 KiB
+for data, 32-byte lines. A whole cache is handled through coprocessor 0
+register 20, where the rising edge of a bit starts an operation, and ranges
+through the Hit operations of the cache instruction. The write buffer is
+drained by an uncached load.
+
+Add CPU_TAROKO with its compiler options, a start-up path that sets an R3000
+style Status register and leaves the caches coherent whatever the previous
+stage did, the cache functions, and the exception vectors.
+---
+ arch/mips/Kconfig                |  16 +++-
+ arch/mips/Makefile               |   1 +
+ arch/mips/cpu/start.S            |  44 +++++++++++
+ arch/mips/include/asm/mipsregs.h |   7 ++
+ arch/mips/lib/Makefile           |   4 +
+ arch/mips/lib/cache-taroko.c     | 124 +++++++++++++++++++++++++++++++
+ arch/mips/lib/genex.S            |   4 +
+ arch/mips/lib/traps.c            |  22 ++++++
+ 8 files changed, 221 insertions(+), 1 deletion(-)
+ create mode 100644 arch/mips/lib/cache-taroko.c
+
+diff --git a/arch/mips/Kconfig b/arch/mips/Kconfig
+index 75913d4f..82ef0208 100644
+--- a/arch/mips/Kconfig
++++ b/arch/mips/Kconfig
+@@ -261,6 +261,17 @@ config CPU_MIPS64_R6
+ 	  Choose this option to build a kernel for release 6 or later of the
+ 	  MIPS64 architecture.
+ 
++config CPU_TAROKO
++	bool "Realtek RLX528x (Taroko)"
++	depends on SUPPORTS_CPU_TAROKO
++	select 32BIT
++	help
++	  Choose this option to build an U-Boot for the Realtek RLX528x
++	  "Taroko" cores. They run MIPS II code without branch likely and
++	  conditional traps, keep the R3000 exception model (fixed vectors,
++	  return with rfe), have no Config registers, and control their
++	  caches through coprocessor 0 register 20.
++
+ config CPU_MIPS64_OCTEON
+ 	bool "Marvell Octeon series of CPUs"
+ 	depends on SUPPORTS_CPU_MIPS64_OCTEON
+@@ -303,7 +314,7 @@ config MIPS_CM_BASE
+ 
+ config MIPS_CACHE_INDEX_BASE
+ 	hex "Index base address for cache initialisation"
+-	default 0x80000000 if CPU_MIPS32
++	default 0x80000000 if CPU_MIPS32 || CPU_TAROKO
+ 	default 0xffffffff80000000 if CPU_MIPS64
+ 	help
+ 	  This is the base address for a memory block, which is used for
+@@ -466,6 +477,9 @@ config SUPPORTS_CPU_MIPS64_R6
+ config SUPPORTS_CPU_MIPS64_OCTEON
+ 	bool
+ 
++config SUPPORTS_CPU_TAROKO
++	bool
++
+ config HAS_FIXED_TIMER_FREQUENCY
+ 	bool
+ 
+diff --git a/arch/mips/Makefile b/arch/mips/Makefile
+index 453c7885..79aed579 100644
+--- a/arch/mips/Makefile
++++ b/arch/mips/Makefile
+@@ -35,6 +35,7 @@ arch-$(CONFIG_CPU_MIPS64_R1) += -march=mips64 -Wa,-mips64
+ arch-$(CONFIG_CPU_MIPS64_R2) += -march=mips64r2 -Wa,-mips64r2
+ arch-$(CONFIG_CPU_MIPS64_R6) += -march=mips64r6 -Wa,-mips64r6
+ arch-${CONFIG_CPU_MIPS64_OCTEON} += -march=octeon2
++arch-$(CONFIG_CPU_TAROKO) += -march=mips2 -mno-branch-likely -mdivide-breaks
+ 
+ # Allow extra optimization for specific CPUs/SoCs
+ tune-$(CONFIG_MIPS_TUNE_4KC) += -mtune=4kc
+diff --git a/arch/mips/cpu/start.S b/arch/mips/cpu/start.S
+index a95c95bc..6f91bbef 100644
+--- a/arch/mips/cpu/start.S
++++ b/arch/mips/cpu/start.S
+@@ -123,6 +123,49 @@ ENTRY(_start)
+ 	.org 0x500
+ #endif
+ 
++#ifdef CONFIG_CPU_TAROKO
++reset:
++	/*
++	 * R3000 style Status register: kernel mode, interrupts disabled,
++	 * boot exception vectors. The core has no Config, EBase or Watch
++	 * register. Its eight vectored interrupts are masked in the Lexra
++	 * register ESTATUS.
++	 */
++	li	t0, ST0_CU0 | ST0_BEV
++	mtc0	t0, CP0_STATUS
++	mtc0	zero, CP0_CAUSE
++	.word	0x40e00000		# mtlxc0 zero, $0 (ESTATUS)
++	mtc0	zero, CP0_COUNT
++	mtc0	zero, CP0_COMPARE
++
++	/*
++	 * The previous stage may have left the end of this image in the
++	 * data cache and stale lines in the instruction cache. Continue in
++	 * the uncached segment, write the data cache back and invalidate
++	 * both caches: a rising edge of a bit of CP0 register 20 does it.
++	 */
++	bal	1f
++	 nop
++1:	lui	t0, 0x2000
++	or	t0, ra, t0
++	addiu	t0, t0, 2f - 1b
++	jr	t0
++	 nop
++2:	mtc0	zero, CP0_TAROKO_CCTL
++	nop
++	li	t1, TAROKO_CCTL_DCACHE_WBINV
++	mtc0	t1, CP0_TAROKO_CCTL
++	nop
++	mtc0	zero, CP0_TAROKO_CCTL
++	nop
++	li	t1, TAROKO_CCTL_ICACHE_INV
++	mtc0	t1, CP0_TAROKO_CCTL
++	nop
++	PTR_LA	t0, 3f
++	jr	t0
++	 nop
++3:
++#else /* CONFIG_CPU_TAROKO */
+ reset:
+ 	mtc0	zero, CP0_COUNT	# clear cp0 count for most accurate boot timing
+ #if __mips_isa_rev >= 6
+@@ -196,6 +239,7 @@ wr_done:
+ 
+ 	/* Clear timer interrupt (CP0_COUNT cleared on branch to 'reset') */
+ 	mtc0	zero, CP0_COMPARE
++#endif /* CONFIG_CPU_TAROKO */
+ 
+ #ifdef CONFIG_MIPS_CACHE_DISABLE
+ 	/* Disable caches */
+diff --git a/arch/mips/include/asm/mipsregs.h b/arch/mips/include/asm/mipsregs.h
+index d02b1e50..75ac8035 100644
+--- a/arch/mips/include/asm/mipsregs.h
++++ b/arch/mips/include/asm/mipsregs.h
+@@ -89,6 +89,13 @@
+ #define CP0_ERROREPC $30
+ #define CP0_DESAVE $31
+ 
++/*
++ * Realtek RLX528x (Taroko) cache control register
++ */
++#define CP0_TAROKO_CCTL $20
++#define TAROKO_CCTL_ICACHE_INV		0x002	/* invalidate the instruction cache */
++#define TAROKO_CCTL_DCACHE_WBINV	0x200	/* write back and invalidate the data cache */
++
+ /*
+  * R4640/R4650 cp0 register names.  These registers are listed
+  * here only for completeness; without MMU these CPUs are not useable
+diff --git a/arch/mips/lib/Makefile b/arch/mips/lib/Makefile
+index 79841dbe..23fb63dc 100644
+--- a/arch/mips/lib/Makefile
++++ b/arch/mips/lib/Makefile
+@@ -3,8 +3,12 @@
+ # (C) Copyright 2003-2006
+ # Wolfgang Denk, DENX Software Engineering, wd@denx.de.
+ 
++ifdef CONFIG_CPU_TAROKO
++obj-y	+= cache-taroko.o
++else
+ obj-y	+= cache.o
+ obj-y	+= cache_init.o
++endif
+ obj-y	+= genex.o
+ obj-y	+= reloc.o
+ obj-y	+= stack.o
+diff --git a/arch/mips/lib/cache-taroko.c b/arch/mips/lib/cache-taroko.c
+new file mode 100644
+index 00000000..a64ae633
+--- /dev/null
++++ b/arch/mips/lib/cache-taroko.c
+@@ -0,0 +1,124 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Cache maintenance for Realtek RLX528x "Taroko" cores
++ *
++ * The core has no Config register: the geometry is fixed, a 64 KiB
++ * instruction cache and a 32 KiB data cache with 32-byte lines. A whole cache
++ * is handled through coprocessor 0 register 20 (CCTL), where the rising edge
++ * of a bit starts an operation. Ranges use the Hit operations of the cache
++ * instruction. The write buffer is drained by an uncached load.
++ */
++
++#include <cpu_func.h>
++#include <stdio.h>
++#include <asm/addrspace.h>
++#include <asm/cache.h>
++#include <asm/cacheops.h>
++#include <asm/mipsregs.h>
++#include <linux/types.h>
++
++#define TAROKO_ICACHE_SIZE	(64 * 1024)
++#define TAROKO_DCACHE_SIZE	(32 * 1024)
++#define TAROKO_CACHE_LINE	32
++
++#define taroko_cache_op(op, addr)					\
++	__asm__ __volatile__(						\
++	"	.set	push\n"						\
++	"	.set	noreorder\n"					\
++	"	.set	mips3\n"					\
++	"	cache	%0, 0(%1)\n"					\
++	"	.set	pop\n"						\
++	: : "i" (op), "r" (addr))
++
++static void taroko_cctl(unsigned int op)
++{
++	__asm__ __volatile__(
++	"	.set	push\n"
++	"	.set	noreorder\n"
++	"	mtc0	$0, $20\n"
++	"	nop\n"
++	"	mtc0	%0, $20\n"
++	"	nop\n"
++	"	.set	pop\n"
++	: : "r" (op));
++}
++
++static void taroko_wb_drain(void)
++{
++	(void)*(volatile u32 *)CKSEG1;
++}
++
++void mips_cache_probe(void)
++{
++}
++
++static void taroko_dcache_range(ulong start, ulong stop)
++{
++	ulong addr;
++
++	if (start == stop)
++		return;
++
++	start &= ~(TAROKO_CACHE_LINE - 1);
++	stop = (stop + TAROKO_CACHE_LINE - 1) & ~(TAROKO_CACHE_LINE - 1);
++
++	if (stop - start >= TAROKO_DCACHE_SIZE) {
++		taroko_cctl(TAROKO_CCTL_DCACHE_WBINV);
++	} else {
++		for (addr = start; addr != stop; addr += TAROKO_CACHE_LINE)
++			taroko_cache_op(HIT_WRITEBACK_INV_D, addr);
++	}
++
++	taroko_wb_drain();
++}
++
++void flush_cache(ulong start_addr, ulong size)
++{
++	ulong start, stop, addr;
++
++	if (!size)
++		return;
++
++	taroko_dcache_range(start_addr, start_addr + size);
++
++	start = start_addr & ~(TAROKO_CACHE_LINE - 1);
++	stop = (start_addr + size + TAROKO_CACHE_LINE - 1) &
++	       ~(TAROKO_CACHE_LINE - 1);
++
++	if (stop - start >= TAROKO_ICACHE_SIZE) {
++		taroko_cctl(TAROKO_CCTL_ICACHE_INV);
++		return;
++	}
++
++	for (addr = start; addr != stop; addr += TAROKO_CACHE_LINE)
++		taroko_cache_op(HIT_INVALIDATE_I, addr);
++}
++
++void flush_dcache_range(ulong start_addr, ulong stop)
++{
++	taroko_dcache_range(start_addr, stop);
++}
++
++/*
++ * A range seldom starts and ends on a line boundary: write the lines back
++ * before dropping them, so that the neighbours of the range keep their data.
++ */
++void invalidate_dcache_range(ulong start_addr, ulong stop)
++{
++	taroko_dcache_range(start_addr, stop);
++}
++
++int dcache_status(void)
++{
++	return 1;
++}
++
++void dcache_enable(void)
++{
++	puts("Not supported!\n");
++}
++
++void dcache_disable(void)
++{
++	puts("Not supported!\n");
++}
+diff --git a/arch/mips/lib/genex.S b/arch/mips/lib/genex.S
+index aba8c488..3aefa583 100644
+--- a/arch/mips/lib/genex.S
++++ b/arch/mips/lib/genex.S
+@@ -173,11 +173,13 @@ NESTED(except_vec3_generic, 0, sp)
+ 	 nop
+ 	END(except_vec3_generic)
+ 
++#ifndef CONFIG_CPU_TAROKO
+ NESTED(except_vec_ejtag_debug, 0, sp)
+ 	PTR_LA	k1, handle_ejtag_debug
+ 	jr	k1
+ 	 nop
+ 	END(except_vec_ejtag_debug)
++#endif
+ 
+ NESTED(handle_reserved, PT_SIZE, sp)
+ 	SAVE_SOME
+@@ -190,6 +192,7 @@ NESTED(handle_reserved, PT_SIZE, sp)
+ 	 move	a0, sp
+ 	END(handle_reserved)
+ 
++#ifndef CONFIG_CPU_TAROKO
+ NESTED(handle_ejtag_debug, PT_SIZE, sp)
+ 	.set	push
+ 	.set	noat
+@@ -221,3 +224,4 @@ ejtag_return:
+ 	deret
+ 	.set pop
+ 	END(handle_ejtag_debug)
++#endif
+diff --git a/arch/mips/lib/traps.c b/arch/mips/lib/traps.c
+index 89846c97..35d671dd 100644
+--- a/arch/mips/lib/traps.c
++++ b/arch/mips/lib/traps.c
+@@ -23,7 +23,9 @@
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+ 
++#ifndef CONFIG_CPU_TAROKO
+ static unsigned long saved_ebase;
++#endif
+ 
+ static void show_regs(const struct pt_regs *regs)
+ {
+@@ -92,6 +94,25 @@ void do_ejtag_debug(const struct pt_regs *regs)
+ 	       field, depc, debug);
+ }
+ 
++#ifdef CONFIG_CPU_TAROKO
++/*
++ * R3000 exception model: no EBase register. With BEV clear the vectors are at
++ * the bottom of KSEG0, the TLB refill at offset 0 and everything else at
++ * offset 0x80.
++ */
++static void trap_init(ulong reloc_addr)
++{
++	memcpy((void *)CKSEG0, &except_vec3_generic, 0x80);
++	memcpy((void *)(CKSEG0 + 0x80), &except_vec3_generic, 0x80);
++	flush_cache(CKSEG0, 0x100);
++
++	clear_c0_status(ST0_BEV);
++}
++
++void trap_restore(void)
++{
++}
++#else
+ static void set_handler(unsigned long offset, void *addr, unsigned long size)
+ {
+ 	unsigned long ebase = gd->irq_sp;
+@@ -132,6 +153,7 @@ void trap_restore(void)
+ 	clear_c0_status(ST0_BEV);
+ 	execution_hazard_barrier();
+ }
++#endif /* CONFIG_CPU_TAROKO */
+ 
+ int arch_initr_trap(void)
+ {
+-- 
+2.54.0 (Apple Git-157)
+

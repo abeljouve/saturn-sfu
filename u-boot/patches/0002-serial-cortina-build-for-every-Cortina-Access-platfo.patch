@@ -1,0 +1,49 @@
+From 748477a66b863bc7e53b72d0fef852040b8583b3 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 19 Dec 2026 15:46:03 +0100
+Subject: [PATCH 2/4] serial: cortina: build for every Cortina Access platform
+
+The UART of the CA8271x has the register layout this driver handles. Let the
+driver be selected on any Cortina Access platform, match the compatible string
+of that SoC, and include config.h, where the board gives the UART clock.
+---
+ drivers/serial/Kconfig          | 2 +-
+ drivers/serial/serial_cortina.c | 2 ++
+ 2 files changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/serial/Kconfig b/drivers/serial/Kconfig
+index ffc58d66..3bd7483a 100644
+--- a/drivers/serial/Kconfig
++++ b/drivers/serial/Kconfig
+@@ -741,7 +741,7 @@ config COREBOOT_SERIAL_FROM_DBG2
+ 
+ config CORTINA_UART
+ 	bool "Cortina UART support"
+-	depends on DM_SERIAL && TARGET_PRESIDIO_ASIC
++	depends on DM_SERIAL && CORTINA_PLATFORM
+ 	help
+ 	  Select this to enable UART support for Cortina-Access UART devices
+ 	  found on CAxxxx SoCs.
+diff --git a/drivers/serial/serial_cortina.c b/drivers/serial/serial_cortina.c
+index de8af5b0..7eee451d 100644
+--- a/drivers/serial/serial_cortina.c
++++ b/drivers/serial/serial_cortina.c
+@@ -5,6 +5,7 @@
+  *
+  */
+ 
++#include <config.h>
+ #include <dm.h>
+ #include <errno.h>
+ #include <watchdog.h>
+@@ -152,6 +153,7 @@ static const struct dm_serial_ops ca_serial_ops = {
+ 
+ static const struct udevice_id ca_serial_ids[] = {
+ 	{.compatible = "cortina,ca-uart"},
++	{.compatible = "cortina,saturn-uart"},
+ 	{}
+ };
+ 
+-- 
+2.54.0 (Apple Git-157)
+
