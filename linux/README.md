@@ -346,7 +346,7 @@ spi_nand read 0x80010000 0x3400000 0xa00000
 go 0x80010000
 ```
 
-The same three commands, separated by `;`, make a `bootcmd`. The vendor bootloader never reads its environment from the flash: a `bootcmd` only takes effect in the default environment built into the bootloader itself. This start from the flash runs on the board: the bootloader reads 10 MiB and the kernel reaches its shell.
+The same three commands, separated by `;`, make a `bootcmd`. The vendor bootloader never reads its environment from the flash: a `bootcmd` only takes effect in the default environment built into the bootloader itself. With a partition table that also takes BL2 past its image check (`docs/secure-boot.md`), the board reaches the shell from power-on without anything typed on the console. This start from the flash runs on the board: the bootloader reads 10 MiB and the kernel reaches its shell.
 
 Over the console alone, `loadx 0x80010000 921600` takes the image with XMODEM and switches the line to 921600 baud for the transfer (the bootloader asks for a key at the new rate before, and for another at the end to come back): an 8 MiB image goes through in about 100 seconds. Compare `crc32 0x80010000 <size>` with the CRC-32 of the file before `go`.
 
