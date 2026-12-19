@@ -24,7 +24,7 @@ Documentation, tooling and code. On the board: the probes and the kernel of this
 | Kernel | Mainline series: CPU, platform, console, interrupts, GPIO, serial NAND, I2C, management Ethernet, network engine, Rust. On the board it boots to a shell, reads the flash and brings the network engine up; networking runs under emulation only |
 | Network engine | CPU paths, CPU tag, forwarding tables and XFI described from the vendor driver; driver for the 10G user port written, opened on the board on an empty cage, no frame exchanged there; switching between ports not written |
 | PON | EPON MAC, MPCP, encryption core and laser switches described; OAM daemon written and run against a simulated OLT; receive-only MAC driver, run under emulation, not started on the board |
-| Boot loader | Upstream U-Boot series: on the board, loaded in RAM, it reads the serial NAND and starts the kernel from the flash; entered by BL2 under emulation only |
+| Boot loader | Upstream U-Boot series: on the board it replaces the vendor U-Boot in the flash, is entered by BL2, reads the serial NAND and starts the kernel with nothing typed; it receives a kernel over the serial line and writes it to the flash |
 | Payloads | Read-only probes for the vendor U-Boot prompt and a root shell, tested in a simulator and run on the board |
 
 ## Documentation

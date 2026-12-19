@@ -82,7 +82,12 @@ mtd write image1 0x81000000 0 <padded size>
 
 ## State
 
-Run on the board, loaded in RAM by the vendor boot loader:
+Run on the board, entered by BL2 from the firmware package of the flash, in place of the vendor boot loader:
+
+- from power-on, with nothing sent on the console: BL1, BL2, U-Boot, its countdown, the kernel read from the flash in 3.4 seconds, the shell of the kernel 8.6 seconds after the first line of BL1. Seen on four consecutive cold starts and after a warm reset;
+- the registers the vendor boot loader used to set for its Ethernet driver keep their reset values (resets of the network interface and of the transmit DMA, pad drive, PHY reset, MDIO clock), and the kernel runs from there with no error in its log.
+
+Run on the board, loaded in RAM by the vendor boot loader or by a previous build of this one:
 
 - banner, CPU and memory lines, prompt, commands;
 - `time sleep 20` lasts 20 seconds;
@@ -92,9 +97,7 @@ Run on the board, loaded in RAM by the vendor boot loader:
 - a kernel of 8 MiB is received with `loadx` in 100 seconds at 921600 baud; gzip-compressed (4 MiB) and uncompressed with `unzip`, in 52 seconds at 921600 baud, 35 at 1.5 Mbaud, 28 at 2 Mbaud and 21 at 3 Mbaud, through a USB adapter and 20 cm of loose wires, the CRC of the result being right each time;
 - such a kernel is written to `image1` with `mtd erase` and `mtd write`, reads back identical, and the board starts from it after a power cycle. A block written then erased elsewhere in the partition reads back blank, and the neighbouring blocks and the first block of the flash are unchanged.
 
-Under emulation only:
-
-- U-Boot entered by BL2 as the image of the firmware package, in place of the vendor boot loader. The unmodified BL2 loads it and jumps to it, and a model of the platform runs it from there to the shell of the kernel.
+The four flash blocks that hold the firmware package were themselves rewritten from this U-Boot running in RAM, read back and compared before the board was restarted.
 
 Not written or not tried:
 
