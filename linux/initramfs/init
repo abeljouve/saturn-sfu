@@ -11,6 +11,17 @@ mount -t proc none /proc
 mount -t sysfs none /sys
 mount -t tmpfs none /tmp
 
+# A boot loader may have started this system under the watchdog of the SoC,
+# counting the starts that nobody confirms. Reaching this point is the
+# confirmation: stop the watchdog, then clear the count. The count is the
+# first word of the last 64 KiB of the RAM, which such a boot loader keeps
+# out of the memory it describes to the kernel: without that sign the word
+# belongs to the kernel and is left alone.
+devmem 0x1222401c 32 0
+case "$(od -An -tx1 /proc/device-tree/memory@0/reg | tr -d ' \n')" in
+*0fff0000) devmem 0x0fff0000 32 0xb0010000 ;;
+esac
+
 echo
 echo "========================================"
 echo " Saturn SFU: user space reached."

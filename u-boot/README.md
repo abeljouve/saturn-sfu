@@ -75,7 +75,16 @@ The boot command is `run boot_saturn`. It expects a FIT image ([`../linux/build-
 2. The first copy is read: one page for its header, which gives its size, then the whole image. `bootm` checks the CRC32 and the SHA-256 of the kernel and of the device tree of the configuration, uncompresses the kernel and enters it with the device tree.
 3. If the header is not one of a FIT image, or a checksum does not match, the second copy is read and started the same way.
 
-A kernel that passes its checks and then fails to start is not detected: nothing counts the attempts.
+### Starts that nobody confirms
+
+A kernel can pass its checks and still hang. The first copy is therefore started under the watchdog of the SoC (60 seconds), and U-Boot counts its starts in a word that survives a reset:
+
+- the count is the first word of the last 64 KiB of the RAM (`0x0fff0000`, as `0xb0010000 | count`). The DDR keeps its content through a reset, except one word every 256 KiB that BL2 rewrites, and loses it without power. U-Boot keeps these 64 KiB for itself: the memory it describes to the kernel ends below them;
+- the system that was started confirms by stopping the watchdog (0 to `0x1222401c`) and writing `0xb0010000` to the count. The init of the [test initramfs](../linux/README.md#test-initramfs) does both;
+- a system that hangs before that is reset by the watchdog, and started again;
+- past three starts in a row without a confirmation, U-Boot runs `altbootcmd`, which starts the second copy, without the watchdog.
+
+At the prompt the watchdog is not running, and `wdt start` keeps it serviced as long as U-Boot runs: it only bites once the kernel has been entered.
 
 | Variable | Default | Role |
 | --- | --- | --- |
@@ -83,6 +92,9 @@ A kernel that passes its checks and then fails to start is not detected: nothing
 | `image_off`, `rescue_off` | `0`, `0x1800000` | Place of each copy in the partition |
 | `rescue_gpio` | `7` | Line read before the first copy |
 | `fit_conf` | empty | Configuration to start, as `#f-mdonu05a-uni`; empty for the default one of the image |
+| `watchdog_ms` | `60000` | Time the first copy has to confirm its start |
+| `guard` | `wdt start ${watchdog_ms}` | Run before the first copy is entered; `true` starts it without the watchdog |
+| `bootlimit` | `3` | Starts in a row without a confirmation before `altbootcmd` runs |
 | `loadaddr` | `0x81000000` | Where a copy is read |
 
 The countdown lasts three seconds and stops on the word `saturn`, which gives the prompt `saturn# `. Any other input is ignored: a console input left unconnected cannot stop the boot.
@@ -125,16 +137,23 @@ At the prompt:
 - `image.fit` (4 MiB) is received with `loadx` at 3 Mbaud in 20 seconds through a USB adapter and 20 cm of loose wires, with no block sent twice, written to `image1` and read back identical; the same transfer takes 52 seconds at 921600 baud, 35 at 1.5 Mbaud, 28 at 2 Mbaud;
 - a build loaded in RAM with `loadx` and entered with `go 0xa4000000` runs the same way.
 
+The count and the watchdog, with the build of this series loaded in RAM (the one in the flash is the same without them):
+
+- a word written in the DDR is read back after `reset` and after a watchdog reset; the words at multiples of 256 KiB are not;
+- `wdt start 3000` followed by five seconds at the prompt does not reset the board, `wdt stop` stops the count-down, and a watchdog that nobody services resets the board;
+- a kernel that does not confirm is entered with the watchdog running (25 seconds for the test): from its shell the count reads `0xb0010001` and the memory ends at `0x0fff0000`; the board resets by itself when the time is up;
+- a kernel whose init confirms: the watchdog reads stopped, the count reads `0xb0010000`, and the board is still up long after the time is up;
+- entered by a boot loader that describes the whole RAM, the same init leaves the word alone.
+
 Under emulation only:
 
 - a first copy with one byte changed fails its checksum and the second copy is started; characters other than the word do not stop the countdown;
+- a count already past the limit when U-Boot starts: it says so and starts the second copy;
 - the environment saved with `saveenv` and loaded at the next start, with another configuration of the image selected through it;
 - a block that only the bad block table lists is skipped by a read that crosses it, and the blocks that hold the table refuse an erase.
 
 Not written or not tried:
 
 - Ethernet;
-- starting the watchdog;
-- counting the attempts: a kernel that passes its checks and then hangs is started again at every power-on;
 - four-wire program loads: writes go out on one data line;
 - a write to the blocks that hold the bad block table is not refused when it addresses the whole device.

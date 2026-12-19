@@ -316,7 +316,7 @@ docker run --rm -e BUILTIN_DTB=f-mdonu05a-uni-10g -v <kernel tree>:/linux -v <ou
 
 ## Test initramfs
 
-`initramfs/build-initramfs.sh` builds a static busybox with the toolchain of this repository (MIPS II, soft float, musl, thread pointer in TLPTR) and an init that opens a shell on the console. Run it in the toolchain image; see the comments in the script.
+`initramfs/build-initramfs.sh` builds a static busybox with the toolchain of this repository (MIPS II, soft float, musl, thread pointer in TLPTR) and an init that opens a shell on the console. That init also confirms the start to [the U-Boot of this repository](../u-boot/README.md#starts-that-nobody-confirms): it stops the watchdog of the SoC, and clears the count of starts when the memory described to the kernel shows that the boot loader keeps one. Run it in the toolchain image; see the comments in the script.
 
 ## Booting
 

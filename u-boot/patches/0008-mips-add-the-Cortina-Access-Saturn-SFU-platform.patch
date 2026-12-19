@@ -1,4 +1,4 @@
-From ed5fe8a930eb3841ee5b09a81c4ce0e1a9e69777 Mon Sep 17 00:00:00 2001
+From 0f9f13089a2f6fdb5a1052614d15372a541f3fd2 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sat, 19 Dec 2026 17:02:43 +0100
 Subject: [PATCH 8/8] mips: add the Cortina Access Saturn SFU platform
@@ -22,6 +22,13 @@ rescue line of the board is held low. The countdown only stops on the word
 "saturn", so that noise on an unconnected console cannot stop it. The
 environment is kept in its own partition; loadx and unzip are there to
 receive an image over the serial line.
+
+The first copy is started under the watchdog of the SoC and the starts are
+counted in a word of the last 64 KiB of the RAM, kept out of the memory
+described to the kernel: the DDR keeps its content through a reset. The
+system that was started stops the watchdog and clears the count; past three
+starts that nobody confirmed, the second copy is started instead, without
+the watchdog.
 ---
  arch/mips/Kconfig                     |  12 +++
  arch/mips/Makefile                    |   1 +
@@ -34,9 +41,9 @@ receive an image over the serial line.
  board/cortina/saturn-sfu/MAINTAINERS  |   8 ++
  board/cortina/saturn-sfu/Makefile     |   3 +
  board/cortina/saturn-sfu/saturn-sfu.c |  33 +++++++
- configs/cortina_saturn-sfu_defconfig  |  54 ++++++++++++
- include/configs/saturn-sfu.h          |  45 ++++++++++
- 13 files changed, 450 insertions(+)
+ configs/cortina_saturn-sfu_defconfig  |  61 +++++++++++++
+ include/configs/saturn-sfu.h          |  58 ++++++++++++
+ 13 files changed, 470 insertions(+)
  create mode 100644 arch/mips/dts/ca8271a.dtsi
  create mode 100644 arch/mips/dts/f-mdonu05a.dts
  create mode 100644 arch/mips/mach-saturn/Kconfig
@@ -489,15 +496,16 @@ index 00000000..1dee6fd9
 +}
 diff --git a/configs/cortina_saturn-sfu_defconfig b/configs/cortina_saturn-sfu_defconfig
 new file mode 100644
-index 00000000..febfca8b
+index 00000000..5975c1a5
 --- /dev/null
 +++ b/configs/cortina_saturn-sfu_defconfig
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,61 @@
 +CONFIG_MIPS=y
 +CONFIG_SKIP_LOWLEVEL_INIT=y
 +CONFIG_ENV_SIZE=0x20000
 +CONFIG_DEFAULT_DEVICE_TREE="f-mdonu05a"
 +CONFIG_SYS_LOAD_ADDR=0x81000000
++CONFIG_SYS_MEM_TOP_HIDE=0x10000
 +CONFIG_ARCH_CORTINA_SATURN=y
 +# CONFIG_MIPS_BOOT_CMDLINE_LEGACY is not set
 +# CONFIG_MIPS_BOOT_ENV_LEGACY is not set
@@ -544,15 +552,21 @@ index 00000000..febfca8b
 +CONFIG_SPI=y
 +CONFIG_DM_SPI=y
 +CONFIG_CORTINA_SFLASH=y
++CONFIG_BOOTCOUNT_LIMIT=y
++CONFIG_BOOTCOUNT_GENERIC=y
++CONFIG_BOOTCOUNT_BOOTLIMIT=3
++CONFIG_SYS_BOOTCOUNT_SINGLEWORD=y
++CONFIG_SYS_BOOTCOUNT_ADDR=0x8fff0000
++CONFIG_SYS_BOOTCOUNT_LE=y
 +CONFIG_WDT=y
 +# CONFIG_WATCHDOG_AUTOSTART is not set
 +CONFIG_WDT_CORTINA=y
 diff --git a/include/configs/saturn-sfu.h b/include/configs/saturn-sfu.h
 new file mode 100644
-index 00000000..f82db902
+index 00000000..58a2eabe
 --- /dev/null
 +++ b/include/configs/saturn-sfu.h
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,58 @@
 +/* SPDX-License-Identifier: GPL-2.0+ */
 +/*
 + * Boards built on the Cortina Access Saturn SFU (CA8271x)
@@ -575,6 +589,11 @@ index 00000000..f82db902
 + * further in the same partition. A copy is read in two steps, its header
 + * giving its size. The second copy is started when the first one fails its
 + * checks, or first when the rescue line is held low.
++ *
++ * The first copy is started under the watchdog of the SoC, and the starts
++ * are counted in a word of the RAM that survives a reset: the system that
++ * was started stops the watchdog and clears the count. Past the limit, the
++ * alternate boot command starts the second copy, without the watchdog.
 + */
 +#define CFG_EXTRA_ENV_SETTINGS \
 +	"loadaddr=0x81000000\0" \
@@ -586,9 +605,17 @@ index 00000000..f82db902
 +		"fdt addr ${loadaddr} && " \
 +		"fdt header get image_size totalsize && " \
 +		"mtd read ${image_part} ${loadaddr} ${off} ${image_size}\0" \
-+	"boot_image=run read_image && bootm ${loadaddr}${fit_conf}\0" \
-+	"boot_main=setenv off ${image_off}; run boot_image\0" \
-+	"boot_rescue=setenv off ${rescue_off}; run boot_image\0" \
++	"watchdog=watchdog@1222401c\0" \
++	"watchdog_ms=60000\0" \
++	"guard=wdt start ${watchdog_ms}\0" \
++	"boot_main=wdt dev ${watchdog}; setenv off ${image_off}; " \
++		"run read_image && run guard && " \
++		"bootm ${loadaddr}${fit_conf}; " \
++		"wdt stop\0" \
++	"boot_rescue=setenv off ${rescue_off}; " \
++		"run read_image && bootm ${loadaddr}${fit_conf}\0" \
++	"altbootcmd=echo Starts not confirmed: second copy; " \
++		"run boot_rescue\0" \
 +	"boot_saturn=if gpio input ${rescue_gpio}; then " \
 +			"echo Rescue line held: second copy first; " \
 +			"run boot_rescue; " \
