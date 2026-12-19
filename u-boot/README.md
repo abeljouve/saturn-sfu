@@ -93,7 +93,7 @@ At the prompt the watchdog is not running, and `wdt start` keeps it serviced as 
 | `image_part` | `image1` | Partition of both copies |
 | `image_off`, `rescue_off` | `0`, `0x1800000` | Place of each copy in the partition |
 | `rescue_gpio` | `7` | Line read before the first copy |
-| `fit_conf` | empty | Configuration to start, as `#f-mdonu05a-uni`; empty for the default one of the image |
+| `fit_conf` | empty | Configuration to start, as `#f-mdonu05a-uni`; empty for the default one of the image. Typed at the prompt the `#` takes a backslash (`setenv fit_conf \#f-mdonu05a-uni-10g`), or it starts a comment |
 | `watchdog_ms` | `60000` | Time the first copy has to confirm its start |
 | `guard` | `wdt start ${watchdog_ms}` | Run before the first copy is entered; `true` starts it without the watchdog |
 | `bootlimit` | `3` | Starts in a row without a confirmation before `altbootcmd` runs |
