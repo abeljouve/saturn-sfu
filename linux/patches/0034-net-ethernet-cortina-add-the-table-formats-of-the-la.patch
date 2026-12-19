@@ -1,0 +1,1021 @@
+From ae3991cd3be6f2ce5283f8049fe3742265e2b3e6 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 19 Dec 2026 23:44:20 +0100
+Subject: [PATCH 34/37] net: ethernet: cortina: add the table formats of the
+ layer-3 engine
+
+The layer-3 engine of the CA8271x routes frames with an exact match
+table: a key made of header fields under one of a few masks, hashed to a
+bucket of 16 ways, and an action that is a concatenation of field groups
+chosen for the whole table.
+
+Describe, without any dependency on the kernel so that they can be
+checked on the build host: the key masks and the two CRCs of the hash,
+the actions (addresses of the frame, time to live, source and
+destination NAT, egress interface), the default actions, the profiles of
+the first stage, the results and the IPv6 key of the classifier, of which
+one result takes a tunnel out of its outer header, the egress interfaces
+and the IPv4-in-IPv6 tunnels.
+
+l3fe_core_test.rs compares them with words obtained independently for
+the same formats, among them the entries seen to route, translate and
+detunnel frames on a board:
+
+  rustc --edition 2021 --test l3fe_core.rs && ./l3fe_core
+
+Nothing uses the formats yet.
+
+---
+ .../ethernet/cortina/saturn_ne/l3fe_core.rs   | 755 ++++++++++++++++++
+ .../cortina/saturn_ne/l3fe_core_test.rs       | 220 +++++
+ 2 files changed, 975 insertions(+)
+ create mode 100644 drivers/net/ethernet/cortina/saturn_ne/l3fe_core.rs
+ create mode 100644 drivers/net/ethernet/cortina/saturn_ne/l3fe_core_test.rs
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe_core.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe_core.rs
+new file mode 100644
+index 000000000..122890f0d
+--- /dev/null
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe_core.rs
+@@ -0,0 +1,755 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! Formats of the layer-3 engine of the CA8271x: port profiles of its first
++//! stage, results of its classifier, keys, key masks and hash of its exact
++//! match table, actions, egress interfaces and tunnels.
++//!
++//! Nothing here touches a register: every function turns a description into
++//! the words a table takes, so that the formats can be checked on any
++//! machine.
++//!
++//! The exact match table is a hash table of 16-way buckets. A frame is
++//! looked up once per key mask of its profile: the mask says which fields of
++//! the 736-bit key take part, the masked key is hashed twice, one hash picks
++//! the bucket and the other is the signature stored in the entry. An entry
++//! carries an action: a concatenation of field groups, which groups being a
++//! property of the profile and not of the entry.
++//!
++//! A tunnel that ends here is taken out of its outer header by a rule of
++//! the classifier, before that lookup.
++//!
++//! What is established on hardware and what is only read from the register
++//! descriptions is told field by field: a field marked *unverified* has its
++//! position from the descriptions, and no frame has yet shown its effect.
++
++#[cfg(test)]
++#[path = "l3fe_core_test.rs"]
++mod test;
++
++/// A string of bits held in 32-bit words, bit 0 being bit 0 of word 0.
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub(crate) struct Bits<const N: usize>(pub(crate) [u32; N]);
++
++impl<const N: usize> Bits<N> {
++    pub(crate) const fn new() -> Self {
++        Self([0; N])
++    }
++
++    /// Writes the low `width` bits of `v` (32 at most) from bit `lo` up.
++    pub(crate) const fn set(&mut self, lo: usize, width: usize, v: u32) {
++        let mut i = 0;
++        while i < width {
++            let b = lo + i;
++            let m = 1u32 << (b % 32);
++            if i < 32 && (v >> i) & 1 != 0 {
++                self.0[b / 32] |= m;
++            } else {
++                self.0[b / 32] &= !m;
++            }
++            i += 1;
++        }
++    }
++
++    pub(crate) const fn get(&self, bit: usize) -> u32 {
++        (self.0[bit / 32] >> (bit % 32)) & 1
++    }
++
++    /// Writes `bytes` as one big-endian number whose least significant bit
++    /// lands on bit `lo`: addresses are stored that way, first byte on top.
++    pub(crate) const fn set_be(&mut self, lo: usize, bytes: &[u8]) {
++        let n = bytes.len();
++        let mut i = 0;
++        while i < n {
++            self.set(lo + 8 * i, 8, bytes[n - 1 - i] as u32);
++            i += 1;
++        }
++    }
++}
++
++// ---- First stage: port profiles ----
++
++/// Control word of the first stage: what the driver imposes, the other
++/// fields keeping their reset value.
++pub(crate) mod stg0 {
++    /// Profile chosen from the table indexed by the source port.
++    pub(crate) const LPB_IDX_MODE: u32 = 1 << 0;
++    pub(crate) const MAC_FLTR_FAIL_MRU_CHK_EN: u32 = 1 << 1;
++    pub(crate) const MRU_FAIL_L2_LKUP_DIS: u32 = 1 << 2;
++    pub(crate) const OTHER_MAC_KEEP_LSPID: u32 = 1 << 3;
++    pub(crate) const WAN_LSPID: u32 = 0x3f << 4;
++    pub(crate) const USE_LSPID_OVWR_O_LSPID: u32 = 1 << 10;
++    /// A frame keeps the source port it entered with instead of taking the
++    /// one of its profile: the CPU port driver and the layer-2 engine then
++    /// still see the front port.
++    pub(crate) const KEEP_LSPID_UNCHANGE: u32 = 1 << 19;
++
++    pub(crate) const CLEAR: u32 =
++        MAC_FLTR_FAIL_MRU_CHK_EN | WAN_LSPID | USE_LSPID_OVWR_O_LSPID;
++
++    pub(crate) const fn set(wan_port: u32) -> u32 {
++        LPB_IDX_MODE
++            | MRU_FAIL_L2_LKUP_DIS
++            | OTHER_MAC_KEEP_LSPID
++            | (wan_port << 4) & WAN_LSPID
++            | KEEP_LSPID_UNCHANGE
++    }
++
++    /// Map from destination port to profile: three destinations with their
++    /// profile, then the profile of every other destination.
++    pub(crate) const fn dest_map(map: [(u32, u32); 3], other: u32) -> u32 {
++        let mut v = other << 24;
++        let mut i = 0;
++        while i < 3 {
++            v |= (map[i].0 | map[i].1 << 6) << (8 * i);
++            i += 1;
++        }
++        v
++    }
++}
++
++/// Number of port profiles of the first stage.
++pub(crate) const PORT_PROFILES: usize = 4;
++/// Profile of the frames that come from the WAN side, and of those from the
++/// LAN side.
++pub(crate) const PROFILE_WAN: u32 = 0;
++pub(crate) const PROFILE_LAN: u32 = 1;
++
++/// A port profile of the first stage: 96 bits, bits 31:0 in the first word.
++pub(crate) struct PortProfile {
++    /// Source port given to the frame, unless the first stage keeps the one
++    /// it has.
++    pub(crate) lspid: u32,
++    /// Destination of a frame nothing else decides for.
++    pub(crate) default_ldpid: u32,
++    /// Profile of the classifier.
++    pub(crate) classifier: u32,
++    /// Set of special packet rules.
++    pub(crate) special_set: u32,
++}
++
++impl PortProfile {
++    pub(crate) const fn words(&self) -> [u32; 3] {
++        let mut b = Bits::<3>::new();
++        // No layer-2 lookup in the last table.
++        b.set(38, 4, 15);
++        b.set(42, 4, self.classifier);
++        b.set(68, 6, self.default_ldpid);
++        b.set(83, 1, self.special_set);
++        // Special packets detected.
++        b.set(84, 1, 1);
++        b.set(88, 6, self.lspid);
++        b.0
++    }
++}
++
++// ---- Actions ----
++
++/// Size in bits of the twenty field groups an action is made of.
++pub(crate) const GROUP_BITS: [u16; 20] = [
++    150, 17, 17, 33, 97, 33, 97, 18, 20, 39, 49, 49, 20, 20, 20, 20, 22, 43, 19, 39,
++];
++
++/// Words of the widest action: 384 bits.
++pub(crate) const ACTION_WORDS: usize = 12;
++
++/// One field of an action: a group, and bits inside the group.
++#[derive(Clone, Copy)]
++pub(crate) struct Field {
++    group: u8,
++    lo: u8,
++    width: u8,
++}
++
++const fn field(group: u8, lo: u8, width: u8) -> Field {
++    Field { group, lo, width }
++}
++
++/// The fields of the groups the driver uses.
++pub(crate) mod act {
++    use super::{field, Field};
++
++    // Group 1: new destination port of the transport header.
++    pub(crate) const L4_DP_VLD: Field = field(1, 0, 1);
++    pub(crate) const L4_DP: Field = field(1, 1, 16);
++    // Group 2: new source port of the transport header.
++    pub(crate) const L4_SP_VLD: Field = field(2, 0, 1);
++    pub(crate) const L4_SP: Field = field(2, 1, 16);
++    // Group 3: new IPv4 destination address.
++    pub(crate) const IP_DA_VLD: Field = field(3, 0, 1);
++    pub(crate) const IP_DA: Field = field(3, 1, 32);
++    // Group 5: new IPv4 source address.
++    pub(crate) const IP_SA_VLD: Field = field(5, 0, 1);
++    pub(crate) const IP_SA: Field = field(5, 1, 32);
++    // Group 8: time to live and what follows the lookup.
++    pub(crate) const IP_TTL_VLD: Field = field(8, 0, 1);
++    pub(crate) const IP_TTL_ZERO_DISCARD_EN: Field = field(8, 1, 1);
++    /// 1 decrements.
++    pub(crate) const IP_TTL_CMD: Field = field(8, 2, 2);
++    pub(crate) const L3_EGRESS_IF_VLD: Field = field(8, 19, 1);
++    // Group 10: new source address of the frame.
++    pub(crate) const MAC_SA_VLD: Field = field(10, 0, 1);
++    pub(crate) const MAC_SA: Field = field(10, 1, 48);
++    // Group 11: new destination address of the frame.
++    pub(crate) const MAC_DA_VLD: Field = field(11, 0, 1);
++    pub(crate) const MAC_DA: Field = field(11, 1, 48);
++    // Group 13: metadata word 1, which names the egress interface.
++    pub(crate) const MDATA_W_VLD_1: Field = field(13, 0, 4);
++    pub(crate) const MDATA_W_1: Field = field(13, 4, 16);
++    // Group 18: destination.
++    pub(crate) const DPID_VLD: Field = field(18, 4, 1);
++    /// The destination wins over the one of later stages.
++    pub(crate) const DPID_PRI: Field = field(18, 5, 1);
++    pub(crate) const PERMIT: Field = field(18, 6, 1);
++    pub(crate) const LDPID: Field = field(18, 8, 10);
++    // Group 19: control of the stages that follow.
++    /// Key mask the entry was stored under, checked against the frame.
++    pub(crate) const CHK_MSK_PTR: Field = field(19, 0, 6);
++    // Removal of an outer header. Unverified.
++    pub(crate) const POP_L3_VLD: Field = field(19, 8, 1);
++    pub(crate) const POP_L3_EN: Field = field(19, 10, 1);
++    pub(crate) const KEEP_ORIG_PKT_VLD: Field = field(19, 13, 1);
++    pub(crate) const KEEP_ORIG_PKT: Field = field(19, 14, 1);
++    pub(crate) const STAGE3_CTRL_VLD: Field = field(19, 15, 1);
++    pub(crate) const STAGE3_CTRL: Field = field(19, 16, 1);
++    pub(crate) const STAGE2_CTRL_VLD: Field = field(19, 17, 1);
++    pub(crate) const STAGE2_CTRL: Field = field(19, 18, 1);
++    pub(crate) const T5_CTRL_VLD: Field = field(19, 19, 1);
++    pub(crate) const T5_CTRL: Field = field(19, 20, 4);
++    pub(crate) const T4_CTRL_VLD: Field = field(19, 24, 1);
++    pub(crate) const T4_CTRL: Field = field(19, 25, 4);
++    pub(crate) const T3_CTRL_VLD: Field = field(19, 29, 1);
++    pub(crate) const T3_CTRL: Field = field(19, 30, 4);
++    pub(crate) const T2_CTRL_VLD: Field = field(19, 34, 1);
++    pub(crate) const T2_CTRL: Field = field(19, 35, 4);
++}
++
++/// Group of the destination. A layout without it leaves the destination
++/// to the egress interface.
++pub(crate) const GROUP_DESTINATION: u32 = 1 << 18;
++/// Groups of the action of a routed flow that every layout must hold: time
++/// to live and control.
++pub(crate) const GROUPS_REQUIRED: u32 = 1 << 8 | 1 << 19;
++/// Layout of the software in service for routing: time to live, destination
++/// address of the frame, three metadata words, destination, control.
++pub(crate) const GROUPS_GENERIC: u32 = 0xce900;
++/// Layout of the second action type of the software in service.
++pub(crate) const GROUPS_TYPE1: u32 = 0x74200;
++/// Layout this driver routes with: both ports and both IPv4 addresses of
++/// a translated flow, time to live, both addresses of the frame, the egress
++/// interface, control. The egress interface names the port. Its 277 bits
++/// take the wide actions of the table of 1024 entries.
++pub(crate) const GROUPS_ROUTE: u32 = 0x82d2e;
++/// The same without address translation, which fits the 192 bits of an
++/// action of the table of 2048 entries.
++pub(crate) const GROUPS_ROUTE_NARROW: u32 = 0x82d00;
++/// Layout of a classifier result of format 0.
++const GROUPS_CLS_FORMAT0: u32 = 0xf2300;
++
++/// Size in bits of an action made of `groups`.
++pub(crate) const fn action_bits(groups: u32) -> usize {
++    let mut n = 0;
++    let mut g = 0;
++    while g < 20 {
++        if groups >> g & 1 != 0 {
++            n += GROUP_BITS[g] as usize;
++        }
++        g += 1;
++    }
++    n
++}
++
++/// An action under construction for a given layout.
++pub(crate) struct Action {
++    groups: u32,
++    bits: Bits<ACTION_WORDS>,
++    /// Groups a field was set in although the layout lacks them.
++    missing: u32,
++}
++
++impl Action {
++    pub(crate) const fn new(groups: u32) -> Self {
++        Self {
++            groups,
++            bits: Bits::new(),
++            missing: 0,
++        }
++    }
++
++    /// First bit of group `g`: groups follow one another from bit 0, in
++    /// ascending order.
++    const fn offset(&mut self, g: u8) -> Option<usize> {
++        if self.groups >> g & 1 == 0 {
++            self.missing |= 1 << g;
++            return None;
++        }
++        Some(action_bits(self.groups & ((1 << g) - 1)))
++    }
++
++    pub(crate) const fn set(&mut self, f: Field, v: u32) {
++        if let Some(base) = self.offset(f.group) {
++            self.bits.set(base + f.lo as usize, f.width as usize, v);
++        }
++    }
++
++    /// Sets an address field, first byte most significant.
++    pub(crate) const fn set_be(&mut self, f: Field, bytes: &[u8]) {
++        if let Some(base) = self.offset(f.group) {
++            self.bits.set_be(base + f.lo as usize, bytes);
++        }
++    }
++
++    /// Groups that were needed and are not in the layout.
++    pub(crate) const fn missing(&self) -> u32 {
++        self.missing
++    }
++
++    pub(crate) const fn words(&self) -> [u32; ACTION_WORDS] {
++        self.bits.0
++    }
++}
++
++/// Action of a frame no entry matches: to CPU port `cpu_ldpid`, unchanged.
++pub(crate) const fn action_to_cpu(cpu_ldpid: u32) -> [u32; ACTION_WORDS] {
++    let mut a = Action::new(GROUPS_GENERIC);
++    a.set(act::DPID_VLD, 1);
++    a.set(act::DPID_PRI, 1);
++    a.set(act::PERMIT, 1);
++    a.set(act::LDPID, cpu_ldpid);
++    a.set(act::KEEP_ORIG_PKT_VLD, 1);
++    a.set(act::KEEP_ORIG_PKT, 1);
++    a.set(act::STAGE3_CTRL_VLD, 1);
++    a.set(act::T5_CTRL_VLD, 1);
++    a.set(act::T5_CTRL, 15);
++    a.words()
++}
++
++/// Action that only keeps the frame as it came.
++pub(crate) const fn action_keep() -> [u32; ACTION_WORDS] {
++    let mut a = Action::new(GROUPS_GENERIC);
++    a.set(act::KEEP_ORIG_PKT_VLD, 1);
++    a.set(act::KEEP_ORIG_PKT, 1);
++    a.words()
++}
++
++/// Words of a classifier result.
++pub(crate) const CLS_WORDS: usize = 7;
++
++/// Result of the classifier for a frame no rule matches: destination
++/// `ldpid`, both later stages on, exact match lookup with profile
++/// `hash_profile`, no other table.
++pub(crate) const fn classifier_default(ldpid: u32, hash_profile: u32) -> [u32; CLS_WORDS] {
++    classifier_result(ldpid, hash_profile, None)
++}
++
++/// Result of the classifier for the frames of a tunnel that ends here: the
++/// same as [`classifier_default`], and the outer header is removed before
++/// the exact match lookup, which then sees the inner packet. `ingress_if`
++/// is the interface of the tunnel, 48 and up.
++///
++/// The removal belongs here and nowhere else: asked by an entry of the
++/// exact match table it comes after the lookup and yields a frame whose
++/// length is wrong.
++pub(crate) const fn classifier_removal(
++    ldpid: u32,
++    hash_profile: u32,
++    ingress_if: u32,
++) -> [u32; CLS_WORDS] {
++    classifier_result(ldpid, hash_profile, Some(ingress_if))
++}
++
++const fn classifier_result(ldpid: u32, hash_profile: u32, removal: Option<u32>) -> [u32; CLS_WORDS] {
++    let mut a = Action::new(GROUPS_CLS_FORMAT0);
++    if let Some(ingress_if) = removal {
++        a.set(act::POP_L3_VLD, 1);
++        a.set(act::POP_L3_EN, 1);
++        // The ingress interface is the top byte of the metadata word, of
++        // which this field holds bits 31:16: its two upper nibbles.
++        a.set(act::MDATA_W_VLD_1, 0xc);
++        a.set(act::MDATA_W_1, ingress_if << 8);
++    }
++    a.set(act::DPID_VLD, 1);
++    a.set(act::PERMIT, 1);
++    a.set(act::LDPID, ldpid);
++    a.set(act::STAGE3_CTRL_VLD, 1);
++    a.set(act::STAGE3_CTRL, 1);
++    a.set(act::STAGE2_CTRL_VLD, 1);
++    a.set(act::STAGE2_CTRL, 1);
++    a.set(act::T5_CTRL_VLD, 1);
++    a.set(act::T5_CTRL, 15);
++    a.set(act::T4_CTRL_VLD, 1);
++    a.set(act::T4_CTRL, hash_profile);
++    a.set(act::T3_CTRL_VLD, 1);
++    a.set(act::T3_CTRL, 15);
++    a.set(act::T2_CTRL_VLD, 1);
++    a.set(act::T2_CTRL, 15);
++    let w = a.words();
++    let mut out = [0; CLS_WORDS];
++    let mut i = 0;
++    while i < CLS_WORDS {
++        out[i] = w[i];
++        i += 1;
++    }
++    out
++}
++
++/// Where a routed frame leaves the engine.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(crate) enum Exit {
++    /// Rewritten, to a CPU port: what the hardware did can be captured.
++    Cpu(u32),
++    /// Out of a front port, without the CPU.
++    Port(u32),
++}
++
++/// What the engine does to the frames of a flow.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(crate) struct Rewrite {
++    /// Destination address of the frame: the next hop.
++    pub(crate) mac_da: Option<[u8; 6]>,
++    /// Source address of the frame: the router.
++    pub(crate) mac_sa: Option<[u8; 6]>,
++    /// Egress interface: a VLAN, or 48 and up for a tunnel.
++    pub(crate) egress_if: Option<u32>,
++    /// Source NAT of an IPv4 flow.
++    pub(crate) snat_ip: Option<[u8; 4]>,
++    pub(crate) snat_port: Option<u16>,
++    /// Destination NAT of an IPv4 flow.
++    pub(crate) dnat_ip: Option<[u8; 4]>,
++    pub(crate) dnat_port: Option<u16>,
++    pub(crate) exit: Exit,
++}
++
++impl Rewrite {
++    pub(crate) const fn to(exit: Exit) -> Self {
++        Self {
++            mac_da: None,
++            mac_sa: None,
++            egress_if: None,
++            snat_ip: None,
++            snat_port: None,
++            dnat_ip: None,
++            dnat_port: None,
++            exit,
++        }
++    }
++}
++
++/// Action of an entry stored under key mask `mask_index`, for a profile
++/// whose actions are made of `groups`. `Err` gives the groups the rewrite
++/// needs and the layout lacks.
++///
++/// A front port is named by the action when the layout has room for a
++/// destination; when it has none, the egress interface of the flow must
++/// name it. A CPU port is always named by the action.
++pub(crate) fn route_action(
++    groups: u32,
++    mask_index: u32,
++    r: &Rewrite,
++) -> Result<[u32; ACTION_WORDS], u32> {
++    let mut a = Action::new(groups);
++    a.set(act::IP_TTL_VLD, 1);
++    a.set(act::IP_TTL_ZERO_DISCARD_EN, 1);
++    a.set(act::IP_TTL_CMD, 1);
++    a.set(act::CHK_MSK_PTR, mask_index);
++    a.set(act::T5_CTRL_VLD, 1);
++    a.set(act::T5_CTRL, 15);
++    if let Some(mac) = &r.mac_da {
++        a.set(act::MAC_DA_VLD, 1);
++        a.set_be(act::MAC_DA, mac);
++    }
++    if let Some(mac) = &r.mac_sa {
++        a.set(act::MAC_SA_VLD, 1);
++        a.set_be(act::MAC_SA, mac);
++    }
++    if let Some(n) = r.egress_if {
++        a.set(act::L3_EGRESS_IF_VLD, 1);
++        a.set(act::MDATA_W_VLD_1, 3);
++        a.set(act::MDATA_W_1, n);
++    }
++    if let Some(ip) = &r.snat_ip {
++        a.set(act::IP_SA_VLD, 1);
++        a.set_be(act::IP_SA, ip);
++    }
++    if let Some(port) = r.snat_port {
++        a.set(act::L4_SP_VLD, 1);
++        a.set(act::L4_SP, port as u32);
++    }
++    if let Some(ip) = &r.dnat_ip {
++        a.set(act::IP_DA_VLD, 1);
++        a.set_be(act::IP_DA, ip);
++    }
++    if let Some(port) = r.dnat_port {
++        a.set(act::L4_DP_VLD, 1);
++        a.set(act::L4_DP, port as u32);
++    }
++    let (Exit::Cpu(ldpid) | Exit::Port(ldpid)) = r.exit;
++    if matches!(r.exit, Exit::Cpu(_)) || groups & GROUP_DESTINATION != 0 {
++        a.set(act::DPID_VLD, 1);
++        a.set(act::DPID_PRI, 1);
++        a.set(act::PERMIT, 1);
++        a.set(act::LDPID, ldpid);
++    }
++    match a.missing() {
++        0 => Ok(a.words()),
++        m => Err(m),
++    }
++}
++
++// ---- Keys ----
++
++const KEY_BITS: usize = 736;
++const KEY_WORDS: usize = KEY_BITS / 32;
++
++// Fields of the key the driver fills: first bit and width.
++const KEY_L4_DP: usize = 10;
++const KEY_L4_SP: usize = 26;
++const KEY_IP_DA: usize = 123;
++const KEY_IP_SA: usize = 251;
++const KEY_IP_PROTOCOL: usize = 382;
++/// Set for IPv6.
++const KEY_IP_VER: usize = 398;
++const KEY_IP_VLD: usize = 399;
++/// Index of the key mask the lookup is made with.
++const KEY_HKEY_ID: usize = 718;
++
++/// Words of a key mask: 224 bits.
++pub(crate) const MASK_WORDS: usize = 7;
++
++// Fields of a key mask. A set bit leaves the field out, except where told.
++/// Bitwise, 16 bits and a 17th without effect.
++const MASK_L4_DP: usize = 10;
++const MASK_L4_SP: usize = 27;
++/// Two bits, 2 to compare the time to live: cleared, it is left out.
++const MASK_IP_TTL: usize = 55;
++/// Nine bits: length of the prefix compared, 128 for the whole address
++/// (which is 32 bits for IPv4), 0 for none.
++const MASK_IP_DA: usize = 58;
++const MASK_IP_SA: usize = 67;
++const MASK_IP_PROTOCOL: usize = 77;
++const MASK_IP_VER: usize = 86;
++const MASK_IP_VLD: usize = 87;
++/// Bitwise, 64 bits of metadata.
++const MASK_MDATA: usize = 135;
++const MASK_HKEY_ID: usize = 217;
++
++/// What a key mask compares, besides the IP version, the presence of an IP
++/// header and the index of the mask itself, which every mask compares.
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub(crate) struct KeyMask {
++    /// The whole destination address.
++    pub(crate) da: bool,
++    /// The whole source address. Unverified as a key field.
++    pub(crate) sa: bool,
++    /// The protocol and both ports of the transport header. Unverified as
++    /// key fields.
++    pub(crate) l4: bool,
++    /// The low twelve bits of the metadata, as the masks of the software in
++    /// service do.
++    pub(crate) mdata: bool,
++}
++
++impl KeyMask {
++    pub(crate) const fn words(&self) -> [u32; MASK_WORDS] {
++        let mut b = Bits::<MASK_WORDS>([!0; MASK_WORDS]);
++        b.set(MASK_IP_TTL, 2, 0);
++        b.set(MASK_IP_DA, 9, if self.da { 128 } else { 0 });
++        b.set(MASK_IP_SA, 9, if self.sa { 128 } else { 0 });
++        b.set(MASK_IP_VER, 1, 0);
++        b.set(MASK_IP_VLD, 1, 0);
++        b.set(MASK_HKEY_ID, 1, 0);
++        if self.l4 {
++            b.set(MASK_IP_PROTOCOL, 1, 0);
++            b.set(MASK_L4_DP, 17, 0);
++            b.set(MASK_L4_SP, 17, 0);
++        }
++        if self.mdata {
++            b.set(MASK_MDATA, 12, 0);
++        }
++        b.0
++    }
++}
++
++/// Number of key masks the driver programs.
++pub(crate) const KEY_MASKS: usize = 4;
++/// Index of the mask of routes: destination address only.
++pub(crate) const MASK_ROUTE: u32 = 2;
++/// Index of the mask of flows: both addresses, protocol and ports.
++pub(crate) const MASK_FLOW: u32 = 3;
++
++/// The key masks. The first two are those of the software in service
++/// (gateway and neighbour); they compare metadata nothing sets here and no
++/// entry of the driver uses them.
++pub(crate) const MASKS: [KeyMask; KEY_MASKS] = [
++    KeyMask { da: false, sa: false, l4: false, mdata: true },
++    KeyMask { da: true, sa: false, l4: false, mdata: true },
++    KeyMask { da: true, sa: false, l4: false, mdata: false },
++    KeyMask { da: true, sa: true, l4: true, mdata: false },
++];
++/// Order in which a lookup tries the masks, one byte each.
++pub(crate) const MASK_ORDER: [u8; KEY_MASKS] = [1, 2, 0, 3];
++
++/// What identifies the frames of an entry. Addresses are 16 bytes; an IPv4
++/// address is the last four, the others being zero.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(crate) struct Tuple {
++    pub(crate) v6: bool,
++    pub(crate) dst: [u8; 16],
++    /// With the fields below, only compared by [`MASK_FLOW`].
++    pub(crate) src: [u8; 16],
++    pub(crate) proto: u8,
++    pub(crate) sport: u16,
++    pub(crate) dport: u16,
++}
++
++/// An IPv4 address as the 16 bytes of a [`Tuple`].
++pub(crate) const fn v4(a: [u8; 4]) -> [u8; 16] {
++    let mut b = [0; 16];
++    b[12] = a[0];
++    b[13] = a[1];
++    b[14] = a[2];
++    b[15] = a[3];
++    b
++}
++
++/// The key of `t` as the engine hashes it for key mask `mask_index`: fields
++/// the mask leaves out are zero.
++fn masked_key(mask_index: u32, t: &Tuple) -> Bits<KEY_WORDS> {
++    let m = &MASKS[mask_index as usize];
++    let mut k = Bits::<KEY_WORDS>::new();
++    k.set(KEY_IP_VER, 1, t.v6 as u32);
++    k.set(KEY_IP_VLD, 1, 1);
++    k.set(KEY_HKEY_ID, 6, mask_index);
++    if m.da {
++        k.set_be(KEY_IP_DA, &t.dst);
++    }
++    if m.sa {
++        k.set_be(KEY_IP_SA, &t.src);
++    }
++    if m.l4 {
++        k.set(KEY_IP_PROTOCOL, 8, t.proto as u32);
++        k.set(KEY_L4_DP, 16, t.dport as u32);
++        k.set(KEY_L4_SP, 16, t.sport as u32);
++    }
++    k
++}
++
++/// CRC of the key taken from its last bit to its first, most significant
++/// bit first, from an initial value of all ones, without final inversion.
++fn crc(key: &Bits<KEY_WORDS>, poly: u32, width: u32) -> u32 {
++    let top = 1u32 << (width - 1);
++    let full = !0u32 >> (32 - width);
++    let mut crc = full;
++    for i in (0..KEY_BITS).rev() {
++        let feedback = (crc & top != 0) != (key.get(i) != 0);
++        crc = (crc << 1) & full;
++        if feedback {
++            crc ^= poly;
++        }
++    }
++    crc
++}
++
++/// Ways of a bucket.
++pub(crate) const WAYS: u32 = 16;
++
++/// Where an entry goes and what it is recognised by.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(crate) struct Hash {
++    /// Stored in the entry: CRC-32 of the masked key.
++    pub(crate) signature: u32,
++    /// Bucket, from a CRC-16 of the masked key: 128 of them when the table
++    /// holds 2048 entries, 64 when it holds 1024 entries with wide actions.
++    pub(crate) bucket: u32,
++}
++
++/// Hashes `t` for key mask `mask_index`.
++pub(crate) fn hash(mask_index: u32, t: &Tuple, wide: bool) -> Hash {
++    let k = masked_key(mask_index, t);
++    let index = crc(&k, 0x1021, 16);
++    Hash {
++        signature: crc(&k, 0x04c1_1db7, 32),
++        bucket: (index >> 9) & if wide { 0x3f } else { 0x7f },
++    }
++}
++
++// ---- Classifier rules ----
++
++/// Words of a classifier key.
++pub(crate) const CLS_KEY_WORDS: usize = 11;
++
++/// Key of a classifier rule for IPv6 frames to the whole address `dst`
++/// whose next header is `next_header`. The key is of the short IPv6 type,
++/// one key per entry; a field that is not compared has its mask bit and its
++/// value bits set.
++pub(crate) const fn classifier_key_v6(dst: &[u8; 16], next_header: u8) -> [u32; CLS_KEY_WORDS] {
++    let mut b = Bits::<CLS_KEY_WORDS>::new();
++    // Nothing compared: the 264 bits of the key at one.
++    let mut i = 0;
++    while i < 264 {
++        b.set(i, 8, 0xff);
++        i += 8;
++    }
++    // The address is the destination, compared over 128 bits: a length of
++    // nine bits, low seven then high two.
++    b.set(61, 1, 0);
++    b.set(62, 7, 0);
++    b.set(69, 2, 1);
++    b.set_be(71, dst);
++    // Next header.
++    b.set(203, 1, 0);
++    b.set(204, 8, next_header as u32);
++    // Priority 8, first kind of result, key type 3, one valid key.
++    b.set(333, 4, 8);
++    b.set(337, 1, 0);
++    b.set(338, 3, 3);
++    b.set(341, 4, 1);
++    b.0
++}
++
++// ---- Egress interfaces and tunnels ----
++
++/// Words of an egress interface.
++pub(crate) const EGRESS_IF_WORDS: usize = 3;
++/// Egress interfaces that are plain interfaces; the sixteen that follow are
++/// the tunnels.
++pub(crate) const EGRESS_IFS: u32 = 48;
++pub(crate) const TUNNELS: u32 = 16;
++
++/// An egress interface. With `vid`, the frame leaves with that one VLAN
++/// tag, of the first tag protocol of the engine (0x8100), in place of the
++/// tag it came with. With `ldpid`, it leaves through that port. An
++/// interface that only names a port is unverified.
++pub(crate) const fn egress_if(vid: Option<u32>, ldpid: Option<u32>) -> [u32; EGRESS_IF_WORDS] {
++    let mut b = Bits::<EGRESS_IF_WORDS>::new();
++    if let Some(vid) = vid {
++        // VLAN fields valid.
++        b.set(16, 1, 1);
++        // Top tag: identifier, protocol code.
++        b.set(38, 12, vid);
++        b.set(50, 3, 0);
++        // One tag.
++        b.set(53, 2, 1);
++    }
++    if let Some(port) = ldpid {
++        b.set(85, 1, 1);
++        b.set(86, 6, port);
++    }
++    b.0
++}
++
++/// Words of a tunnel.
++pub(crate) const TUNNEL_WORDS: usize = 10;
++
++/// IPv4-in-IPv6 tunnel from `local` to `remote`, outer hop limit
++/// `hop_limit`.
++pub(crate) const fn tunnel(local: &[u8; 16], remote: &[u8; 16], hop_limit: u8) -> [u32; TUNNEL_WORDS] {
++    let mut b = Bits::<TUNNEL_WORDS>::new();
++    // Valid.
++    b.set(0, 1, 1);
++    // Hop limit given here and not copied from the inner header.
++    b.set(22, 1, 1);
++    b.set(23, 8, hop_limit as u32);
++    b.set_be(40, remote);
++    b.set_be(168, local);
++    b.0
++}
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe_core_test.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe_core_test.rs
+new file mode 100644
+index 000000000..09684e0ec
+--- /dev/null
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe_core_test.rs
+@@ -0,0 +1,220 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! Host tests of the formats of the layer-3 engine.
++//!
++//! Run with `rustc --edition 2021 --test l3fe_core.rs`.
++//!
++//! The reference values are those of an independent implementation of the
++//! same formats, the one whose entries were seen to route and translate
++//! frames on a board: the first hash, the action `ACT_ROUTE_FINAL` and the
++//! egress interface `IF_836_PORT5` are those of such an entry. The default
++//! actions, the classifier results, the port profiles and the first two key
++//! masks are the words the software in service writes.
++
++extern crate std;
++
++use super::*;
++
++const MASK_WORDS_REF: [[u32; 7]; 4] = [
++    [0xffffffff, 0x027fffff, 0xff3ff000, 0xffffffff, 0xfff8007f, 0xffffffff, 0xfdffffff],
++    [0xffffffff, 0x027fffff, 0xff3ff002, 0xffffffff, 0xfff8007f, 0xffffffff, 0xfdffffff],
++    [0xffffffff, 0x027fffff, 0xff3ff002, 0xffffffff, 0xffffffff, 0xffffffff, 0xfdffffff],
++    [0x000003ff, 0x027ff000, 0xff3fd402, 0xffffffff, 0xffffffff, 0xffffffff, 0xfdffffff],
++];
++// (mask, v6, dst, src, proto, sport, dport, signature, bucket, bucket of the wide table)
++const HASHES: &[(u32, bool, [u8; 16], [u8; 16], u8, u16, u16, u32, u32, u32)] = &[
++    (2, true, [32, 1, 13, 184, 240, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0, 0, 0, 0xeade2585, 34, 34),
++    (2, true, [32, 1, 13, 184, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0, 0, 0, 0xc2bb115d, 57, 57),
++    (2, false, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 71, 2, 2], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0, 0, 0, 0x90af1cb3, 69, 5),
++    (2, false, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 198, 51, 100, 1], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0, 0, 0, 0x9f20931a, 115, 51),
++    (3, true, [32, 1, 13, 184, 240, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], [32, 1, 13, 184, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], 6, 40000, 5201, 0x6e188799, 70, 6),
++    (3, true, [32, 1, 13, 184, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], [32, 1, 13, 184, 240, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 6, 5201, 40000, 0x1fda0ed4, 33, 33),
++    (3, true, [32, 1, 13, 184, 240, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], [32, 1, 13, 184, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], 17, 53124, 53, 0x4bfeaeff, 103, 39),
++    (3, false, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 198, 51, 100, 1], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 192, 168, 101, 2], 6, 51234, 443, 0xdf90d6bb, 44, 44),
++    (3, false, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 198, 51, 100, 1], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 192, 168, 101, 2], 17, 1, 65535, 0x9c13d2d1, 120, 56),
++    (3, true, [255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255], [255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255], 255, 65535, 65535, 0xf5bc7ae7, 67, 3),
++];
++const ACT_ROUTE_GENERIC: [u32; 12] = [0x00580007, 0x40000000, 0x00000260, 0x00000000, 0x00200ae0, 0x00000f80, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000];
++const ACT_ROUTE_CPU: [u32; 12] = [0x00500007, 0x40000000, 0x00000000, 0x00000000, 0x002020e0, 0x00000f80, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000];
++const ACT_FLOW_ROUTE: [u32; 12] = [0x00380007, 0x40000000, 0x000000a0, 0x08c08000, 0xe0000c00, 0x00000003, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000];
++const ACT_ROUTE_FINAL: [u32; 12] = [0x00380007, 0x40000000, 0x000000a0, 0x04c08000, 0xe0000800, 0x00000003, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000];
++const ACT_NAPT_IF: [u32; 12] = [0xc41f3883, 0x001f2c01, 0x00000160, 0x81810000, 0xc0001801, 0x00000007, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000];
++const ACT_SNAT_TUNNEL: [u32; 12] = [0x9600e20f, 0x00b0000f, 0x80000000, 0xc000c0c0, 0x00004015, 0x0000001f, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000];
++const ACT_SNAT_PORT: [u32; 12] = [0xc41f3883, 0x001f2c01, 0x00000140, 0xb8010000, 0xe0000c02, 0x00000003, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000];
++const ACT_FULL_V6: [u32; 12] = [0x00000000, 0x00000000, 0x00000000, 0x03800070, 0x00000000, 0x00000a04, 0x4c080000, 0x0000c000, 0x0000003e, 0x00000000, 0x00000000, 0x00000000];
++const ACT_FULL_UP: [u32; 12] = [0x71020000, 0x00000002, 0xb00710a8, 0x0380007c, 0x00000000, 0x00000a04, 0x0c080000, 0x0000c00c, 0x0000003e, 0x00000000, 0x00000000, 0x00000000];
++const ACT_FULL_DOWN: [u32; 12] = [0x00019045, 0x05432814, 0x00000006, 0x03800070, 0x00000000, 0x00000a04, 0x8c080000, 0x0000c000, 0x0000003e, 0x00000000, 0x00000000, 0x00000000];
++const ACT_WIDE: [u32; 12] = [0x71079045, 0x05432816, 0xb007107e, 0x0580007c, 0x00000000, 0x00060604, 0x000300ae, 0x000000f8, 0x00000000, 0x00000000, 0x00000000, 0x00000000];
++const ACT_TO_CPU: [u32; 12] = [0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x000020e0, 0x00000f8e, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000];
++const ACT_KEEP: [u32; 12] = [0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000006, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000];
++const CLS_WAN: [u32; 7] = [0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x19500000, 0x0ffc0000, 0x000003ff];
++const CLS_LAN: [u32; 7] = [0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x18500000, 0x0ffc0000, 0x000003ff];
++const CLS_LAN_VENDOR: [u32; 7] = [0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x18500000, 0x1ffc0000, 0x000003ff];
++const PROFILES_REF: [[u32; 3]; 4] = [
++    [0x00000000, 0x000003c0, 0x18100190],
++    [0x00000000, 0x000007c0, 0x19180180],
++    [0x00000000, 0x000003c0, 0x18100190],
++    [0x00000000, 0x000003c0, 0x1a180190],
++];
++const IF_836: [u32; 3] = [0x00010000, 0x0020d100, 0x00000000];
++const IF_836_PORT5: [u32; 3] = [0x00010000, 0x0020d100, 0x01600000];
++const IF_101: [u32; 3] = [0x00010000, 0x00201940, 0x00000000];
++const TUNNEL_REF: [u32; 10] = [0x20400001, 0x00000100, 0x00000000, 0xff000000, 0x010db8ff, 0x00000220, 0x00000000, 0x36000000, 0x010db808, 0x00000020];
++const CLS_REMOVAL: [u32; 7] = [0x00000000, 0x60000000, 0x00001800, 0x00000000, 0x18500000, 0x2ffc2800, 0x000003ff];
++const CLS_KEY_REMOVAL: [u32; 11] = [0xffffffff, 0x1fffffff, 0x00000120, 0x00000000, 0x1b000000, 0x0086dc04, 0xfff04790, 0xffffffff, 0x000000ff, 0x00000000, 0x002d0000];
++
++const MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x02];
++const ROUTER: [u8; 6] = [0x02, 0, 0, 0, 0, 0x01];
++
++#[test]
++fn key_masks() {
++    for (i, m) in MASKS.iter().enumerate() {
++        assert_eq!(m.words(), MASK_WORDS_REF[i], "mask {i}");
++    }
++}
++
++#[test]
++fn hashes() {
++    for &(mask, v6, dst, src, proto, sport, dport, signature, bucket, wide) in HASHES {
++        let t = Tuple { v6, dst, src, proto, sport, dport };
++        assert_eq!(hash(mask, &t, false), Hash { signature, bucket }, "{t:?}");
++        assert_eq!(hash(mask, &t, true), Hash { signature, bucket: wide }, "{t:?}");
++    }
++}
++
++#[test]
++fn route_mask_ignores_the_flow_fields() {
++    let a = Tuple { v6: true, dst: HASHES[0].2, src: [0; 16], proto: 0, sport: 0, dport: 0 };
++    let b = Tuple { src: [9; 16], proto: 6, sport: 1, dport: 2, ..a };
++    assert_eq!(hash(MASK_ROUTE, &a, false), hash(MASK_ROUTE, &b, false));
++    assert_ne!(hash(MASK_FLOW, &a, false), hash(MASK_FLOW, &b, false));
++}
++
++#[test]
++fn ipv4_address() {
++    assert_eq!(v4([10, 71, 2, 2]), HASHES[2].2);
++}
++
++fn routed(egress_if: Option<u32>, exit: Exit) -> Rewrite {
++    Rewrite { mac_da: Some(MAC), egress_if, ..Rewrite::to(exit) }
++}
++
++#[test]
++fn actions() {
++    assert_eq!(
++        route_action(GROUPS_GENERIC, 2, &routed(Some(1), Exit::Port(5))),
++        Ok(ACT_ROUTE_GENERIC)
++    );
++    assert_eq!(route_action(GROUPS_GENERIC, 2, &routed(None, Exit::Cpu(0x10))), Ok(ACT_ROUTE_CPU));
++    // The layouts of the driver: the router as source, no destination.
++    let from_router = |egress_if| Rewrite { mac_sa: Some(ROUTER), ..routed(egress_if, Exit::Port(5)) };
++    assert_eq!(route_action(GROUPS_ROUTE_NARROW, 2, &from_router(Some(1))), Ok(ACT_ROUTE_FINAL));
++    assert_eq!(route_action(GROUPS_ROUTE_NARROW, 3, &from_router(Some(2))), Ok(ACT_FLOW_ROUTE));
++    assert_eq!(route_action(GROUPS_ROUTE, 3, &from_router(Some(1))), Ok(ACT_FULL_V6));
++    let up = Rewrite {
++        snat_ip: Some([203, 0, 113, 10]),
++        snat_port: Some(40000),
++        ..from_router(Some(48))
++    };
++    assert_eq!(route_action(GROUPS_ROUTE, 3, &up), Ok(ACT_FULL_UP));
++    let down = Rewrite {
++        dnat_ip: Some([192, 168, 101, 2]),
++        dnat_port: Some(51234),
++        ..from_router(Some(2))
++    };
++    assert_eq!(route_action(GROUPS_ROUTE, 3, &down), Ok(ACT_FULL_DOWN));
++    let snat = Rewrite { snat_ip: Some([203, 0, 113, 7]), ..routed(Some(48), Exit::Port(5)) };
++    assert_eq!(route_action(0xc2920, 2, &snat), Ok(ACT_SNAT_TUNNEL));
++    let napt = Rewrite {
++        snat_ip: Some([203, 0, 113, 7]),
++        snat_port: Some(40001),
++        ..routed(None, Exit::Port(5))
++    };
++    assert_eq!(route_action(0xc0924, 3, &napt), Ok(ACT_SNAT_PORT));
++    let napt_if = Rewrite { egress_if: Some(48), ..napt };
++    assert_eq!(route_action(0x82924, 3, &napt_if), Ok(ACT_NAPT_IF));
++    let both = Rewrite {
++        dnat_ip: Some([192, 168, 101, 2]),
++        dnat_port: Some(51234),
++        egress_if: Some(48),
++        ..napt
++    };
++    assert_eq!(route_action(0xc292e, 3, &both), Ok(ACT_WIDE));
++}
++
++#[test]
++fn action_sizes() {
++    assert_eq!(action_bits(GROUPS_GENERIC), 187);
++    assert_eq!(action_bits(GROUPS_ROUTE), 277);
++    assert_eq!(action_bits(GROUPS_ROUTE_NARROW), 177);
++    assert_eq!(action_bits(0xc0924), 177);
++    // Source address and port of an IPv4 flow, next hop and egress
++    // interface fit the 192 bits of an action of the 2048-entry table once
++    // the destination is left to the interface; the source address of the
++    // frame on top of them does not.
++    assert_eq!(action_bits(0xc2924), 197);
++    assert_eq!(action_bits(0x82924), 178);
++    assert_eq!(action_bits(0x82d24), 227);
++    assert_eq!(GROUPS_ROUTE & GROUPS_REQUIRED, GROUPS_REQUIRED);
++}
++
++#[test]
++fn a_field_outside_the_layout_is_refused() {
++    let napt = Rewrite {
++        snat_ip: Some([203, 0, 113, 7]),
++        snat_port: Some(40001),
++        ..routed(Some(1), Exit::Port(5))
++    };
++    // No address translation in the narrow layout.
++    assert_eq!(route_action(GROUPS_ROUTE_NARROW, 3, &napt), Err(1 << 2 | 1 << 5));
++    // No source port in this one.
++    assert_eq!(route_action(0xc2920, 3, &napt), Err(1 << 2));
++    // Neither address nor port, nor egress interface without group 13.
++    assert_eq!(route_action(0xc0900, 3, &napt), Err(1 << 2 | 1 << 5 | 1 << 13));
++    let mac_sa = Rewrite { mac_sa: Some(MAC), ..routed(None, Exit::Port(5)) };
++    assert_eq!(route_action(0xc2920, 3, &mac_sa), Err(1 << 10));
++    // A CPU port is named by the action or not at all.
++    assert_eq!(route_action(GROUPS_ROUTE, 2, &routed(Some(1), Exit::Cpu(0x10))), Err(1 << 18));
++    assert_eq!(route_action(GROUPS_ROUTE_NARROW, 2, &routed(None, Exit::Cpu(0x10))), Err(1 << 18));
++}
++
++#[test]
++fn defaults() {
++    assert_eq!(action_to_cpu(0x10), ACT_TO_CPU);
++    assert_eq!(action_keep(), ACT_KEEP);
++    assert_eq!(classifier_default(0x19, 0), CLS_WAN);
++    assert_eq!(classifier_default(0x18, 0), CLS_LAN);
++    assert_eq!(classifier_default(0x18, 1), CLS_LAN_VENDOR);
++    // The rule that takes a tunnel out of its outer header, as a board
++    // was seen to apply it: interface 48, lookup profile 2.
++    assert_eq!(classifier_removal(0x18, 2, 48), CLS_REMOVAL);
++    let local = [0x20, 0x01, 0x0d, 0xb8, 0x08, 0x36, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
++    assert_eq!(classifier_key_v6(&local, 4), CLS_KEY_REMOVAL);
++}
++
++#[test]
++fn first_stage() {
++    let p = [
++        PortProfile { lspid: 0x18, default_ldpid: 0x19, classifier: 0, special_set: 0 },
++        PortProfile { lspid: 0x19, default_ldpid: 0x18, classifier: 1, special_set: 1 },
++        PortProfile { lspid: 0x18, default_ldpid: 0x19, classifier: 0, special_set: 0 },
++        PortProfile { lspid: 0x1a, default_ldpid: 0x19, classifier: 0, special_set: 1 },
++    ];
++    for (i, p) in p.iter().enumerate() {
++        assert_eq!(p.words(), PROFILES_REF[i], "profile {i}");
++    }
++    assert_eq!(stg0::dest_map([(7, 0), (0x19, 1), (0x18, 2)], 3), 0x0398_5907);
++    // From the reset value of the control word.
++    assert_eq!((0x0004_7c7e & !stg0::CLEAR) | stg0::set(7), 0x000c_787d);
++}
++
++#[test]
++fn egress() {
++    assert_eq!(egress_if(Some(836), None), IF_836);
++    assert_eq!(egress_if(Some(101), None), IF_101);
++    assert_eq!(egress_if(Some(836), Some(5)), IF_836_PORT5);
++    assert_eq!(egress_if(None, None), [0; 3]);
++    let local = [0x20, 0x01, 0x0d, 0xb8, 0x08, 0x36, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
++    let remote = [0x20, 0x01, 0x0d, 0xb8, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
++    assert_eq!(tunnel(&local, &remote, 64), TUNNEL_REF);
++}

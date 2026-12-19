@@ -1,0 +1,583 @@
+From 830e31456b08494c8d3e05fc8b134d4420823ec0 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 19 Dec 2026 23:44:20 +0100
+Subject: [PATCH 33/37] rust: net: add flow table offload for network drivers
+
+A flow table that offloads asks each of its devices for a block with
+ndo_setup_tc(TC_SETUP_FT), then hands the driver every flow it carries,
+one direction at a time, as a flow_rule: the match of one transport
+connection and the rewrites that lead to the egress device.
+
+Add net::flow. A driver implements flow::Offload (flow_replace,
+flow_destroy, flow_unbind) and names flow::setup_tc() as the new
+dev::Driver::SETUP_TC; the block is bound with
+flow_block_cb_setup_simple(). flow::Rule gives a read-only view of a
+rule: the ingress device, protocols, addresses, ports, TCP flags and
+VLAN of the match, and the actions as an iterator (mangle, redirect,
+VLAN push and pop, checksum).
+
+The C helpers read what a Rust caller cannot name: the inline
+flow_rule_match_key(), the flexible array of actions and the anonymous
+unions of an action entry.
+
+No statistics are reported: a flow whose driver says nothing expires
+from its table as an idle one and is offered again by the next frame
+the stack sees.
+
+---
+ rust/bindings/bindings_helper.h |   1 +
+ rust/helpers/helpers.c          |   1 +
+ rust/helpers/net/flow.c         |  74 +++++++
+ rust/kernel/net/dev.rs          |  17 ++
+ rust/kernel/net/flow.rs         | 374 ++++++++++++++++++++++++++++++++
+ rust/kernel/net/mod.rs          |   2 +
+ 6 files changed, 469 insertions(+)
+ create mode 100644 rust/helpers/net/flow.c
+ create mode 100644 rust/kernel/net/flow.rs
+
+diff --git a/rust/bindings/bindings_helper.h b/rust/bindings/bindings_helper.h
+index 56c10db07..d764ad99a 100644
+--- a/rust/bindings/bindings_helper.h
++++ b/rust/bindings/bindings_helper.h
+@@ -108,6 +108,7 @@
+ #include <linux/wait.h>
+ #include <linux/workqueue.h>
+ #include <linux/xarray.h>
++#include <net/flow_offload.h>
+ #include <net/genetlink.h>
+ #include <net/netlink.h>
+ #include <trace/events/rust_sample.h>
+diff --git a/rust/helpers/helpers.c b/rust/helpers/helpers.c
+index b59f5a6ef..a3db9129c 100644
+--- a/rust/helpers/helpers.c
++++ b/rust/helpers/helpers.c
+@@ -79,6 +79,7 @@
+ #include "mutex.c"
+ #include "net/dev.c"
+ #include "net/dmabuf.c"
++#include "net/flow.c"
+ #include "net/genetlink.c"
+ #include "net/phylink.c"
+ #include "of.c"
+diff --git a/rust/helpers/net/flow.c b/rust/helpers/net/flow.c
+new file mode 100644
+index 000000000..d2ccabc73
+--- /dev/null
++++ b/rust/helpers/net/flow.c
+@@ -0,0 +1,74 @@
++// SPDX-License-Identifier: GPL-2.0
++
++/*
++ * Helpers for the flow offload abstractions.
++ *
++ * A flow rule is read through inline functions, a flexible array and unions
++ * of anonymous structures, none of which a Rust caller can name. The block
++ * of a device is bound with flow_block_cb_setup_simple(), which wants the
++ * list of the blocks its caller bound: one list serves every Rust driver.
++ */
++
++#include <linux/netdevice.h>
++#include <net/flow_offload.h>
++
++#ifdef CONFIG_NET
++
++static LIST_HEAD(rust_flow_block_cb_list);
++
++__rust_helper int rust_helper_net_flow_block_setup(struct flow_block_offload *f,
++						   flow_setup_cb_t *cb,
++						   void *cb_priv)
++{
++	return flow_block_cb_setup_simple(f, &rust_flow_block_cb_list, cb,
++					  cb_priv, cb_priv, true);
++}
++
++__rust_helper bool
++rust_helper_flow_rule_match_key(const struct flow_rule *rule,
++				enum flow_dissector_key_id key)
++{
++	return flow_rule_match_key(rule, key);
++}
++
++__rust_helper u16
++rust_helper_net_flow_vlan_id(const struct flow_dissector_key_vlan *key)
++{
++	return key->vlan_id;
++}
++
++__rust_helper const struct flow_action_entry *
++rust_helper_net_flow_action_entry(const struct flow_rule *rule, unsigned int i)
++{
++	return i < rule->action.num_entries ? &rule->action.entries[i] : NULL;
++}
++
++__rust_helper struct net_device *
++rust_helper_net_flow_action_dev(const struct flow_action_entry *entry)
++{
++	return entry->dev;
++}
++
++__rust_helper u16
++rust_helper_net_flow_action_vlan_vid(const struct flow_action_entry *entry)
++{
++	return entry->vlan.vid;
++}
++
++__rust_helper __be16
++rust_helper_net_flow_action_vlan_proto(const struct flow_action_entry *entry)
++{
++	return entry->vlan.proto;
++}
++
++__rust_helper void
++rust_helper_net_flow_action_mangle(const struct flow_action_entry *entry,
++				   u32 *htype, u32 *offset, u32 *mask, u32 *val)
++{
++	*htype = entry->mangle.htype;
++	*offset = entry->mangle.offset;
++	*mask = entry->mangle.mask;
++	*val = entry->mangle.val;
++}
++
++#endif /* CONFIG_NET */
+diff --git a/rust/kernel/net/dev.rs b/rust/kernel/net/dev.rs
+index dd53141b8..568bc462e 100644
+--- a/rust/kernel/net/dev.rs
++++ b/rust/kernel/net/dev.rs
+@@ -53,6 +53,13 @@ pub(crate) fn as_raw(&self) -> *mut bindings::net_device {
+         self.0.get()
+     }
+ 
++    /// The index of the device.
++    pub fn ifindex(&self) -> u32 {
++        // SAFETY: valid device; the index does not change while it is
++        // registered.
++        unsafe { (*self.as_raw()).ifindex as u32 }
++    }
++
+     /// Starts the transmit queue.
+     pub fn start_queue(&self) {
+         // SAFETY: valid device.
+@@ -433,6 +440,12 @@ impl LinkOps {
+     };
+ }
+ 
++/// `net_device_ops::ndo_setup_tc`, a plain C callback so that the layer that
++/// handles a kind of offload can provide it: see [`crate::net::flow`].
++pub type SetupTc = Option<
++    unsafe extern "C" fn(*mut bindings::net_device, bindings::tc_setup_type, *mut c_void) -> c_int,
++>;
++
+ /// A driver for a network device.
+ pub trait Driver: Sized {
+     /// Private data stored inside the device.
+@@ -447,6 +460,9 @@ pub trait Driver: Sized {
+     /// Who manages the link. phylib by default.
+     const LINK_OPS: LinkOps = LinkOps::PHYLIB;
+ 
++    /// Offload entry point; none unless the driver takes flows in hardware.
++    const SETUP_TC: SetupTc = None;
++
+     /// Returns the NAPI context embedded in the private data.
+     fn napi(data: &Self::Data) -> &Napi;
+ 
+@@ -680,6 +696,7 @@ unsafe fn data<'a>(ndev: *mut bindings::net_device) -> &'a T::Data {
+         ndo_validate_addr: Some(bindings::eth_validate_addr),
+         ndo_tx_timeout: Some(Self::tx_timeout_cb),
+         ndo_eth_ioctl: T::LINK_OPS.eth_ioctl,
++        ndo_setup_tc: T::SETUP_TC,
+         // SAFETY: zero-initialises the remaining optional callbacks to `None`.
+         ..unsafe { core::mem::MaybeUninit::<bindings::net_device_ops>::zeroed().assume_init() }
+     };
+diff --git a/rust/kernel/net/flow.rs b/rust/kernel/net/flow.rs
+new file mode 100644
+index 000000000..8fef0db0d
+--- /dev/null
++++ b/rust/kernel/net/flow.rs
+@@ -0,0 +1,374 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! Flows handed to a network driver for hardware offload.
++//!
++//! A flow table that is asked to offload (`TC_SETUP_FT`) binds a block to
++//! each of its devices, then gives the driver every flow it carries, one
++//! direction at a time, as a rule: what identifies the frames of the flow
++//! and what is done to them. This module turns that into calls of a driver,
++//! [`Offload::flow_replace`] and [`Offload::flow_destroy`] for a flow and
++//! [`Offload::flow_unbind`] when the table lets go of the device, and gives
++//! a read-only view of a rule.
++//!
++//! Nothing here reports the use of a flow back: a flow whose driver says
++//! nothing expires from its table as an idle one does, and is offered
++//! again by the next frame the stack sees.
++//!
++//! C header: [`include/net/flow_offload.h`](srctree/include/net/flow_offload.h)
++
++use crate::{bindings, error::*, net::dev, prelude::*, types::Opaque};
++use core::ffi::{c_int, c_void};
++
++/// A value of a flow and the bits of it that are compared.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub struct Masked<T> {
++    /// The value.
++    pub key: T,
++    /// Set bits are compared.
++    pub mask: T,
++}
++
++/// The header a [`Action::Mangle`] rewrites.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum Header {
++    /// Ethernet.
++    Eth,
++    /// IPv4.
++    Ip4,
++    /// IPv6.
++    Ip6,
++    /// TCP.
++    Tcp,
++    /// UDP.
++    Udp,
++    /// Another one, by its C value.
++    Other(u32),
++}
++
++/// One thing a rule does to the frames of its flow.
++pub enum Action<'a> {
++    /// Rewrites up to four bytes at `offset` of a header: byte `i` takes
++    /// `value[i]` where `mask[i]` is zero, and keeps the bits `mask[i]`
++    /// has set.
++    Mangle {
++        /// The header.
++        header: Header,
++        /// Offset of the four bytes in the header.
++        offset: u32,
++        /// Bits kept.
++        mask: [u8; 4],
++        /// Bits written.
++        value: [u8; 4],
++    },
++    /// Sends the frame out of this device.
++    Redirect(&'a dev::Device),
++    /// Adds a VLAN tag.
++    VlanPush {
++        /// VLAN identifier.
++        vid: u16,
++        /// Tag protocol, in host order.
++        proto: u16,
++    },
++    /// Removes the outer VLAN tag.
++    VlanPop,
++    /// Recomputes checksums, which a device that rewrites addresses does
++    /// anyway.
++    Csum,
++    /// Anything else, by its C value.
++    Other(u32),
++}
++
++/// A rule: the match and the actions of one direction of a flow.
++///
++/// # Invariants
++///
++/// The wrapped `flow_rule` is valid, with its match and actions, for as long
++/// as a reference to this type exists.
++#[repr(transparent)]
++pub struct Rule(Opaque<bindings::flow_rule>);
++
++macro_rules! matched {
++    ($self:ident, $key:ident, $fn:ident, $ty:ident) => {{
++        if !$self.uses(bindings::$key) {
++            return None;
++        }
++        let mut m = bindings::$ty {
++            key: core::ptr::null_mut(),
++            mask: core::ptr::null_mut(),
++        };
++        // SAFETY: valid rule by the type invariant; the key is in use, so
++        // both pointers are set to data that lives as long as the rule.
++        unsafe {
++            bindings::$fn($self.0.get(), &mut m);
++            (&*m.key, &*m.mask)
++        }
++    }};
++}
++
++impl Rule {
++    /// # Safety
++    ///
++    /// `ptr` must point at a valid rule for the duration of `'a`.
++    unsafe fn from_raw<'a>(ptr: *const bindings::flow_rule) -> &'a Self {
++        // CAST: transparent wrapper.
++        unsafe { &*ptr.cast::<Self>() }
++    }
++
++    fn uses(&self, key: bindings::flow_dissector_key_id) -> bool {
++        // SAFETY: valid rule by the type invariant.
++        unsafe { bindings::flow_rule_match_key(self.0.get(), key) }
++    }
++
++    /// Index of the device the frames come in through.
++    pub fn ingress_ifindex(&self) -> Option<Masked<u32>> {
++        let (k, m) = matched!(self, flow_dissector_key_id_FLOW_DISSECTOR_KEY_META,
++            flow_rule_match_meta, flow_match_meta);
++        Some(Masked {
++            key: k.ingress_ifindex as u32,
++            mask: m.ingress_ifindex as u32,
++        })
++    }
++
++    /// EtherType of the network header, in host order.
++    pub fn n_proto(&self) -> Option<Masked<u16>> {
++        let (k, m) = matched!(self, flow_dissector_key_id_FLOW_DISSECTOR_KEY_BASIC,
++            flow_rule_match_basic, flow_match_basic);
++        Some(Masked {
++            key: u16::from_be(k.n_proto),
++            mask: u16::from_be(m.n_proto),
++        })
++    }
++
++    /// Protocol of the transport header.
++    pub fn ip_proto(&self) -> Option<Masked<u8>> {
++        let (k, m) = matched!(self, flow_dissector_key_id_FLOW_DISSECTOR_KEY_BASIC,
++            flow_rule_match_basic, flow_match_basic);
++        Some(Masked {
++            key: k.ip_proto,
++            mask: m.ip_proto,
++        })
++    }
++
++    /// IPv4 source and destination addresses.
++    pub fn ipv4_addrs(&self) -> Option<Masked<([u8; 4], [u8; 4])>> {
++        let (k, m) = matched!(self, flow_dissector_key_id_FLOW_DISSECTOR_KEY_IPV4_ADDRS,
++            flow_rule_match_ipv4_addrs, flow_match_ipv4_addrs);
++        // Both are stored in network order.
++        Some(Masked {
++            key: (k.src.to_ne_bytes(), k.dst.to_ne_bytes()),
++            mask: (m.src.to_ne_bytes(), m.dst.to_ne_bytes()),
++        })
++    }
++
++    /// IPv6 source and destination addresses.
++    pub fn ipv6_addrs(&self) -> Option<Masked<([u8; 16], [u8; 16])>> {
++        let (k, m) = matched!(self, flow_dissector_key_id_FLOW_DISSECTOR_KEY_IPV6_ADDRS,
++            flow_rule_match_ipv6_addrs, flow_match_ipv6_addrs);
++        // SAFETY: every view of the address union is plain bytes.
++        unsafe {
++            Some(Masked {
++                key: (k.src.in6_u.u6_addr8, k.dst.in6_u.u6_addr8),
++                mask: (m.src.in6_u.u6_addr8, m.dst.in6_u.u6_addr8),
++            })
++        }
++    }
++
++    /// Source and destination ports, in host order.
++    pub fn ports(&self) -> Option<Masked<(u16, u16)>> {
++        let (k, m) = matched!(self, flow_dissector_key_id_FLOW_DISSECTOR_KEY_PORTS,
++            flow_rule_match_ports, flow_match_ports);
++        // SAFETY: both views of the port union are plain integers.
++        unsafe {
++            Some(Masked {
++                key: (
++                    u16::from_be(k.__bindgen_anon_1.__bindgen_anon_1.src),
++                    u16::from_be(k.__bindgen_anon_1.__bindgen_anon_1.dst),
++                ),
++                mask: (
++                    u16::from_be(m.__bindgen_anon_1.__bindgen_anon_1.src),
++                    u16::from_be(m.__bindgen_anon_1.__bindgen_anon_1.dst),
++                ),
++            })
++        }
++    }
++
++    /// TCP flags, in host order.
++    pub fn tcp_flags(&self) -> Option<Masked<u16>> {
++        let (k, m) = matched!(self, flow_dissector_key_id_FLOW_DISSECTOR_KEY_TCP,
++            flow_rule_match_tcp, flow_match_tcp);
++        Some(Masked {
++            key: u16::from_be(k.flags),
++            mask: u16::from_be(m.flags),
++        })
++    }
++
++    /// Identifier of the outer VLAN tag.
++    pub fn vlan_id(&self) -> Option<Masked<u16>> {
++        let (k, m) = matched!(self, flow_dissector_key_id_FLOW_DISSECTOR_KEY_VLAN,
++            flow_rule_match_vlan, flow_match_vlan);
++        // SAFETY: valid keys, as returned above.
++        unsafe {
++            Some(Masked {
++                key: bindings::net_flow_vlan_id(k),
++                mask: bindings::net_flow_vlan_id(m),
++            })
++        }
++    }
++
++    /// The actions, in the order they apply.
++    pub fn actions(&self) -> Actions<'_> {
++        Actions { rule: self, next: 0 }
++    }
++}
++
++/// The actions of a [`Rule`].
++pub struct Actions<'a> {
++    rule: &'a Rule,
++    next: u32,
++}
++
++impl<'a> Iterator for Actions<'a> {
++    type Item = Action<'a>;
++
++    fn next(&mut self) -> Option<Action<'a>> {
++        // SAFETY: valid rule by the type invariant; the helper checks the
++        // index.
++        let entry = unsafe { bindings::net_flow_action_entry(self.rule.0.get(), self.next) };
++        if entry.is_null() {
++            return None;
++        }
++        self.next += 1;
++        // SAFETY: a valid entry of the rule, which outlives `'a`.
++        let id = unsafe { (*entry).id };
++        // SAFETY: in each arm the view of the entry that its identifier
++        // names is read. The device of a redirection is held by the rule.
++        Some(unsafe {
++            match id {
++                bindings::flow_action_id_FLOW_ACTION_MANGLE => {
++                    let (mut htype, mut offset, mut mask, mut val) = (0, 0, 0, 0);
++                    bindings::net_flow_action_mangle(
++                        entry,
++                        &mut htype,
++                        &mut offset,
++                        &mut mask,
++                        &mut val,
++                    );
++                    let header = match htype {
++                        bindings::flow_action_mangle_base_FLOW_ACT_MANGLE_HDR_TYPE_ETH => {
++                            Header::Eth
++                        }
++                        bindings::flow_action_mangle_base_FLOW_ACT_MANGLE_HDR_TYPE_IP4 => {
++                            Header::Ip4
++                        }
++                        bindings::flow_action_mangle_base_FLOW_ACT_MANGLE_HDR_TYPE_IP6 => {
++                            Header::Ip6
++                        }
++                        bindings::flow_action_mangle_base_FLOW_ACT_MANGLE_HDR_TYPE_TCP => {
++                            Header::Tcp
++                        }
++                        bindings::flow_action_mangle_base_FLOW_ACT_MANGLE_HDR_TYPE_UDP => {
++                            Header::Udp
++                        }
++                        other => Header::Other(other),
++                    };
++                    // Mask and value are stored as the bytes of the frame.
++                    Action::Mangle {
++                        header,
++                        offset,
++                        mask: mask.to_ne_bytes(),
++                        value: val.to_ne_bytes(),
++                    }
++                }
++                bindings::flow_action_id_FLOW_ACTION_REDIRECT => Action::Redirect(
++                    dev::Device::from_raw(bindings::net_flow_action_dev(entry)),
++                ),
++                bindings::flow_action_id_FLOW_ACTION_VLAN_PUSH => Action::VlanPush {
++                    vid: bindings::net_flow_action_vlan_vid(entry),
++                    proto: u16::from_be(bindings::net_flow_action_vlan_proto(entry)),
++                },
++                bindings::flow_action_id_FLOW_ACTION_VLAN_POP => Action::VlanPop,
++                bindings::flow_action_id_FLOW_ACTION_CSUM => Action::Csum,
++                other => Action::Other(other),
++            }
++        })
++    }
++}
++
++/// A network driver that takes the flows of a flow table in hardware.
++///
++/// Both calls come from a work queue and may sleep.
++pub trait Offload: dev::Driver {
++    /// Adds a flow under the name `cookie`. An error leaves the flow to the
++    /// stack.
++    fn flow_replace(
++        dev: &dev::Device,
++        data: &Self::Data,
++        cookie: u64,
++        rule: &Rule,
++    ) -> Result;
++
++    /// Removes the flow added under `cookie`.
++    fn flow_destroy(dev: &dev::Device, data: &Self::Data, cookie: u64) -> Result;
++
++    /// The flow table lets go of the device. No call comes for the flows
++    /// it still had there: the driver removes them all.
++    fn flow_unbind(dev: &dev::Device, data: &Self::Data);
++}
++
++/// The `ndo_setup_tc` of a driver that implements [`Offload`]: to be given as
++/// [`dev::Driver::SETUP_TC`].
++pub const fn setup_tc<T: Offload>() -> dev::SetupTc {
++    Some(setup_tc_cb::<T>)
++}
++
++unsafe extern "C" fn setup_tc_cb<T: Offload>(
++    ndev: *mut bindings::net_device,
++    ty: bindings::tc_setup_type,
++    type_data: *mut c_void,
++) -> c_int {
++    if ty != bindings::tc_setup_type_TC_SETUP_FT {
++        return EOPNOTSUPP.to_errno();
++    }
++    let request = type_data.cast::<bindings::flow_block_offload>();
++    // SAFETY: for this type the data is a block offload request.
++    let unbind =
++        unsafe { (*request).command } == bindings::flow_block_command_FLOW_BLOCK_UNBIND;
++    // SAFETY: a valid request. The block is unbound before the device goes
++    // away, so the device is a valid private pointer of the callback.
++    let r = unsafe { bindings::net_flow_block_setup(request, Some(block_cb::<T>), ndev.cast()) };
++    if r == 0 && unbind {
++        // SAFETY: the callback of a registered device of driver `T`.
++        let (dev, data) = unsafe { dev::dev_and_data::<T>(ndev) };
++        T::flow_unbind(dev, data);
++    }
++    r
++}
++
++unsafe extern "C" fn block_cb<T: Offload>(
++    ty: bindings::tc_setup_type,
++    type_data: *mut c_void,
++    cb_priv: *mut c_void,
++) -> c_int {
++    if ty != bindings::tc_setup_type_TC_SETUP_CLSFLOWER {
++        return EOPNOTSUPP.to_errno();
++    }
++    // SAFETY: the private pointer is the device the block was bound for, a
++    // registered device of driver `T`.
++    let (dev, data) = unsafe { dev::dev_and_data::<T>(cb_priv.cast()) };
++    // SAFETY: for this type the data is a classifier offload request.
++    let cls = unsafe { &*type_data.cast::<bindings::flow_cls_offload>() };
++    let cookie = cls.cookie as u64;
++    let r = match cls.command {
++        bindings::flow_cls_command_FLOW_CLS_REPLACE => {
++            // SAFETY: a replace request carries a valid rule.
++            let rule = unsafe { Rule::from_raw(cls.rule) };
++            T::flow_replace(dev, data, cookie, rule)
++        }
++        bindings::flow_cls_command_FLOW_CLS_DESTROY => T::flow_destroy(dev, data, cookie),
++        _ => Err(EOPNOTSUPP),
++    };
++    match r {
++        Ok(()) => 0,
++        Err(e) => e.to_errno(),
++    }
++}
+diff --git a/rust/kernel/net/mod.rs b/rust/kernel/net/mod.rs
+index 3d0189705..3da31cb65 100644
+--- a/rust/kernel/net/mod.rs
++++ b/rust/kernel/net/mod.rs
+@@ -10,6 +10,8 @@
+ #[cfg(CONFIG_RUST_NETDEV_ABSTRACTIONS)]
+ pub mod dmabuf;
+ #[cfg(CONFIG_RUST_NETDEV_ABSTRACTIONS)]
++pub mod flow;
++#[cfg(CONFIG_RUST_NETDEV_ABSTRACTIONS)]
+ pub mod napi;
+ #[cfg(CONFIG_RUST_PHYLINK_ABSTRACTIONS)]
+ pub mod phylink;

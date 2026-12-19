@@ -1,0 +1,1431 @@
+From c3798f61a826abf6ee1e81de29a87076ce15f2c3 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 19 Dec 2026 23:45:19 +0100
+Subject: [PATCH 36/37] net: ethernet: cortina: route flows with the layer-3
+ engine
+
+The layer-3 engine can route between the networks behind one front port
+without the CPU: a frame goes through a first stage, a classifier and an
+exact match table whose entry rewrites both addresses of the frame, the
+time to live, the IPv4 addresses and ports of a translated flow, and
+names an egress interface: a VLAN, possibly an IPv4-in-IPv6 tunnel, and
+the port. A frame no entry matches goes to CPU port 0 unchanged.
+
+At probe, program the engine from its reset state, after checking in the
+system controller that it is out of reset and powered: the table of 1024
+entries with actions of 384 bits, one action layout for everything the
+driver routes, four key masks of which the last names one flow by its
+addresses, protocol and ports. Nothing reaches the engine then.
+
+The l3_path parameter, or "path l3" written to the l3fe file of the
+driver in debugfs, makes the layer-2 engine flood the frames of the front
+port to the layer-3 engine instead of the CPU port; "path cpu" undoes it.
+Only a single front port paired both ways with CPU port 0 can take that
+path.
+
+The same file takes flows and tunnels as lines of text and shows the
+state of the table; l3fe_counters tells where routed frames are lost. A
+tunnel comes with a classifier rule that takes the frames sent to its
+local end out of their outer header, so that both directions of a
+translated flow are entries of the one table; a packet of the tunnel that
+no entry matches reaches the CPU as it came.
+
+A flow is never sent to a CPU port once it could match a packet taken out
+of a tunnel, and no entry asks for the removal itself: a malformed frame
+delivered to a CPU port stops the queue manager.
+
+Entries do not age. The table of 2048 entries with actions of 192 bits
+remains available for a layout without address translation.
+
+---
+ .../net/ethernet/cortina/saturn_ne/engine.rs  |  87 +-
+ .../net/ethernet/cortina/saturn_ne/l3fe.rs    | 804 ++++++++++++++++++
+ .../ethernet/cortina/saturn_ne/l3fe_ctl.rs    | 225 +++++
+ .../ethernet/cortina/saturn_ne/saturn_ne.rs   |  84 +-
+ 4 files changed, 1194 insertions(+), 6 deletions(-)
+ create mode 100644 drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+ create mode 100644 drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/engine.rs b/drivers/net/ethernet/cortina/saturn_ne/engine.rs
+index 9426f67c5..064f97ec0 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/engine.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/engine.rs
+@@ -32,11 +32,13 @@
+ use kernel::device;
+ use kernel::io::mem::DevresIoMem;
+ use kernel::io::Io;
++use kernel::net::dev::Syscon;
+ use kernel::net::dmabuf::DmaBuf;
+ use kernel::prelude::*;
+ use kernel::sync::{new_mutex, new_spinlock_irq, Mutex, SpinLockIrq};
+ use kernel::time::{delay::fsleep, Delta};
+ 
++use crate::l3fe;
+ use crate::regs::*;
+ 
+ /// Buffers per pool. Two pools feed the CPU ports.
+@@ -50,7 +52,7 @@
+ const POOL_BID_START: [u32; POOLS] = [256, 1024];
+ /// Pool of the frames forwarded between front ports, the pool profile that
+ /// names it and its first buffer identifier.
+-const FWD_POOL: u32 = 4;
++pub(crate) const FWD_POOL: u32 = 4;
+ const FWD_POOL_PROFILE: usize = 2;
+ const FWD_POOL_BID_START: u32 = 2000;
+ /// Largest number of buffers the forwarding pool may be given.
+@@ -69,6 +71,9 @@
+ pub(crate) const VOQS: usize = 8;
+ /// Multicast group used to flood frames of unknown VLAN.
+ const FLOOD_GROUP: u32 = 1;
++/// Replication entry of the layer-3 engine as a flooding target: the one
++/// after those of CPU port 0.
++const L3_MC_ENTRY: u32 = 2;
+ /// Port count of the CPU side of the queue manager.
+ const CPU_PORTS: u32 = 8;
+ 
+@@ -144,12 +149,20 @@ struct L2State {
+     mce_vec: u64,
+     /// Membership identifiers of the members.
+     member_mask: u32,
++    /// Front ports paired so far.
++    pairs: u32,
++    /// The front port paired both ways, with its CPU port, when there is
++    /// exactly one.
++    lan: Option<(u32, u32)>,
+ }
+ 
+ /// The shared part of the network engine.
+ #[pin_data]
+ pub(crate) struct Engine {
+     io: DevresIoMem<NE_SIZE>,
++    /// The system controller, which tells whether the layer-3 engine may be
++    /// accessed at all.
++    pub(crate) soc: Option<Syscon>,
+     pools: [DmaBuf; POOLS],
+     /// Memory of the forwarding pool. The hardware alone reads and writes
+     /// it.
+@@ -160,6 +173,9 @@ pub(crate) struct Engine {
+     qm_lock: SpinLockIrq<()>,
+     #[pin]
+     l2: Mutex<L2State>,
++    /// State of the layer-3 engine. Taken before `l2`.
++    #[pin]
++    pub(crate) l3: Mutex<l3fe::State>,
+ }
+ 
+ impl Engine {
+@@ -169,6 +185,7 @@ impl Engine {
+     pub(crate) fn new(
+         dev: &device::Device,
+         io: DevresIoMem<NE_SIZE>,
++        soc: Option<Syscon>,
+         fwd_buffers: usize,
+     ) -> Result<impl PinInit<Self, Error>> {
+         let pools = [
+@@ -195,10 +212,17 @@ pub(crate) fn new(
+         };
+         Ok(try_pin_init!(Self {
+             io,
++            soc,
+             pools,
+             fwd_pool,
+             qm_lock <- new_spinlock_irq!(()),
+-            l2 <- new_mutex!(L2State { mce_vec: 0, member_mask: 0 }),
++            l2 <- new_mutex!(L2State {
++                mce_vec: 0,
++                member_mask: 0,
++                pairs: 0,
++                lan: None,
++            }),
++            l3 <- new_mutex!(l3fe::State::new()),
+         }))
+     }
+ 
+@@ -243,7 +267,7 @@ fn wait_set(&self, off: usize, mask: u32, tries: u32) -> Result {
+     // An access register is followed by the data words of one entry, most
+     // significant word first.
+ 
+-    fn tbl_wait(&self, cmd: usize) -> Result {
++    pub(crate) fn tbl_wait(&self, cmd: usize) -> Result {
+         for _ in 0..TBL_POLLS {
+             if self.rd(cmd)? & TBL_START == 0 {
+                 return Ok(());
+@@ -253,7 +277,7 @@ fn tbl_wait(&self, cmd: usize) -> Result {
+         Err(ETIMEDOUT)
+     }
+ 
+-    fn tbl_write(&self, cmd: usize, index: u32, words: &[u32]) -> Result {
++    pub(crate) fn tbl_write(&self, cmd: usize, index: u32, words: &[u32]) -> Result {
+         let n = words.len();
+         for (i, w) in words.iter().enumerate() {
+             self.wr(cmd + 4 * (n - i), *w)?;
+@@ -262,7 +286,7 @@ fn tbl_write(&self, cmd: usize, index: u32, words: &[u32]) -> Result {
+         self.tbl_wait(cmd)
+     }
+ 
+-    fn tbl_read(&self, cmd: usize, index: u32, words: &mut [u32]) -> Result {
++    pub(crate) fn tbl_read(&self, cmd: usize, index: u32, words: &mut [u32]) -> Result {
+         self.wr(cmd, TBL_START | index)?;
+         self.tbl_wait(cmd)?;
+         let n = words.len();
+@@ -653,6 +677,8 @@ pub(crate) fn add_port(&self, port: u32, cpu: u32, pairing: Pairing) -> Result {
+             l2.mce_vec |= 1 << entry;
+         }
+         l2.member_mask |= 1 << membership_id(port) | 1 << membership_id(cpu_port);
++        l2.pairs += 1;
++        l2.lan = if l2.pairs == 1 && !wan { Some((port, cpu)) } else { None };
+         self.tbl_write(
+             NI_MCE,
+             FLOOD_GROUP,
+@@ -663,6 +689,57 @@ pub(crate) fn add_port(&self, port: u32, cpu: u32, pairing: Pairing) -> Result {
+         self.rmw(L2FE_TX_UNKNOWN_VLAN_CFG, mask(15, 0), members)
+     }
+ 
++    /// The front port whose frames can be sent through the layer-3 engine,
++    /// with its CPU port: the only port of the engine, paired both ways with
++    /// CPU port 0. The flooding group is shared by every port and the
++    /// layer-3 engine hands what it does not forward to CPU port 0, so that
++    /// nothing else can be told apart yet.
++    pub(crate) fn l3_port(&self) -> Option<(u32, u32)> {
++        self.l2.lock().lan.filter(|&(_, cpu)| cpu == 0)
++    }
++
++    /// Sends the frames received on the front port through the layer-3
++    /// engine (`on`), or straight to its CPU port.
++    ///
++    /// The layer-3 engine becomes a flooding target, and the only one: the
++    /// member map of the source port does not keep a flooded frame away from
++    /// the CPU port, which would get every frame twice. What the layer-3
++    /// engine does not forward reaches the CPU port by its default action,
++    /// with the front port as its source.
++    pub(crate) fn set_l3_path(&self, on: bool) -> Result {
++        let l2 = self.l2.lock();
++        let (port, cpu) = l2.lan.filter(|&(_, cpu)| cpu == 0).ok_or(EOPNOTSUPP)?;
++        let cpu_port = PORT_CPU0 + cpu;
++        let vec = |v: u64| [(v & 0xffff_ffff) as u32, (v >> 32) as u32];
++        let reach = |p: u32| [1u32 << p, 0];
++        if !on {
++            self.tbl_write(L2FE_PORT_MMSHP_CHK, port, &reach(cpu_port))?;
++            self.tbl_write(NI_MCE, FLOOD_GROUP, &vec(l2.mce_vec))?;
++            for p in [PORT_L3_LAN, PORT_L3_WAN] {
++                self.tbl_write(L2FE_PORT_MMSHP_CHK, p, &[0, 0])?;
++            }
++            return Ok(());
++        }
++        // Frames the layer-3 engine hands back to the layer-2 engine are
++        // forwarded without learning, and may only reach the front port.
++        for p in [PORT_L3_LAN, PORT_L3_WAN] {
++            self.tbl_write(L2FE_ELPB, p, &[ELPB_LAN])?;
++        }
++        for p in [PORT_L3_WAN, PORT_L3_LAN] {
++            self.tbl_update::<{ L2FE_ILPB_WORDS }>(L2FE_ILPB, p, |w| {
++                w[1] = (w[1] & !(ILPB1_STP_MODE | ILPB1_STATION_MOVE_EN | ILPB1_SA_MOVE_DIS_FWD))
++                    | ILPB1_STP_FORWARD_NO_LEARN;
++            })?;
++        }
++        let w3 = PORT_L3_LAN << 4 | MC_FIB3_COS1 | MC_FIB3_COS_CMD | MC_FIB3_KEEP_O_LSPID;
++        self.tbl_write(L2FE_ARB_MC_FIB, L3_MC_ENTRY, &[0, 0, 0, w3])?;
++        for p in [PORT_L3_LAN, PORT_L3_WAN] {
++            self.tbl_write(L2FE_PORT_MMSHP_CHK, p, &reach(port))?;
++        }
++        self.tbl_write(L2FE_PORT_MMSHP_CHK, port, &reach(PORT_L3_LAN))?;
++        self.tbl_write(NI_MCE, FLOOD_GROUP, &vec(1 << L3_MC_ENTRY))
++    }
++
+     /// Routes the logical PON port of LLID index `index` to the PON MAC
+     /// (`open`) or back to the sink.
+     pub(crate) fn set_pon_egress(&self, index: u32, open: bool) -> Result {
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+new file mode 100644
+index 000000000..9244d041b
+--- /dev/null
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+@@ -0,0 +1,804 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! The layer-3 engine: routing between front ports without the CPU.
++//!
++//! The engine sits beside the layer-2 engine, which hands it frames as it
++//! would to a port. A frame goes through a first stage that gives it a
++//! profile, a classifier, and an exact match table; an entry of that table
++//! rewrites the frame (both addresses, time to live, IPv4 addresses and
++//! ports) and names an egress interface, which gives the frame its VLAN
++//! tag, possibly an IPv4-in-IPv6 tunnel, and its port; the queue manager
++//! then sends it out of that front port from the forwarding pool. A frame
++//! no entry matches goes to CPU port 0 unchanged, with the front port as
++//! its source: the CPU path then works as if the engine were not there.
++//!
++//! The classifier has one rule per tunnel: a frame to the local end of a
++//! tunnel loses its outer header there, and is looked up in the same table
++//! by its inner packet, with a profile of its own. When no entry matches,
++//! it goes to the CPU as it came, still in its tunnel.
++//!
++//! [`Engine::l3_init`] programs the engine from its reset state. Nothing
++//! reaches it until [`Engine::l3_set_path`] makes the layer-2 engine send it
++//! the frames of the front port, which can be undone at any time.
++//!
++//! Formats are in `l3fe_core.rs`. This file owns the table: it is the only
++//! writer, and keeps in memory what it wrote.
++//!
++//! Limits:
++//!
++//! - which fields an action holds is a setting of the whole table (its
++//!   layout), and the table holds either 2048 entries with actions of 192
++//!   bits or 1024 with actions of 384 bits. A translated IPv4 flow needs
++//!   more than 192 bits beside both addresses of the frame and the egress
++//!   interface: the driver starts with the table of 1024 entries and one
++//!   layout that carries everything it routes;
++//! - an entry never asks for the removal of a tunnel header, and never
++//!   sends to a CPU port a frame the classifier took out of its tunnel: a
++//!   malformed frame delivered to a CPU port can stop the queue manager;
++//! - a tunnel is looked for in the frames of the front port, the only ones
++//!   the engine is given;
++//! - nothing tells the sender of a packet too large for a tunnel: the
++//!   system limits the size of what it routes there, by the MSS of TCP for
++//!   one;
++//! - a bucket of the table has 16 ways and its overflow is not used: a
++//!   seventeenth flow of a bucket stays with the CPU;
++//! - entries do not age: whoever adds a flow removes it. The table has an
++//!   age per entry and a period, which the software in service sets to
++//!   hours; whether a frame that matches an entry refreshes its age is not
++//!   established. A flow can be given an age that is not the static one and
++//!   the period can be set, so that it can be watched: the ages read from
++//!   the table are part of the report.
++
++use core::fmt;
++
++use kernel::prelude::*;
++
++use crate::engine::Engine;
++use crate::l3fe_core::*;
++use crate::regs::*;
++
++/// Profile of the exact match table every frame is looked up with.
++const HASH_PROFILE: usize = 0;
++/// Profile of the packets taken out of a tunnel: flows only, and the first
++/// default action, which keeps the frame as it came.
++const HASH_PROFILE_TUNNEL: usize = 2;
++/// Next header of an IPv6 frame that carries an IPv4 packet.
++const IPPROTO_IPIP: u8 = 4;
++/// Buckets of the table at its largest.
++const BUCKETS: usize = 128;
++/// First egress interface handed out. Interface 0 is never used, so that
++/// no entry names it by accident.
++const IF_FIRST: usize = 1;
++
++/// The port profiles of the first stage: WAN side, LAN side, and the two
++/// the destination map names for frames the engine gets back.
++const PROFILES: [PortProfile; PORT_PROFILES] = [
++    PortProfile { lspid: PORT_L3_WAN, default_ldpid: PORT_L3_LAN, classifier: 0, special_set: 0 },
++    PortProfile { lspid: PORT_L3_LAN, default_ldpid: PORT_L3_WAN, classifier: 1, special_set: 1 },
++    PortProfile { lspid: PORT_L3_WAN, default_ldpid: PORT_L3_LAN, classifier: 0, special_set: 0 },
++    PortProfile { lspid: 0x1a, default_ldpid: PORT_L3_LAN, classifier: 0, special_set: 1 },
++];
++
++/// The tag a routed frame leaves with.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(crate) enum Out {
++    /// The one it came with, if any.
++    Unchanged,
++    /// This VLAN, in place of the tag it came with.
++    Vlan(u16),
++    /// Inside this tunnel.
++    Tunnel(u32),
++}
++
++/// A flow to route in hardware.
++#[derive(Clone, Copy)]
++pub(crate) struct FlowSpec {
++    /// [`MASK_ROUTE`] or [`MASK_FLOW`].
++    pub(crate) mask: u32,
++    pub(crate) tuple: Tuple,
++    /// The egress interface is chosen here, from `out`.
++    pub(crate) rewrite: Rewrite,
++    pub(crate) out: Out,
++    /// Age the entry starts with: [`HL_AGE_STATIC`] unless ageing is being
++    /// looked at.
++    pub(crate) age: u32,
++}
++
++impl FlowSpec {
++    /// Whether this is a flow, which a packet taken out of a tunnel may
++    /// match, sent to a CPU port.
++    fn to_cpu_flow(&self) -> bool {
++        self.mask == MASK_FLOW && matches!(self.rewrite.exit, Exit::Cpu(_))
++    }
++}
++
++struct Flow {
++    /// Name given by whoever added the flow; 0 for none.
++    cookie: u64,
++    spec: FlowSpec,
++    hash: Hash,
++    way: u32,
++    /// Egress interface taken for the flow.
++    interface: Option<usize>,
++}
++
++/// What an egress interface of the driver does.
++#[derive(Clone, Copy, PartialEq, Eq)]
++struct Interface {
++    vid: Option<u16>,
++    ldpid: Option<u32>,
++}
++
++impl Interface {
++    fn words(&self) -> [u32; EGRESS_IF_WORDS] {
++        egress_if(self.vid.map(u32::from), self.ldpid)
++    }
++}
++
++/// An IPv4-in-IPv6 tunnel.
++#[derive(Clone, Copy)]
++pub(crate) struct Tunnel {
++    pub(crate) local: [u8; 16],
++    pub(crate) remote: [u8; 16],
++    pub(crate) hop_limit: u8,
++    /// VLAN of the outer frame.
++    pub(crate) vid: Option<u16>,
++    /// Front port the tunnel leaves through.
++    pub(crate) port: u32,
++}
++
++/// What the driver knows of the engine.
++pub(crate) struct State {
++    /// The engine answered and is programmed.
++    ready: bool,
++    /// The frames of the front port go through it.
++    path: bool,
++    /// Groups the actions of the entries are made of.
++    groups: u32,
++    /// 1024 entries with actions of 384 bits, instead of 2048 of 192.
++    wide: bool,
++    /// Ways in use, by bucket.
++    ways: [u16; BUCKETS],
++    flows: KVec<Flow>,
++    /// The egress interfaces handed out and the flows that use each.
++    interfaces: [Interface; EGRESS_IFS as usize],
++    if_refs: [u16; EGRESS_IFS as usize],
++    tunnels: [Option<Tunnel>; TUNNELS as usize],
++}
++
++impl State {
++    pub(crate) const fn new() -> Self {
++        Self {
++            ready: false,
++            path: false,
++            groups: GROUPS_ROUTE,
++            wide: true,
++            ways: [0; BUCKETS],
++            flows: KVec::new(),
++            interfaces: [Interface { vid: None, ldpid: None }; EGRESS_IFS as usize],
++            if_refs: [0; EGRESS_IFS as usize],
++            tunnels: [None; TUNNELS as usize],
++        }
++    }
++
++    fn action_room(&self) -> usize {
++        if self.wide {
++            384
++        } else {
++            192
++        }
++    }
++
++    /// Whether the action names the front port. The egress interface does
++    /// otherwise.
++    fn action_has_destination(&self) -> bool {
++        self.groups & GROUP_DESTINATION != 0
++    }
++
++    /// The egress interface that does `what`: the one in use, else a free
++    /// one, which then has to be written.
++    fn interface(&self, what: &Interface) -> Result<(usize, bool)> {
++        let ifs = IF_FIRST..EGRESS_IFS as usize;
++        if let Some(i) = ifs
++            .clone()
++            .find(|&i| self.if_refs[i] != 0 && self.interfaces[i] == *what)
++        {
++            return Ok((i, false));
++        }
++        let i = ifs.into_iter().find(|&i| self.if_refs[i] == 0).ok_or(ENOSPC)?;
++        Ok((i, true))
++    }
++
++    fn tunnel_in_use(&self, n: u32) -> bool {
++        self.flows.iter().any(|f| f.spec.out == Out::Tunnel(n))
++    }
++}
++
++/// Age of way `way` among the two words of a bucket.
++fn age(words: &[u32; 2], way: u32) -> u32 {
++    (words[(way / 8) as usize] >> (4 * (way % 8))) & 0xf
++}
++
++fn set_age(words: &mut [u32; 2], way: u32, age: u32) {
++    let shift = 4 * (way % 8);
++    let w = &mut words[(way / 8) as usize];
++    *w = (*w & !(0xf << shift)) | age << shift;
++}
++
++impl Engine {
++    /// Whether the layer-3 engine may be accessed: out of reset and
++    /// powered. Any access to its registers stalls the bus otherwise.
++    fn l3_alive(&self) -> Result {
++        let soc = self.soc.as_ref().ok_or(ENODEV)?;
++        if soc.read(SOC_BLOCK_RESET)? & SOC_BLOCK_RESET_L3FE != 0
++            || soc.read(SOC_CONFIG)? & SOC_CONFIG_L3FE_PD != 0
++        {
++            return Err(ENODEV);
++        }
++        Ok(())
++    }
++
++    // ---- Memories of the exact match table ----
++    //
++    // `mem` is the memory, with `HL_SECOND_HALF` for the second half of a
++    // wide entry.
++
++    fn hl_write(&self, mem: u32, index: u32, words: &[u32]) -> Result {
++        for (i, w) in words.iter().enumerate() {
++            self.wr(L3FE_HL_DATA0 - 4 * i, *w)?;
++        }
++        self.wr(L3FE_HL_ACCESS, TBL_START | TBL_WRITE | mem | index)?;
++        self.tbl_wait(L3FE_HL_ACCESS)
++    }
++
++    fn hl_read(&self, mem: u32, index: u32, words: &mut [u32]) -> Result {
++        self.wr(L3FE_HL_ACCESS, TBL_START | mem | index)?;
++        self.tbl_wait(L3FE_HL_ACCESS)?;
++        for (i, w) in words.iter_mut().enumerate() {
++            *w = self.rd(L3FE_HL_DATA0 - 4 * i)?;
++        }
++        Ok(())
++    }
++
++    // ---- Initialisation ----
++
++    /// Programs the layer-3 engine from its reset state: every frame it is
++    /// handed then goes to CPU port 0 unchanged. Without this, or when it
++    /// fails, the engine is left alone and nothing may be sent through it.
++    pub(crate) fn l3_init(&self) -> Result {
++        let mut st = self.l3.lock();
++        st.ready = false;
++        self.l3_alive()?;
++        self.l3_init_stg0()?;
++        self.l3_init_classifier()?;
++        self.l3_init_hash(st.groups, st.wide)?;
++        st.ready = true;
++        Ok(())
++    }
++
++    fn l3_init_stg0(&self) -> Result {
++        self.rmw(L3FE_STG0_CTRL, stg0::CLEAR, stg0::set(PORT_PON))?;
++        self.wr(
++            L3FE_STG0_DEST_MAP,
++            stg0::dest_map([(PORT_PON, PROFILE_WAN), (PORT_L3_LAN, PROFILE_LAN), (PORT_L3_WAN, 2)], 3),
++        )?;
++        for (p, profile) in PROFILES.iter().enumerate() {
++            for (i, w) in profile.words().iter().enumerate() {
++                self.wr(l3fe_stg0_profile(p) + 4 * i, *w)?;
++            }
++        }
++        // The PON and its logical ports are the WAN side.
++        for port in 0..PORT_COUNT {
++            let wan = port == PORT_PON || port >= PORT_PON_LLID0;
++            let profile = if wan { PROFILE_WAN } else { PROFILE_LAN };
++            self.tbl_write(L3FE_STG0_PROFILE_IDX, port, &[profile])?;
++        }
++        self.wr(L3FE_REG_0D4, l3fe_reg_0d4(PORT_PON))?;
++        self.wr(L3FE_REG_0F4, L3FE_REG_0F4_VALUE)?;
++        self.wr(L3FE_REG_0F8, L3FE_REG_0F8_VALUE)
++    }
++
++    /// No rule: every frame takes the result of its profile, which sends it
++    /// to the exact match table. Each profile has two such results, the
++    /// second of which stays empty.
++    fn l3_init_classifier(&self) -> Result {
++        for (profile, ldpid) in [(PROFILE_WAN, PORT_L3_LAN), (PROFILE_LAN, PORT_L3_WAN)] {
++            let index = l3fe_cls_default(profile);
++            self.tbl_write(
++                L3FE_CLS_FIB,
++                index,
++                &classifier_default(ldpid, HASH_PROFILE as u32),
++            )?;
++            self.tbl_write(L3FE_CLS_FIB, index + 1, &[0; CLS_WORDS])?;
++        }
++        Ok(())
++    }
++
++    /// Empties the exact match table and programs its key masks, its
++    /// default actions and the profile.
++    fn l3_init_hash(&self, groups: u32, wide: bool) -> Result {
++        self.wr(L3FE_HL_MEM_INIT, L3FE_HL_MEM_INIT_START)?;
++        let mut polls = 0;
++        while self.rd(L3FE_HL_MEM_INIT)? & L3FE_HL_MEM_INIT_START != 0 {
++            polls += 1;
++            if polls > TBL_POLLS {
++                pr_err!("the exact match table does not clear its memories\n");
++                return Err(ETIMEDOUT);
++            }
++        }
++        self.wr(L3FE_HL_SIZE, if wide { 0 } else { L3FE_HL_SIZE_2048 })?;
++        self.wr(L3FE_HL_AGE_PERIOD, L3FE_HL_AGE_PERIOD_VALUE)?;
++
++        // A default action is 384 bits whatever the size of the table, and
++        // takes the same words in both halves. The first sends to CPU port
++        // 0 the frames no entry matches.
++        let defaults = [
++            (GROUPS_GENERIC, action_to_cpu(PORT_CPU0)),
++            (GROUPS_TYPE1, [0; ACTION_WORDS]),
++            (GROUPS_GENERIC, action_keep()),
++        ];
++        for (i, (groups, words)) in defaults.iter().enumerate() {
++            self.hl_write(HL_MEM_DEFAULT_ACTION, i as u32, &words[..6])?;
++            self.hl_write(HL_MEM_DEFAULT_ACTION | HL_SECOND_HALF, i as u32, &words[..6])?;
++            self.wr(l3fe_hl_default_groups(i), *groups)?;
++        }
++        for (i, mask) in MASKS.iter().enumerate() {
++            let words = mask.words();
++            self.hl_write(HL_MEM_KEY_MASK, i as u32, &words[..4])?;
++            self.hl_write(HL_MEM_KEY_MASK | HL_SECOND_HALF, i as u32, &words[4..])?;
++        }
++
++        self.wr(l3fe_hl_profile_groups(HASH_PROFILE), groups)?;
++        self.wr(l3fe_hl_profile_groups_type1(HASH_PROFILE), GROUPS_TYPE1)?;
++        self.wr(l3fe_hl_profile_masks_lo(HASH_PROFILE), u32::from_le_bytes(MASK_ORDER))?;
++        self.wr(l3fe_hl_profile_masks_hi(HASH_PROFILE), 0)?;
++        self.wr(
++            l3fe_hl_profile_ctrl(HASH_PROFILE),
++            l3fe_hl_profile_ctrl_value(KEY_MASKS as u32, [0, 0, 1, 1]),
++        )?;
++        self.wr(L3FE_HL_PROFILE14_GROUPS, GROUPS_GENERIC)?;
++        self.wr(L3FE_HL_REG_E84, L3FE_HL_REG_E84_VALUE)?;
++        self.wr(L3FE_HL_REG_E88, L3FE_HL_REG_E88_VALUE)?;
++
++        // Packets taken out of a tunnel: the same actions, one key mask.
++        self.wr(l3fe_hl_profile_groups(HASH_PROFILE_TUNNEL), groups)?;
++        self.wr(l3fe_hl_profile_groups_type1(HASH_PROFILE_TUNNEL), GROUPS_TYPE1)?;
++        self.wr(l3fe_hl_profile_masks_lo(HASH_PROFILE_TUNNEL), MASK_FLOW)?;
++        self.wr(l3fe_hl_profile_masks_hi(HASH_PROFILE_TUNNEL), 0)?;
++        self.wr(
++            l3fe_hl_profile_ctrl(HASH_PROFILE_TUNNEL),
++            l3fe_hl_profile_ctrl_value(1, [0, 0, 1, 1]),
++        )
++    }
++
++    // ---- Path ----
++
++    /// Sends the frames of the front port through the layer-3 engine, or
++    /// straight to the CPU port again. Flows stay in the table either way.
++    pub(crate) fn l3_set_path(&self, on: bool) -> Result {
++        let mut st = self.l3.lock();
++        if on {
++            if !st.ready {
++                return Err(ENODEV);
++            }
++            self.l3_alive()?;
++        }
++        self.set_l3_path(on)?;
++        st.path = on;
++        Ok(())
++    }
++
++    /// Egress interface of tunnel `n`: the VLAN of the outer frame, and the
++    /// port when the actions do not name it.
++    fn l3_write_tunnel_if(&self, st: &State, n: u32) -> Result {
++        let words = match &st.tunnels[n as usize] {
++            None => [0; EGRESS_IF_WORDS],
++            Some(t) => Interface {
++                vid: t.vid,
++                ldpid: (!st.action_has_destination()).then_some(t.port),
++            }
++            .words(),
++        };
++        self.tbl_write(L3FE_EGRESS_IF, EGRESS_IFS + n, &words)
++    }
++
++    /// Chooses the fields an action holds and the size of the table. Only
++    /// while the table is empty: the layout is not a property of an entry.
++    pub(crate) fn l3_configure(&self, groups: u32, wide: bool) -> Result {
++        /// Groups whose fields are known.
++        const KNOWN: u32 = 0xced2e;
++        let mut st = self.l3.lock();
++        if !st.flows.is_empty() {
++            return Err(EBUSY);
++        }
++        if groups & !KNOWN != 0
++            || groups & GROUPS_REQUIRED != GROUPS_REQUIRED
++            || action_bits(groups) > if wide { 384 } else { 192 }
++        {
++            return Err(EINVAL);
++        }
++        if st.ready {
++            self.l3_alive()?;
++            st.ready = false;
++            self.l3_init_hash(groups, wide)?;
++            st.ready = true;
++        }
++        st.groups = groups;
++        st.wide = wide;
++        st.ways = [0; BUCKETS];
++        if st.ready {
++            for n in 0..TUNNELS {
++                if st.tunnels[n as usize].is_some() {
++                    self.l3_write_tunnel_if(&st, n)?;
++                }
++            }
++        }
++        Ok(())
++    }
++
++    /// Sets the period of the ageing of entries, in seconds.
++    pub(crate) fn l3_set_age_period(&self, seconds: u32) -> Result {
++        let st = self.l3.lock();
++        if !st.ready {
++            return Err(ENODEV);
++        }
++        if seconds == 0 || seconds > L3FE_HL_AGE_PERIOD_MAX / L3FE_HL_AGE_PERIOD_SECOND {
++            return Err(EINVAL);
++        }
++        self.l3_alive()?;
++        self.wr(L3FE_HL_AGE_PERIOD, seconds * L3FE_HL_AGE_PERIOD_SECOND)
++    }
++
++    // ---- Tunnels ----
++
++    /// Describes IPv4-in-IPv6 tunnel `n`, or removes it.
++    pub(crate) fn l3_set_tunnel(&self, n: u32, tunnel: Option<Tunnel>) -> Result {
++        let mut st = self.l3.lock();
++        if n >= TUNNELS {
++            return Err(EINVAL);
++        }
++        if !st.ready {
++            return Err(ENODEV);
++        }
++        if st.tunnel_in_use(n) || (tunnel.is_some() && st.flows.iter().any(|f| f.spec.to_cpu_flow())) {
++            return Err(EBUSY);
++        }
++        self.l3_alive()?;
++        // The rule that takes the frames of the tunnel out of it is among
++        // those of the LAN profile, which the frames of the front port get.
++        let rule = PROFILE_LAN * L3FE_CLS_RULES_PER_PROFILE + n;
++        let fib = l3fe_cls_rule_fib(rule);
++        // A rule goes away key first, and comes results first.
++        if st.tunnels[n as usize].is_some() || tunnel.is_none() {
++            self.tbl_write(L3FE_CLS_KEY, rule, &[0; CLS_KEY_WORDS])?;
++            self.tbl_write(L3FE_CLS_FIB, fib, &[0; CLS_WORDS])?;
++            self.tbl_write(L3FE_CLS_FIB, fib + 1, &[0; CLS_WORDS])?;
++        }
++        let words = match &tunnel {
++            Some(t) => crate::l3fe_core::tunnel(&t.local, &t.remote, t.hop_limit),
++            None => [0; TUNNEL_WORDS],
++        };
++        self.tbl_write(L3FE_TUNNEL, n, &words)?;
++        st.tunnels[n as usize] = tunnel;
++        self.l3_write_tunnel_if(&st, n)?;
++        if let Some(t) = &st.tunnels[n as usize] {
++            self.tbl_write(
++                L3FE_CLS_FIB,
++                fib,
++                &classifier_removal(PORT_L3_WAN, HASH_PROFILE_TUNNEL as u32, EGRESS_IFS + n),
++            )?;
++            self.tbl_write(L3FE_CLS_FIB, fib + 1, &[0; CLS_WORDS])?;
++            self.tbl_write(L3FE_CLS_KEY, rule, &classifier_key_v6(&t.local, IPPROTO_IPIP))?;
++        }
++        Ok(())
++    }
++
++    // ---- Flows ----
++
++    /// Adds a flow under the name `cookie`.
++    ///
++    /// `EOPNOTSUPP` says that the hardware, or what is established of it,
++    /// cannot carry the flow; `EEXIST` that the table holds a flow it could
++    /// not tell from this one; `ENOSPC` that its bucket is full.
++    pub(crate) fn l3_flow_add(&self, cookie: u64, spec: &FlowSpec) -> Result {
++        let mut st = self.l3.lock();
++        if !st.ready {
++            return Err(ENODEV);
++        }
++        if spec.mask != MASK_ROUTE && spec.mask != MASK_FLOW {
++            return Err(EOPNOTSUPP);
++        }
++        if spec.age == 0 || spec.age > HL_AGE_STATIC {
++            return Err(EINVAL);
++        }
++        // Frames to a front port are stored in the forwarding pool.
++        if matches!(spec.rewrite.exit, Exit::Port(_)) && self.fwd_buffers() == 0 {
++            return Err(EOPNOTSUPP);
++        }
++        // A packet taken out of a tunnel is looked up among the flows, and
++        // must not reach a CPU port.
++        if spec.to_cpu_flow() && st.tunnels.iter().any(|t| t.is_some()) {
++            return Err(EOPNOTSUPP);
++        }
++
++        let hash = hash(spec.mask, &spec.tuple, st.wide);
++        if st.flows.iter().any(|f| f.hash == hash) {
++            return Err(EEXIST);
++        }
++
++        // The egress interface: the one of the tunnel, else one that gives
++        // the frame its tag, and its port when the action cannot.
++        let by_interface = match spec.rewrite.exit {
++            Exit::Port(port) if !st.action_has_destination() => Some(port),
++            _ => None,
++        };
++        let mut rewrite = spec.rewrite;
++        let mut interface = None;
++        rewrite.egress_if = match spec.out {
++            Out::Tunnel(n) => {
++                if n >= TUNNELS || st.tunnels[n as usize].is_none() {
++                    return Err(ENOENT);
++                }
++                Some(EGRESS_IFS + n)
++            }
++            Out::Vlan(vid) if vid == 0 || vid > 4094 => return Err(EINVAL),
++            out => {
++                let what = Interface {
++                    vid: match out {
++                        Out::Vlan(vid) => Some(vid),
++                        _ => None,
++                    },
++                    ldpid: by_interface,
++                };
++                if what.vid.is_none() && what.ldpid.is_none() {
++                    None
++                } else {
++                    let (i, new) = st.interface(&what)?;
++                    interface = Some((i, what, new));
++                    Some(i as u32)
++                }
++            }
++        };
++        let action = route_action(st.groups, spec.mask, &rewrite).map_err(|missing| {
++            pr_debug!("flow needs action groups {:#x} beside {:#x}\n", missing, st.groups);
++            EOPNOTSUPP
++        })?;
++        st.flows.reserve(1, GFP_KERNEL)?;
++
++        self.l3_alive()?;
++        let bucket = hash.bucket;
++        let mut ages = [0u32; 2];
++        self.hl_read(HL_MEM_AGE, bucket, &mut ages)?;
++        let way = (0..WAYS)
++            .find(|&w| st.ways[bucket as usize] >> w & 1 == 0 && age(&ages, w) == 0)
++            .ok_or(ENOSPC)?;
++
++        if let Some((i, what, true)) = &interface {
++            self.tbl_write(L3FE_EGRESS_IF, *i as u32, &what.words())?;
++        }
++        // The signature, the action, then the age, which makes the entry
++        // valid.
++        let index = bucket * WAYS + way;
++        self.hl_write(HL_MEM_HASH, index, &[hash.signature])?;
++        self.hl_write(HL_MEM_ACTION, index, &action[..6])?;
++        if st.wide {
++            self.hl_write(HL_MEM_ACTION | HL_SECOND_HALF, index, &action[6..])?;
++        }
++        self.hl_read(HL_MEM_AGE, bucket, &mut ages)?;
++        set_age(&mut ages, way, spec.age);
++        self.hl_write(HL_MEM_AGE, bucket, &ages)?;
++
++        st.ways[bucket as usize] |= 1 << way;
++        let interface = interface.map(|(i, what, _)| {
++            st.interfaces[i] = what;
++            st.if_refs[i] += 1;
++            i
++        });
++        let flow = Flow {
++            cookie,
++            spec: FlowSpec { rewrite, ..*spec },
++            hash,
++            way,
++            interface,
++        };
++        // Room was reserved above.
++        st.flows.push_within_capacity(flow).map_err(|_| ENOMEM)
++    }
++
++    /// Removes flow `pos` of the list: its age goes to zero.
++    fn l3_flow_remove(&self, st: &mut State, pos: usize) -> Result {
++        let (bucket, way, interface) = {
++            let f = &st.flows[pos];
++            (f.hash.bucket, f.way, f.interface)
++        };
++        self.l3_alive()?;
++        let mut ages = [0u32; 2];
++        self.hl_read(HL_MEM_AGE, bucket, &mut ages)?;
++        set_age(&mut ages, way, 0);
++        self.hl_write(HL_MEM_AGE, bucket, &ages)?;
++        st.ways[bucket as usize] &= !(1 << way);
++        if let Some(i) = interface {
++            st.if_refs[i] -= 1;
++            if st.if_refs[i] == 0 {
++                self.tbl_write(L3FE_EGRESS_IF, i as u32, &[0; EGRESS_IF_WORDS])?;
++            }
++        }
++        st.flows.remove(pos).map(|_| ()).map_err(|_| EINVAL)
++    }
++
++    /// Removes the flow of this key.
++    pub(crate) fn l3_flow_del_key(&self, mask: u32, tuple: &Tuple) -> Result {
++        let mut st = self.l3.lock();
++        let hash = hash(mask, tuple, st.wide);
++        let pos = st.flows.iter().position(|f| f.hash == hash).ok_or(ENOENT)?;
++        self.l3_flow_remove(&mut st, pos)
++    }
++
++    /// Removes every flow, or with `all` unset those that were added under
++    /// a name: the flows of a flow table, not those added by hand.
++    pub(crate) fn l3_flush(&self, all: bool) -> Result {
++        let mut st = self.l3.lock();
++        while let Some(pos) = st.flows.iter().rposition(|f| all || f.cookie != 0) {
++            self.l3_flow_remove(&mut st, pos)?;
++        }
++        Ok(())
++    }
++
++    // ---- Reports ----
++
++    /// Writes the state of the engine and its flows.
++    pub(crate) fn l3_show(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        let st = self.l3.lock();
++        writeln!(
++            f,
++            "engine {}, path {}",
++            if st.ready { "ready" } else { "unavailable" },
++            if st.path { "l3" } else { "cpu" }
++        )?;
++        writeln!(
++            f,
++            "layout groups {:#x} ({} of {} bits), {} entries",
++            st.groups,
++            action_bits(st.groups),
++            st.action_room(),
++            if st.wide { 1024 } else { 2048 }
++        )?;
++        writeln!(f, "forwarding pool {} buffers", self.fwd_buffers())?;
++        for (n, t) in st.tunnels.iter().enumerate() {
++            if let Some(t) = t {
++                write!(
++                    f,
++                    "tunnel {} local {} remote {} hoplimit {}",
++                    n,
++                    Addr(&t.local, true),
++                    Addr(&t.remote, true),
++                    t.hop_limit
++                )?;
++                if let Some(vid) = t.vid {
++                    write!(f, " vlan {}", vid)?;
++                }
++                writeln!(f, " interface {}", EGRESS_IFS + n as u32)?;
++            }
++        }
++        for i in IF_FIRST..EGRESS_IFS as usize {
++            if st.if_refs[i] != 0 {
++                write!(f, "interface {}", i)?;
++                if let Some(vid) = st.interfaces[i].vid {
++                    write!(f, " vlan {}", vid)?;
++                }
++                if let Some(port) = st.interfaces[i].ldpid {
++                    write!(f, " port {}", port)?;
++                }
++                writeln!(f, " flows {}", st.if_refs[i])?;
++            }
++        }
++        let readable = st.ready && self.l3_alive().is_ok();
++        for flow in st.flows.iter() {
++            let t = &flow.spec.tuple;
++            let r = &flow.spec.rewrite;
++            write!(f, "flow {} dst {}", flow.hash.bucket * WAYS + flow.way, Addr(&t.dst, t.v6))?;
++            if flow.spec.mask == MASK_FLOW {
++                write!(
++                    f,
++                    " src {} proto {} sport {} dport {}",
++                    Addr(&t.src, t.v6),
++                    t.proto,
++                    t.sport,
++                    t.dport
++                )?;
++            }
++            if let Some(m) = &r.mac_da {
++                write!(
++                    f,
++                    " nh {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
++                    m[0], m[1], m[2], m[3], m[4], m[5]
++                )?;
++            }
++            if let Some(m) = &r.mac_sa {
++                write!(
++                    f,
++                    " sa {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
++                    m[0], m[1], m[2], m[3], m[4], m[5]
++                )?;
++            }
++            match flow.spec.out {
++                Out::Unchanged => {}
++                Out::Vlan(vid) => write!(f, " vlan {}", vid)?,
++                Out::Tunnel(n) => write!(f, " tunnel {}", n)?,
++            }
++            if let Some(ip) = &r.snat_ip {
++                write!(f, " snat {}", Addr(&v4(*ip), false))?;
++            }
++            if let Some(port) = r.snat_port {
++                write!(f, " snat-port {}", port)?;
++            }
++            if let Some(ip) = &r.dnat_ip {
++                write!(f, " dnat {}", Addr(&v4(*ip), false))?;
++            }
++            if let Some(port) = r.dnat_port {
++                write!(f, " dnat-port {}", port)?;
++            }
++            match r.exit {
++                Exit::Port(p) => write!(f, " to port {}", p)?,
++                Exit::Cpu(p) => write!(f, " to cpu {}", p - PORT_CPU0)?,
++            }
++            if flow.cookie != 0 {
++                write!(f, " cookie {:#x}", flow.cookie)?;
++            }
++            // What the table holds now.
++            let mut ages = [0u32; 2];
++            if readable && self.hl_read(HL_MEM_AGE, flow.hash.bucket, &mut ages).is_ok() {
++                write!(f, " age {}", age(&ages, flow.way))?;
++            }
++            writeln!(f)?;
++        }
++        Ok(())
++    }
++
++    /// Writes the counters that tell where routed frames are lost.
++    pub(crate) fn l3_show_counters(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        let st = self.l3.lock();
++        writeln!(f, "queue manager: {} frames in, {} out, {} dropped for lack of a buffer, {} dropped by the engines",
++            self.counter(QM_RX_PKT_CNT),
++            self.counter(QM_TX_PKT_CNT),
++            self.counter(QM_NO_BUF_DROP_CNT),
++            self.counter(QM_FE_DROP_CNT)
++        )?;
++        let m = qm_eq_monitor(crate::engine::FWD_POOL);
++        writeln!(
++            f,
++            "forwarding pool: {:#010x} {:#010x} {:#010x}",
++            self.counter(m),
++            self.counter(m + 4),
++            self.counter(m + 8)
++        )?;
++        if !st.ready || self.l3_alive().is_err() {
++            return writeln!(f, "layer-3 engine unavailable");
++        }
++        for cause in 0..L3FE_DROP_CAUSES {
++            let n = self
++                .wr(L3FE_DROP_PKT, TBL_START | cause)
++                .and_then(|()| self.tbl_wait(L3FE_DROP_PKT))
++                .and_then(|()| self.rd(L3FE_DROP_PKT_LO))
++                .unwrap_or(0);
++            if n != 0 {
++                writeln!(f, "layer-3 drop cause {}: {} frames", cause, n)?;
++            }
++        }
++        Ok(())
++    }
++}
++
++/// An address of a [`Tuple`], for display.
++struct Addr<'a>(&'a [u8; 16], bool);
++
++impl fmt::Display for Addr<'_> {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        let a = self.0;
++        if self.1 {
++            fmt::Display::fmt(&core::net::Ipv6Addr::from(*a), f)
++        } else {
++            write!(f, "{}.{}.{}.{}", a[12], a[13], a[14], a[15])
++        }
++    }
++}
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
+new file mode 100644
+index 000000000..d47b337a8
+--- /dev/null
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
+@@ -0,0 +1,225 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! Text commands for the layer-3 engine, for whoever routes by hand: the
++//! path of the front port, the layout of the actions, tunnels and flows.
++//!
++//! One command per line, made of words:
++//!
++//! ```text
++//! path l3|cpu
++//! layout wide|narrow|<groups> [wide]
++//! ageing <seconds>
++//! tunnel <n> local <address> remote <address> [hoplimit <n>] [vlan <vid>]
++//! tunnel <n> off
++//! add dst <address> [src <address> proto tcp|udp|<n> [sport <n> dport <n>]]
++//!     [nh <mac>] [sa <mac>] [vlan <vid> | tunnel <n>]
++//!     [snat <address>] [snat-port <n>] [dnat <address>] [dnat-port <n>]
++//!     [to port|cpu] [age <n>]
++//! del dst <address> [src <address> proto tcp|udp|<n> [sport <n> dport <n>]]
++//! flush
++//! ```
++//!
++//! A flow without `src` matches every frame for the destination address; with
++//! it, the frames of one connection. `nh` is the station the frames are
++//! sent to and `sa` the address they are sent from. They leave through the
++//! front port they came from unless `to cpu` sends them, rewritten, to the
++//! CPU port, which shows what the hardware did to them and takes a layout
++//! with a destination.
++//!
++//! `layout wide` is the table of 1024 entries with the layout the driver
++//! starts with, `layout narrow` the table of 2048 entries with a layout
++//! that routes and translates nothing. `age` gives an entry another age
++//! than the static one, 15, and `ageing` sets the period of the table: the
++//! age the report shows then tells what the hardware does with it.
++
++use kernel::prelude::*;
++
++use crate::engine::Engine;
++use crate::l3fe::{FlowSpec, Out, Tunnel};
++use crate::l3fe_core::{
++    v4, Exit, Rewrite, Tuple, GROUPS_ROUTE, GROUPS_ROUTE_NARROW, MASK_FLOW, MASK_ROUTE,
++};
++use crate::regs::{HL_AGE_STATIC, PORT_CPU0};
++
++type Words<'a> = core::str::SplitAsciiWhitespace<'a>;
++
++fn number(word: Option<&str>) -> Result<u32> {
++    let w = word.ok_or(EINVAL)?;
++    match w.strip_prefix("0x") {
++        Some(hex) => u32::from_str_radix(hex, 16),
++        None => w.parse(),
++    }
++    .map_err(|_| EINVAL)
++}
++
++fn port(word: Option<&str>) -> Result<u16> {
++    u16::try_from(number(word)?).map_err(|_| EINVAL)
++}
++
++/// An address as the 16 bytes of a tuple, and whether it is IPv6.
++fn address(word: Option<&str>) -> Result<([u8; 16], bool)> {
++    match word.ok_or(EINVAL)?.parse().map_err(|_| EINVAL)? {
++        core::net::IpAddr::V4(a) => Ok((v4(a.octets()), false)),
++        core::net::IpAddr::V6(a) => Ok((a.octets(), true)),
++    }
++}
++
++fn address6(word: Option<&str>) -> Result<[u8; 16]> {
++    match address(word)? {
++        (a, true) => Ok(a),
++        _ => Err(EINVAL),
++    }
++}
++
++fn mac(word: Option<&str>) -> Result<[u8; 6]> {
++    let mut m = [0u8; 6];
++    let mut bytes = word.ok_or(EINVAL)?.split(':');
++    for b in m.iter_mut() {
++        *b = u8::from_str_radix(bytes.next().ok_or(EINVAL)?, 16).map_err(|_| EINVAL)?;
++    }
++    match bytes.next() {
++        None => Ok(m),
++        Some(_) => Err(EINVAL),
++    }
++}
++
++fn flow(ne: &Engine, mut words: Words<'_>) -> Result<FlowSpec> {
++    let (front, cpu) = ne.l3_port().ok_or(EOPNOTSUPP)?;
++    let mut dst = None;
++    let mut src = None;
++    let mut tuple = Tuple {
++        v6: false,
++        dst: [0; 16],
++        src: [0; 16],
++        proto: 0,
++        sport: 0,
++        dport: 0,
++    };
++    let mut rewrite = Rewrite::to(Exit::Port(front));
++    let mut out = Out::Unchanged;
++    let mut age = HL_AGE_STATIC;
++    while let Some(key) = words.next() {
++        let value = words.next();
++        match key {
++            "age" => age = number(value)?,
++            "dst" => dst = Some(address(value)?),
++            "src" => src = Some(address(value)?),
++            "proto" => {
++                tuple.proto = match value {
++                    Some("tcp") => 6,
++                    Some("udp") => 17,
++                    _ => u8::try_from(number(value)?).map_err(|_| EINVAL)?,
++                }
++            }
++            "sport" => tuple.sport = port(value)?,
++            "dport" => tuple.dport = port(value)?,
++            "nh" => rewrite.mac_da = Some(mac(value)?),
++            "sa" => rewrite.mac_sa = Some(mac(value)?),
++            "vlan" => out = Out::Vlan(port(value)?),
++            "tunnel" => out = Out::Tunnel(number(value)?),
++            "snat" => match address(value)? {
++                (a, false) => rewrite.snat_ip = Some([a[12], a[13], a[14], a[15]]),
++                _ => return Err(EINVAL),
++            },
++            "snat-port" => rewrite.snat_port = Some(port(value)?),
++            "dnat" => match address(value)? {
++                (a, false) => rewrite.dnat_ip = Some([a[12], a[13], a[14], a[15]]),
++                _ => return Err(EINVAL),
++            },
++            "dnat-port" => rewrite.dnat_port = Some(port(value)?),
++            "to" => {
++                rewrite.exit = match value {
++                    Some("port") => Exit::Port(front),
++                    Some("cpu") => Exit::Cpu(PORT_CPU0 + cpu),
++                    _ => return Err(EINVAL),
++                }
++            }
++            _ => return Err(EINVAL),
++        }
++    }
++    let (dst, v6) = dst.ok_or(EINVAL)?;
++    tuple.dst = dst;
++    tuple.v6 = v6;
++    let mask = match src {
++        None => MASK_ROUTE,
++        Some((src, src_v6)) if src_v6 == v6 => {
++            tuple.src = src;
++            MASK_FLOW
++        }
++        Some(_) => return Err(EINVAL),
++    };
++    // Address translation is IPv4.
++    if v6
++        && (rewrite.snat_ip.is_some()
++            || rewrite.snat_port.is_some()
++            || rewrite.dnat_ip.is_some()
++            || rewrite.dnat_port.is_some())
++    {
++        return Err(EINVAL);
++    }
++    Ok(FlowSpec {
++        mask,
++        tuple,
++        rewrite,
++        out,
++        age,
++    })
++}
++
++fn tunnel(ne: &Engine, mut words: Words<'_>) -> Result {
++    let (front, _) = ne.l3_port().ok_or(EOPNOTSUPP)?;
++    let n = number(words.next())?;
++    let mut local = None;
++    let mut remote = None;
++    let mut hop_limit = 64;
++    let mut vid = None;
++    while let Some(key) = words.next() {
++        match key {
++            "off" => return ne.l3_set_tunnel(n, None),
++            "local" => local = Some(address6(words.next())?),
++            "remote" => remote = Some(address6(words.next())?),
++            "hoplimit" => hop_limit = u8::try_from(number(words.next())?).map_err(|_| EINVAL)?,
++            "vlan" => vid = Some(port(words.next())?),
++            _ => return Err(EINVAL),
++        }
++    }
++    let (local, remote) = local.zip(remote).ok_or(EINVAL)?;
++    ne.l3_set_tunnel(
++        n,
++        Some(Tunnel {
++            local,
++            remote,
++            hop_limit,
++            vid,
++            port: front,
++        }),
++    )
++}
++
++/// Runs one command.
++pub(crate) fn command(ne: &Engine, line: &str) -> Result {
++    let mut words = line.split_ascii_whitespace();
++    match words.next().ok_or(EINVAL)? {
++        "path" => match words.next() {
++            Some("l3") => ne.l3_set_path(true),
++            Some("cpu") => ne.l3_set_path(false),
++            _ => Err(EINVAL),
++        },
++        "layout" => match (words.next(), words.next()) {
++            (Some("wide"), None) => ne.l3_configure(GROUPS_ROUTE, true),
++            (Some("narrow"), None) => ne.l3_configure(GROUPS_ROUTE_NARROW, false),
++            (groups, None) => ne.l3_configure(number(groups)?, false),
++            (groups, Some("wide")) => ne.l3_configure(number(groups)?, true),
++            _ => Err(EINVAL),
++        },
++        "ageing" => ne.l3_set_age_period(number(words.next())?),
++        "tunnel" => tunnel(ne, words),
++        "add" => ne.l3_flow_add(0, &flow(ne, words)?),
++        "del" => {
++            let spec = flow(ne, words)?;
++            ne.l3_flow_del_key(spec.mask, &spec.tuple)
++        }
++        "flush" => ne.l3_flush(true),
++        _ => Err(EINVAL),
++    }
++}
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+index 8cf6ee0f3..6c6a3543f 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+@@ -25,11 +25,17 @@
+ //! `epon_core.rs` for the rules that keep it silent and `pon.rs` for its
+ //! control interface.
+ //!
++//! The layer-3 engine of the SoC can route between the VLANs of one front
++//! port without the CPU: see `l3fe.rs`. It is programmed at probe and left
++//! out of the path of every frame; `l3_path=1` on the command line of the
++//! kernel, or the `l3fe` file of the driver in debugfs, puts it in.
++//!
+ //! The register descriptions this driver follows are those of the open
+ //! CA8271A register map; the frame formats on the CPU side (receive
+ //! descriptor, CPU tag, transmit descriptor and header block) are described
+ //! there too.
+ 
++use kernel::debugfs;
+ use kernel::device::property::FwNode;
+ use kernel::io::mem::DevresIoMem;
+ use kernel::net::dev::{Registration, Syscon};
+@@ -38,10 +44,14 @@
+ use kernel::sync::aref::ARef;
+ use kernel::sync::Arc;
+ use kernel::time::{delay::fsleep, Delta};
++use kernel::uaccess::UserSliceReader;
+ use kernel::{device, platform};
+ 
+ mod engine;
+ mod epon_core;
++mod l3fe;
++mod l3fe_core;
++mod l3fe_ctl;
+ mod pon;
+ mod port;
+ mod regs;
+@@ -56,9 +66,59 @@
+ /// Block resets of the engine, in release order.
+ const RESETS: [&CStr; 7] = [c"ni", c"l2fe", c"l2tm", c"l3fe", c"tqm", c"dma", c"fbm"];
+ 
++/// The files of the driver in debugfs.
++struct Debug {
++    _l3fe: Pin<KBox<debugfs::File<Arc<Engine>>>>,
++    _counters: Pin<KBox<debugfs::File<Arc<Engine>>>>,
++    _dir: debugfs::Dir,
++}
++
++/// Longest text one write to the command file may bring.
++const COMMAND_MAX: usize = 512;
++
++impl Debug {
++    /// `l3fe` shows the state of the layer-3 engine and takes the commands
++    /// of `l3fe_ctl.rs`; `l3fe_counters` tells where routed frames are lost.
++    fn new(engine: &Arc<Engine>) -> Result<Self> {
++        let dir = debugfs::Dir::new(c"saturn_ne");
++        let l3fe = KBox::pin_init(
++            dir.read_write_callback_file(
++                c"l3fe",
++                engine.clone(),
++                &|ne: &Arc<Engine>, f: &mut kernel::fmt::Formatter<'_>| ne.l3_show(f),
++                &|ne: &Arc<Engine>, reader: &mut UserSliceReader| {
++                    let mut text = [0u8; COMMAND_MAX];
++                    let text = text.get_mut(..reader.len()).ok_or(E2BIG)?;
++                    reader.read_slice(text)?;
++                    let text = core::str::from_utf8(text).map_err(|_| EINVAL)?;
++                    for line in text.lines().filter(|l| !l.trim().is_empty()) {
++                        l3fe_ctl::command(ne, line)?;
++                    }
++                    Ok(())
++                },
++            ),
++            GFP_KERNEL,
++        )?;
++        let counters = KBox::pin_init(
++            dir.read_callback_file(
++                c"l3fe_counters",
++                engine.clone(),
++                &|ne: &Arc<Engine>, f: &mut kernel::fmt::Formatter<'_>| ne.l3_show_counters(f),
++            ),
++            GFP_KERNEL,
++        )?;
++        Ok(Self {
++            _l3fe: l3fe,
++            _counters: counters,
++            _dir: dir,
++        })
++    }
++}
++
+ /// A bound network engine. The ports go first, then the control of the PON,
+ /// which closes it.
+ struct SaturnNe {
++    _debug: Debug,
+     _ports: KVec<Registration<Port>>,
+     _pon: Option<PonControl>,
+     _engine: Arc<Engine>,
+@@ -324,11 +384,21 @@ fn probe(pdev: &platform::Device<device::Core<'_>>) -> Result<SaturnNe> {
+         .ok_or(ENODEV)?
+         .iomap_sized::<NE_SIZE>()?
+         .into_devres()?;
++    let soc = Syscon::from_phandle(dev, c"cortina,syscon")?;
+     let fwd_buffers = module_parameters::fwd_buffers.value() as usize;
+-    let engine = Arc::pin_init(Engine::new(dev, io, fwd_buffers)?, GFP_KERNEL)?;
++    let engine = Arc::pin_init(Engine::new(dev, io, soc, fwd_buffers)?, GFP_KERNEL)?;
+     engine.init().inspect_err(|e| {
+         dev_err!(dev, "engine initialisation failed: {:?}\n", e);
+     })?;
++    // The CPU path does not need the layer-3 engine.
++    match engine.l3_init() {
++        Ok(()) => dev_info!(
++            dev,
++            "layer-3 engine ready, forwarding pool of {} buffers\n",
++            engine.fwd_buffers()
++        ),
++        Err(e) => dev_warn!(dev, "layer-3 engine not available ({:?})\n", e),
++    }
+ 
+     let mut ports = KVec::new();
+     let mut pon = None;
+@@ -336,6 +406,7 @@ fn probe(pdev: &platform::Device<device::Core<'_>>) -> Result<SaturnNe> {
+     let Some(list) = root.get_child_by_name(c"ethernet-ports") else {
+         dev_warn!(dev, "no port described\n");
+         return Ok(SaturnNe {
++            _debug: Debug::new(&engine)?,
+             _ports: ports,
+             _pon: pon,
+             _engine: engine,
+@@ -380,7 +451,14 @@ fn probe(pdev: &platform::Device<device::Core<'_>>) -> Result<SaturnNe> {
+         ports.push(Port::register(dev, engine.clone(), cfg)?, GFP_KERNEL)?;
+     }
+ 
++    if module_parameters::l3_path.value() {
++        if let Err(e) = engine.l3_set_path(true) {
++            dev_warn!(dev, "frames are not sent through the layer-3 engine ({:?})\n", e);
++        }
++    }
++
+     Ok(SaturnNe {
++        _debug: Debug::new(&engine)?,
+         _ports: ports,
+         _pon: pon,
+         _engine: engine,
+@@ -410,5 +488,9 @@ fn probe<'bound>(
+             default: 1024,
+             description: "Buffers of 2048 bytes for the frames forwarded between front ports; 0 for none",
+         },
++        l3_path: bool {
++            default: false,
++            description: "Send the frames of the front port through the layer-3 engine",
++        },
+     },
+ }

@@ -1,0 +1,401 @@
+From 85d8a9165c533ad0cb6b966703aa31a2ef1b0c2c Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 19 Dec 2026 23:44:50 +0100
+Subject: [PATCH 35/37] net: ethernet: cortina: add a hardware-managed pool for
+ forwarded frames
+
+The queue manager also carries the frames the layer-3 engine sends from
+one front port to another, which never reach the CPU. Stored in the pools
+of the CPU ports, which software refills, such frames leave with the
+right length and a stale body as soon as they follow one another closely.
+
+Give destination ports 8 to 15, those that lead to the front ports, a
+pool profile of their own with one pool the hardware manages: a
+contiguous zone it cuts into buffers of 2048 bytes itself. The pool is
+described with the others, before the configuration is loaded and
+reception enabled. Its size is the fwd_buffers parameter, 1024 buffers by
+default: a pool of a few tens of buffers drops frames under TCP. Without
+the memory, or with fwd_buffers=0, the engine works as before and has no
+pool.
+
+Name the registers of the pool, and those of the layer-3 engine and of
+the system controller that the next changes use.
+
+---
+ .../net/ethernet/cortina/saturn_ne/engine.rs  |  76 ++++++++-
+ .../net/ethernet/cortina/saturn_ne/regs.rs    | 149 +++++++++++++++++-
+ .../ethernet/cortina/saturn_ne/saturn_ne.rs   |   9 +-
+ 3 files changed, 228 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/engine.rs b/drivers/net/ethernet/cortina/saturn_ne/engine.rs
+index 8a11c2419..9426f67c5 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/engine.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/engine.rs
+@@ -22,6 +22,12 @@
+ //! put in the flooding group and each is only allowed to reach the other.
+ //! Frames sent by the CPU carry a tag that names the egress port and bypass
+ //! the forwarding decision.
++//!
++//! The queue manager also carries the frames the layer-3 engine sends from
++//! one front port to another, which never reach the CPU. Those need a
++//! buffer pool of their own, managed by the hardware: stored in the pools of
++//! the CPU ports, which software refills, such frames leave with the right
++//! length and a stale body as soon as they follow one another closely.
+ 
+ use kernel::device;
+ use kernel::io::mem::DevresIoMem;
+@@ -42,6 +48,22 @@
+ const POOLS: usize = 2;
+ /// First buffer identifier of each pool.
+ const POOL_BID_START: [u32; POOLS] = [256, 1024];
++/// Pool of the frames forwarded between front ports, the pool profile that
++/// names it and its first buffer identifier.
++const FWD_POOL: u32 = 4;
++const FWD_POOL_PROFILE: usize = 2;
++const FWD_POOL_BID_START: u32 = 2000;
++/// Largest number of buffers the forwarding pool may be given.
++const FWD_POOL_MAX: usize = 8192;
++/// Buffer identifiers the queue manager has in all.
++const BID_COUNT: u32 = 0x4000;
++
++// No two pools may share a buffer identifier.
++const _: () = {
++    assert!(POOL_BID_START[0] + POOL_BUFS as u32 <= POOL_BID_START[1]);
++    assert!(POOL_BID_START[1] + POOL_BUFS as u32 <= FWD_POOL_BID_START);
++    assert!(FWD_POOL_BID_START + FWD_POOL_MAX as u32 <= BID_COUNT);
++};
+ /// Receive FIFOs of one CPU port: eight queues of 128 descriptors.
+ pub(crate) const FIFO_BYTES: usize = 512;
+ pub(crate) const VOQS: usize = 8;
+@@ -129,6 +151,9 @@ struct L2State {
+ pub(crate) struct Engine {
+     io: DevresIoMem<NE_SIZE>,
+     pools: [DmaBuf; POOLS],
++    /// Memory of the forwarding pool. The hardware alone reads and writes
++    /// it.
++    fwd_pool: Option<DmaBuf>,
+     /// Serialises read-modify-write of the queue manager registers that hold
+     /// one field per CPU port.
+     #[pin]
+@@ -138,22 +163,50 @@ pub(crate) struct Engine {
+ }
+ 
+ impl Engine {
++    /// `fwd_buffers` is the size of the forwarding pool, in buffers; with
++    /// none, or when that much contiguous memory cannot be had, the engine
++    /// works without the pool and forwards nothing between front ports.
+     pub(crate) fn new(
+         dev: &device::Device,
+         io: DevresIoMem<NE_SIZE>,
++        fwd_buffers: usize,
+     ) -> Result<impl PinInit<Self, Error>> {
+         let pools = [
+             DmaBuf::alloc_cached(dev, POOL_BUFS * BUF_SIZE, false)?,
+             DmaBuf::alloc_cached(dev, POOL_BUFS * BUF_SIZE, false)?,
+         ];
++        let fwd_buffers = core::cmp::min(fwd_buffers, FWD_POOL_MAX);
++        let fwd_pool = if fwd_buffers == 0 {
++            None
++        } else {
++            match DmaBuf::alloc_cached(dev, fwd_buffers * BUF_SIZE, false) {
++                // The pool takes the address of its memory in units of 128
++                // bytes.
++                Ok(buf) if buf.dma_addr32(0).is_ok_and(|a| a & !QM_EQ_CFG0_ADDR == 0) => Some(buf),
++                _ => {
++                    dev_warn!(
++                        dev,
++                        "no memory for a forwarding pool of {} buffers: nothing is forwarded between front ports\n",
++                        fwd_buffers
++                    );
++                    None
++                }
++            }
++        };
+         Ok(try_pin_init!(Self {
+             io,
+             pools,
++            fwd_pool,
+             qm_lock <- new_spinlock_irq!(()),
+             l2 <- new_mutex!(L2State { mce_vec: 0, member_mask: 0 }),
+         }))
+     }
+ 
++    /// Buffers of the forwarding pool.
++    pub(crate) fn fwd_buffers(&self) -> usize {
++        self.fwd_pool.as_ref().map_or(0, |p| p.size() / BUF_SIZE)
++    }
++
+     // ---- Register access ----
+ 
+     pub(crate) fn rd(&self, off: usize) -> Result<u32> {
+@@ -386,8 +439,8 @@ fn init_qm(&self) -> Result {
+ 
+         // Pool profile 0 (pools 0 and 1) for every CPU port, 32 bytes of head
+         // room in each buffer.
+-        self.wr(QM_EQ_PROFILE, 0x10)?;
+-        for p in 0..CPU_PORTS as usize {
++        self.wr(qm_eq_profile(0), 0x10)?;
++        for p in QM_DEST_PORTS_CPU {
+             self.wr(QM_DEST_PORT_EQ_CFG + 4 * p, 0)?;
+             self.rmw(
+                 QM_PORT_HEAD_ROOM + 4 * p,
+@@ -401,7 +454,7 @@ fn init_qm(&self) -> Result {
+             self.wr(eq + QM_EQ_CFG0, QM_EQ_CFG0_EN)?;
+             self.wr(
+                 eq + QM_EQ_CFG1,
+-                (POOL_BUFS as u32) << 16 | POOL_BID_START[e],
++                (POOL_BUFS as u32) << QM_EQ_CFG1_COUNT_SHIFT | POOL_BID_START[e],
+             )?;
+             self.wr(
+                 eq + QM_EQ_CFG2,
+@@ -410,6 +463,23 @@ fn init_qm(&self) -> Result {
+             self.wr(eq + QM_EQ_CFG3, QM_EQ_CFG3_AXI)?;
+             self.wr(eq + QM_EQ_CFG4, 0)?;
+         }
++        // The forwarding pool, for the destination ports that lead to the
++        // front ports: the hardware cuts the memory into buffers itself.
++        if let Some(pool) = &self.fwd_pool {
++            self.wr(qm_eq_profile(FWD_POOL_PROFILE), FWD_POOL << 4 | FWD_POOL)?;
++            for p in QM_DEST_PORTS_FRONT {
++                self.wr(QM_DEST_PORT_EQ_CFG + 4 * p, FWD_POOL_PROFILE as u32)?;
++            }
++            let eq = qm_eq(FWD_POOL);
++            self.wr(eq + QM_EQ_CFG0, pool.dma_addr32(0)? | QM_EQ_CFG0_EN)?;
++            self.wr(
++                eq + QM_EQ_CFG1,
++                (self.fwd_buffers() as u32) << QM_EQ_CFG1_COUNT_SHIFT | FWD_POOL_BID_START,
++            )?;
++            self.wr(eq + QM_EQ_CFG2, QM_EQ_CFG2_SIZE_2048)?;
++            self.wr(eq + QM_EQ_CFG3, QM_EQ_CFG3_AXI)?;
++            self.wr(eq + QM_EQ_CFG4, 0)?;
++        }
+         // Take the pool configuration.
+         self.wr(QM_LOAD_KEY, QM_LOAD_KEY_VALUE)?;
+         self.wr(QM_EQ_LOAD, 0xffff)?;
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/regs.rs b/drivers/net/ethernet/cortina/saturn_ne/regs.rs
+index f580cc891..6c894c58d 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/regs.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/regs.rs
+@@ -29,6 +29,11 @@ pub(crate) const fn mask(hi: u32, lo: u32) -> u32 {
+ // Logical ports.
+ pub(crate) const PORT_PON: u32 = 7;
+ pub(crate) const PORT_CPU0: u32 = 0x10;
++/// The layer-3 engine as a destination of the layer-2 engine, for frames
++/// that come from the WAN side and from the LAN side. Frames it hands back
++/// carry the same numbers as their source.
++pub(crate) const PORT_L3_WAN: u32 = 0x18;
++pub(crate) const PORT_L3_LAN: u32 = 0x19;
+ /// Logical port of LLID index 0 of the PON; the others follow.
+ pub(crate) const PORT_PON_LLID0: u32 = 0x20;
+ pub(crate) const PORT_COUNT: u32 = 64;
+@@ -44,6 +49,7 @@ pub(crate) const fn mask(hi: u32, lo: u32) -> u32 {
+ pub(crate) const L2FE_ILPB: usize = 0x11e0;
+ pub(crate) const L2FE_ILPB_WORDS: usize = 5;
+ /// ILPB word 1.
++pub(crate) const ILPB1_SA_MOVE_DIS_FWD: u32 = bit(28);
+ pub(crate) const ILPB1_STATION_MOVE_EN: u32 = bit(29);
+ pub(crate) const ILPB1_STP_MODE: u32 = mask(31, 30);
+ pub(crate) const ILPB1_STP_FORWARD: u32 = 3 << 30;
+@@ -106,9 +112,123 @@ pub(crate) const fn mask(hi: u32, lo: u32) -> u32 {
+ pub(crate) const L2TM_ES_PORT_VOQ_ENA: usize = 0x2304;
+ pub(crate) const L2TM_REG_418: usize = 0x2418;
+ 
+-// ---- Layer-3 engine (0x3000): one bit of the end-of-initialisation set ----
++// ---- Layer-3 engine (0x3000) ----
++//
++// Reading or writing any of these while the block is held in reset or
++// powered down stalls the bus: see the two bits of the system controller at
++// the end of this file.
+ 
++/// Egress interfaces: three data words.
++pub(crate) const L3FE_EGRESS_IF: usize = 0x3000;
++/// One bit of the end-of-initialisation set of the layer-2 engine.
+ pub(crate) const L3FE_REG_0AC: usize = 0x30ac;
++pub(crate) const L3FE_REG_0D4: usize = 0x30d4;
++/// What the register takes for WAN port `wan`.
++pub(crate) const fn l3fe_reg_0d4(wan: u32) -> u32 {
++    wan << 17 | 0x81_3133
++}
++pub(crate) const L3FE_REG_0F4: usize = 0x30f4;
++pub(crate) const L3FE_REG_0F4_VALUE: u32 = 0xa;
++pub(crate) const L3FE_REG_0F8: usize = 0x30f8;
++pub(crate) const L3FE_REG_0F8_VALUE: u32 = 0x600;
++/// Keys of the classifier rules: eleven data words, 32 rules per profile.
++pub(crate) const L3FE_CLS_KEY: usize = 0x3300;
++pub(crate) const L3FE_CLS_RULES_PER_PROFILE: u32 = 32;
++/// The four results of rule `rule`, of which a rule of one key uses two.
++pub(crate) const fn l3fe_cls_rule_fib(rule: u32) -> u32 {
++    4 * rule
++}
++/// Results of the classifier: seven data words. The results of the frames
++/// no rule matches follow the 256 results of the rules, four per profile.
++pub(crate) const L3FE_CLS_FIB: usize = 0x3330;
++pub(crate) const fn l3fe_cls_default(profile: u32) -> u32 {
++    0x100 | profile << 2
++}
++/// First stage: control, map from destination port to profile, the four
++/// profiles (three words each) and the table that gives a source port its
++/// profile (one data word).
++pub(crate) const L3FE_STG0_CTRL: usize = 0x3380;
++pub(crate) const L3FE_STG0_DEST_MAP: usize = 0x3384;
++pub(crate) const fn l3fe_stg0_profile(p: usize) -> usize {
++    0x3388 + 0xc * p
++}
++pub(crate) const L3FE_STG0_PROFILE_IDX: usize = 0x33b8;
++/// IPv4-in-IPv6 tunnels: ten data words.
++pub(crate) const L3FE_TUNNEL: usize = 0x3594;
++/// Frames dropped, by cause: the access register takes the cause, the
++/// count is read from the second data word.
++pub(crate) const L3FE_DROP_PKT: usize = 0x35c0;
++pub(crate) const L3FE_DROP_PKT_LO: usize = 0x35c8;
++pub(crate) const L3FE_DROP_CAUSES: u32 = 64;
++
++// Exact match table of the layer-3 engine.
++/// Set: 2048 entries with actions of 192 bits. Clear: 1024 entries with
++/// actions of 384 bits.
++pub(crate) const L3FE_HL_SIZE: usize = 0x3d00;
++pub(crate) const L3FE_HL_SIZE_2048: u32 = bit(0);
++/// Profile `p`: number of key masks tried (3:0), one bit per mask whose
++/// entries carry actions of the second type (15:8), and four default
++/// actions (19:16 and up, four bits each), the first two for the first
++/// type.
++pub(crate) const fn l3fe_hl_profile_ctrl(p: usize) -> usize {
++    0x3d04 + 0xc * p
++}
++pub(crate) const fn l3fe_hl_profile_ctrl_value(masks: u32, default: [u32; 4]) -> u32 {
++    masks | default[0] << 16 | default[1] << 20 | default[2] << 24 | default[3] << 28
++}
++/// Profile `p`: index of the fifth to the eighth key mask tried, then of
++/// the first four; one byte each.
++pub(crate) const fn l3fe_hl_profile_masks_hi(p: usize) -> usize {
++    0x3d08 + 0xc * p
++}
++pub(crate) const fn l3fe_hl_profile_masks_lo(p: usize) -> usize {
++    0x3d0c + 0xc * p
++}
++/// Profile `p`: the groups its actions of the first and of the second type
++/// are made of.
++pub(crate) const fn l3fe_hl_profile_groups(p: usize) -> usize {
++    0x3dac + 4 * p
++}
++pub(crate) const fn l3fe_hl_profile_groups_type1(p: usize) -> usize {
++    0x3de4 + 4 * p
++}
++/// Groups of the actions of profile 14, which has no other register.
++pub(crate) const L3FE_HL_PROFILE14_GROUPS: usize = 0x3e1c;
++/// Groups default action `i` is made of.
++pub(crate) const fn l3fe_hl_default_groups(i: usize) -> usize {
++    0x3e20 + 4 * i
++}
++/// Period of the ageing of entries, in units of 0xe000 clock cycles.
++pub(crate) const L3FE_HL_AGE_PERIOD: usize = 0x3e60;
++/// 30000 seconds of a 250 MHz clock.
++pub(crate) const L3FE_HL_AGE_PERIOD_VALUE: u32 = (30_000u64 * 250_000_000 / 0xe000) as u32;
++/// Units in one second of that clock, rounded, and the largest period.
++pub(crate) const L3FE_HL_AGE_PERIOD_SECOND: u32 = 4360;
++pub(crate) const L3FE_HL_AGE_PERIOD_MAX: u32 = mask(29, 0);
++/// Access to the memories of the table: the memory, the half of a wide
++/// entry and the index go with the usual start and write bits. Data word 0
++/// is in the last of the six data registers.
++pub(crate) const L3FE_HL_ACCESS: usize = 0x3e64;
++pub(crate) const L3FE_HL_DATA0: usize = 0x3e7c;
++pub(crate) const HL_MEM_KEY_MASK: u32 = 0x0000;
++pub(crate) const HL_MEM_HASH: u32 = 0x1000;
++pub(crate) const HL_MEM_ACTION: u32 = 0x3000;
++pub(crate) const HL_MEM_DEFAULT_ACTION: u32 = 0x5000;
++/// Ages of the sixteen ways of a bucket, four bits each, in two words. An
++/// age of zero makes the entry invalid; 15 never ages.
++pub(crate) const HL_MEM_AGE: u32 = 0x6000;
++pub(crate) const HL_AGE_STATIC: u32 = 15;
++/// Age the software in service gives an entry that is meant to age.
++pub(crate) const HL_AGE_START: u32 = 14;
++pub(crate) const HL_SECOND_HALF: u32 = bit(10);
++/// Clears the memories; the two bits read back as zero when done.
++pub(crate) const L3FE_HL_MEM_INIT: usize = 0x3e80;
++pub(crate) const L3FE_HL_MEM_INIT_START: u32 = 3;
++pub(crate) const L3FE_HL_REG_E84: usize = 0x3e84;
++pub(crate) const L3FE_HL_REG_E84_VALUE: u32 = 0xd0;
++/// Written last.
++pub(crate) const L3FE_HL_REG_E88: usize = 0x3e88;
++pub(crate) const L3FE_HL_REG_E88_VALUE: u32 = 3;
+ 
+ // ---- Network interface block (0x4000) ----
+ 
+@@ -196,15 +316,27 @@ pub(crate) const fn pcs(x: u32) -> usize {
+ pub(crate) const QM_ES_ENABLE: u32 = bit(31) | 0xff00;
+ pub(crate) const QM_EPP_INT_EN: usize = 0x710c;
+ pub(crate) const QM_REFILL_INT_EN: usize = 0x7114;
+-pub(crate) const QM_EQ_PROFILE: usize = 0x7124;
++/// Pool profile `n`: the two pools a destination port takes its buffers
++/// from, four bits each.
++pub(crate) const fn qm_eq_profile(n: usize) -> usize {
++    0x7124 + 4 * n
++}
++/// Pool profile of each of the sixteen destination ports: the eight CPU
++/// ports, then the eight through which frames leave for the front ports.
+ pub(crate) const QM_DEST_PORT_EQ_CFG: usize = 0x7144;
++pub(crate) const QM_DEST_PORTS_CPU: core::ops::Range<usize> = 0..8;
++pub(crate) const QM_DEST_PORTS_FRONT: core::ops::Range<usize> = 8..16;
+ pub(crate) const QM_PORT_HEAD_ROOM: usize = 0x7184;
+ pub(crate) const fn qm_eq(e: u32) -> usize {
+     0x71a4 + 0x14 * e as usize
+ }
+ pub(crate) const QM_EQ_CFG0: usize = 0x00;
+ pub(crate) const QM_EQ_CFG0_EN: u32 = bit(0);
++/// Start of the memory of a pool the hardware manages itself.
++pub(crate) const QM_EQ_CFG0_ADDR: u32 = mask(31, 7);
+ pub(crate) const QM_EQ_CFG1: usize = 0x04;
++/// Number of buffers, and the first buffer identifier.
++pub(crate) const QM_EQ_CFG1_COUNT_SHIFT: u32 = 16;
+ pub(crate) const QM_EQ_CFG2: usize = 0x08;
+ pub(crate) const QM_EQ_CFG2_CPU_EQ: u32 = bit(3);
+ pub(crate) const QM_EQ_CFG2_SIZE_2048: u32 = 5;
+@@ -227,6 +359,10 @@ pub(crate) const fn qm_eq(e: u32) -> usize {
+ pub(crate) const QM_EPP_FIFO_CFG: usize = 0x7518;
+ pub(crate) const QM_LOAD_KEY: usize = 0x7648;
+ pub(crate) const QM_LOAD_KEY_VALUE: u32 = 0x0510_2013;
++/// State of pool `e`: three words.
++pub(crate) const fn qm_eq_monitor(e: u32) -> usize {
++    0x764c + 0x10 * e as usize
++}
+ pub(crate) const QM_RX_PKT_CNT: usize = 0x774c;
+ pub(crate) const QM_TX_PKT_CNT: usize = 0x7758;
+ pub(crate) const QM_NO_BUF_DROP_CNT: usize = 0x778c;
+@@ -312,3 +448,12 @@ pub(crate) const fn serdes(x: u32) -> usize {
+ /// one (bit 25) with it.
+ pub(crate) const SERDES_RG_134_DFE: u32 = 0x0103_0c00;
+ pub(crate) const SERDES_RG_134_DFE_LEQ: u32 = 0x0303_0c00;
++
++// ---- System controller, outside the window ----
++
++/// Block resets: the layer-3 engine is held in reset while its bit is set.
++pub(crate) const SOC_BLOCK_RESET: u32 = 0x28;
++pub(crate) const SOC_BLOCK_RESET_L3FE: u32 = bit(3);
++/// The layer-3 engine is powered down while its bit is set.
++pub(crate) const SOC_CONFIG: u32 = 0x48;
++pub(crate) const SOC_CONFIG_L3FE_PD: u32 = bit(18);
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+index 9208369bf..8cf6ee0f3 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+@@ -324,7 +324,8 @@ fn probe(pdev: &platform::Device<device::Core<'_>>) -> Result<SaturnNe> {
+         .ok_or(ENODEV)?
+         .iomap_sized::<NE_SIZE>()?
+         .into_devres()?;
+-    let engine = Arc::pin_init(Engine::new(dev, io)?, GFP_KERNEL)?;
++    let fwd_buffers = module_parameters::fwd_buffers.value() as usize;
++    let engine = Arc::pin_init(Engine::new(dev, io, fwd_buffers)?, GFP_KERNEL)?;
+     engine.init().inspect_err(|e| {
+         dev_err!(dev, "engine initialisation failed: {:?}\n", e);
+     })?;
+@@ -404,4 +405,10 @@ fn probe<'bound>(
+     name: "saturn_ne",
+     description: "Cortina Access CA8271x network engine ports",
+     license: "GPL",
++    params: {
++        fwd_buffers: u32 {
++            default: 1024,
++            description: "Buffers of 2048 bytes for the frames forwarded between front ports; 0 for none",
++        },
++    },
+ }

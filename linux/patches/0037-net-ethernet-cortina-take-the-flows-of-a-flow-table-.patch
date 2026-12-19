@@ -1,0 +1,343 @@
+From 1dbcc3f95e86aecbf6cdf015bacf8e811feb1103 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 19 Dec 2026 23:45:42 +0100
+Subject: [PATCH 37/37] net: ethernet: cortina: take the flows of a flow table
+ in hardware
+
+A netfilter flow table with "flags offload" whose device is the front
+port hands the driver each direction of a connection as a rule. Read it
+as a flow of the layer-3 engine: TCP or UDP over IPv4 or IPv6 that comes
+in through the port and leaves by it, between two of its VLANs or
+between its untagged networks, with both addresses of the frame
+rewritten and, for IPv4, the addresses and ports a NAT changes. Anything
+else is refused and stays with the stack, as does every flow while the
+frames of the port do not go through the engine.
+
+A flow is removed when its table says so, and all of them when the table
+lets go of the device.
+
+The engine reports no use of an entry: a flow expires from the table as
+an idle one and is offered again by the next frame the stack routes. Its
+key tells neither the TCP flags nor the VLAN of a frame, so that the end
+of a connection carried in hardware is not seen by the stack.
+
+---
+ .../net/ethernet/cortina/saturn_ne/l3fe.rs    |  15 ++
+ .../net/ethernet/cortina/saturn_ne/offload.rs | 201 ++++++++++++++++++
+ .../net/ethernet/cortina/saturn_ne/port.rs    |  27 ++-
+ .../ethernet/cortina/saturn_ne/saturn_ne.rs   |   1 +
+ 4 files changed, 243 insertions(+), 1 deletion(-)
+ create mode 100644 drivers/net/ethernet/cortina/saturn_ne/offload.rs
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+index 9244d041b..622cc3743 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+@@ -626,6 +626,16 @@ fn l3_flow_remove(&self, st: &mut State, pos: usize) -> Result {
+         st.flows.remove(pos).map(|_| ()).map_err(|_| EINVAL)
+     }
+ 
++    /// Removes the flow added under `cookie`, which is not 0.
++    pub(crate) fn l3_flow_del(&self, cookie: u64) -> Result {
++        if cookie == 0 {
++            return Err(ENOENT);
++        }
++        let mut st = self.l3.lock();
++        let pos = st.flows.iter().position(|f| f.cookie == cookie).ok_or(ENOENT)?;
++        self.l3_flow_remove(&mut st, pos)
++    }
++
+     /// Removes the flow of this key.
+     pub(crate) fn l3_flow_del_key(&self, mask: u32, tuple: &Tuple) -> Result {
+         let mut st = self.l3.lock();
+@@ -634,6 +644,11 @@ pub(crate) fn l3_flow_del_key(&self, mask: u32, tuple: &Tuple) -> Result {
+         self.l3_flow_remove(&mut st, pos)
+     }
+ 
++    /// Whether the frames of the front port go through the engine.
++    pub(crate) fn l3_path(&self) -> bool {
++        self.l3.lock().path
++    }
++
+     /// Removes every flow, or with `all` unset those that were added under
+     /// a name: the flows of a flow table, not those added by hand.
+     pub(crate) fn l3_flush(&self, all: bool) -> Result {
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/offload.rs b/drivers/net/ethernet/cortina/saturn_ne/offload.rs
+new file mode 100644
+index 000000000..d0bf8f1fe
+--- /dev/null
++++ b/drivers/net/ethernet/cortina/saturn_ne/offload.rs
+@@ -0,0 +1,201 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! Flows of a flow table, as the layer-3 engine can route them.
++//!
++//! A flow table that offloads gives each direction of a connection as a
++//! rule: the frames of one transport connection that come in through a
++//! device, and a list of rewrites that ends with the device they leave
++//! through. [`spec`] reads a rule as a flow of the engine, or refuses it;
++//! a refused flow stays with the stack, and so does the other direction of
++//! a connection when only one can be carried.
++//!
++//! What is carried: TCP and UDP over IPv4 and IPv6, between VLANs of the
++//! front port or between its untagged networks, with both addresses of the
++//! frame rewritten and, for IPv4, the addresses and ports a NAT changes.
++//! A flow that goes through a tunnel device never comes as such a rule.
++//!
++//! What a rule asks and the engine does not do:
++//!
++//! - a rule for TCP only wants the frames without the FIN and RST flags, so
++//!   that the stack sees a connection end. The key of the engine is not
++//!   known to tell them apart: every frame of the connection is routed in
++//!   hardware, and the stack only learns the end of a connection whose flow
++//!   went back to it;
++//! - the VLAN a frame comes with is not part of the key either: a flow is
++//!   recognised by its addresses, protocol and ports alone;
++//! - nothing tells the flow table that a flow is in use. A flow carried in
++//!   hardware therefore expires from the table as an idle one, is removed,
++//!   and comes back with the next frame the stack routes: a few frames of a
++//!   long connection go through the CPU at each expiry.
++
++use kernel::net::dev::Device;
++use kernel::net::flow::{Action, Header, Masked, Rule};
++use kernel::prelude::*;
++
++use crate::l3fe::{FlowSpec, Out};
++use crate::l3fe_core::{v4, Exit, Rewrite, Tuple, MASK_FLOW};
++use crate::regs::HL_AGE_STATIC;
++
++const ETH_P_IP: u16 = 0x0800;
++const ETH_P_IPV6: u16 = 0x86dd;
++const ETH_P_8021Q: u16 = 0x8100;
++const IPPROTO_TCP: u8 = 6;
++const IPPROTO_UDP: u8 = 17;
++
++/// A value compared in full.
++fn exact<T: PartialEq>(m: Option<Masked<T>>, all: T) -> Result<T> {
++    match m {
++        Some(m) if m.mask == all => Ok(m.key),
++        _ => Err(EOPNOTSUPP),
++    }
++}
++
++/// Bytes of a header that a rule rewrites.
++struct Patch<const N: usize> {
++    bytes: [u8; N],
++    set: [bool; N],
++}
++
++impl<const N: usize> Patch<N> {
++    fn new() -> Self {
++        Self {
++            bytes: [0; N],
++            set: [false; N],
++        }
++    }
++
++    /// Takes a rewrite of four bytes at `offset`, of which only whole bytes
++    /// may be written.
++    fn mangle(&mut self, offset: u32, mask: &[u8; 4], value: &[u8; 4]) -> Result {
++        for i in 0..4 {
++            match mask[i] {
++                0xff => {}
++                0 => {
++                    let at = offset as usize + i;
++                    *self.bytes.get_mut(at).ok_or(EOPNOTSUPP)? = value[i];
++                    self.set[at] = true;
++                }
++                _ => return Err(EOPNOTSUPP),
++            }
++        }
++        Ok(())
++    }
++
++    /// The `M` bytes at `at` when all of them are rewritten, nothing when
++    /// none is.
++    fn field<const M: usize>(&self, at: usize) -> Result<Option<[u8; M]>> {
++        let set = &self.set[at..at + M];
++        if set.iter().all(|s| !s) {
++            return Ok(None);
++        }
++        if !set.iter().all(|s| *s) {
++            return Err(EOPNOTSUPP);
++        }
++        let mut out = [0; M];
++        out.copy_from_slice(&self.bytes[at..at + M]);
++        Ok(Some(out))
++    }
++
++    /// Whether anything is rewritten outside `fields`, given as offset and
++    /// length.
++    fn other_than(&self, fields: &[(usize, usize)]) -> bool {
++        self.set
++            .iter()
++            .enumerate()
++            .any(|(i, s)| *s && !fields.iter().any(|&(at, n)| i >= at && i < at + n))
++    }
++}
++
++/// Reads `rule`, given to the device `dev` of front port `front`, as a flow
++/// of the layer-3 engine.
++pub(crate) fn spec(dev: &Device, front: u32, rule: &Rule) -> Result<FlowSpec> {
++    // Every device of a flow table is offered every flow: only those that
++    // come in through this port are for this engine.
++    if exact(rule.ingress_ifindex(), u32::MAX)? != dev.ifindex() {
++        return Err(EOPNOTSUPP);
++    }
++    let v6 = match exact(rule.n_proto(), u16::MAX)? {
++        ETH_P_IP => false,
++        ETH_P_IPV6 => true,
++        _ => return Err(EOPNOTSUPP),
++    };
++    let proto = exact(rule.ip_proto(), u8::MAX)?;
++    if proto != IPPROTO_TCP && proto != IPPROTO_UDP {
++        return Err(EOPNOTSUPP);
++    }
++    let (src, dst) = if v6 {
++        exact(rule.ipv6_addrs(), ([0xff; 16], [0xff; 16]))?
++    } else {
++        let (src, dst) = exact(rule.ipv4_addrs(), ([0xff; 4], [0xff; 4]))?;
++        (v4(src), v4(dst))
++    };
++    let (sport, dport) = exact(rule.ports(), (u16::MAX, u16::MAX))?;
++
++    let mut eth = Patch::<12>::new();
++    let mut ip4 = Patch::<20>::new();
++    let mut ports = Patch::<4>::new();
++    let mut pop = false;
++    let mut out = Out::Unchanged;
++    let mut redirected = false;
++    for action in rule.actions() {
++        match action {
++            Action::Mangle { header, offset, mask, value } => match header {
++                Header::Eth => eth.mangle(offset, &mask, &value)?,
++                Header::Ip4 if !v6 => ip4.mangle(offset, &mask, &value)?,
++                Header::Tcp | Header::Udp if !v6 => ports.mangle(offset, &mask, &value)?,
++                _ => return Err(EOPNOTSUPP),
++            },
++            Action::VlanPop if !pop => pop = true,
++            Action::VlanPush { vid, proto: ETH_P_8021Q } if out == Out::Unchanged => {
++                out = Out::Vlan(vid)
++            }
++            // The engine only sends frames back out of the port they came
++            // from.
++            Action::Redirect(to) if to.ifindex() == dev.ifindex() => redirected = true,
++            Action::Csum => {}
++            _ => return Err(EOPNOTSUPP),
++        }
++    }
++    // An egress interface replaces the tag of a frame: it is not known to
++    // add one to a frame without, nor to remove one.
++    if !redirected || pop != (out != Out::Unchanged) {
++        return Err(EOPNOTSUPP);
++    }
++
++    // A router changes both addresses of the frame; of the IPv4 header,
++    // only the addresses; of the transport header, only the ports.
++    let mac_da = eth.field::<6>(0)?.ok_or(EOPNOTSUPP)?;
++    let mac_sa = eth.field::<6>(6)?.ok_or(EOPNOTSUPP)?;
++    if ip4.other_than(&[(12, 4), (16, 4)]) {
++        return Err(EOPNOTSUPP);
++    }
++    let tuple = Tuple {
++        v6,
++        dst,
++        src,
++        proto,
++        sport,
++        dport,
++    };
++    // A rewrite that changes nothing takes no room in the action.
++    let snat_ip = ip4.field::<4>(12)?.filter(|a| v4(*a) != src);
++    let dnat_ip = ip4.field::<4>(16)?.filter(|a| v4(*a) != dst);
++    let snat_port = ports.field::<2>(0)?.map(u16::from_be_bytes).filter(|p| *p != sport);
++    let dnat_port = ports.field::<2>(2)?.map(u16::from_be_bytes).filter(|p| *p != dport);
++    Ok(FlowSpec {
++        mask: MASK_FLOW,
++        tuple,
++        rewrite: Rewrite {
++            mac_da: Some(mac_da),
++            mac_sa: Some(mac_sa),
++            snat_ip,
++            snat_port,
++            dnat_ip,
++            dnat_port,
++            ..Rewrite::to(Exit::Port(front))
++        },
++        out,
++        // The flow table removes the flows it gave.
++        age: HL_AGE_STATIC,
++    })
++}
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/port.rs b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+index 3c8d840ae..8c7efa640 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/port.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+@@ -21,8 +21,9 @@
+ //! every frame the stack sends is dropped and counted.
+ 
+ use kernel::device::property::FwNode;
+-use kernel::net::dev::{self, Device, LinkOps, NapiIrq, Registration, TxResult};
++use kernel::net::dev::{self, Device, LinkOps, NapiIrq, Registration, SetupTc, TxResult};
+ use kernel::net::dmabuf::DmaBuf;
++use kernel::net::flow::{self, Rule};
+ use kernel::net::napi::Napi;
+ use kernel::net::phylink::{self, Caps, Interface, LinkState, Phylink};
+ use kernel::net::poll::PollTimer;
+@@ -34,6 +35,7 @@
+ use kernel::{bindings, device};
+ 
+ use crate::engine::{Engine, Pairing, BUF_SIZE, FIFO_BYTES, HEAD_ROOM, VOQS};
++use crate::offload;
+ use crate::pon::Ctl;
+ use crate::regs::*;
+ use crate::xfi::{self, Rate};
+@@ -628,6 +630,7 @@ impl dev::Driver for Port {
+     type Data = PortData;
+     const DRIVER_NAME: &'static CStr = c"saturn-ne";
+     const LINK_OPS: LinkOps = phylink::link_ops::<Self>();
++    const SETUP_TC: SetupTc = flow::setup_tc::<Self>();
+     const STAT_NAMES: &'static [&'static CStr] = &[
+         c"rx_no_sop",
+         c"rx_bad_buffer_address",
+@@ -797,6 +800,28 @@ fn stat(data: &Self::Data, index: usize) -> u64 {
+     }
+ }
+ 
++/// Flows of a flow table bound to the device, routed by the layer-3 engine
++/// while the frames of the port go through it.
++impl flow::Offload for Port {
++    fn flow_replace(dev: &Device, data: &Self::Data, cookie: u64, rule: &Rule) -> Result {
++        if data.ne.l3_port() != Some((data.port, data.cpu)) || !data.ne.l3_path() {
++            return Err(EOPNOTSUPP);
++        }
++        let spec = offload::spec(dev, data.port, rule)?;
++        // A flow given again replaces the one of the same name.
++        let _ = data.ne.l3_flow_del(cookie);
++        data.ne.l3_flow_add(cookie, &spec)
++    }
++
++    fn flow_destroy(_dev: &Device, data: &Self::Data, cookie: u64) -> Result {
++        data.ne.l3_flow_del(cookie)
++    }
++
++    fn flow_unbind(_dev: &Device, data: &Self::Data) {
++        let _ = data.ne.l3_flush(false);
++    }
++}
++
+ impl phylink::Mac for Port {
+     fn phylink(data: &Self::Data) -> &Phylink<Self> {
+         &data.phylink
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+index 6c6a3543f..d07643b6b 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+@@ -52,6 +52,7 @@
+ mod l3fe;
+ mod l3fe_core;
+ mod l3fe_ctl;
++mod offload;
+ mod pon;
+ mod port;
+ mod regs;
