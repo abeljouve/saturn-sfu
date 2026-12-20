@@ -211,7 +211,8 @@ pub fn run(settings: &Settings, options: Options) -> Result<(), String> {
 mod tests {
     use super::*;
     use dpoe_oam::Oui;
-    use olt_sim::{Olt, OltConfig, Verdict};
+    use dpoe_oam::dpoe::{Variable, status};
+    use olt_sim::{Olt, OltConfig, Reason, Verdict};
     use onu_oam::event::Level;
     use std::cell::Cell;
     use std::collections::VecDeque;
@@ -380,8 +381,15 @@ kind = \"bench\"
     type Shared = Rc<RefCell<sim::State>>;
     type KernelBench = (Daemon<Wire>, Rc<Cell<u64>>, Shared);
 
+    /// The kernel platform, with the policy that lets valid classification
+    /// rules be kept although the driver cannot enforce them: every other
+    /// Set is answered from what the driver did.
     fn kernel_config() -> String {
-        format!("{}[policy]\nacknowledge_unapplied = true\n", CONFIG.replace("kind = \"bench\"", "kind = \"kernel\""))
+        kernel_config_with("accept_unenforced_rules = true")
+    }
+
+    fn kernel_config_with(policy: &str) -> String {
+        format!("{}[policy]\n{policy}\n", CONFIG.replace("kind = \"bench\"", "kind = \"kernel\""))
     }
 
     fn tx_kernel() -> sim::State {
@@ -389,13 +397,24 @@ kind = \"bench\"
     }
 
     fn kernel_daemon(state: sim::State, options: Options, permissions: Permissions) -> Result<KernelBench, String> {
-        let settings = Settings::from_text(&kernel_config()).unwrap();
+        let olt = OltConfig::measured(OLT_MAC, Some(Oui([0x00, 0x00, 0x5E])));
+        kernel_daemon_with(state, options, permissions, &kernel_config(), olt)
+    }
+
+    fn kernel_daemon_with(
+        state: sim::State,
+        options: Options,
+        permissions: Permissions,
+        config: &str,
+        olt: OltConfig,
+    ) -> Result<KernelBench, String> {
+        let settings = Settings::from_text(config).unwrap();
         let kernel = sim::Kernel::new(state);
         let shared = kernel.state.clone();
         let transport: Box<dyn Transport> = Box::new(kernel);
         let hardware = Hardware::Kernel(Kernel::open(transport, permissions, settings.onu.mac.0)?);
         let now = Rc::new(Cell::new(0));
-        let mut olt = Olt::new(OltConfig::new(OLT_MAC, Some(Oui([0x00, 0x00, 0x5E]))));
+        let mut olt = Olt::new(olt);
         olt.start(0);
         let wire = Wire { olt, now: now.clone(), queue: VecDeque::new(), sent: Vec::new() };
         let log = Logger::new(Level::Warning, false);
@@ -515,6 +534,66 @@ kind = \"bench\"
         drop(d);
         let k = shared.borrow();
         assert!(k.dark() && k.session.is_none() && k.keys.is_empty());
+    }
+
+    /// The sequence of a live line, every Set read back, on the kernel
+    /// platform and without the bring-up policy: the user port is applied
+    /// through the user traffic gate, the rules are checked and kept.
+    #[test]
+    fn the_measured_line_is_provisioned_without_acknowledging_what_was_not_done() {
+        let settings = Settings::from_text(&kernel_config()).unwrap();
+        assert!(!settings.onu.policy.acknowledge_unapplied);
+        let (mut d, now, shared) = kernel_daemon(tx_kernel(), ARMED, Permissions::transmit_and_laser()).unwrap();
+        d.start(0);
+        run_kernel(&mut d, &now, &shared, 3_000);
+        assert_eq!(*d.io.olt.verdict(), Verdict::InService, "{:?}", d.io.olt.completed());
+        assert!(d.io.olt.completed().contains(&"read back: PON-port rules"));
+        assert_eq!(d.onu.rules().len(), 4);
+        let k = shared.borrow();
+        assert_eq!((k.traffic, k.encrypted), (1, 1));
+        // The traffic was opened once, by the enable after the port came
+        // back, and every command the daemon sent was granted.
+        let traffic: Vec<_> = k.journal.iter().filter(|(c, _)| *c == cmd::SET_TRAFFIC).collect();
+        assert_eq!(traffic, [&(cmd::SET_TRAFFIC, Ok(()))]);
+        assert!(k.journal.iter().all(|(_, result)| result.is_ok()), "{:?}", k.journal);
+    }
+
+    #[test]
+    fn without_a_policy_for_them_the_rules_end_the_registration() {
+        let olt = OltConfig::measured(OLT_MAC, Some(Oui([0x00, 0x00, 0x5E])));
+        let config = kernel_config_with("zero_missing_counters = true");
+        let (mut d, now, shared) =
+            kernel_daemon_with(tx_kernel(), ARMED, Permissions::transmit_and_laser(), &config, olt).unwrap();
+        d.start(0);
+        run_kernel(&mut d, &now, &shared, 3_000);
+        assert_eq!(
+            *d.io.olt.verdict(),
+            Verdict::Deregistered(Reason::SetRefused {
+                step: "user-port rules",
+                variable: Variable::action(0x0502),
+                status: status::HARDWARE_FAILURE,
+            })
+        );
+        // The user port was applied: the OLT got as far as the rules.
+        assert!(d.io.olt.completed().contains(&"read back: user port disabled"));
+        assert_eq!(shared.borrow().traffic, 0);
+    }
+
+    /// The configuration of the first sessions on a line still works.
+    #[test]
+    fn the_bring_up_policy_still_reaches_service() {
+        for olt in [
+            OltConfig::new(OLT_MAC, Some(Oui([0x00, 0x00, 0x5E]))),
+            OltConfig::measured(OLT_MAC, Some(Oui([0x00, 0x00, 0x5E]))),
+        ] {
+            let config = kernel_config_with("acknowledge_unapplied = true");
+            let (mut d, now, shared) =
+                kernel_daemon_with(tx_kernel(), ARMED, Permissions::transmit_and_laser(), &config, olt).unwrap();
+            d.start(0);
+            run_kernel(&mut d, &now, &shared, 3_000);
+            assert_eq!(*d.io.olt.verdict(), Verdict::InService);
+            assert_eq!(shared.borrow().traffic, 1);
+        }
     }
 
     #[test]

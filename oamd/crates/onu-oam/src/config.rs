@@ -94,6 +94,13 @@ pub struct Policy {
     /// an incomplete platform only: the OLT then believes a state the ONU is
     /// not in.
     pub acknowledge_unapplied: bool,
+    /// Answer success to a classification rule that is valid and translated
+    /// ([`crate::classifier`]) but that the platform cannot enforce, having
+    /// no classifier. The rule is kept and read back like any other; the
+    /// frames are not classified by it. Narrower than
+    /// `acknowledge_unapplied`: every other Set is still answered from what
+    /// the hardware did.
+    pub accept_unenforced_rules: bool,
     /// Answer zero for a counter or an optical measurement the platform does
     /// not provide. An OLT reads both from a link in service, and drops a
     /// link that answers them "unsupported" within seconds.
@@ -107,6 +114,7 @@ impl Default for Policy {
             file_transfer: FileTransferPolicy::Refuse(response::NO_ACCESS),
             unhandled_set: UnhandledSet::Acknowledge,
             acknowledge_unapplied: false,
+            accept_unenforced_rules: false,
             zero_missing_counters: true,
         }
     }

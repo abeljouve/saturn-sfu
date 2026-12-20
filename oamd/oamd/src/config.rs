@@ -350,6 +350,7 @@ impl Settings {
                     )?;
                 }
                 ("policy", "acknowledge_unapplied") => policy.acknowledge_unapplied = boolean(e)?,
+                ("policy", "accept_unenforced_rules") => policy.accept_unenforced_rules = boolean(e)?,
                 ("policy", "zero_missing_counters") => policy.zero_missing_counters = boolean(e)?,
                 ("policy", "zero_width") => {
                     zero_width = one_of(e, &[("128", ZeroWidth::Bytes128), ("empty", ZeroWidth::Empty)])?;
@@ -419,6 +420,12 @@ impl Settings {
         if onu.policy.acknowledge_unapplied {
             warnings.push(
                 "acknowledge_unapplied is set: the OLT is told success for what the hardware did not do".to_string(),
+            );
+        }
+        if onu.policy.accept_unenforced_rules && !onu.policy.acknowledge_unapplied {
+            warnings.push(
+                "accept_unenforced_rules is set: classification rules the hardware cannot enforce are acknowledged and kept"
+                    .to_string(),
             );
         }
         Ok(Self { interface, onu, laser_permit, platform, log_level, log_frames, warnings })
@@ -522,6 +529,7 @@ file_transfer = \"refuse\"
 file_transfer_code = 5
 unhandled_set = \"unsupported\"
 acknowledge_unapplied = true
+accept_unenforced_rules = true
 zero_missing_counters = false
 zero_width = \"empty\"
 [safety]
@@ -550,6 +558,7 @@ frames = true
         assert_eq!(s.onu.policy.file_transfer, FileTransferPolicy::Refuse(5));
         assert_eq!(s.onu.policy.unhandled_set, UnhandledSet::Unsupported);
         assert!(s.onu.policy.acknowledge_unapplied && !s.onu.policy.zero_missing_counters);
+        assert!(s.onu.policy.accept_unenforced_rules);
         assert_eq!(s.onu.dialect.zero_width, ZeroWidth::Empty);
         assert_eq!(s.laser_permit, Some(PathBuf::from("/run/oamd/laser-permit")));
         assert_eq!(s.platform, PlatformKind::Bench);

@@ -18,17 +18,18 @@
 //! key, installs it in the slot the OLT is not using, and sends it upstream
 //! in a Key Exchange message. It does so again at every key expiry.
 
+use crate::classifier::{PortRule, Refusal};
 use crate::config::{Config, FileTransferPolicy, Permissions, ResetPolicy, UnhandledSet};
 use crate::event::Event;
 use crate::platform::{EncryptionMode, Laser, MpcpStatus, Platform, PlatformError};
 use alloc::collections::BTreeMap;
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use dpoe_oam::classify::{Incoming, classify};
 use dpoe_oam::discovery::{self, Discovery};
-use dpoe_oam::dpoe::dict::{self, Access};
+use dpoe_oam::dpoe::dict::{self, Access, PHY_ADMIN_STATE};
 use dpoe_oam::dpoe::file::{FileTransfer, response};
 use dpoe_oam::dpoe::key::KeyExchange;
 use dpoe_oam::dpoe::object::{Object, ObjectKind};
@@ -218,6 +219,44 @@ impl Onu {
         } else {
             status::HARDWARE_FAILURE
         }
+    }
+
+    /// The status answered to a change of the classification rules, and
+    /// whether the hardware enforces it. A platform without a classifier is
+    /// overruled by the policy for a rule that was translated: the rule is
+    /// kept, and said not to be enforced.
+    fn rule_applied(
+        &self,
+        out: &mut Output,
+        operation: &'static str,
+        result: Result<(), PlatformError>,
+        translated: bool,
+    ) -> (u8, bool) {
+        match result {
+            Ok(()) => (status::OK, true),
+            Err(PlatformError::Unsupported) if translated && self.cfg.policy.accept_unenforced_rules => {
+                (status::OK, false)
+            }
+            Err(error) => (self.applied(out, operation, Err(error)), false),
+        }
+    }
+
+    /// The rules of `port` as a Get answers them: each rule as the run of
+    /// containers it came as, in the order they were committed; a port
+    /// without rules, one terminator. `None` when they do not fit `room`.
+    fn rule_list(&self, port: Object, room: usize) -> Option<Vec<u8>> {
+        let mut w = ListWriter::new(room, self.cfg.dialect);
+        let mut any = false;
+        for (_, r) in self.provisioning.rules.iter().filter(|(p, _)| *p == port) {
+            r.write(&mut w).ok()?;
+            any = true;
+        }
+        if !any {
+            w.value(rule::ATTRIBUTE, &Part::Terminator.encode()).ok()?;
+        }
+        let mut list = w.finish();
+        list.pop();
+        Some(list)
     }
 
     /// The last line of defense of listen-only: whatever the code above did,
@@ -527,6 +566,12 @@ impl Onu {
                 self.provisioning.fec.get(&link).map(|(down, up)| vec![u8::from(*down), u8::from(*up)])
             }
             (branch::ATTRIBUTE, 0x0402) => Some(vec![if self.encryption.on { 2 } else { 0 }]),
+            // What `09/0005` set, in its encoding: 1 disabled, 2 enabled. A
+            // user port the OLT never set is in its default state, enabled.
+            (branch::STD_ATTRIBUTE, PHY_ADMIN_STATE) => (object.kind == ObjectKind::UserPort).then(|| {
+                let enabled = self.provisioning.user_ports.get(&object.instance).copied().unwrap_or(true);
+                u32::from(if enabled { 2u8 } else { 1 }).to_be_bytes().to_vec()
+            }),
             (branch::ATTRIBUTE, leaf @ 0x021D..=0x0221) => match p.optical_monitor() {
                 Some(m) => {
                     let words = [m.temperature, m.supply_voltage, m.tx_bias, m.tx_power, m.rx_power];
@@ -565,14 +610,21 @@ impl Onu {
                 }
                 Ok(Requested::Variable(v)) => v,
             };
-            let value = self.read(object, variable, p).filter(|v| (1..=128).contains(&v.len()));
-            let (written, code) = match &value {
-                Some(value) => match w.value(variable, value) {
-                    Ok(()) => (true, status::OK),
-                    // No room left for the value, or no encoding for it.
-                    Err(_) => (w.code(variable, status::TOO_LONG).is_ok(), status::TOO_LONG),
-                },
-                None => (w.code(variable, status::UNSUPPORTED).is_ok(), status::UNSUPPORTED),
+            let (written, code) = if variable == rule::ATTRIBUTE && is_port(object) {
+                // The rules of the port: as many containers as they have parts.
+                match self.rule_list(object, ListWriter::FRAME_LIMIT.saturating_sub(w.len())) {
+                    Some(list) => (w.raw(&list).is_ok(), status::OK),
+                    None => (w.code(variable, status::TOO_LONG).is_ok(), status::TOO_LONG),
+                }
+            } else {
+                match self.read(object, variable, p).filter(|v| (1..=128).contains(&v.len())) {
+                    Some(value) => match w.value(variable, &value) {
+                        Ok(()) => (true, status::OK),
+                        // No room left for the value, or no encoding for it.
+                        Err(_) => (w.code(variable, status::TOO_LONG).is_ok(), status::TOO_LONG),
+                    },
+                    None => (w.code(variable, status::UNSUPPORTED).is_ok(), status::UNSUPPORTED),
+                }
             };
             if !written {
                 out.events.push(Event::Note(format!("get response full: {variable} and what follows not answered")));
@@ -729,13 +781,27 @@ impl Onu {
                     return status::BAD_PARAMETERS;
                 };
                 if handler == Handler::RuleAdd {
-                    let st = self.applied(out, "add_rule", p.add_rule(object, &rule));
+                    // Checked against itself and the queues before the
+                    // hardware sees it.
+                    let description = match PortRule::translate(object, &rule, self.provisioning.queues.as_ref()) {
+                        Ok(translated) => Ok(translated.to_string()),
+                        Err(refusal @ Refusal::Invalid(_)) => {
+                            out.events.push(Event::Note(format!("{object}: {refusal}")));
+                            return status::BAD_PARAMETERS;
+                        }
+                        Err(refusal) => Err(format!("{object} ingress, precedence {}: {refusal}", rule.precedence)),
+                    };
+                    let translated = description.is_ok();
+                    let result = p.add_rule(object, &rule);
+                    let (st, enforced) = self.rule_applied(out, "add_rule", result, translated);
                     if st == status::OK {
+                        let description = description.unwrap_or_else(|text| text);
+                        out.events.push(Event::Rule { description, enforced });
                         self.provisioning.rules.push((object, rule));
                     }
                     st
                 } else {
-                    let st = self.applied(out, "delete_rule", p.delete_rule(object, &rule));
+                    let (st, _) = self.rule_applied(out, "delete_rule", p.delete_rule(object, &rule), true);
                     if st == status::OK {
                         self.provisioning.rules.retain(|(port, r)| !(*port == object && *r == rule));
                     }
@@ -747,7 +813,7 @@ impl Onu {
                 if !is_port(object) {
                     return status::BAD_PARAMETERS;
                 }
-                let st = self.applied(out, "clear_rules", p.clear_rules(object));
+                let (st, _) = self.rule_applied(out, "clear_rules", p.clear_rules(object), true);
                 if st == status::OK {
                     self.provisioning.rules.retain(|(port, _)| *port != object);
                 }

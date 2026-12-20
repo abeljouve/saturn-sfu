@@ -56,8 +56,8 @@ first.
 | Path | Content |
 | --- | --- |
 | `crates/dpoe-oam` | Wire formats and state machines: OAMPDU header, Information TLVs, discovery, DPoE containers, object contexts, variable dictionary, Port Ingress Rules, queue configuration, key exchange, file transfer, operator OAM, optical module read. `no_std` with `alloc`, no I/O, both directions of every message. |
-| `crates/onu-oam` | The ONU state machine over the `Platform` trait, its permissions and policy, and a simulated hardware. `no_std` with `alloc`, no I/O. |
-| `crates/olt-sim` | A minimal OLT for tests: discovery, the provisioning sequence, and the reactions of an OLT to wrong answers. |
+| `crates/onu-oam` | The ONU state machine over the `Platform` trait, its permissions and policy, the translation of Port Ingress Rules into what a classifier does, and a simulated hardware. `no_std` with `alloc`, no I/O. |
+| `crates/olt-sim` | A minimal OLT for tests: discovery, the provisioning sequence (as published, or as measured on a line), the reactions of an OLT to wrong answers, and on request a read-back of every Set. |
 | `oamd` | The Linux daemon: packet socket, configuration file, logging, guards, replay of recorded frames, the client of the kernel's EPON control interface and a kernel in memory to test against. |
 | `oamd/examples/ponctl.rs` | The control interface by hand: status, counters, and scripted sessions. |
 | `oamd.example.toml` | A commented configuration. |
@@ -76,8 +76,10 @@ cargo build --release
 The tests need no hardware and no privilege. They cover the codecs against
 frame layouts, the full provisioning sequence replayed by the simulated OLT
 (including the answers that make an OLT deregister an ONU and the key
-rotation), the guards, and malformed input (truncations and corruption of
-every frame of a registration). The kernel platform is tested against a
+rotation), the sequence of a live line with every Set read back by a Get,
+the checks and the translation of classification rules, the guards, and
+malformed input (truncations and corruption of every frame of a
+registration). The kernel platform is tested against a
 kernel in memory that follows the rules of the driver's control interface:
 a link brought into service under an unlocked session, a listening daemon
 that sends the kernel nothing, a kernel that refuses to transmit, and a
@@ -113,14 +115,30 @@ oamd -c oamd.toml
 ```
 
 The kernel platform implements the registration state, arming, the
-transmitter, the downstream keys, encryption, FEC, report thresholds and user
-traffic. The driver gives a link a fixed set of upstream queues: a queue
-configuration that fits them is accepted and its sizes are not applied; one
-that does not fit is a failure. The hardware has one threshold per queue set
-and four sets: the values of `D7/000B` are taken in the order of the
-container. Classification rules and the user port's state are answered
-"unsupported": they belong to the forwarding engine, whose driver has no such
-interface.
+transmitter, the downstream keys, encryption, FEC, report thresholds, user
+traffic and the user port's administrative state. The driver gives a link a
+fixed set of upstream queues: a queue configuration that fits them is
+accepted and its sizes are not applied; one that does not fit is a failure.
+The hardware has one threshold per queue set and four sets: the values of
+`D7/000B` are taken in the order of the container.
+
+The driver has no gate of its own for the user port: a disabled user port
+holds the user traffic of the link closed (upstream frames other than OAM are
+dropped, and the forwarding engine routes nothing to the PON), and enabling
+it opens the traffic again if the OLT has enabled it. A new registration
+starts with the user port enabled.
+
+Classification rules belong to the forwarding engine, whose driver has no
+classifier interface: the kernel platform answers them "unsupported". The
+state machine checks each rule first and translates it
+([`classifier`](crates/onu-oam/src/classifier.rs)): direction, conditions,
+verdict, queue, tag edits. A rule that cannot mean anything (bits beyond its
+field, two verdicts, a queue of the wrong side or outside the queue
+configuration) is answered "bad parameters" before the hardware sees it.
+With `[policy] accept_unenforced_rules`, a rule that is valid and translated
+but that the platform cannot enforce is acknowledged, kept, read back, and
+logged as not enforced; every other Set is still answered from what the
+hardware did.
 
 `ponctl` shows what the driver reports and runs sessions by hand:
 
@@ -150,10 +168,11 @@ cargo run --release -p oamd --example olt -- <interface>
 | Request | Answer |
 | --- | --- |
 | Information OAMPDU | Discovery in passive mode; an Information OAMPDU at each state change and once per second. The OLT's settings are not judged: an OLT may announce OAM version 2. Five seconds of silence from the OLT drop the provisioning and close the data path. |
-| Get | The configured value of the variable, else what the daemon knows (ONU ID, link forwarding state, key expiry, encryption mode, report thresholds, queue configuration, optical monitoring, counters), else "unsupported". Counters and optical measurements the platform does not provide are answered zero by default: an OLT reads them from a link in service and drops a link that answers them "unsupported". |
+| Get | The configured value of the variable, else what the daemon knows (ONU ID, link forwarding state, key expiry, encryption mode, report thresholds, queue configuration, FEC, the rules of a port, the administrative state of a user port, optical monitoring, counters), else "unsupported". A Get after a Set gives back what the Set set. Counters and optical measurements the platform does not provide are answered zero by default: an OLT reads them from a link in service and drops a link that answers them "unsupported". |
 | Set `D7/0402`, `D7/0401` | Encryption mode none or 10G downstream; key expiry 0 or at least 10 s. A key is installed, then sent, right after the response, and again at each expiry in the other slot. |
-| Set `D7/010D`, `D7/000B`, `D7/0501` with `D9/0502`, `D9/0501`, `D9/0503` | Parsed, handed to the platform, answered with success only if the platform applied it. |
-| Set `09/0005`, `D9/0601`, `D9/0602` | The user port's administrative state; the data path of the link opened or closed. |
+| Set `D7/010D`, `D7/000B` | Parsed, handed to the platform, answered with success only if the platform applied it. |
+| Set `D7/0501` with `D9/0502`, `D9/0501`, `D9/0503` | Assembled, checked against itself and the queue configuration, translated, handed to the platform; answered with success only if the platform applied it, or by policy if it cannot enforce a valid rule. A Get of `D7/0501` on a port answers its rules, each as the containers it came as; a port without rules answers one terminator. |
+| Set `09/0005`, `D9/0601`, `D9/0602` | The user port's administrative state (1 disabled, 2 enabled; read back as `07/0025`); the data path of the link opened or closed. |
 | Set `D7/0605` | FEC of the link, one byte for the downstream and one for the upstream, 0 or 1 each. Handed to the platform; a platform that has no say in its FEC makes it one of the "other settable variables". |
 | Set `D9/0605` | The transmitter held off, always; back on only with the laser permission. |
 | Set `D9/0001` | Refused by default. |
@@ -178,6 +197,10 @@ descriptions of a live line, and are not confirmed by this daemon on a line:
   does after a refused reset;
 - the unit of the duration in `D9/0605`;
 - the value an OLT writes to `D7/0605`, and which of the values of `D7/000B`
-  it means for each queue set when a set has more than one.
+  it means for each queue set when a set has more than one;
+- the meaning of the Set and Copy results of a rule relative to the Insert or
+  Replace that uses them: they are gathered per tag whatever their order;
+- the encoding of `07/0025` (four bytes, 1 or 2, as `09/0005` is written);
+- which hardware queue a queue number of the OLT stands for.
 
 Each of them is a setting or a table entry, not code.

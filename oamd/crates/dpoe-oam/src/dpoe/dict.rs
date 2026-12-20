@@ -169,10 +169,15 @@ pub static ENTRIES: &[Entry] = &[
     std_attr(0x0012, "multicast frames transmitted OK"),
     std_attr(0x0124, "MPCP control frames transmitted"),
     std_attr(0x0125, "MPCP control frames received"),
+    std_attr(PHY_ADMIN_STATE, "PHY administrative state"),
     std_action(0x0005, "PHY administrative control"),
     std_action(0x000B, "restart auto-negotiation"),
     std_action(0x000C, "auto-negotiation administrative control"),
 ];
+
+/// The leaf of the clause 30 attribute that reads back what the action
+/// `09/0005` (PHY administrative control) set.
+pub const PHY_ADMIN_STATE: u16 = 0x0025;
 
 /// The dictionary entry of `v`, if it is known.
 pub fn lookup(v: Variable) -> Option<&'static Entry> {
@@ -186,10 +191,12 @@ pub fn name(v: Variable) -> &'static str {
 
 /// The leaves of the statistics group that are plain counters.
 pub const fn is_counter(v: Variable) -> bool {
-    matches!(
-        (v.branch, v.leaf),
-        (branch::ATTRIBUTE, 0x0201..=0x0211 | 0x0213..=0x0217 | 0x022F..=0x0234) | (branch::STD_ATTRIBUTE, _)
-    )
+    match (v.branch, v.leaf) {
+        (branch::STD_ATTRIBUTE, PHY_ADMIN_STATE) => false,
+        (branch::STD_ATTRIBUTE, _) => true,
+        (branch::ATTRIBUTE, 0x0201..=0x0211 | 0x0213..=0x0217 | 0x022F..=0x0234) => true,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -216,6 +223,8 @@ mod tests {
         assert!(is_counter(Variable::new(0x07, 0x0008)));
         assert!(!is_counter(Variable::attribute(0x0212)));
         assert!(!is_counter(Variable::attribute(0x021D)));
+        assert!(!is_counter(Variable::new(0x07, PHY_ADMIN_STATE)));
+        assert_eq!(name(Variable::new(0x07, 0x0025)), "PHY administrative state");
     }
 
     #[test]

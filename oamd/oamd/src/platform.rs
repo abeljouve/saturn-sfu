@@ -185,6 +185,14 @@ pub struct Kernel<T> {
     /// The state machine wants the transmitter released. The driver
     /// releases it when registration is armed, not before.
     laser_wanted: bool,
+    /// The administrative state of the user port. The driver has no gate of
+    /// its own for it: a disabled user port holds the user traffic of every
+    /// link closed.
+    user_port: bool,
+    /// The links whose user traffic the state machine opened, one bit each.
+    traffic_wanted: u32,
+    /// The MAC was registered at the last look.
+    registered: bool,
     trace: Vec<String>,
 }
 
@@ -214,7 +222,7 @@ impl<T: Transport> Kernel<T> {
                 if unlock.is_some() { "UNLOCKED" } else { "locked" }
             ));
         }
-        Ok(Self { client, session, laser_wanted: false, trace })
+        Ok(Self { client, session, laser_wanted: false, user_port: true, traffic_wanted: 0, registered: false, trace })
     }
 
     pub fn take_trace(&mut self) -> Vec<String> {
@@ -261,6 +269,20 @@ impl<T: Transport> Platform for Kernel<T> {
             }
         }
         let status = self.client.status().map_err(|_| PlatformError::Failed)?;
+        if status.registered != self.registered {
+            // The driver closes the user traffic of a link when its
+            // registration ends, and a new one starts closed: what an
+            // earlier registration opened is not wanted any more, and the
+            // user port must not open it again before the OLT asks.
+            self.traffic_wanted = 0;
+        }
+        if status.registered && !self.registered && !self.user_port {
+            // A new registration starts with the user port in its default
+            // state: the OLT disables it again if it wants to.
+            self.user_port = true;
+            self.trace.push("new registration: user port 0 back to enabled".to_string());
+        }
+        self.registered = status.registered;
         Ok(if status.registered { MpcpStatus::Registered { llid: status.llid } } else { MpcpStatus::Unregistered })
     }
 
@@ -351,8 +373,10 @@ impl<T: Transport> Platform for Kernel<T> {
         self.done(&format!("report thresholds of link {link}: {values:04x?}"), result)
     }
 
-    // Classification rules and the user port belong to the forwarding
-    // engine, which has no such interface.
+    // Classification rules belong to the forwarding engine, whose driver
+    // has no classifier interface. A rule reaches a platform checked and
+    // translatable by `onu_oam::classifier::PortRule`: that is the form a
+    // classifier would be programmed from.
 
     fn add_rule(&mut self, _port: Object, _rule: &Rule) -> Result<(), PlatformError> {
         Err(PlatformError::Unsupported)
@@ -366,14 +390,51 @@ impl<T: Transport> Platform for Kernel<T> {
         Err(PlatformError::Unsupported)
     }
 
-    fn set_user_port(&mut self, _port: u8, _enabled: bool) -> Result<(), PlatformError> {
-        Err(PlatformError::Unsupported)
+    /// The unit has one user port. Disabling it closes the user traffic of
+    /// every link that has it open; enabling it opens it again. Whatever
+    /// the OLT asks in between is kept and applied when the port comes back.
+    fn set_user_port(&mut self, port: u8, enabled: bool) -> Result<(), PlatformError> {
+        self.changing()?;
+        let state = if enabled { "enabled" } else { "disabled" };
+        if port != 0 {
+            self.trace.push(format!("user port {port} {state}: the unit has one user port, 0"));
+            return Err(PlatformError::Failed);
+        }
+        if enabled == self.user_port {
+            self.trace.push(format!("user port 0 {state}, as it was"));
+            return Ok(());
+        }
+        let wanted = self.traffic_wanted;
+        for link in (0..32u8).filter(|l| wanted & 1 << l != 0) {
+            let result = self.client.set_traffic(link, enabled);
+            let gate = if enabled { "opened again" } else { "held closed" };
+            self.done(&format!("user port 0 {state}: user traffic of link {link} {gate}"), result)?;
+        }
+        if self.traffic_wanted == 0 {
+            self.trace.push(format!("user port 0 {state}: no user traffic open"));
+        }
+        self.user_port = enabled;
+        Ok(())
     }
 
     fn set_user_traffic(&mut self, link: u8, enabled: bool) -> Result<(), PlatformError> {
         self.changing()?;
+        if link >= 32 {
+            return Err(PlatformError::Failed);
+        }
+        if enabled && !self.user_port {
+            self.traffic_wanted |= 1 << link;
+            self.trace.push(format!("user traffic of link {link} enabled, held closed: user port 0 disabled"));
+            return Ok(());
+        }
         let result = self.client.set_traffic(link, enabled);
-        self.done(&format!("user traffic of link {link} {}", if enabled { "enabled" } else { "disabled" }), result)
+        self.done(&format!("user traffic of link {link} {}", if enabled { "enabled" } else { "disabled" }), result)?;
+        if enabled {
+            self.traffic_wanted |= 1 << link;
+        } else {
+            self.traffic_wanted &= !(1 << link);
+        }
+        Ok(())
     }
 }
 
@@ -550,9 +611,80 @@ mod tests {
         ] {
             assert_eq!(p.set_queue_config(&config), Err(PlatformError::Failed));
         }
-        // Rules and the user port are not the business of this driver.
-        assert_eq!(p.set_user_port(0, true), Err(PlatformError::Unsupported));
+        // Rules are not the business of this driver.
         assert_eq!(p.clear_rules(Object::user_port(0)), Err(PlatformError::Unsupported));
+    }
+
+    #[test]
+    fn the_user_port_gates_the_user_traffic() {
+        let (mut p, shared) = kernel(tx_state());
+        let commands = |shared: &std::rc::Rc<std::cell::RefCell<epon::sim::State>>| {
+            shared.borrow().journal.iter().filter(|(c, _)| *c == epon::cmd::SET_TRAFFIC).count()
+        };
+        // The order of a line: the port disabled, the rules, the port
+        // enabled, then the traffic. Nothing to close or open before it.
+        p.set_user_port(0, false).unwrap();
+        p.set_user_port(0, true).unwrap();
+        assert_eq!(commands(&shared), 0);
+        p.set_user_traffic(0, true).unwrap();
+        assert_eq!((shared.borrow().traffic, commands(&shared)), (1, 1));
+        // A port disabled in service closes the traffic, and opens it again.
+        p.set_user_port(0, false).unwrap();
+        assert_eq!(shared.borrow().traffic, 0);
+        p.set_user_port(0, false).unwrap();
+        p.set_user_port(0, true).unwrap();
+        assert_eq!((shared.borrow().traffic, commands(&shared)), (1, 3));
+        // Traffic enabled while the port is disabled waits for the port.
+        p.set_user_traffic(0, false).unwrap();
+        p.set_user_port(0, false).unwrap();
+        p.set_user_traffic(0, true).unwrap();
+        assert_eq!(shared.borrow().traffic, 0);
+        p.set_user_port(0, true).unwrap();
+        assert_eq!(shared.borrow().traffic, 1);
+        // One user port only.
+        assert_eq!(p.set_user_port(1, false), Err(PlatformError::Failed));
+        assert_eq!(shared.borrow().traffic, 1);
+        let trace = p.take_trace();
+        assert!(trace.contains(&"user port 0 disabled: user traffic of link 0 held closed".to_string()), "{trace:?}");
+        assert!(trace.contains(&"user traffic of link 0 enabled, held closed: user port 0 disabled".to_string()));
+    }
+
+    #[test]
+    fn a_new_registration_starts_with_the_user_port_enabled() {
+        let (mut p, shared) = kernel(tx_state());
+        // The end of a registration: traffic closed, port disabled.
+        p.set_user_port(0, false).unwrap();
+        // The OLT goes away, then comes back.
+        shared.borrow_mut().olt = false;
+        shared.borrow_mut().registered = false;
+        assert_eq!(p.mpcp_status(), Ok(MpcpStatus::Unregistered));
+        shared.borrow_mut().olt = true;
+        assert!(matches!(p.mpcp_status(), Ok(MpcpStatus::Registered { .. })));
+        // An OLT that never touches the port opens the traffic.
+        p.set_user_traffic(0, true).unwrap();
+        assert_eq!(shared.borrow().traffic, 1);
+    }
+
+    #[test]
+    fn the_user_port_opens_nothing_an_earlier_registration_had_open() {
+        let (mut p, shared) = kernel(tx_state());
+        let opens = |shared: &std::rc::Rc<std::cell::RefCell<epon::sim::State>>| {
+            shared.borrow().journal.iter().filter(|(c, _)| *c == epon::cmd::SET_TRAFFIC).count()
+        };
+        assert!(matches!(p.mpcp_status(), Ok(MpcpStatus::Registered { .. })));
+        p.set_user_traffic(0, true).unwrap();
+        let before = opens(&shared);
+        // The registration ends with the traffic open, and another starts.
+        shared.borrow_mut().olt = false;
+        shared.borrow_mut().registered = false;
+        assert_eq!(p.mpcp_status(), Ok(MpcpStatus::Unregistered));
+        shared.borrow_mut().olt = true;
+        assert!(matches!(p.mpcp_status(), Ok(MpcpStatus::Registered { .. })));
+        // The OLT disables then enables the port before it opens anything:
+        // no traffic command reaches the driver.
+        p.set_user_port(0, false).unwrap();
+        p.set_user_port(0, true).unwrap();
+        assert_eq!(opens(&shared), before);
     }
 
     #[test]

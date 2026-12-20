@@ -74,6 +74,12 @@ pub enum Event {
         laser: Laser,
         applied: bool,
     },
+    /// A classification rule was committed: what it does, and whether the
+    /// hardware enforces it.
+    Rule {
+        description: String,
+        enforced: bool,
+    },
     /// The hardware did not do what was asked.
     Platform {
         operation: &'static str,
@@ -93,6 +99,7 @@ impl Event {
             | Self::ResetRequest { .. }
             | Self::LaserRequest { .. }
             | Self::Platform { .. }
+            | Self::Rule { enforced: false, .. }
             | Self::Malformed(_) => Level::Warning,
             // One line per part of a rule would drown the commit that matters.
             Self::Set { variable, .. } if *variable == rule::ATTRIBUTE => Level::Debug,
@@ -148,6 +155,10 @@ impl fmt::Display for Event {
                     "transmitter command from the OLT: {laser:?}, {}",
                     if *applied { "applied" } else { "not applied" }
                 )
+            }
+            Self::Rule { description, enforced: true } => write!(f, "rule: {description}"),
+            Self::Rule { description, enforced: false } => {
+                write!(f, "rule kept, not enforced by the hardware: {description}")
             }
             Self::Platform { operation, error } => write!(f, "platform: {operation} failed: {error:?}"),
             Self::Malformed(what) => write!(f, "malformed {what}"),

@@ -39,6 +39,10 @@ pub struct SimPlatform {
     pub calls: Vec<Call>,
     /// The names of the operations that fail.
     pub failing: Vec<&'static str>,
+    /// The hardware has a classifier. Without one, the rule operations are
+    /// unsupported, as on a forwarding engine whose driver has no such
+    /// interface.
+    pub classifier: bool,
     /// The slot the OLT currently encrypts with, as the hardware sees it.
     pub rx_key: Option<u8>,
     pub optical: Option<OpticalMonitor>,
@@ -67,6 +71,7 @@ impl SimPlatform {
             forced_llid: None,
             calls: Vec::new(),
             failing: Vec::new(),
+            classifier: true,
             rx_key: None,
             optical: None,
             module_memory: None,
@@ -197,18 +202,21 @@ impl Platform for SimPlatform {
     }
 
     fn add_rule(&mut self, port: Object, rule: &Rule) -> Result<(), PlatformError> {
+        self.classifier.then_some(()).ok_or(PlatformError::Unsupported)?;
         self.step("add_rule", Call::AddRule { port, vlans: rule.vlan_ids().collect() })?;
         self.rules.push((port, rule.clone()));
         Ok(())
     }
 
     fn delete_rule(&mut self, port: Object, rule: &Rule) -> Result<(), PlatformError> {
+        self.classifier.then_some(()).ok_or(PlatformError::Unsupported)?;
         self.step("delete_rule", Call::DeleteRule { port })?;
         self.rules.retain(|(p, r)| !(*p == port && r == rule));
         Ok(())
     }
 
     fn clear_rules(&mut self, port: Object) -> Result<(), PlatformError> {
+        self.classifier.then_some(()).ok_or(PlatformError::Unsupported)?;
         self.step("clear_rules", Call::ClearRules { port })?;
         self.rules.retain(|(p, _)| *p != port);
         Ok(())

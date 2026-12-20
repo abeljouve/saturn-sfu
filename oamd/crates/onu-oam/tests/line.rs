@@ -257,3 +257,59 @@ fn reads_of_the_optical_module() {
     let frame = pdu::build_organization(OLT_MAC, Flags::STABLE, module::OUI, &request.encode()).unwrap();
     assert!(quiet.on_frame(300, &frame, &mut hw).frames.is_empty());
 }
+
+/// The rules of the line, as the OLT sends them, read back container for
+/// container; the user port's state read back as `09/0005` set it; a rule
+/// that names a queue the line does not have refused before the hardware.
+#[test]
+fn the_provisioning_of_a_line_is_read_back_as_it_was_set() {
+    let mut line = Line::up(gateway_config());
+    let get = |line: &mut Line, list: &str| line.dpoe(Opcode::GetRequest, list);
+    let set = |line: &mut Line, list: &str| line.dpoe(Opcode::SetRequest, list);
+    let user = "D7 0501 02 0109 D7 0501 0B 0208001400010400000343 D7 0501 02 0302 D7 0501 06 030300020000 \
+                D7 0501 01 00 D9 0502 80 D7 0501 02 010A D7 0501 0B 0208001400010400000344 D7 0501 02 0302 \
+                D7 0501 06 030300020001 D7 0501 01 00 D9 0502 80";
+    let pon = "D7 0501 02 0109 D7 0501 0B 0208001400010400000343 D7 0501 0A 03040800000081 00E000 \
+               D7 0501 04 03080800 D7 0501 06 0305 08001400 D7 0501 06 030300030000 D7 0501 02 0302 \
+               D7 0501 01 00 D9 0502 80 D7 0501 02 010A D7 0501 0B 0208001400010400000344 D7 0501 02 0302 \
+               D7 0501 06 030300030001 D7 0501 01 00 D9 0502 80";
+    // Before any rule: one terminator per port.
+    check(get(&mut line, "D6 0003 01 00 D7 0501 00"), &hex("D6 0003 01 00 D7 0501 01 00 00"), "no rule");
+    // Before any queue configuration, nothing to check the queues against.
+    set(&mut line, "D6 0000 01 00 D7 010D 08 0102145A 01020A0A 00");
+    // The user port: enabled until the OLT says otherwise.
+    let admin = |line: &mut Line| get(line, "D6 0003 01 00 07 0025 00");
+    check(admin(&mut line), &hex("D6 0003 01 00 07 0025 04 00000002 00"), "admin");
+    set(&mut line, "D6 0003 01 00 09 0005 04 00000001 00");
+    check(admin(&mut line), &hex("D6 0003 01 00 07 0025 04 00000001 00"), "admin disabled");
+    set(&mut line, &format!("D6 0003 01 00 {user} 00"));
+    set(&mut line, &format!("D6 0001 01 00 {pon} 00"));
+    set(&mut line, "D6 0003 01 00 09 0005 04 00000002 00");
+    check(admin(&mut line), &hex("D6 0003 01 00 07 0025 04 00000002 00"), "admin enabled");
+    // The rules, with the commits taken out, are what a Get gives back.
+    let containers = |list: &str| list.replace("D9 0502 80", "");
+    check(
+        get(&mut line, "D6 0003 01 00 D7 0501 00"),
+        &hex(&format!("D6 0003 01 00 {} 00", containers(user))),
+        "user-port rules",
+    );
+    check(
+        get(&mut line, "D6 0001 01 00 D7 0501 00"),
+        &hex(&format!("D6 0001 01 00 {} 00", containers(pon))),
+        "PON-port rules",
+    );
+    // A rule to the third queue of a link that has two: bad parameters, and
+    // the rules stay as they were.
+    let third = "D7 0501 02 010B D7 0501 0B 0208001400010400000345 D7 0501 06 030300020002 D7 0501 01 00 D9 0502 80";
+    check(
+        set(&mut line, &format!("D6 0003 01 00 {third} 00")),
+        &hex("D6 0003 01 00 D7 0501 80 D7 0501 80 D7 0501 80 D7 0501 80 D9 0502 86 00"),
+        "third queue",
+    );
+    assert_eq!(line.onu.rules().len(), 4);
+    assert_eq!(line.hw.rules.len(), 4);
+    // Cleared: back to one terminator.
+    check(set(&mut line, "D6 0003 01 00 D9 0501 80 00"), &hex("D6 0003 01 00 D9 0501 80 00"), "clear");
+    check(get(&mut line, "D6 0003 01 00 D7 0501 00"), &hex("D6 0003 01 00 D7 0501 01 00 00"), "cleared");
+    assert_eq!(line.hw.rules.len(), 2);
+}

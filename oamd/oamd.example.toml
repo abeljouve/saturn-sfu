@@ -68,6 +68,11 @@ file_transfer_code = 3
 unhandled_set = "acknowledge"
 # Answer success to a Set the hardware failed to apply. Bring-up only.
 acknowledge_unapplied = false
+# Answer success to a classification rule that is valid but that the
+# platform cannot enforce, having no classifier: the rule is checked,
+# translated, kept and read back, and frames are not classified by it.
+# Every other Set is still answered from what the hardware did.
+accept_unenforced_rules = false
 # Answer zero for a counter or an optical measurement the platform does not
 # provide. An OLT reads both from a link in service and drops a link that
 # answers them "unsupported".

@@ -24,9 +24,18 @@
 //! and switches to the key number it names. It can also offer a file, as an
 //! OLT that wants to update the ONU does.
 //!
-//! One behavior is the simulator's own and not a property of a real OLT: a
-//! Get or a Set left without any response ends the registration after
-//! [`OltConfig::response_timeout_ms`].
+//! Two scripts are played ([`Script`]): the sequence of the published
+//! description of the line, and the sequence measured on a live line, which
+//! reads two capabilities more, sets the encryption without object context
+//! and sends the results of a rule in another order.
+//!
+//! Two behaviors are the simulator's own and not properties of a real OLT:
+//!
+//! - a Get or a Set left without any response ends the registration after
+//!   [`OltConfig::response_timeout_ms`];
+//! - with [`OltConfig::read_back`], each Set is followed by a Get of what it
+//!   set, and an answer that differs from what was set ends the
+//!   registration: the ONU must answer from the state it is in.
 #![no_std]
 
 extern crate alloc;
@@ -72,6 +81,21 @@ pub struct OltConfig {
     /// Offer a file before anything else.
     pub push_file: bool,
     pub response_timeout_ms: u64,
+    pub script: Script,
+    /// Read back what each Set set, and deregister on a difference.
+    pub read_back: bool,
+}
+
+/// Which provisioning sequence the OLT plays.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Script {
+    /// The order of the published description of the line.
+    Published,
+    /// The order and the encodings measured on a live line: capability
+    /// reads `0006, 0003, 000E, 0012, 0015, 0006`, the encryption Set
+    /// without object context, and the downstream rule that rewrites the
+    /// priority with its results as Set, Replace, Copy, Queue, Forward.
+    Measured,
 }
 
 impl OltConfig {
@@ -87,7 +111,14 @@ impl OltConfig {
             report_threshold: 0x8000,
             push_file: false,
             response_timeout_ms: 1_000,
+            script: Script::Published,
+            read_back: false,
         }
+    }
+
+    /// The line as measured, every Set read back.
+    pub fn measured(mac: MacAddr, operator_oui: Option<Oui>) -> Self {
+        Self { script: Script::Measured, read_back: true, ..Self::new(mac, operator_oui) }
     }
 }
 
@@ -109,6 +140,11 @@ pub enum Reason {
     },
     GateUnanswered,
     GateRefused,
+    /// A Get after a Set did not give back what the Set set.
+    ReadBackMismatch {
+        step: &'static str,
+        variable: Variable,
+    },
 }
 
 /// Where the registration stands.
@@ -139,9 +175,24 @@ pub enum FileOutcome {
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Step {
     FilePush,
-    Get { variable: Variable, required: bool },
+    Get {
+        variable: Variable,
+        required: bool,
+    },
     Probe,
-    Set { name: &'static str, body: Vec<u8>, entries: usize },
+    Set {
+        name: &'static str,
+        body: Vec<u8>,
+        entries: usize,
+    },
+    /// A Get of what a Set set: the values each variable must have, in
+    /// order (a variable with several values, such as the rules of a port,
+    /// is answered with several containers).
+    ReadBack {
+        name: &'static str,
+        object: Object,
+        expect: Vec<(Variable, Vec<Vec<u8>>)>,
+    },
     Gate,
 }
 
@@ -151,10 +202,16 @@ impl Step {
             Self::FilePush => "file offer",
             Self::Get { .. } => "capability get",
             Self::Probe => "operator probe",
-            Self::Set { name, .. } => name,
+            Self::Set { name, .. } | Self::ReadBack { name, .. } => name,
             Self::Gate => "operator gate",
         }
     }
+}
+
+/// The values a Get of the rules of a port answers: each part of each
+/// rule, in order.
+fn rule_values(rules: &[Rule]) -> Vec<Vec<u8>> {
+    rules.iter().flat_map(Rule::parts).map(|part| part.encode()).collect()
 }
 
 const PROBE: Message<'static> = Message { kind: operator::kind::PROBE, response: false, body: &[] };
@@ -238,6 +295,7 @@ impl Olt {
         if cfg.push_file {
             steps.push(Step::FilePush);
         }
+        let measured = cfg.script == Script::Measured;
         for leaf in [0x0006, 0x0003, 0x000E] {
             steps.push(Step::Get { variable: Variable::attribute(leaf), required: false });
         }
@@ -245,29 +303,60 @@ impl Olt {
             for leaf in [0x0012, 0x0015] {
                 steps.push(Step::Get { variable: Variable::attribute(leaf), required: true });
             }
+            if measured {
+                steps.push(Step::Get { variable: Variable::attribute(0x0006), required: false });
+            }
             steps.push(Step::Probe);
         }
         let set = |name, (body, entries)| Step::Set { name, body, entries };
+        // After a Set, when asked: a Get of what it set.
+        let read_back = |steps: &mut Vec<Step>, name, object, expect: Vec<(Variable, Vec<Vec<u8>>)>| {
+            if cfg.read_back {
+                steps.push(Step::ReadBack { name, object, expect });
+            }
+        };
+        let admin_state = Variable::new(branch::STD_ATTRIBUTE, 0x0025);
         let admin = |value: u8| {
             set_body(user_port, |w| {
                 w.value(Variable::new(branch::STD_ACTION, 0x0005), &[0, 0, 0, value]).expect("room");
             })
         };
-        steps.push(set(
-            "encryption",
-            set_body(link, |w| {
-                w.value(Variable::attribute(0x0402), &[2]).expect("room");
-                w.value(Variable::attribute(0x0401), &cfg.key_expiry_s.to_be_bytes()).expect("room");
-            }),
-        ));
+        let encryption = |w: &mut ListWriter| {
+            w.value(Variable::attribute(0x0402), &[2]).expect("room");
+            w.value(Variable::attribute(0x0401), &cfg.key_expiry_s.to_be_bytes()).expect("room");
+        };
+        if measured {
+            // No object context: the ONU.
+            let mut w = ListWriter::for_frame(Dialect::default());
+            encryption(&mut w);
+            steps.push(Step::Set { name: "encryption", body: w.finish(), entries: 2 });
+        } else {
+            steps.push(set("encryption", set_body(link, encryption)));
+        }
+        read_back(
+            &mut steps,
+            "read back: encryption",
+            if measured { Object::ONU } else { link },
+            vec![
+                (Variable::attribute(0x0402), vec![vec![2]]),
+                (Variable::attribute(0x0401), vec![cfg.key_expiry_s.to_be_bytes().to_vec()]),
+            ],
+        );
+        let queues = cfg.queue_config.encode().expect("a queue configuration that has an encoding");
         steps.push(set(
             "queue configuration",
             set_body(Object::ONU, |w| {
-                let value = cfg.queue_config.encode().expect("a queue configuration that has an encoding");
-                w.value(Variable::attribute(0x010D), &value).expect("room");
+                w.value(Variable::attribute(0x010D), &queues).expect("room");
             }),
         ));
+        read_back(
+            &mut steps,
+            "read back: queue configuration",
+            Object::ONU,
+            vec![(Variable::attribute(0x010D), vec![queues.clone()])],
+        );
         steps.push(set("user port disabled", admin(1)));
+        read_back(&mut steps, "read back: user port disabled", user_port, vec![(admin_state, vec![vec![0, 0, 0, 1]])]);
         // Upstream: each VLAN of the line to its own queue of the link.
         let upstream: Vec<Rule> = (0u8..)
             .zip(&cfg.vlans)
@@ -278,34 +367,43 @@ impl Olt {
             })
             .collect();
         steps.push(set("user-port rules", rules_body(user_port, &upstream)));
+        read_back(&mut steps, "read back: user-port rules", user_port, vec![(rule::ATTRIBUTE, rule_values(&upstream))]);
+        let thresholds = ReportThresholds { values_per_set: 1, sets: vec![vec![cfg.report_threshold]] };
+        let thresholds = thresholds.encode().expect("one threshold");
         steps.push(set(
             "report threshold",
             set_body(link, |w| {
-                let t = ReportThresholds { values_per_set: 1, sets: vec![vec![cfg.report_threshold]] };
-                w.value(Variable::attribute(0x000B), &t.encode().expect("one threshold")).expect("room");
+                w.value(Variable::attribute(0x000B), &thresholds).expect("room");
             }),
         ));
+        read_back(
+            &mut steps,
+            "read back: report threshold",
+            link,
+            vec![(Variable::attribute(0x000B), vec![thresholds.clone()])],
+        );
         // Downstream: each VLAN to its own queue of the user port; the first
         // one, the management VLAN, has its priority rewritten to 7.
         let downstream: Vec<Rule> = (0u8..)
             .zip(&cfg.vlans)
             .map(|(i, &vid)| {
-                let mut results = Vec::new();
-                if i == 0 {
-                    results.push(RuleResult::Set {
-                        on: FieldRef::whole(Field::CVlan),
-                        value: vec![0x81, 0x00, 0xE0, 0x00],
-                    });
-                    results.push(RuleResult::Copy(FieldRef::C_VLAN_ID));
-                    results.push(RuleResult::Replace { field: Field::CVlan, instance: 0 });
-                }
-                results.push(RuleResult::Forward);
-                results.push(RuleResult::Queue(QueueRef { owner: 3, instance: 0, queue: i }));
+                let set = RuleResult::Set { on: FieldRef::whole(Field::CVlan), value: vec![0x81, 0x00, 0xE0, 0x00] };
+                let copy = RuleResult::Copy(FieldRef::C_VLAN_ID);
+                let replace = RuleResult::Replace { field: Field::CVlan, instance: 0 };
+                let queue = RuleResult::Queue(QueueRef { owner: 3, instance: 0, queue: i });
+                let results = match (i, measured) {
+                    (0, false) => vec![set, copy, replace, RuleResult::Forward, queue],
+                    (0, true) => vec![set, replace, copy, queue, RuleResult::Forward],
+                    _ => vec![RuleResult::Forward, queue],
+                };
                 Rule { precedence: 9 + i, clauses: vec![Clause::c_vlan(vid)], results }
             })
             .collect();
-        steps.push(set("PON-port rules", rules_body(Object::network_port(0), &downstream)));
+        let pon_port = Object::network_port(0);
+        steps.push(set("PON-port rules", rules_body(pon_port, &downstream)));
+        read_back(&mut steps, "read back: PON-port rules", pon_port, vec![(rule::ATTRIBUTE, rule_values(&downstream))]);
         steps.push(set("user port enabled", admin(2)));
+        read_back(&mut steps, "read back: user port enabled", user_port, vec![(admin_state, vec![vec![0, 0, 0, 2]])]);
         if gateway {
             steps.push(Step::Gate);
         }
@@ -315,6 +413,7 @@ impl Olt {
                 w.code(Variable::action(0x0601), status::OK).expect("room");
             }),
         ));
+        read_back(&mut steps, "read back: user traffic", link, vec![(Variable::attribute(0x000C), vec![vec![1]])]);
         steps
     }
 
@@ -392,6 +491,14 @@ impl Olt {
                 w.request(*variable).expect("room");
                 dpoe::frame(mac, flags, Opcode::GetRequest, &w.finish())
             }
+            Step::ReadBack { object, expect, .. } => {
+                let mut w = ListWriter::for_frame(self.dialect);
+                object.write(&mut w).expect("room");
+                for (variable, _) in expect {
+                    w.request(*variable).expect("room");
+                }
+                dpoe::frame(mac, flags, Opcode::GetRequest, &w.finish())
+            }
             Step::Set { body, .. } => dpoe::frame(mac, flags, Opcode::SetRequest, body),
             Step::Probe | Step::Gate => {
                 let message = if *step == Step::Probe { PROBE } else { GATE };
@@ -447,7 +554,9 @@ impl Olt {
                         }
                         self.advance(now);
                     }
-                    Step::Get { .. } | Step::Set { .. } if waited >= self.cfg.response_timeout_ms => {
+                    Step::Get { .. } | Step::Set { .. } | Step::ReadBack { .. }
+                        if waited >= self.cfg.response_timeout_ms =>
+                    {
                         self.deregister(Reason::NoAnswer(step.name()));
                     }
                     _ => {}
@@ -481,6 +590,27 @@ impl Olt {
                 }
             }
             Incoming::Dpoe { opcode: Opcode::GetResponse, body, .. } => {
+                if let Some(Step::ReadBack { name, expect, .. }) = &step {
+                    let answered: Vec<(Variable, Vec<u8>)> = Tlvs::new(body, self.dialect)
+                        .map_while(Result::ok)
+                        .filter(|t| !t.variable.is_object())
+                        .map(|t| match t.payload {
+                            Payload::Value(v) => (t.variable, v.to_vec()),
+                            // A code is no value: it differs from any.
+                            Payload::Code(c) => (t.variable, vec![0xFF, c, 0xFF]),
+                        })
+                        .collect();
+                    for (variable, values) in expect {
+                        let got: Vec<&Vec<u8>> =
+                            answered.iter().filter(|(v, _)| v == variable).map(|(_, value)| value).collect();
+                        if got.len() != values.len() || got.iter().zip(values).any(|(a, b)| *a != b) {
+                            self.deregister(Reason::ReadBackMismatch { step: name, variable: *variable });
+                            return;
+                        }
+                    }
+                    self.advance(now);
+                    return;
+                }
                 let Some(Step::Get { variable, required }) = step else {
                     return;
                 };

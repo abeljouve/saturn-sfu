@@ -14,6 +14,8 @@
 //!   turns the transmitter on, and it forces both off when it starts.
 //!
 //! - [`platform`]: what the state machine needs from the hardware.
+//! - [`classifier`]: Port Ingress Rules checked and translated for a
+//!   classifier.
 //! - [`config`]: identity, policy and permissions.
 //! - [`event`]: what happened, for logs and tests.
 //! - [`onu`]: the state machine.
@@ -24,6 +26,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod classifier;
 pub mod config;
 pub mod event;
 pub mod onu;
