@@ -177,6 +177,12 @@ The init scripts select the mode from the vendor field of the PON module EEPROM.
 
 Without a fibre the SerDes reports a loss of signal and no synchronisation (`Failed to do psds_sync`), but its clocks are ready and the MAC initialisation completes; the boot continues. **console, static**
 
+Measured on a 10G/1G-EPON line with the driver of this repository:
+
+- **The receiver of the SerDes has to be restarted once light is there.** A receiver enabled before the signal arrives locks on nothing: the SerDes status word changes with the signal, but the 10G PCS never synchronises and counts no code word. Once the receiver enable (bit 15 of the SerDes receiver control, page offset `0x208`) has been dropped and raised again with the signal present, the PCS synchronises.
+- **The SerDes status word follows the loss-of-signal input, not the lock.** It reads the value the vendor driver waits for as soon as light arrives, synchronised or not. The polarity of that input is a bit of the global block.
+- **Registers that stop the bus.** While the receiver enable is low, a read of the SerDes page or of the EPON global status does not complete and the system hangs. A read past offset `0x13d8` of the EPON block ends in a bus error.
+
 Register detail: [`regs/ca8271a/epon.json`](../regs/ca8271a/epon.json).
 
 ### What the hardware does
@@ -186,6 +192,9 @@ Register detail: [`regs/ca8271a/epon.json`](../regs/ca8271a/epon.json).
 - **Upstream bursts**: the MAC opens the burst enable output of the PON SerDes within the grants; that output presumably drives the burst enable of the optical module (wiring not checked).
 - **Downstream decryption**: a MACsec-type core in the 10G MAC, set to AES-CTR. One security association per LLID index, two key slots each, written through an indirect table; the key number in use is a field of the association. See [pon.md](pon.md#downstream-encryption).
 - **Downstream**: the PDC gives each received frame a complete CPU tag taken from a per-LLID table, with the logical source port `0x20` plus the LLID index. Opening or closing the user traffic of an LLID is a change of the arbiter port map for that logical port, not a MAC setting.
+- **Downstream, towards the CPU** (measured): the frames of every logical PON port are delivered to CPU port 0, whatever CPU port their logical port is paired with, with the 8-byte CPU header and their logical source port in it. A control frame (OAM) also carries a 16-byte internal header in front of its destination address: `00 13 25 00 00 01`, `00 13 25 00 00 <LLID index>`, `FF F1`, two zero bytes. Data frames carry none.
+- **Upstream, from the CPU** (measured): a frame sent to logical port `0x20` + index only reaches the PON MAC if the arbiter port map routes that port to it. Routed to the sink, the frame is not transmitted and does not leak to another port; this holds for OAM as well, so the route has to open when the index registers, before any user traffic. OAM and data frames leave with the same internal header and the same flow.
+- **Transmit counters** (measured): the burst counter of the upstream controller and the frame counter of the MPCP state machine restart from zero when read. A registered, idle link builds about a thousand bursts per second.
 
 ### Kernel and userspace boundary
 

@@ -2,10 +2,11 @@
 
 How the vendor firmware of the F-MDONU05A behaves on a 10G-EPON line run with DPoE OAM, and what is known of the operator's OLT. The hardware side (MAC, MPCP block, encryption core, SerDes) is in [network.md](network.md#epon-mac), the registers in [`regs/ca8271a/epon.json`](../regs/ca8271a/epon.json).
 
-The reference unit has never been connected to a fibre. Two kinds of evidence are used:
+The vendor firmware of the reference unit has never run on a fibre. Three kinds of evidence are used:
 
 - **static**: found by analysis of the vendor userspace and kernel modules of this unit;
-- **line**: observed on the operator's live line with another ONU of the same operator, from the OAM frames its firmware logged (partly truncated frames; there is no capture on the fibre itself). Timings are approximate. Part of it is published on the [hack-gpon Free/Iliad page](https://hack-gpon.org/epon/free_iliad/). Where this firmware and the line differ, it is said below.
+- **line**: observed on the operator's live line with another ONU of the same operator, from the OAM frames its firmware logged (partly truncated frames; there is no capture on the fibre itself). Timings are approximate. Part of it is published on the [hack-gpon Free/Iliad page](https://hack-gpon.org/epon/free_iliad/). Where this firmware and the line differ, it is said below;
+- **unit**: measured on the operator's live line with the reference unit running the kernel driver and the OAM daemon of this repository, under the identity of the operator's gateway, the gateway itself disconnected.
 
 ## Processes
 
@@ -93,7 +94,19 @@ The leaves in bold are those the operator's OLT uses. All of them are present. A
 - **Identity strings** are accepted at their exact length, without padding.
 - **Strictness.** Any status other than `0x80` to one of these Sets is followed by a deregistration within about 10 ms. After D9/0601 the OLT reads the link state, the user port counters and the PON port counters and optical monitoring every few seconds; answering "unsupported" (`0xa1`) to these reads leads to a deregistration about 8 s after D9/0601, while answering zeros keeps the link up for hours.
 
-The daemon in [`oamd/`](../oamd/README.md) follows this sequence. Run against a simulation of the OLT that replays these exchanges, each of its answers is identical byte for byte to the one the OLT accepted, identities aside. It has not met the real line.
+The daemon in [`oamd/`](../oamd/README.md) follows this sequence. Run against a simulation of the OLT that replays these exchanges, each of its answers is identical byte for byte to the one the OLT accepted, identities aside.
+
+**unit**
+
+- **The sequence above holds.** The OLT registers the unit within a second of its arming, and the provisioning runs in the order given, down to D9/0601, in 5 to 10 s. Afterwards it reads counters and optical monitoring, and D7/000C every 5 s.
+- **Discovery.** The OLT accepts an ONU that answers with the flags `0028` then `0030` and carries the DPoE organisation TLV in every Information, not only in the first.
+- **An ONU that answers no OAM at all** stays registered for at least half a minute.
+- **09/0005.** A failure status to this Set is followed by a deregistration 0.1 s later, as for the other Sets. Answering it with `0x80` without acting on the user port is accepted.
+- **Thresholds.** D7/000B sets a REPORT threshold of 8000.
+- **Service.** A provisioned link that asks for nothing receives nothing but OAM. On the gateway's VLAN 836 the operator answers with router advertisements, DHCPv6 (one address and a delegated prefix) and its IPv4-in-IPv6 tunnel.
+- **Broadcast channel.** About five frames per second: operator OAM of types 1 (a name of the OLT), 4 and 5 (a list of station addresses), and broadcasts of VLAN 835.
+
+What the driver and the daemon do with it, and the rates reached, is in [linux/README.md](../linux/README.md#on-a-line).
 
 ## Operator-specific OAM
 
@@ -127,6 +140,7 @@ This firmware tests `0x10001`, not `0x10`, and answers unknown types with a body
 - **Hardware interface.** One security association per LLID index in the 10G encryption core, with two key slots, chosen by the key number. The key is written into the transmit and the receive tables, although the upstream is not encrypted. The active key number is a field of the association, written in both tables; presumably the key number carried by each downstream frame selects the slot, so that both keys coexist during a change. Per-LLID counters of encrypted and unencrypted frames show whether a new key is in use without reading it.
 - The firmware also accepts a key sent by the OLT.
 - **line:** the OLT sets mode 2 with a 600 s expiry, never sends a key, accepts a renewal every 600 s or every 60 s, switches to the new key within 0.9 s, and tolerates the absence of renewal for more than three periods.
+- **unit:** downstream frames are decrypted by the hardware with the key of the first exchange; a renewal at the 600 s expiry loads the other slot and traffic goes on across it.
 
 ## Identity presented to the OLT
 
@@ -196,13 +210,15 @@ At the end of its initialisation the vendor driver opens the transmitter level a
 
 Other sources of light: the dying gasp frame, sent on the power-fail interrupt of GPIO 1 (presumably held in the upstream queues without registration); the continuous modes of the MAC and of the SerDes; the pattern generator of the SerDes; mode 7, Ethernet on the PON SerDes. A free driver should refuse all of them.
 
-A stuck-laser detector exists in the global block (enable at GLOBAL+0x010, thresholds at +0x014, events at +0x018). What it samples is not established, so it can serve as an observer but not as a guarantee.
+A stuck-laser detector exists in the global block (enable at GLOBAL+0x010, thresholds at +0x014, events at +0x018). What it samples is not established, so it can serve as an observer but not as a guarantee. **unit:** armed as an observer, it does not fire while the unit is registered and transmits in its grants.
+
+**unit:** the one positive witness of the laser is the transmit-detect output of the optical module, which reaches the SoC (bit 1 of the optical module pins, GLOBAL+0x020). It is high only during bursts: a registered unit shows it high in 0.15 to 0.25 % of the samples taken, and never once the port is dark again. The digital diagnostics of the module are no witness: they report the bias current and the power of a burst, not an average, and keep the last burst's values after transmission has stopped. A watchdog on the laser has to sample the pin.
 
 ### Listening without transmitting
 
-Derived from the code and from the register layout, not measured on a board. Close every switch above before any other write to the EPON block, and read each field back; keep the SerDes switches closed before its analogue profile is written, and filter that profile so that it cannot raise a test or forcing bit; bring up the SerDes and open the MAC receiver only; leave decryption off; use the interrupts for observation only, with nothing that re-arms. Power the module last, and only on a board where the released lines have been measured to keep the laser dark. Then watch the transmit counters (MPCP frames of the MAC at EPON+0x12a4, bursts built by the upstream controller at EPON+0x0058, frames of the MPCP state machine at EPON+0x2104, registration state at EPON+0x2014) and cut the module supply on the first count. The clear bit of a counter must be pulsed, not held: held, it can pin the counter at zero.
+Derived from the code and from the register layout, then followed on a board and on the line (**unit**). Close every switch above before any other write to the EPON block, and read each field back; keep the SerDes switches closed before its analogue profile is written, and filter that profile so that it cannot raise a test or forcing bit; bring up the SerDes and open the MAC receiver only; leave decryption off; use the interrupts for observation only, with nothing that re-arms. Power the module last, and only on a board where the released lines have been measured to keep the laser dark. Then watch the transmit counters (MPCP frames of the MAC at EPON+0x12a4, bursts built by the upstream controller at EPON+0x0058, frames of the MPCP state machine at EPON+0x2104, registration state at EPON+0x2014) and cut the module supply on the first count. The clear bit of a counter must be pulsed, not held: held, it can pin the counter at zero.
 
-The synchronisation, the MPCP time, the broadcast GATE counters and the broadcast frames (operator OAM types 1, 4 and 5, in clear) can then be observed. Unicast frames of other ONUs are dropped by the LLID filter and stay encrypted.
+The synchronisation, the MPCP time, the broadcast GATE counters and the broadcast frames (operator OAM types 1, 4 and 5, in clear) can then be observed (**unit**: all of them are, with the transmit counters still and the transmit-detect pin low throughout). One more step is needed for the 10G receiver to synchronise once light arrives: see [network.md](network.md#bring-up). Unicast frames of other ONUs are dropped by the LLID filter and stay encrypted.
 
 The driver in [`linux/`](../linux/README.md) follows this sequence. Its published device tree keeps the module unpowered until a property stating the measurement is added.
 
@@ -212,7 +228,8 @@ A replacement firmware should also refuse the DPoE file transfer and the reset r
 
 - Which operator OAM behaviour (gateway or module identity) the OLT applies to the identity this firmware presents.
 - Whether the MPCP block stays silent while its start bit is clear, with the permits set: to measure optically, without an OLT.
-- The DPoE organisation TLV and the flag sequence the OLT requires from a new ONU; the delay of the first key after the encryption Set.
+- Whether the OLT requires the DPoE organisation TLV at all, and the longest delay it accepts for the first key after the encryption Set.
+- What the OLT expects the ONU to do on 09/0005 and with the rules it sets, beyond the status of the answer.
 - Byte order of the key expected by the encryption core, and whether the downstream key number selects the slot on its own.
 - Path of branch `0x09` in the Set handler.
 - Content and behaviour of the service image pushed to bank 1.
