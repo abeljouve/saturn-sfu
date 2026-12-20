@@ -1,0 +1,316 @@
+From a6f1a052c3cbf926f23a470977a4e083caed14a5 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 10:01:18 +0100
+Subject: [PATCH 58/59] net: ethernet: cortina: route a registered LLID index
+ to the PON MAC for its OAM
+
+The forwarding engine only routed the logical port of an LLID index to the
+PON MAC once user traffic was opened. The OAM of the link comes first: the
+OLT opens user traffic at the end of a provisioning that is itself made of
+OAM frames, and every one of them went to the sink. The OLT never heard
+the unit.
+
+The logical port is now routed to the MAC as soon as the index is
+registered, and back to the sink when the registration ends or the port
+goes dark for any reason. The switch of the user traffic becomes what the
+network device of the port obeys: until it is opened, only frames of the
+slow protocols are transmitted, and anything else the stack sends is
+dropped and counted in tx_dropped_user_traffic_closed.
+
+Nothing the forwarding engine forwards by itself can leave through a
+logical PON port either way: they are no flooding target and their egress
+entries stay blocked.
+
+---
+ .../ethernet/cortina/saturn_ne/epon_core.rs   | 39 +++++++++++++++----
+ .../cortina/saturn_ne/epon_core_test.rs       | 29 ++++++++++++++
+ drivers/net/ethernet/cortina/saturn_ne/pon.rs | 21 +++++++++-
+ .../net/ethernet/cortina/saturn_ne/port.rs    | 29 +++++++++++++-
+ 4 files changed, 107 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+index 8e7c66039..2a523cc6f 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+@@ -57,7 +57,11 @@
+ //! watched again.
+ //!
+ //! Another gate, outside the MAC, belongs to the forwarding engine: the
+-//! logical PON ports are routed to a sink until user traffic is opened.
++//! logical PON port of an LLID index is routed to a sink until the index is
++//! registered, and again as soon as the port goes dark. While it is
++//! registered the OAM frames of the link must reach the MAC; whether
++//! anything else may is the switch of the user traffic, which the network
++//! device of the port obeys ([`Pon::user_traffic`]).
+ //!
+ //! The gates are only lifted by [`Pon::arm`], [`Pon::laser`] and
+ //! [`Pon::set_traffic`], which do not exist unless the kernel is built with
+@@ -1200,9 +1204,11 @@ pub(crate) struct Pon {
+     reg_map: u32,
+     llid: u16,
+     olt: [u8; 6],
+-    /// LLID indexes with decryption enabled, with user traffic open.
++    /// LLID indexes with decryption enabled, with user traffic open, and
++    /// whose logical port the forwarding engine routes to the MAC.
+     encrypted: u32,
+     traffic: u32,
++    egress: u32,
+     link: bool,
+     /// Audit word that tripped the port, kept until the driver is bound
+     /// again.
+@@ -1241,6 +1247,7 @@ pub(crate) const fn new(cfg: Config) -> Self {
+             olt: [0; 6],
+             encrypted: 0,
+             traffic: 0,
++            egress: 0,
+             link: false,
+             tripped: 0,
+             watch: TxWatch {
+@@ -1312,10 +1319,11 @@ fn cut_power(&mut self, hw: &mut impl Hw, why: Module) {
+     fn darken(&mut self, hw: &mut impl Hw) {
+         self.close_gates(hw);
+         for index in 0..LLID_INDEXES {
+-            if self.traffic & bit(index as u32) != 0 {
++            if self.egress & bit(index as u32) != 0 {
+                 hw.egress(index, false);
+             }
+         }
++        self.egress = 0;
+         self.traffic = 0;
+         self.armed = None;
+         self.laser = false;
+@@ -2054,6 +2062,16 @@ pub(crate) fn tick(&mut self, hw: &mut impl Hw, now: u64, ev: &mut Events) {
+         self.track_link(hw, ev);
+     }
+ 
++    /// Routes the logical port of a registered LLID index to the MAC.
++    #[cfg(CONFIG_CORTINA_SATURN_EPON_TX)]
++    fn egress_open(&mut self, hw: &mut impl Hw, index: u8) {
++        hw.egress(index, true);
++        self.egress |= bit(index as u32);
++    }
++
++    #[cfg(not(CONFIG_CORTINA_SATURN_EPON_TX))]
++    fn egress_open(&mut self, _hw: &mut impl Hw, _index: u8) {}
++
+     fn track_registration(&mut self, hw: &mut impl Hw, reg_map: u32, ev: &mut Events) {
+         if reg_map == self.reg_map {
+             return;
+@@ -2091,6 +2109,8 @@ fn track_registration(&mut self, hw: &mut impl Hw, reg_map: u32, ev: &mut Events
+             // Forget the REGISTER frame of this registration: the next one
+             // the OLT sends takes it back.
+             hw.wr(Epon(MPCP_IRQ_STATUS), u32::MAX);
++            // The OAM of the link starts now, before any user traffic.
++            self.egress_open(hw, index);
+             ev.push(Event::Registered {
+                 index,
+                 llid: self.llid,
+@@ -2175,6 +2195,12 @@ pub(crate) fn tx_index(&self) -> Option<u8> {
+         }
+     }
+ 
++    /// Whether the user traffic of LLID index `index` is open. Without it
++    /// only the OAM of the link may be handed to the MAC.
++    pub(crate) fn user_traffic(&self, index: u8) -> bool {
++        self.traffic & bit(index as u32) != 0
++    }
++
+     // ---- Commands that can lead to a transmission ----
+ 
+     /// Checks everything a transmission needs, at once.
+@@ -2383,8 +2409,8 @@ fn laser_on(
+         Err(Error::Denied(Denied::NotBuilt))
+     }
+ 
+-    /// Opens or closes the user traffic of a registered LLID index in the
+-    /// forwarding engine.
++    /// Opens or closes the user traffic of a registered LLID index: what
++    /// the network device of the port may send besides the OAM of the link.
+     pub(crate) fn set_traffic(
+         &mut self,
+         hw: &mut impl Hw,
+@@ -2399,7 +2425,6 @@ pub(crate) fn set_traffic(
+         }
+         if !open {
+             self.session(hw, owner, now, ev)?;
+-            hw.egress(index, false);
+             self.traffic &= !bit(index as u32);
+             return Ok(());
+         }
+@@ -2419,7 +2444,7 @@ fn traffic_open(
+         if self.reg_map & bit(index as u32) == 0 {
+             return Err(Error::State);
+         }
+-        hw.egress(index, true);
++        self.egress_open(hw, index);
+         self.traffic |= bit(index as u32);
+         Ok(())
+     }
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+index a2c59e716..3e8e7306e 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+@@ -2462,6 +2462,35 @@ fn a_registered_port_gets_keys_and_traffic() {
+         assert_eq!(events(&ev), []);
+     }
+ 
++    #[test]
++    fn the_engine_routes_a_registered_index_to_the_mac_for_its_oam() {
++        // Armed, not registered yet: still to the sink.
++        let (mut pon, mut hw) = listening(true);
++        let mut ev = Events::new();
++        pon.open(OWNER, 1000, Some(&MAC), 0).unwrap();
++        pon.arm(&mut hw, OWNER, 0, 0, &mut ev).unwrap();
++        pon.tick(&mut hw, 50, &mut ev);
++        assert_eq!(hw.egress, 0);
++        // Registered: the OAM of the link can leave, user traffic cannot.
++        hw.run_mpcp();
++        pon.tick(&mut hw, 100, &mut ev);
++        assert_eq!(hw.egress, 1);
++        assert_eq!(pon.tx_index(), Some(0));
++        assert!(!pon.user_traffic(0));
++        // The switch of the user traffic is not the route.
++        pon.set_traffic(&mut hw, OWNER, 0, true, 200, &mut ev).unwrap();
++        assert!(pon.user_traffic(0) && hw.egress == 1);
++        pon.set_traffic(&mut hw, OWNER, 0, false, 300, &mut ev).unwrap();
++        assert!(!pon.user_traffic(0) && hw.egress == 1);
++        pon.set_traffic(&mut hw, OWNER, 0, true, 350, &mut ev).unwrap();
++        // The end of the registration closes both.
++        hw.olt_deregisters();
++        pon.tick(&mut hw, 400, &mut ev);
++        assert_eq!(hw.egress, 0);
++        assert!(!pon.user_traffic(0));
++        assert_eq!(pon.tx_index(), None);
++    }
++
+     fn assert_undone(pon: &mut Pon, hw: &mut Sim) {
+         assert!(hw.dark(), "a gate is open");
+         assert!(!hw.light());
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/pon.rs b/drivers/net/ethernet/cortina/saturn_ne/pon.rs
+index 43c271331..b1de9f2d1 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/pon.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/pon.rs
+@@ -311,6 +311,8 @@ pub(crate) struct Ctl {
+     inner: Mutex<Inner>,
+     /// LLID index whose frames may be handed to the MAC, or [`NO_TX`].
+     tx_index: Atomic<u32>,
++    /// Whether the user traffic of that index is open.
++    tx_user: Atomic<u32>,
+     /// The receiver is synchronised.
+     link: Atomic<u32>,
+     stopped: Atomic<u32>,
+@@ -428,6 +430,7 @@ pub(crate) fn start(
+                 tx_allowed,
+                 inner <- new_mutex!(Inner { pon, hw }),
+                 tx_index: Atomic::new(NO_TX),
++                tx_user: Atomic::new(0),
+                 link: Atomic::new(0),
+                 stopped: Atomic::new(0),
+                 work <- new_delayed_work!("saturn_ne::pon"),
+@@ -473,8 +476,17 @@ fn now(&self) -> u64 {
+ 
+     /// Publishes what the atomic context needs to know.
+     fn refresh(&self, pon: &Pon) {
+-        self.tx_index
+-            .store(pon.tx_index().map_or(NO_TX, u32::from), Relaxed);
++        let index = pon.tx_index();
++        // The switch of the user traffic first when it closes, last when
++        // it opens: it is never seen open beside an index it is not of.
++        let user = index.is_some_and(|i| pon.user_traffic(i));
++        if !user {
++            self.tx_user.store(0, Relaxed);
++        }
++        self.tx_index.store(index.map_or(NO_TX, u32::from), Relaxed);
++        if user {
++            self.tx_user.store(1, Relaxed);
++        }
+     }
+ 
+     /// The LLID index whose frames may be transmitted, if any.
+@@ -485,6 +497,11 @@ pub(crate) fn tx_index(&self) -> Option<u32> {
+         }
+     }
+ 
++    /// Whether frames other than the OAM of the link may be transmitted.
++    pub(crate) fn tx_user(&self) -> bool {
++        self.tx_user.load(Relaxed) != 0
++    }
++
+     pub(crate) fn link(&self) -> bool {
+         self.link.load(Relaxed) != 0
+     }
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/port.rs b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+index de20bd476..29d26eb83 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/port.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+@@ -18,7 +18,9 @@
+ //! what the PON MAC hands to the forwarding engine as logical port
+ //! 0x20 + index, and only transmits when the control state of the PON says
+ //! that this index is registered with the transmitter released: until then
+-//! every frame the stack sends is dropped and counted.
++//! every frame the stack sends is dropped and counted. Until the user
++//! traffic of the index is opened as well, only the OAM frames of the link
++//! (slow protocols) are transmitted.
+ //!
+ //! The tag of a received frame names its source port. A frame is not always
+ //! found in the FIFOs of the CPU port of that port: the frames of the PON
+@@ -97,7 +99,8 @@
+ const TX_DARK: usize = 9;
+ const RX_INTERNAL_HEADER: usize = 10;
+ const RX_HANDED_OVER: usize = 11;
+-const SW_STATS: usize = 12;
++const TX_USER_CLOSED: usize = 12;
++const SW_STATS: usize = 13;
+ 
+ /// Internal header the PON controllers put in front of control frames:
+ /// two addresses with a fixed prefix, an internal EtherType, two spare bytes.
+@@ -107,6 +110,8 @@
+ const PON_HEADER_TYPE_TX: u8 = 0xf0;
+ /// Upstream queue of control frames among the eight of an LLID index.
+ const PON_CONTROL_QUEUE: u32 = 7;
++/// EtherType of the slow protocols, which carry the OAM of the link.
++const ETH_P_SLOW: [u8; 2] = [0x88, 0x09];
+ 
+ /// What a port is.
+ pub(crate) enum Kind {
+@@ -407,6 +412,20 @@ fn tx_gate(&self) -> Option<Option<u32>> {
+         }
+     }
+ 
++    /// Whether this port may transmit this frame right now, given that it
++    /// may transmit at all: anything on an XFI port and on a PON port whose
++    /// user traffic is open, else only the OAM of the link.
++    fn tx_allowed(&self, skb: &SkBuff) -> bool {
++        let Kind::Pon { ctl, .. } = &self.kind else {
++            return true;
++        };
++        if ctl.tx_user() {
++            return true;
++        }
++        let mut ty = [0u8; 2];
++        skb.as_ref().copy_to_slice(12, &mut ty).is_ok() && ty == ETH_P_SLOW
++    }
++
+     /// Empties the receive FIFOs, giving every buffer back.
+     fn drain(&self, dev: &Device) {
+         for v in 0..VOQS {
+@@ -441,6 +460,11 @@ fn xmit(&self, dev: &Device, skb: SkBuff) -> Result<TxResult> {
+             dev.add_tx_dropped(1);
+             return Ok(TxResult::Ok);
+         };
++        if !self.tx_allowed(&skb) {
++            self.bump(TX_USER_CLOSED);
++            dev.add_tx_dropped(1);
++            return Ok(TxResult::Ok);
++        }
+         let head = if llid.is_some() { PON_HEADER } else { 0 };
+ 
+         let mut st = self.state.lock();
+@@ -675,6 +699,7 @@ impl dev::Driver for Port {
+         c"tx_dropped_gated",
+         c"rx_internal_header",
+         c"rx_handed_to_other_port",
++        c"tx_dropped_user_traffic_closed",
+         c"engine_rx_frames",
+         c"engine_to_tm_frames",
+         c"cpu_queue_rx_frames",

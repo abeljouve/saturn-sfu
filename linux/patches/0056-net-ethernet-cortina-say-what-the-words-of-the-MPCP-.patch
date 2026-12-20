@@ -1,0 +1,32 @@
+From ae0490857a5775e30ababd16e5e46936ef9e0d6b Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 09:46:56 +0100
+Subject: [PATCH 56/59] net: ethernet: cortina: say what the words of the MPCP
+ counters hold
+
+A word of the MPCP counters of an LLID index is not one counter: the
+transmit side packs the REGISTER_REQ, REGISTER_ACK and REPORT frames in
+its first word, and both sides keep their OAM frames in the low half of
+the second.
+
+---
+ drivers/net/ethernet/cortina/saturn_ne/epon_core.rs | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+index 996205126..8e7c66039 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+@@ -2781,6 +2781,12 @@ pub(crate) fn rx_encrypted(&self, hw: &mut impl Hw, index: u8) -> Result<u32, Er
+ 
+ /// A raw word of the MPCP counters of the MAC: `tx` selects the transmit
+ /// side, `index` an LLID index or [`MIB_PORT`], `counter` the word.
++///
++/// A word of an LLID index packs several counters. Transmit side, word 0:
++/// REGISTER_REQ frames in bits 31:24, REGISTER_ACK frames in bits 23:16,
++/// REPORT frames in bits 15:0; word 1: OAM frames in bits 15:0. Receive
++/// side, word 0: REGISTER frames in bits 23:16, GATE frames in bits 15:0;
++/// word 1: OAM frames in bits 15:0.
+ pub(crate) fn mib(hw: &mut impl Hw, tx: bool, index: u32, counter: u32) -> u32 {
+     let (cmd, data) = if tx {
+         (MIB_TX_CMD, MIB_TX_DATA)

@@ -1,0 +1,133 @@
+From f42758f05c79dd0f93c8c498a5b0d1e2f5af7699 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 09:18:20 +0100
+Subject: [PATCH 52/59] net: ethernet: cortina: give the PON serdes time while
+ it is powered up
+
+The serdes was powered, its lanes enabled and its receiver enabled by
+three writes in a row. The clock units start when the lanes are enabled:
+they did so on a supply that had just appeared.
+
+Space the steps as the software in service does: a millisecond between
+the writes, 50 ms between the supply and the lane enables. When the
+settings are loaded, the gains of the recovery loop, the receiver and
+lane controls and the gearbox are each given 100 ms.
+
+---
+ .../ethernet/cortina/saturn_ne/epon_core.rs   | 25 +++++++++++++++++--
+ .../cortina/saturn_ne/epon_core_test.rs       | 23 +++++++++++++++++
+ 2 files changed, 46 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+index 5ba1cd8c7..310dafd2e 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+@@ -495,6 +495,13 @@ mod txreg {
+ const PSDS_RX_CTRL: u32 = 0xa208;
+ const PSDS_RX_POWER_DOWN: u32 = bit(11);
+ const PSDS_RX_ENABLE: u32 = bit(15);
++/// Settings that are given time after they are written, by offset in the
++/// page: the gains of the recovery loop, the receiver and lane controls,
++/// the gearbox.
++const PSDS_SLOW_SETTINGS: core::ops::RangeInclusive<u32> = 0x200..=0x218;
++const PSDS_SLOW_SETTLE_MS: u32 = 100;
++/// Time the supply of the serdes is given before its lanes are enabled.
++const PSDS_POWER_SETTLE_MS: u32 = 50;
+ /// Enables of the lanes: zero while the serdes is powered up, then the
+ /// value of the settings in service.
+ const PSDS_LANE_CTRL: u32 = 0xa20c;
+@@ -1676,23 +1683,37 @@ fn serdes_init(&self, hw: &mut impl Hw, profile: &[u32]) -> Result<(), Error> {
+         for pair in profile.chunks_exact(2) {
+             let v = profile_word(pair[0], pair[1], self.cfg.burst_select);
+             hw.wr(Epon(PSDS_PAGE + pair[0]), v);
+-            hw.sleep_ms(1);
++            // The loop, receiver and lane controls are left to settle.
++            hw.sleep_ms(if PSDS_SLOW_SETTINGS.contains(&pair[0]) {
++                PSDS_SLOW_SETTLE_MS
++            } else {
++                1
++            });
+         }
+ 
+         // Power: off with the lanes disabled and the receiver off, then on,
+-        // the lanes and the receiver enabled as the settings ask. Without
++        // the lanes and the receiver enabled as the settings ask once the
++        // supply has settled: the clock units start when the lanes are
++        // enabled. Nothing of the serdes is read from the moment the
++        // receiver is switched off to the moment it is enabled. Without
+         // these two settings the serdes is only powered, as it is at reset.
+         let lanes = profile_value(profile, PSDS_LANE_CTRL);
+         let receiver = profile_value(profile, PSDS_RX_CTRL);
+         rmw(hw, Soc(SOC_CLOCK_PON), CLOCK_PON_SERDES_POWER, 0);
++        hw.sleep_ms(1);
+         if let (Some(_), Some(rx)) = (lanes, receiver) {
+             hw.wr(Epon(PSDS_LANE_CTRL), 0);
++            hw.sleep_ms(1);
+             hw.wr(Epon(PSDS_RX_CTRL), rx & !PSDS_RX_ENABLE);
++            hw.sleep_ms(1);
+         }
+         rmw(hw, Soc(SOC_CLOCK_PON), 0, CLOCK_PON_SERDES_POWER);
++        hw.sleep_ms(PSDS_POWER_SETTLE_MS);
+         if let (Some(en), Some(rx)) = (lanes, receiver) {
+             hw.wr(Epon(PSDS_LANE_CTRL), en);
++            hw.sleep_ms(1);
+             hw.wr(Epon(PSDS_RX_CTRL), rx | PSDS_RX_ENABLE);
++            hw.sleep_ms(1);
+         }
+         hw.sleep_ms(100);
+         let mut ready = false;
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+index 49b8ab0af..82d331211 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+@@ -126,6 +126,8 @@ struct Sim {
+     pdc: HashMap<u32, (u32, u32)>,
+     slept: u64,
+     log: Vec<(Reg, u32)>,
++    /// Time slept when each write of the log was made.
++    log_at: Vec<u64>,
+     /// Status words of the serdes and of the PCS: they follow the fibre,
+     /// not the resets.
+     psds: u32,
+@@ -217,6 +219,7 @@ fn on(board: Board) -> Self {
+             pdc: HashMap::new(),
+             slept: 0,
+             log: Vec::new(),
++            log_at: Vec::new(),
+             psds: 0x5c01,
+             pcs: 0,
+             unrecovered: false,
+@@ -611,6 +614,7 @@ fn rd(&mut self, reg: Reg) -> u32 {
+     fn wr(&mut self, reg: Reg, mut v: u32) {
+         self.bus(reg, true);
+         self.log.push((reg, v));
++        self.log_at.push(self.slept);
+         if let Some((r, m, held)) = self.frozen {
+             if r == reg {
+                 v = (v & !m) | held;
+@@ -1240,6 +1244,25 @@ fn the_serdes_is_powered_with_its_lanes_off_then_enabled() {
+     assert!(off < at(Epon(0xa20c), 0) && at(Epon(0xa20c), 0) < at(Epon(0xa208), 0x5754));
+     assert!(at(Epon(0xa208), 0x5754) < on);
+     assert!(on < at(Epon(0xa20c), 6) && at(Epon(0xa20c), 6) < at(Epon(0xa208), 0xd754));
++    // The supply settles before the clock units start with the lanes, and
++    // every step is separated from the next.
++    let ms = |from: usize, to: usize| hw.log_at[to] - hw.log_at[from];
++    assert!(ms(off, at(Epon(0xa20c), 0)) >= 1);
++    assert!(ms(at(Epon(0xa20c), 0), at(Epon(0xa208), 0x5754)) >= 1);
++    assert!(ms(at(Epon(0xa208), 0x5754), on) >= 1);
++    assert!(ms(on, at(Epon(0xa20c), 6)) >= 50);
++    assert!(ms(at(Epon(0xa20c), 6), at(Epon(0xa208), 0xd754)) >= 1);
++    // The receiver and lane controls of the settings were given their time
++    // when they were loaded, the analog settings were not.
++    let load = |off: u32, v: u32| {
++        hw.log
++            .iter()
++            .position(|w| *w == (Epon(0xa000 + off), v))
++            .unwrap()
++    };
++    assert!(ms(load(0x208, 0x5754), load(0x208, 0x5754) + 1) >= 100);
++    assert!(ms(load(0x20c, 6), load(0x20c, 6) + 1) >= 100);
++    assert!(ms(load(0x004, 0x1444), load(0x004, 0x1444) + 1) < 100);
+     // The burst-enable output of the serdes stayed released throughout.
+     assert!(hw
+         .log

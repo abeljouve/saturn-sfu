@@ -1,0 +1,358 @@
+From 2cf1db858d86320823a608b4978bb7ae3ecb4563 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 09:17:30 +0100
+Subject: [PATCH 51/59] net: ethernet: cortina: recover a PON signal by cycling
+ the receiver enable
+
+The receiver of the PON serdes looks for the data when its enable rises,
+and at no other time. The module gets its supply at the very end of the
+bring-up, so the signal always appears under an enable that is already
+up: the serdes reports it (no loss of signal, clocks ready), the 10G PCS
+never synchronises and counts no code word.
+
+The restart of the receiver only pulsed its power-down bit and left the
+enable up, which changes nothing. Drop the enable together with the
+power-down, raise it again, and wait for the clocks, as the software in
+service does when its link does not come up. The receiver of the MAC is
+closed around the restart.
+
+While the enable is down a read of the serdes page, or of a register of
+the MAC the serdes clocks, stops the bus: the two writes follow each
+other with no read in between. The simulated hardware of the tests now
+refuses such a read, and recovers a signal that came in under a raised
+enable only from the next rising edge.
+
+Restart three ticks after a signal shows up instead of thirty, then
+every three seconds while it does not synchronise. A link that is good
+is never restarted.
+
+---
+ .../ethernet/cortina/saturn_ne/epon_core.rs   |  63 +++++++-
+ .../cortina/saturn_ne/epon_core_test.rs       | 151 ++++++++++++++++--
+ 2 files changed, 197 insertions(+), 17 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+index 40cc7c9d7..5ba1cd8c7 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+@@ -500,8 +500,11 @@ mod txreg {
+ const PSDS_LANE_CTRL: u32 = 0xa20c;
+ pub(crate) const PSDS_STATUS: u32 = 0xa214;
+ const PSDS_LOS: u32 = bit(0);
++const PSDS_CLK_RX: u32 = bit(10);
++const PSDS_CLK_TX: u32 = bit(11);
+ const PSDS_CLK_RDY: u32 = mask(12, 10);
+-/// Bit-error-rate indication of the receiver: set once it follows a signal.
++/// Set while a signal is detected. It follows the loss-of-signal input and
++/// does not tell that the data is recovered.
+ const PSDS_BER_NOTIFY: u32 = bit(15);
+ /// Gearbox: bit orders, and transmit test modes that stay off: the pattern
+ /// generator, two loopbacks and the continuous mode of the laser.
+@@ -521,6 +524,11 @@ mod txreg {
+ /// Reads allowed before an indirect access is declared stuck.
+ const POLL_TRIES: u32 = 1000;
+ 
++/// Ticks a signal is given to settle before the receiver of the serdes is
++/// restarted on it, and ticks between two restarts after that.
++const RESTART_SETTLE_TICKS: u32 = 3;
++const RESTART_RETRY_TICKS: u32 = 30;
++
+ /// Number of LLID indexes of the MAC.
+ pub(crate) const LLID_INDEXES: u8 = 32;
+ 
+@@ -1767,13 +1775,43 @@ fn monitor(hw: &mut impl Hw, what: u32) -> u32 {
+         }
+     }
+ 
+-    /// Restarts the receiver of the serdes after a loss of synchronisation.
++    /// Restarts the receiver of the serdes. The receiver looks for the data
++    /// when its enable rises, and at no other time: a signal that appears
++    /// under an enable already up is detected and never recovered. The
++    /// enable is therefore dropped, with the receiver powered down, and
++    /// raised again.
++    ///
++    /// While the enable is down, a read of the serdes, or of a register of
++    /// the MAC it clocks, stops the bus. The two writes follow each other
++    /// with nothing read in between, and whoever calls this holds what
++    /// serialises every access to the block. The receiver of the MAC is
++    /// closed meanwhile and reopened once the clocks are back.
+     fn serdes_restart(&self, hw: &mut impl Hw) {
+-        rmw(hw, Epon(PSDS_RX_CTRL), 0, PSDS_RX_POWER_DOWN);
++        if reachable(hw, XMAC_RX_CFG, true) {
++            rmw(hw, Epon(XMAC_RX_CFG), XMAC_RX_ENA, 0);
++        }
++        let rx = hw.rd(Epon(PSDS_RX_CTRL));
++        hw.wr(
++            Epon(PSDS_RX_CTRL),
++            (rx & !PSDS_RX_ENABLE) | PSDS_RX_POWER_DOWN,
++        );
+         hw.sleep_ms(1);
+-        rmw(hw, Epon(PSDS_RX_CTRL), PSDS_RX_POWER_DOWN, PSDS_RX_ENABLE);
++        hw.wr(
++            Epon(PSDS_RX_CTRL),
++            (rx & !PSDS_RX_POWER_DOWN) | PSDS_RX_ENABLE,
++        );
+         hw.sleep_ms(1);
+         rmw(hw, Epon(PSDS_MONITOR_CTRL), 0, MONITOR_CLK156);
++        let back = PSDS_CLK_RX | PSDS_CLK_TX | PSDS_BER_NOTIFY;
++        for _ in 0..POLL_TRIES {
++            if hw.rd(Epon(PSDS_STATUS)) & (back | PSDS_LOS) == back {
++                break;
++            }
++            hw.sleep_ms(1);
++        }
++        if reachable(hw, XMAC_RX_CFG, true) {
++            rmw(hw, Epon(XMAC_RX_CFG), 0, XMAC_RX_ENA);
++        }
+     }
+ 
+     // ---- Sessions ----
+@@ -2025,16 +2063,25 @@ fn track_link(&mut self, hw: &mut impl Hw, ev: &mut Events) {
+         if link != self.link {
+             self.link = link;
+             ev.push(Event::Link(link));
++            if link && hw.rd(Epon(XMAC_RX_CFG)) & XMAC_RX_ENA == 0 {
++                // A restart that did not see the clocks come back left the
++                // receiver of the MAC closed.
++                rmw(hw, Epon(XMAC_RX_CFG), 0, XMAC_RX_ENA);
++            }
+             if !link && self.armed.is_some() {
+                 self.go_dark(hw, Reason::Deregistered, ev);
+             }
+         }
+-        // A signal without synchronisation for three seconds: restart the
+-        // receiver. Never while transmitting.
++        // A signal without synchronisation: the receiver is restarted once
++        // the signal has settled, then every three seconds for as long as
++        // it does not synchronise. Never while the link is good, never
++        // while transmitting.
+         if signal && !link && self.armed.is_none() {
+             self.unsynced += 1;
+-            if self.unsynced >= 30 {
+-                self.unsynced = 0;
++            if self.unsynced == RESTART_SETTLE_TICKS
++                || self.unsynced >= RESTART_SETTLE_TICKS + RESTART_RETRY_TICKS
++            {
++                self.unsynced = RESTART_SETTLE_TICKS;
+                 self.serdes_restart(hw);
+             }
+         } else {
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+index dc340f8e7..49b8ab0af 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+@@ -130,6 +130,9 @@ struct Sim {
+     /// not the resets.
+     psds: u32,
+     pcs: u32,
++    /// A signal came in under a receiver enable that was already up: the
++    /// data is recovered from the next rising edge of the enable.
++    unrecovered: bool,
+     core_resets: u32,
+     /// The counter of MPCP frames of the MAC never counts.
+     blind_counter: bool,
+@@ -216,6 +219,7 @@ fn on(board: Board) -> Self {
+             log: Vec::new(),
+             psds: 0x5c01,
+             pcs: 0,
++            unrecovered: false,
+             core_resets: 0,
+             blind_counter: false,
+             puc_queues: HashMap::new(),
+@@ -240,17 +244,30 @@ fn serdes_regs_live(&self) -> bool {
+     /// the system, so no test may ever make one. The MAC does not answer in
+     /// reset; apart from a few registers it does not answer either while
+     /// the serdes gives no clock; the registers of the serdes take writes
+-    /// out of reset and can only be read once the serdes is powered.
++    /// out of reset and can only be read once the serdes is powered. With
++    /// its lanes enabled and the enable of its receiver down, the serdes
++    /// is not read, nor is any register of the MAC it clocks.
+     fn bus(&self, reg: Reg, write: bool) {
+         let Epon(o) = reg else { return };
+         let regs = self.serdes_regs_live();
+         let powered = self.s(SOC_CLOCK_PON) & (1 << 5) != 0;
++        let restarting = regs
++            && powered
++            && self.epon.get(&0xa20c).is_some_and(|v| v & 6 != 0)
++            && self
++                .epon
++                .get(&PSDS_RX_CTRL)
++                .is_some_and(|v| v & PSDS_RX_ENABLE == 0);
+         if Self::serdes_page(o) {
+             assert!(regs, "serdes register {o:#x} touched in reset");
+             assert!(
+                 write || powered,
+                 "serdes register {o:#x} read before the serdes is powered"
+             );
++            assert!(
++                write || !restarting,
++                "serdes register {o:#x} read with the receiver enable down"
++            );
+             return;
+         }
+         let mac = EPON_CNTL_RESETS & !EPON_CNTL_CORESEC_RESETS;
+@@ -278,6 +295,10 @@ fn bus(&self, reg: Reg, write: bool) {
+             regs && powered && self.psds & (7 << 10) == 7 << 10,
+             "register {o:#x} touched without the clocks of the serdes"
+         );
++        assert!(
++            write || !restarting,
++            "register {o:#x} read with the receiver enable of the serdes down"
++        );
+     }
+ 
+     fn e(&self, off: u32) -> u32 {
+@@ -549,6 +570,16 @@ fn link_down(&mut self) {
+         self.olt = false;
+         self.psds = 0x5c01;
+         self.pcs = 0;
++        self.unrecovered = false;
++    }
++
++    /// A fibre with an OLT is connected to a receiver that is already
++    /// enabled: the signal is detected at once, the data is not recovered.
++    fn signal_arrives(&mut self) {
++        self.olt = true;
++        self.psds = 0x9c00;
++        self.pcs = 0;
++        self.unrecovered = true;
+     }
+ 
+     fn note_light(&mut self) {
+@@ -624,6 +655,15 @@ fn wr(&mut self, reg: Reg, mut v: u32) {
+                 if Self::serdes_page(o) && !self.serdes_regs_live() {
+                     return;
+                 }
++                if o == PSDS_RX_CTRL
++                    && self.e(o) & PSDS_RX_ENABLE == 0
++                    && v & PSDS_RX_ENABLE != 0
++                    && self.unrecovered
++                {
++                    // The receiver looks for the data when its enable rises.
++                    self.unrecovered = false;
++                    self.pcs = STATUS_PCS_SYNC_XG;
++                }
+                 if o == MPCP_IRQ_STATUS {
+                     let old = self.e(o);
+                     self.epon.insert(o, old & !v);
+@@ -1680,19 +1720,112 @@ fn shutdown_closes_the_receiver_and_cuts_the_module() {
+     assert_eq!(hw.s(SOC_OPT_CTRL) & OPT_STUCK_DETECT, 0);
+ }
+ 
++/// Settings with the lane enables and the receiver control of a unit in
++/// service: with them the simulated bus refuses a read while the enable of
++/// the receiver is down.
++const PROFILE_RX: [u32; 6] = [0x004, 0x1444, 0x208, 0xd754, 0x20c, 0x0006];
++
++/// The writes of the receiver control since `from`.
++fn rx_ctrl_writes(hw: &Sim, from: usize) -> Vec<u32> {
++    hw.log[from..]
++        .iter()
++        .filter(|(r, _)| *r == Epon(PSDS_RX_CTRL))
++        .map(|(_, v)| *v)
++        .collect()
++}
++
+ #[test]
+-fn the_receiver_is_restarted_when_a_signal_does_not_synchronise() {
+-    let (mut pon, mut hw) = listening(false);
++fn a_signal_is_recovered_by_dropping_and_raising_the_receiver_enable() {
++    let mut hw = Sim::new();
++    hw.link_down();
++    let mut pon = Pon::new(config(false));
++    assert_eq!(pon.bring_up(&mut hw, &PROFILE_RX), Ok(()));
+     let mut ev = Events::new();
+-    hw.psds = 0x1c00; // signal, clocks, no sync
+-    for t in 0..29 {
++    pon.tick(&mut hw, 0, &mut ev);
++
++    // The fibre is plugged in: detected, not recovered. The signal is left
++    // two ticks to settle.
++    hw.signal_arrives();
++    let from = hw.log.len();
++    for t in 1..3 {
+         pon.tick(&mut hw, t * 100, &mut ev);
+     }
+-    assert_eq!(hw.e(PSDS_RX_CTRL) & PSDS_RX_ENABLE, 0);
+-    pon.tick(&mut hw, 3000, &mut ev);
+-    assert_eq!(hw.e(PSDS_RX_CTRL), PSDS_RX_ENABLE);
++    assert!(rx_ctrl_writes(&hw, from).is_empty());
++    assert!(!events(&ev).contains(&Event::Link(true)));
++
++    // Third tick: enable down with the receiver powered down, then up,
++    // nothing read in between (the simulated bus would have stopped), and
++    // the receiver of the MAC closed around it.
++    pon.tick(&mut hw, 300, &mut ev);
++    assert_eq!(rx_ctrl_writes(&hw, from), [0x5f54, 0xd754]);
++    let down = hw
++        .log
++        .iter()
++        .rposition(|w| *w == (Epon(PSDS_RX_CTRL), 0x5f54))
++        .unwrap();
++    assert_eq!(hw.log[down + 1], (Epon(PSDS_RX_CTRL), 0xd754));
++    let (reg, closed) = hw.log[down - 1];
++    assert!(reg == Epon(XMAC_RX_CFG) && closed & XMAC_RX_ENA == 0);
+     assert_eq!(hw.e(PSDS_MONITOR_CTRL), MONITOR_CLK156);
+-    assert!(events(&ev).contains(&Event::Link(false)));
++    assert_ne!(hw.e(XMAC_RX_CFG) & XMAC_RX_ENA, 0);
++
++    // The link comes up, and a good link is never restarted.
++    for t in 4..80 {
++        pon.tick(&mut hw, t * 100, &mut ev);
++    }
++    assert!(events(&ev).contains(&Event::Link(true)));
++    assert_eq!(rx_ctrl_writes(&hw, from).len(), 2);
++    assert!(hw.dark() && !hw.lit);
++}
++
++#[test]
++fn the_receiver_is_restarted_for_as_long_as_a_signal_does_not_synchronise() {
++    let mut hw = Sim::new();
++    hw.link_down();
++    let mut pon = Pon::new(config(false));
++    assert_eq!(pon.bring_up(&mut hw, &PROFILE_RX), Ok(()));
++    let mut ev = Events::new();
++    // A signal nothing can be recovered from.
++    hw.psds = 0x9c00;
++    let from = hw.log.len();
++    let mut restarts = Vec::new();
++    for t in 1..=70 {
++        let before = rx_ctrl_writes(&hw, from).len();
++        pon.tick(&mut hw, t * 100, &mut ev);
++        if rx_ctrl_writes(&hw, from).len() != before {
++            restarts.push(t);
++        }
++    }
++    assert_eq!(restarts, [3, 33, 63]);
++    assert!(!events(&ev).contains(&Event::Link(true)));
++
++    // Without a signal the receiver is left alone.
++    hw.link_down();
++    let from = hw.log.len();
++    for t in 71..200 {
++        pon.tick(&mut hw, t * 100, &mut ev);
++    }
++    assert!(rx_ctrl_writes(&hw, from).is_empty());
++    assert!(hw.dark());
++}
++
++#[test]
++fn a_restart_reopens_the_receiver_of_the_mac_when_the_signal_went_away() {
++    let mut hw = Sim::new();
++    hw.link_down();
++    let mut pon = Pon::new(config(false));
++    assert_eq!(pon.bring_up(&mut hw, &PROFILE_RX), Ok(()));
++    let mut ev = Events::new();
++    hw.psds = 0x9c00;
++    for t in 1..3 {
++        pon.tick(&mut hw, t * 100, &mut ev);
++    }
++    // The signal indication drops before the restart: its wait runs out.
++    hw.psds = 0x1c00;
++    let slept = hw.slept;
++    pon.tick(&mut hw, 300, &mut ev);
++    assert!(hw.slept - slept >= 1000);
++    assert_ne!(hw.e(XMAC_RX_CFG) & XMAC_RX_ENA, 0);
+     assert!(hw.dark());
+ }
+ 

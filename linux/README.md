@@ -50,7 +50,7 @@ Apply `patches/*.patch` in order onto mainline (`git am patches/*.patch`).
 | Rust generic netlink commands | A generic netlink family that receives commands: attribute policy, handlers, replies, and a notifier of released sockets |
 | Rust GPIO output line, reboot notifier | The consumer side of one output line described in a firmware node; a callback when the machine goes down |
 | Rust network device abstractions, third part | A station address set by the driver; reads and writes of a system controller register |
-| PON port | The EPON MAC, its controllers and its serdes in the network engine driver, receive only, with the control interface `saturn-epon` (see [PON port](#pon-port)) |
+| PON port | The EPON MAC, its controllers and its serdes in the network engine driver, receive only unless built to transmit, with the control interface `saturn-epon` (see [PON port](#pon-port)) |
 | Device trees, PON | The register range of the EPON MAC, and the `f-mdonu05a-pon` board variant |
 | SFP: a passive cable | A one metre passive cable whose EEPROM declares 1.3 GBd is also known for 10GBASE-R |
 | User port: rate search | Asked for 10GBASE-R and without a link, the user port tries 1000BASE-X, and alternates until one of the two links |
@@ -74,6 +74,10 @@ Apply `patches/*.patch` in order onto mainline (`git am patches/*.patch`).
 | PON serdes: receiver offsets | The offsets the equaliser found are held once the lane is out of reset |
 | PON port: upstream path | Arming resets and sets up the upstream controller, its queues and REPORT frames, and the framing of the transmitter; only in a kernel built to transmit |
 | PON port: FEC and REPORT thresholds | Two commands of `saturn-epon` for what an OLT provisions through OAM |
+| PON serdes: receiver restart | The receiver enable is cycled when a signal shows up and the 10G PCS does not synchronise; delays of the power-up sequence |
+| PON port: receive path | The frames of the logical PON ports come out of CPU port 0: they are handed to the network device of their source port, internal header removed |
+| PON port: OAM before user traffic | A registered LLID index is routed to the PON MAC at once; until user traffic is opened its network device only sends slow-protocol frames |
+| PON port: transmit counters | Totals of the counters that restart when read; a bounded rest of the watch after a registration ends |
 
 ## Build
 
@@ -135,7 +139,7 @@ The flash controller driver sends single, dual and quad accesses. Data lines 2 a
 
 **User port (10G).** The XFI ports and the PON MAC have no path to the CPU packet memory: their frames go through the forwarding engine, a traffic manager and a queue manager that stores them in memory buffers of a CPU port, and the CPU transmits through a DMA engine with an 8-byte tag naming the egress port. The network engine driver (`saturn_ne`) brings all of this up from reset and gives each front port of the device tree a network device. See [User port](#user-port) below.
 
-**PON port.** The 10G-EPON MAC is brought up as a receiver. Its transmitter is gated at several independent levels and the driver contains no code that opens a gate unless it is built for it. See [PON port](#pon-port) below.
+**PON port.** The 10G-EPON MAC is brought up as a receiver. Its transmitter is gated at several independent levels and the driver contains no code that opens a gate unless it is built for it. Built to transmit and driven by the OAM daemon, the port registers with an OLT, is provisioned by it and carries user traffic through the CPU. See [PON port](#pon-port) below.
 
 **I2C.** One bus with a PCA9544 multiplexer: channel 0 carries the EEPROM of the PON optical module, channel 1 the SFP+ cage of the user port, channel 2 an LED controller without driver.
 
@@ -260,10 +264,10 @@ Around the gates:
 - a list of analog settings is checked as a whole, against a white list, before anything is touched. A pair passes only if its offset is a register of the analog page and its value sets nothing but bits that have a role in the register list of the SoC; it is refused if it sets a test, override or forcing bit, or a value of the burst-enable stage other than the one the driver programs. The gearbox, where continuous emission lives, cannot be reached by a list. A list read back from a unit may therefore need its undefined bits cleared;
 - three transmit counters of different blocks are read every 100 ms: MPCP frames sent by the MAC, upstream bursts built by the upstream controller, frames sent by the MPCP engine. Any of them moving while gated trips the port, so a counter that never counts does not blind the watch. The clear bit of the first one is pulsed once and left clear;
 - the stuck-laser detector of the SoC control block is armed as an observer (its automatic action is left off, and audited). It is qualified first: if it fires while the module has no supply, it is not watching the laser on this board, the log says so and it is not used. If it fires afterwards, the port trips. `cortina,pon-no-laser-detector` leaves it off;
-- the logical PON ports of the forwarding engine are routed to its sink, and are only paired with a CPU port in the receive direction;
-- the network devices of the PON drop what the stack sends (`tx_dropped_gated` in `ethtool -S`) unless their LLID index is registered with the transmitter released;
+- the logical PON ports of the forwarding engine are routed to its sink, and are only paired with a CPU port in the receive direction. The port of an LLID index is routed to the PON MAC while that index is registered, and back to the sink when the registration ends or the port goes dark;
+- the network devices of the PON drop what the stack sends (`tx_dropped_gated` in `ethtool -S`) unless their LLID index is registered with the transmitter released, and until user traffic is opened they only send frames of the slow protocols, the OAM of the link (`tx_dropped_user_traffic_closed`);
 - the port is closed when the driver is unbound and when the machine restarts, halts or powers off;
-- a gate open without cause, a registration nobody asked for, a transmit counter that moves while gated or the detector firing *trips* the port: gates closed, module supply cut, port down, transmission locked until the next boot. The log names the gate and its kind.
+- a gate open without cause, a registration nobody asked for, a transmit counter that moves while gated or the detector firing *trips* the port (the counters count what the MAC builds behind the closed gates: after a registration ends they are given until they have been still for half a second, five seconds at most, before a move counts again; the gates, the registration map and the detector are watched without pause): gates closed, module supply cut, port down, transmission locked until the next boot. The log names the gate and its kind.
 
 If the probe gives up on the PON for any reason (a missing or obsolete property, a refused list of serdes settings, an indirect access that does not complete, clocks that do not come), the gates are closed first and the module has no supply. A MAC that was never taken out of reset is left in reset.
 
@@ -272,6 +276,10 @@ If the probe gives up on the PON for any reason (a missing or obsolete property,
 The MAC runs in 10G down / 1G up mode (`cortina,pon-mode`), with only its 10G receiver enabled, the downstream FEC decoder on and no decryption. The downstream controller gives each LLID index its own logical port in the forwarding engine, `0x20` + index. Two network devices exist: `pon`, the link (LLID index 0, which receives nothing until the ONU is registered), and `pon-bc`, the broadcast channel (the index the broadcast LLIDs are attached to, `cortina,broadcast-llid-index`). The carrier of both follows the synchronisation of the receiver. A listener on `pon-bc` sees what the OLT broadcasts, such as an operator's OAM.
 
 The serdes needs analog settings, as for the user port: `cortina,serdes-epon` in the port node, or the firmware file `cortina/ca8271a-pon-epon-10g-1g.bin`, as pairs of offset in the register page of the PON serdes (the analog registers below `0x200`, then the control registers up to `0x234`) and value, 16 bits wide. The list is filtered as described above; it has to hold the lane enables (`0x20c`) and the receiver control (`0x208`), without which the serdes gives no clock and the port does not come up. After the lane reset the driver stops the offset calibration of the receiver and holds what it found, read from the coefficient monitor of the serdes: the offset of the summer and those of the six samplers.
+
+The receiver of the serdes looks for the data when its enable rises, and at no other time. The optical module gets its supply last, so the signal appears under an enable that is already up: the serdes then reports a signal and its clocks, which says nothing of a lock, and the 10G PCS counts no code word. When a signal shows up without a synchronised PCS the driver drops the receiver enable together with the power-down, raises it again and waits for the clocks, then every three seconds until the PCS synchronises; a good link is never restarted. While the enable is down, a read of the serdes page or of a register of the MAC that the serdes clocks stops the bus: the two writes follow each other with no read in between.
+
+The frames of the logical PON ports do not come out of the FIFOs of the CPU port their network device is paired with, but out of those of CPU port 0, with an 8-byte CPU header and their source port in the tag. The port that polls CPU port 0 hands each of them to the network device of its source port, after removing the 16-byte internal header the PON controllers put in front of a control frame. A PON device therefore receives for as long as the port that owns CPU port 0 is up (`rx_handed_to_other_port` on that port).
 
 ### Control interface
 
@@ -295,7 +303,7 @@ With it, they still need, all at once:
 
 Releasing the transmitter then drives the burst-enable and transmit-disable lines, with the polarity fields the driver owns, and opens the gates of the mode in use; the test modes, the continuous modes and the pattern generators have no open value.
 
-The transmit side is there to exercise these rules. It writes no transmit parameter of the MAC beyond the gates, the discovery synchronisation time and the laser timing of the 10G PCS, and the upstream path (queues, report thresholds, FEC) is not programmed: it is not enough to hold a registration on a line.
+Arming also resets and sets up the upstream controller, its queues and its REPORT frames. A frame the stack sends on `pon` is given the internal header of the PON controllers and the flow of its LLID index, and leaves in a grant. The OAM daemon ([`oamd`](../oamd)) drives the session: it arms the registration, answers the OAM discovery and the provisioning of the OLT, loads the keys and opens user traffic when the OLT enables it.
 
 ### Host tests
 
@@ -312,13 +320,25 @@ The simulation judges on its own, after every single write, whether the laser co
 
 ### Before a fibre
 
-On a board without a fibre, with the supply of the optical module released to the driver, the port comes up listening: twelve gates read back closed, the serdes reports its three clocks and no signal, the local MPCP time runs, no control frame is sent, and the diagnostics of the optical module show a bias current of zero and a transmit power at their floor. Most registers of the MAC are in the clock domains of the serdes and stop the bus when touched before it runs; the driver brings the serdes up first and never touches a register that would not answer. With a kernel built to transmit and a device tree that allows it, every request that could lead to a transmission is refused there as designed: an unlock that names another unit, a session that did not unlock, and arming while the receiver is not synchronised, which without a fibre is always. The upstream controller reports ready after its reset. Nothing has been received from a PON, the upstream path has never run on a board, and what the gates do to the optical module is otherwise inferred from register descriptions and from the vendor software. The diagnostics of a module are slow averages: they do not show a short burst. Before the unit is connected to a PON:
+On a board without a fibre, with the supply of the optical module released to the driver, the port comes up listening: twelve gates read back closed, the serdes reports its three clocks and no signal, the local MPCP time runs, no control frame is sent, and the diagnostics of the optical module show a bias current of zero and a transmit power at their floor. Most registers of the MAC are in the clock domains of the serdes and stop the bus when touched before it runs; the driver brings the serdes up first and never touches a register that would not answer. With a kernel built to transmit and a device tree that allows it, every request that could lead to a transmission is refused there as designed: an unlock that names another unit, a session that did not unlock, and arming while the receiver is not synchronised, which without a fibre is always. The upstream controller reports ready after its reset. What the gates do to the optical module is otherwise inferred from register descriptions and from the vendor software. Before the unit is connected to a PON:
 
 1. with the unit powered and held in reset or stopped at the boot loader prompt, measure the level of the burst-enable and transmit-disable pins of the optical module and of its supply, and, with an optical power meter on the transmit side, that no light leaves it. This is the state the released outputs give, and the state the board is in before any software runs;
 2. read `devmem 0x1c100050` and `0x1c100058` under the vendor firmware: the function enables and the GPIO bank word it leaves (see [Pin multiplexing](#pin-multiplexing));
 3. boot this kernel with `f-mdonu05a-pon` as it is (module supply held off) and check the log: twelve gates closed, the state of the detector, no trip;
 4. only if step 1 found the two lines inactive and no light, add `cortina,pon-dark-when-released` and measure again that no light leaves the module: during the boot, with the port listening, and after each failure this driver can be made to take;
 5. only then connect it, with the default kernel, to listen.
+
+### On a line
+
+On a 10G/1G-EPON line, with a kernel built to transmit, a device tree that allows it and the OAM daemon:
+
+- the receiver synchronises 0.4 s after the optical module gets its supply, and the FEC decoder corrects a few tens of code words per minute at -26 dBm, none left uncorrected;
+- listening, `pon-bc` carries the broadcast OAM of the operator and the MAC learns the address of the OLT; nothing is transmitted;
+- armed, the MAC registers within a second. The OAM discovery completes 1.6 s after the start of the daemon, and the OLT then reads the identity of the unit, sets up encryption and a first key, the queues, the classification rules and the REPORT thresholds, and enables user traffic, 5 s in all. A new key is exchanged when the expiry time the OLT set, ten minutes, runs out;
+- user traffic goes through the CPU: router advertisements, DHCPv6 with a delegated prefix and an IPv4-in-IPv6 tunnel on a VLAN device of `pon`, 170 to 190 Mbit/s downstream to a host behind the user port, IPv4 through NAT and the tunnel as well as IPv6. The layer-3 engine does not take the flows of a flow table that holds two front ports;
+- disarming and the end of a session leave the port dark and not tripped: it can be armed again without a restart.
+
+The laser can be watched on the line of the optical module that tells the SoC it is transmitting (bit 1 of the module pins in the status of `saturn-epon`): sampled about 130 times per second, it is high in well under 1 % of the samples while the link is registered, and never afterwards. The diagnostics of this module do not help: they show the bias current and the power of its bursts, not an average, and keep the last values once it has stopped transmitting.
 
 ### Device trees
 

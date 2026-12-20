@@ -1,7 +1,7 @@
 From 50e52131232993242fca8bb511f8527150c03ce9 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Tue, 8 Dec 2026 02:10:25 +0100
-Subject: [PATCH 11/50] spi: add Cortina Access serial flash controller driver
+Subject: [PATCH 11/59] spi: add Cortina Access serial flash controller driver
 
 Add an spi-mem driver for the serial flash controller of the Cortina Access
 CA8271x, which drives the serial NAND of the board. The controller issues one

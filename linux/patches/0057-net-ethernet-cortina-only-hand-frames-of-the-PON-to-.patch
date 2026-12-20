@@ -1,0 +1,75 @@
+From cde59ee7a7d8539f0381329ff09da8f557530bf3 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 09:51:45 +0100
+Subject: [PATCH 57/59] net: ethernet: cortina: only hand frames of the PON to
+ another port
+
+The CPU port of a PON port also gets frames whose source is another port
+that has a device: as far as is known, copies of the frames a front port
+receives, flooded to every CPU port of the flooding group in spite of the
+member map of their source port. Handed to the device of their source
+port, such frames reach the stack once per CPU port.
+
+Only the frames of the logical PON ports, which the hardware brings up
+through CPU port 0, are handed to the device of their source port. A frame
+of another port found in the FIFOs of a CPU port that is not its own is
+counted in rx_other_port and dropped, as it was before.
+
+---
+ .../net/ethernet/cortina/saturn_ne/port.rs    | 21 ++++++++++++-------
+ 1 file changed, 14 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/port.rs b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+index 4eb9ebe11..de20bd476 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/port.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+@@ -22,9 +22,11 @@
+ //!
+ //! The tag of a received frame names its source port. A frame is not always
+ //! found in the FIFOs of the CPU port of that port: the frames of the PON
+-//! come out of those of CPU port 0. The port that polls a frame hands it to
+-//! the device of its source port, provided that device is up; a PON port
+-//! therefore receives for as long as the port that owns CPU port 0 is up.
++//! come out of those of CPU port 0. The port that polls a frame of a logical
++//! PON port hands it to the device of that port, provided that device is
++//! up; a PON port therefore receives for as long as the port that owns CPU
++//! port 0 is up. A frame of any other port found in the FIFOs of a CPU port
++//! that is not its own is a copy made by flooding, and is dropped.
+ 
+ use kernel::device::property::FwNode;
+ use kernel::net::dev::{
+@@ -294,14 +296,14 @@ fn rx_one(&self, dev: &Device, napi: &Napi, v: usize, deliver: bool) -> Result<b
+                             }
+                             let ldpid = (w1 >> TAG1_LDPID_SHIFT) & TAG1_PORT;
+                             let lspid = (w1 >> TAG1_LSPID_SHIFT) & TAG1_PORT;
+-                            if lspid != self.port && deliver {
++                            if lspid != self.port && deliver && Self::from_pon(lspid) {
+                                 other = self.ne.rx_target(lspid);
+                             }
+                             if ldpid != PORT_CPU0 + self.cpu || want < 14 {
+                                 bad = bad.or(Some(RX_BAD_TAG));
+                             } else if lspid != self.port && other.is_none() {
+-                                // No port for this source, or one that is
+-                                // down.
++                                // A copy made by flooding, or a frame of
++                                // the PON without a port that is up.
+                                 bad = bad.or(Some(RX_OTHER_PORT));
+                             } else if Self::internal_header(lspid, pool, data)? {
+                                 data += PON_HEADER;
+@@ -377,10 +379,15 @@ fn rx_one(&self, dev: &Device, napi: &Napi, v: usize, deliver: bool) -> Result<b
+         Ok(true)
+     }
+ 
++    /// Whether `lspid` is a logical PON port.
++    fn from_pon(lspid: u32) -> bool {
++        (PORT_PON_LLID0..PORT_COUNT).contains(&lspid)
++    }
++
+     /// Whether a frame received from logical port `lspid` is one of the PON
+     /// that starts with the internal header of the PON controllers.
+     fn internal_header(lspid: u32, pool: &DmaBuf, data: usize) -> Result<bool> {
+-        if !(PORT_PON_LLID0..PORT_COUNT).contains(&lspid) {
++        if !Self::from_pon(lspid) {
+             return Ok(false);
+         }
+         let mut h = [0u8; 14];

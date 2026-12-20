@@ -1,0 +1,269 @@
+From 14adf3589b6b45607ee8880cc4a0a741a67abd4d Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 10:01:18 +0100
+Subject: [PATCH 59/59] net: ethernet: cortina: total the PON transmit counters
+ that restart when read
+
+The burst counter of the MAC and its counter of MPCP frames restart from
+zero each time they are read. The watch reads them every tick, so the
+statistics showed what had been counted since the last tick, and a read
+for the statistics took away from the watch whatever it found: a
+transmission on a dark port could go unnoticed.
+
+Every read now goes through the control state, which keeps the totals
+since bring-up for the statistics and leaves what a read finds moved for
+the watch to judge at its next tick.
+
+---
+ .../ethernet/cortina/saturn_ne/epon_core.rs   | 47 +++++++++++++--
+ .../cortina/saturn_ne/epon_core_test.rs       | 60 ++++++++++++++++++-
+ drivers/net/ethernet/cortina/saturn_ne/pon.rs | 15 +++--
+ 3 files changed, 111 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+index 2a523cc6f..81fa3dd7c 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+@@ -1215,6 +1215,13 @@ pub(crate) struct Pon {
+     tripped: u32,
+     /// Transmit counters as last read, to notice that one moved.
+     watch: TxWatch,
++    /// Audit bits of counters that moved when something else than the
++    /// watch read them: the watch judges them at its next tick.
++    unjudged: u32,
++    /// Bursts built and MPCP frames sent since bring-up. The counters of
++    /// the MAC restart from zero each time they are read.
++    bursts: u32,
++    mpcp_frames: u32,
+     module: Module,
+     detector: Detector,
+     /// Consecutive ticks with a signal and no synchronisation.
+@@ -1255,6 +1262,9 @@ pub(crate) const fn new(cfg: Config) -> Self {
+                 bursts: 0,
+                 mpcp_frames: 0,
+             },
++            unjudged: 0,
++            bursts: 0,
++            mpcp_frames: 0,
+             module: Module::NoLine,
+             detector: Detector::Off,
+             unsynced: 0,
+@@ -1361,7 +1371,7 @@ fn go_dark(&mut self, hw: &mut impl Hw, reason: Reason, ev: &mut Events) {
+             let _ = self.cleanup(hw, was_armed);
+             // What the counters showed before the gates closed says nothing
+             // of what happens behind them.
+-            self.watch = read_watch(hw);
++            self.watch = self.sample(hw);
+         }
+         let audit = self.audit(hw);
+         if audit != 0 {
+@@ -1502,7 +1512,7 @@ fn bring_up_steps(&mut self, hw: &mut impl Hw, profile: &[u32]) -> Result<(), Er
+         self.detector_arm(hw);
+         hw.sleep_ms(100);
+         self.detector_qualify(hw)?;
+-        self.watch = read_watch(hw);
++        self.watch = self.sample(hw);
+ 
+         // Only now may the module get its supply, on a board that is known
+         // to keep it dark while the outputs of the SoC are released.
+@@ -1518,7 +1528,9 @@ fn bring_up_steps(&mut self, hw: &mut impl Hw, profile: &[u32]) -> Result<(), Er
+         if self.laser_stuck(hw) {
+             audit |= AUDIT_LASER_STUCK;
+         }
+-        audit |= read_watch(hw).moved(&self.watch);
++        let watch = self.sample(hw);
++        audit |= watch.moved(&self.watch);
++        self.watch = watch;
+         if audit != 0 {
+             return Err(Error::Gate(audit));
+         }
+@@ -2003,6 +2015,28 @@ pub(crate) fn shutdown(&mut self, hw: &mut impl Hw, ev: &mut Events) {
+         self.phase = Phase::Down;
+     }
+ 
++    /// Reads the transmit counters and adds them to the totals. Two of
++    /// them restart from zero when read: every read goes through here, so
++    /// that none of what they counted is lost to the totals.
++    fn sample(&mut self, hw: &mut impl Hw) -> TxWatch {
++        let watch = read_watch(hw);
++        self.bursts = self.bursts.wrapping_add(watch.bursts);
++        self.mpcp_frames = self.mpcp_frames.wrapping_add(watch.mpcp_frames);
++        watch
++    }
++
++    /// The transmit counters for whoever shows them: control frames of the
++    /// MAC as the register holds them, bursts and MPCP frames since
++    /// bring-up. What this read finds moved is left for the watch to judge.
++    pub(crate) fn tx_counters(&mut self, hw: &mut impl Hw) -> [u32; 3] {
++        if self.phase == Phase::Listening {
++            let watch = self.sample(hw);
++            self.unjudged |= watch.moved(&self.watch);
++            self.watch = watch;
++        }
++        [self.watch.ctrl_frames, self.bursts, self.mpcp_frames]
++    }
++
+     // ---- Periodic work ----
+ 
+     /// To be called every 100 ms or so: dead man's switch, audit of the
+@@ -2023,7 +2057,7 @@ pub(crate) fn tick(&mut self, hw: &mut impl Hw, now: u64, ev: &mut Events) {
+         }
+ 
+         let mut audit = self.audit(hw);
+-        let watch = read_watch(hw);
++        let watch = self.sample(hw);
+         let reg_map = hw.rd(Epon(MPCP_REG_BITMAP));
+         if self.linger_ticks > 0 {
+             self.linger_ticks -= 1;
+@@ -2032,7 +2066,7 @@ pub(crate) fn tick(&mut self, hw: &mut impl Hw, now: u64, ev: &mut Events) {
+                 self.linger_ticks = 0;
+             }
+         }
+-        let moved = watch.moved(&self.watch);
++        let moved = watch.moved(&self.watch) | core::mem::take(&mut self.unjudged);
+         if self.armed.is_some() {
+             // Transmitting is what an armed port does.
+         } else if self.settle_ticks > 0 {
+@@ -2882,7 +2916,8 @@ fn sa_command(hw: &mut impl Hw, index: u8, write: bool) -> Result<(), Error> {
+     done
+ }
+ 
+-/// Reads the three counters that tell a transmission.
++/// Reads the three counters that tell a transmission. The burst counter and
++/// the counter of MPCP frames restart from zero when read.
+ fn read_watch(hw: &mut impl Hw) -> TxWatch {
+     TxWatch {
+         ctrl_frames: hw.rd(Epon(XMAC_CTRL_FRAMES_TX)),
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+index 3e8e7306e..cce403337 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+@@ -138,6 +138,9 @@ struct Sim {
+     core_resets: u32,
+     /// The counter of MPCP frames of the MAC never counts.
+     blind_counter: bool,
++    /// The burst and MPCP counters restart from zero when read, as on the
++    /// hardware.
++    clear_on_read: bool,
+     /// Queue table of the upstream controller, by LLID index: its five data
+     /// words, from the one at the lowest address.
+     puc_queues: HashMap<u32, [u32; 5]>,
+@@ -225,6 +228,7 @@ fn on(board: Board) -> Self {
+             unrecovered: false,
+             core_resets: 0,
+             blind_counter: false,
++            clear_on_read: false,
+             puc_queues: HashMap::new(),
+             puc_backpressure: HashMap::new(),
+             puc_ready: true,
+@@ -608,7 +612,13 @@ fn rd(&mut self, reg: Reg) -> u32 {
+                 self.soc.insert(SOC_OPT_INTERRUPT, v | OPT_INT_STUCK_ON);
+             }
+         }
+-        self.read(reg)
++        let v = self.read(reg);
++        if self.clear_on_read && matches!(reg, Epon(GLB_BURST_COUNT) | Epon(MPCP_TX_PKTS)) {
++            if let Epon(o) = reg {
++                self.epon.insert(o, 0);
++            }
++        }
++        v
+     }
+ 
+     fn wr(&mut self, reg: Reg, mut v: u32) {
+@@ -2491,6 +2501,54 @@ fn the_engine_routes_a_registered_index_to_the_mac_for_its_oam() {
+         assert_eq!(pon.tx_index(), None);
+     }
+ 
++    #[test]
++    fn counters_that_restart_when_read_are_totalled_and_do_not_trip_at_the_end() {
++        let (mut pon, mut hw) = registered();
++        hw.clear_on_read = true;
++        let mut ev = Events::new();
++        let before = pon.tx_counters(&mut hw);
++        for t in 0..10u64 {
++            hw.transmitted(300 + 7 * t as u32);
++            pon.tick(&mut hw, 110 + 10 * t, &mut ev);
++        }
++        // Read between two ticks: nothing of it is lost.
++        hw.transmitted(5);
++        let mid = pon.tx_counters(&mut hw);
++        hw.transmitted(4);
++        pon.disarm(&mut hw, OWNER, 300, &mut ev).unwrap();
++        hw.epon.insert(MPCP_REG_BITMAP, 0);
++        for t in 0..QUIET_TICKS as u64 + 3 {
++            pon.tick(&mut hw, 310 + 10 * t, &mut ev);
++        }
++        assert!(!events(&ev).iter().any(|e| matches!(e, Event::Tripped(_))));
++        assert!(hw.dark() && hw.power);
++        let sent: u32 = (0..10).map(|t| 300 + 7 * t).sum();
++        assert_eq!(mid[1].wrapping_sub(before[1]), sent + 5);
++        assert_eq!(mid[2].wrapping_sub(before[2]), sent + 5);
++        let after = pon.tx_counters(&mut hw);
++        assert_eq!(after[1].wrapping_sub(mid[1]), 4);
++    }
++
++    #[test]
++    fn a_counter_read_for_the_statistics_is_still_judged_by_the_watch() {
++        for clear in [false, true] {
++            let (mut pon, mut hw) = listening(false);
++            hw.clear_on_read = clear;
++            let mut ev = Events::new();
++            pon.tick(&mut hw, 100, &mut ev);
++            hw.transmitted(1);
++            // The statistics see it first.
++            let _ = pon.tx_counters(&mut hw);
++            assert_eq!(events(&ev), []);
++            pon.tick(&mut hw, 200, &mut ev);
++            assert!(
++                events(&ev).iter().any(|e| matches!(e, Event::Tripped(_))),
++                "clear on read: {clear}"
++            );
++            assert!(!hw.power);
++        }
++    }
++
+     fn assert_undone(pon: &mut Pon, hw: &mut Sim) {
+         assert!(hw.dark(), "a gate is open");
+         assert!(!hw.light());
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/pon.rs b/drivers/net/ethernet/cortina/saturn_ne/pon.rs
+index b1de9f2d1..031979b10 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/pon.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/pon.rs
+@@ -845,7 +845,7 @@ fn errno(e: PonError) -> Error {
+ }
+ 
+ /// The counters, in the order of the statistics blob.
+-fn read_stats(pon: &Pon, hw: &mut PonHw) -> [u32; STATS] {
++fn read_stats(pon: &mut Pon, hw: &mut PonHw) -> [u32; STATS] {
+     let mut s = [0; STATS];
+     let direct = [
+         core_::PSDS_STATUS,
+@@ -862,8 +862,15 @@ fn errno(e: PonError) -> Error {
+         core_::XGPCS_FEC_CORR,
+         core_::XGPCS_FEC_UNCORR,
+     ];
++    // The transmit counters the watch reads are read through it: a read
++    // behind its back would hide from it what they counted.
++    let tx = pon.tx_counters(hw);
+     for (n, off) in direct.into_iter().enumerate() {
+-        s[n] = hw.rd(Reg::Epon(off));
++        s[n] = if off == core_::XMAC_CTRL_FRAMES_TX {
++            tx[0]
++        } else {
++            hw.rd(Reg::Epon(off))
++        };
+     }
+     let mut n = direct.len();
+     for (tx, index) in [
+@@ -880,8 +887,8 @@ fn errno(e: PonError) -> Error {
+     s[n] = pon.rx_encrypted(hw, 0).unwrap_or(0);
+     // The two other transmit counters of the watch, then the lines of the
+     // optical module as the SoC sees them.
+-    s[n + 1] = hw.rd(Reg::Epon(core_::GLB_BURST_COUNT));
+-    s[n + 2] = hw.rd(Reg::Epon(core_::MPCP_TX_PKTS));
++    s[n + 1] = tx[1];
++    s[n + 2] = tx[2];
+     s[n + 3] = hw.rd(Reg::Soc(core_::SOC_OPT_STATUS));
+     s[n + 4] = hw.rd(Reg::Soc(core_::SOC_OPT_INTERRUPT));
+     s

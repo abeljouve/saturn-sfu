@@ -1,0 +1,240 @@
+From 9a6992de0f4fb4f172d195fd8fa17b532a570545 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 09:41:52 +0100
+Subject: [PATCH 54/59] net: ethernet: cortina: hand a received frame to the
+ port of its source
+
+A received frame is not always found in the FIFOs of the CPU port its
+source port is paired with. The frames of the logical PON ports come out
+of the FIFOs of CPU port 0, with an 8-byte CPU header and their source
+port in the tag, whatever the flooding group and the member maps say: the
+port that owns CPU port 0 counted them as frames of another port and
+dropped them, and the PON ports received nothing.
+
+The engine now keeps the network device of every port that is up, by
+logical port. The port that polls a frame hands it to the device of the
+source port its tag names, after removing the internal header of the PON
+controllers when the source is a logical PON port. A frame whose source
+has no device, or one that is down, is counted as before; a frame handed
+over is counted in rx_handed_to_other_port.
+
+A PON port therefore receives for as long as the port that owns CPU port 0
+is up.
+
+---
+ .../net/ethernet/cortina/saturn_ne/engine.rs  | 39 ++++++++++++-
+ .../net/ethernet/cortina/saturn_ne/port.rs    | 55 ++++++++++++++-----
+ 2 files changed, 79 insertions(+), 15 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/engine.rs b/drivers/net/ethernet/cortina/saturn_ne/engine.rs
+index 064f97ec0..3478e6881 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/engine.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/engine.rs
+@@ -23,6 +23,12 @@
+ //! Frames sent by the CPU carry a tag that names the egress port and bypass
+ //! the forwarding decision.
+ //!
++//! A received frame is not always found in the FIFOs of the CPU port its
++//! source port is paired with: those of the logical PON ports come out of
++//! the FIFOs of CPU port 0. The engine therefore keeps the network device of
++//! every port that is up, by logical port, so that the port that polls a
++//! frame can hand it to the device of its source port.
++//!
+ //! The queue manager also carries the frames the layer-3 engine sends from
+ //! one front port to another, which never reach the CPU. Those need a
+ //! buffer pool of their own, managed by the hardware: stored in the pools of
+@@ -32,7 +38,7 @@
+ use kernel::device;
+ use kernel::io::mem::DevresIoMem;
+ use kernel::io::Io;
+-use kernel::net::dev::Syscon;
++use kernel::net::dev::{Device, RxTarget, Syscon};
+ use kernel::net::dmabuf::DmaBuf;
+ use kernel::prelude::*;
+ use kernel::sync::{new_mutex, new_spinlock_irq, Mutex, SpinLockIrq};
+@@ -173,6 +179,9 @@ pub(crate) struct Engine {
+     qm_lock: SpinLockIrq<()>,
+     #[pin]
+     l2: Mutex<L2State>,
++    /// Network devices of the ports that are up, by logical port.
++    #[pin]
++    rx_targets: SpinLockIrq<[Option<RxTarget>; PORT_COUNT as usize]>,
+     /// State of the layer-3 engine. Taken before `l2`.
+     #[pin]
+     pub(crate) l3: Mutex<l3fe::State>,
+@@ -222,6 +231,7 @@ pub(crate) fn new(
+                 pairs: 0,
+                 lan: None,
+             }),
++            rx_targets <- new_spinlock_irq!([const { None }; PORT_COUNT as usize]),
+             l3 <- new_mutex!(l3fe::State::new()),
+         }))
+     }
+@@ -751,6 +761,33 @@ pub(crate) fn set_pon_egress(&self, index: u32, open: bool) -> Result {
+         Ok(())
+     }
+ 
++    /// Makes `dev` the device that gets the frames received from logical
++    /// port `port`, whichever port polls them.
++    pub(crate) fn rx_claim(&self, port: u32, dev: &Device) {
++        let target = RxTarget::new(dev);
++        let old = match self.rx_targets.lock().get_mut(port as usize) {
++            Some(slot) => slot.replace(target),
++            None => Some(target),
++        };
++        drop(old);
++    }
++
++    /// Forgets the device of logical port `port`: its frames are dropped
++    /// from now on. Must be called before the device goes away.
++    pub(crate) fn rx_release(&self, port: u32) {
++        let old = self
++            .rx_targets
++            .lock()
++            .get_mut(port as usize)
++            .and_then(|slot| slot.take());
++        drop(old);
++    }
++
++    /// The device that gets the frames received from logical port `port`.
++    pub(crate) fn rx_target(&self, port: u32) -> Option<RxTarget> {
++        self.rx_targets.lock().get(port as usize)?.clone()
++    }
++
+     /// Points the eight receive FIFOs of CPU port `cpu` at `base`.
+     pub(crate) fn set_rx_fifos(&self, cpu: u32, base: u32) -> Result {
+         for v in 0..VOQS {
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/port.rs b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+index bcc439bd8..4eb9ebe11 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/port.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+@@ -19,9 +19,17 @@
+ //! 0x20 + index, and only transmits when the control state of the PON says
+ //! that this index is registered with the transmitter released: until then
+ //! every frame the stack sends is dropped and counted.
++//!
++//! The tag of a received frame names its source port. A frame is not always
++//! found in the FIFOs of the CPU port of that port: the frames of the PON
++//! come out of those of CPU port 0. The port that polls a frame hands it to
++//! the device of its source port, provided that device is up; a PON port
++//! therefore receives for as long as the port that owns CPU port 0 is up.
+ 
+ use kernel::device::property::FwNode;
+-use kernel::net::dev::{self, Device, LinkOps, NapiIrq, Registration, SetupTc, TxResult};
++use kernel::net::dev::{
++    self, Device, LinkOps, NapiIrq, Registration, RxTarget, SetupTc, TxResult,
++};
+ use kernel::net::dmabuf::DmaBuf;
+ use kernel::net::flow::{self, Rule};
+ use kernel::net::napi::Napi;
+@@ -86,7 +94,8 @@
+ const IRQS: usize = 8;
+ const TX_DARK: usize = 9;
+ const RX_INTERNAL_HEADER: usize = 10;
+-const SW_STATS: usize = 11;
++const RX_HANDED_OVER: usize = 11;
++const SW_STATS: usize = 12;
+ 
+ /// Internal header the PON controllers put in front of control frames:
+ /// two addresses with a fixed prefix, an internal EtherType, two spare bytes.
+@@ -253,6 +262,8 @@ fn rx_one(&self, dev: &Device, napi: &Napi, v: usize, deliver: bool) -> Result<b
+         let mut got = 0usize;
+         let mut first = true;
+         let mut bad: Option<usize> = None;
++        // The device of another port, when the frame came from that port.
++        let mut other: Option<RxTarget> = None;
+ 
+         loop {
+             let addr = desc & RXD_ADDR;
+@@ -283,11 +294,16 @@ fn rx_one(&self, dev: &Device, napi: &Napi, v: usize, deliver: bool) -> Result<b
+                             }
+                             let ldpid = (w1 >> TAG1_LDPID_SHIFT) & TAG1_PORT;
+                             let lspid = (w1 >> TAG1_LSPID_SHIFT) & TAG1_PORT;
++                            if lspid != self.port && deliver {
++                                other = self.ne.rx_target(lspid);
++                            }
+                             if ldpid != PORT_CPU0 + self.cpu || want < 14 {
+                                 bad = bad.or(Some(RX_BAD_TAG));
+-                            } else if lspid != self.port {
++                            } else if lspid != self.port && other.is_none() {
++                                // No port for this source, or one that is
++                                // down.
+                                 bad = bad.or(Some(RX_OTHER_PORT));
+-                            } else if self.internal_header(pool, data)? {
++                            } else if Self::internal_header(lspid, pool, data)? {
+                                 data += PON_HEADER;
+                                 want = want.saturating_sub(PON_HEADER);
+                                 self.bump(RX_INTERNAL_HEADER);
+@@ -333,19 +349,27 @@ fn rx_one(&self, dev: &Device, napi: &Napi, v: usize, deliver: bool) -> Result<b
+         if !deliver {
+             return Ok(true);
+         }
+-        match (bad, skb) {
+-            (None, Some(mut skb)) if got == want => {
++        match (bad, skb, other) {
++            (None, Some(mut skb), None) if got == want => {
+                 skb.eth_type_trans(dev);
+                 dev.add_rx_packets(1);
+                 dev.add_rx_bytes(got as u64);
+                 napi.gro_receive(skb);
+             }
+-            (None, Some(_)) => {
++            (None, Some(skb), Some(other)) if got == want => {
++                self.bump(RX_HANDED_OVER);
++                other.receive(skb);
++            }
++            (None, Some(_), other) => {
+                 self.bump(RX_TRUNCATED);
+-                dev.add_rx_errors(1);
++                match other {
++                    Some(other) => other.rx_error(),
++                    None => dev.add_rx_errors(1),
++                }
+             }
+-            (None, None) => dev.add_rx_dropped(1),
+-            (Some(idx), _) => {
++            (None, None, Some(other)) => other.rx_dropped(),
++            (None, None, None) => dev.add_rx_dropped(1),
++            (Some(idx), _, _) => {
+                 self.bump(idx);
+                 dev.add_rx_errors(1);
+             }
+@@ -353,10 +377,10 @@ fn rx_one(&self, dev: &Device, napi: &Napi, v: usize, deliver: bool) -> Result<b
+         Ok(true)
+     }
+ 
+-    /// Whether a frame of the PON starts with the internal header of the
+-    /// PON controllers.
+-    fn internal_header(&self, pool: &DmaBuf, data: usize) -> Result<bool> {
+-        if matches!(self.kind, Kind::Xfi(_)) {
++    /// Whether a frame received from logical port `lspid` is one of the PON
++    /// that starts with the internal header of the PON controllers.
++    fn internal_header(lspid: u32, pool: &DmaBuf, data: usize) -> Result<bool> {
++        if !(PORT_PON_LLID0..PORT_COUNT).contains(&lspid) {
+             return Ok(false);
+         }
+         let mut h = [0u8; 14];
+@@ -643,6 +667,7 @@ impl dev::Driver for Port {
+         c"interrupts",
+         c"tx_dropped_gated",
+         c"rx_internal_header",
++        c"rx_handed_to_other_port",
+         c"engine_rx_frames",
+         c"engine_to_tm_frames",
+         c"cpu_queue_rx_frames",
+@@ -696,6 +721,7 @@ fn open(dev: &Device, data: &Self::Data) -> Result {
+             st.irq = irq;
+             st.poll = Some(timer);
+         }
++        data.ne.rx_claim(data.port, dev);
+ 
+         data.ne.cpu_enable(data.cpu, true);
+         data.ne.rx_irq_enable(data.cpu, true);
+@@ -705,6 +731,7 @@ fn open(dev: &Device, data: &Self::Data) -> Result {
+     }
+ 
+     fn stop(dev: &Device, data: &Self::Data) -> Result {
++        data.ne.rx_release(data.port);
+         dev.stop_queue();
+         data.phylink.stop();
+         data.ne.rx_irq_enable(data.cpu, false);

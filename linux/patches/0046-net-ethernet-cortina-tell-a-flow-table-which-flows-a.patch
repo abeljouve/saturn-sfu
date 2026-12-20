@@ -1,7 +1,7 @@
 From 017ad6f210b15f408eebdd7b3da6082b9b162dfb Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 00:46:31 +0100
-Subject: [PATCH 46/50] net: ethernet: cortina: tell a flow table which flows
+Subject: [PATCH 46/59] net: ethernet: cortina: tell a flow table which flows
  are in use
 
 A flow carried by the layer-3 engine is never seen by the stack, and the

@@ -1,0 +1,132 @@
+From 25cd8e46297a6518c369c50043bb100c0a7cc0a6 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 09:41:52 +0100
+Subject: [PATCH 53/59] rust: net: add a device that frames of another device
+ are handed to
+
+Some hardware delivers the frames of several network devices through one
+receive path, which the NAPI context of one of them serves. RxTarget is a
+counted reference to a network device with what that context needs: hand
+the stack a frame for the device and count it, count an error or a drop.
+
+The frame goes through netif_receive_skb(), so that nothing of it stays in
+the NAPI context of the device that polled it. A driver takes the reference
+when the device is brought up and drops it when it is brought down:
+unregistering the device waits for it.
+
+---
+ rust/helpers/net/dev.c | 10 ++++++
+ rust/kernel/net/dev.rs | 79 ++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 89 insertions(+)
+
+diff --git a/rust/helpers/net/dev.c b/rust/helpers/net/dev.c
+index a5357569f..c4e321c39 100644
+--- a/rust/helpers/net/dev.c
++++ b/rust/helpers/net/dev.c
+@@ -130,6 +130,16 @@ __rust_helper void rust_helper_netdev_set_watchdog_timeo(struct net_device *dev,
+ 	dev->watchdog_timeo = timeo;
+ }
+ 
++__rust_helper void rust_helper_dev_hold(struct net_device *dev)
++{
++	dev_hold(dev);
++}
++
++__rust_helper void rust_helper_dev_put(struct net_device *dev)
++{
++	dev_put(dev);
++}
++
+ /* PHY, seen from the MAC (link parameters settled by phylib). */
+ 
+ __rust_helper int rust_helper_phydev_link(const struct phy_device *phydev)
+diff --git a/rust/kernel/net/dev.rs b/rust/kernel/net/dev.rs
+index 568bc462e..499980012 100644
+--- a/rust/kernel/net/dev.rs
++++ b/rust/kernel/net/dev.rs
+@@ -254,6 +254,85 @@ pub fn connect_phy<T: Driver>(&self, dev: &device::Device) -> Result<PhyConn> {
+     }
+ }
+ 
++/// A device that frames received by another device can be handed to.
++///
++/// Some hardware delivers the frames of several network devices through one
++/// receive path, served by the NAPI context of one of them. The driver keeps
++/// one of these per device, takes it when the device is brought up and drops
++/// it when the device is brought down: unregistering a device waits for every
++/// one of them to be dropped.
++///
++/// # Invariants
++///
++/// `self.0` is a valid `net_device` on which this value holds a reference.
++pub struct RxTarget(NonNull<bindings::net_device>);
++
++// SAFETY: the reference count and the receive entry point of the stack may
++// be used from any thread; the statistics are plain counters.
++unsafe impl Send for RxTarget {}
++// SAFETY: as above.
++unsafe impl Sync for RxTarget {}
++
++impl RxTarget {
++    /// Takes a reference on `dev`.
++    pub fn new(dev: &Device) -> Self {
++        // SAFETY: valid device, by the invariant of `Device`.
++        unsafe { bindings::dev_hold(dev.as_raw()) };
++        // INVARIANT: a reference was just taken.
++        Self(NonNull::from(dev).cast())
++    }
++
++    fn dev(&self) -> &Device {
++        // SAFETY: valid for as long as the reference is held.
++        unsafe { Device::from_raw(self.0.as_ptr()) }
++    }
++
++    /// Whether this is `dev`.
++    pub fn is(&self, dev: &Device) -> bool {
++        self.0.as_ptr() == dev.as_raw()
++    }
++
++    /// Hands the stack a frame received for this device, and counts it. The
++    /// frame is processed before this returns: it is not kept for
++    /// aggregation in the NAPI context of the caller.
++    ///
++    /// Must be called from a NAPI poll. The counters are updated without a
++    /// lock, like those of the frames the device receives itself.
++    pub fn receive(&self, mut skb: SkBuff) {
++        let dev = self.dev();
++        let len = skb.as_ref().len() as u64;
++        skb.eth_type_trans(dev);
++        dev.add_rx_packets(1);
++        dev.add_rx_bytes(len);
++        // SAFETY: called with bottom halves disabled; the stack takes
++        // ownership of the buffer, which `into_raw` relinquishes.
++        unsafe { bindings::netif_receive_skb(skb.into_raw()) };
++    }
++
++    /// Counts a frame for this device that was received with an error.
++    pub fn rx_error(&self) {
++        self.dev().add_rx_errors(1);
++    }
++
++    /// Counts a frame for this device that was dropped.
++    pub fn rx_dropped(&self) {
++        self.dev().add_rx_dropped(1);
++    }
++}
++
++impl Clone for RxTarget {
++    fn clone(&self) -> Self {
++        Self::new(self.dev())
++    }
++}
++
++impl Drop for RxTarget {
++    fn drop(&mut self) {
++        // SAFETY: gives back the reference this value holds.
++        unsafe { bindings::dev_put(self.0.as_ptr()) };
++    }
++}
++
+ /// A PHY connected to this device through phylib.
+ ///
+ /// Dropping it disconnects the PHY.

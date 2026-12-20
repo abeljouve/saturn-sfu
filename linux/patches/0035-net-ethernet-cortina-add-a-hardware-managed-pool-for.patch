@@ -1,7 +1,7 @@
 From 85d8a9165c533ad0cb6b966703aa31a2ef1b0c2c Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sat, 19 Dec 2026 23:44:50 +0100
-Subject: [PATCH 35/50] net: ethernet: cortina: add a hardware-managed pool for
+Subject: [PATCH 35/59] net: ethernet: cortina: add a hardware-managed pool for
  forwarded frames
 
 The queue manager also carries the frames the layer-3 engine sends from

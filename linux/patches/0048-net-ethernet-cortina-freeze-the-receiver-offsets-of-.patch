@@ -1,7 +1,7 @@
 From fafd2a1b992a3f58d91bdbb2b273809007a8b845 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 01:29:26 +0100
-Subject: [PATCH 48/50] net: ethernet: cortina: freeze the receiver offsets of
+Subject: [PATCH 48/59] net: ethernet: cortina: freeze the receiver offsets of
  the PON serdes
 
 The equaliser of the PON serdes calibrates the offsets of its summer and

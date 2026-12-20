@@ -1,0 +1,193 @@
+From 3ebd007fe0627026d32827da7ccc0d6fe8985ecb Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 09:46:56 +0100
+Subject: [PATCH 55/59] net: ethernet: cortina: let the PON transmit counters
+ come to rest after a registration
+
+The counters the watch reads count what the MAC builds, whether the gates
+let it out or not. When a registration ends, the MAC goes on answering the
+grants it holds for a moment, behind the closed gates, after it has shown
+the LLID index unregistered: the watch then saw a burst and an MPCP frame
+on a dark port, tripped it and cut the supply of the module, so that every
+registration ended with a locked port.
+
+The reference is now taken again once the gates are closed, and after the
+gates close on an armed port the counters are given until they have been
+still for half a second, five seconds at most, before a move trips the
+port again. The gates themselves, the registration map and the laser
+detector are watched all along, as before.
+
+---
+ .../ethernet/cortina/saturn_ne/epon_core.rs   | 43 +++++++++++--
+ .../cortina/saturn_ne/epon_core_test.rs       | 62 +++++++++++++++++++
+ 2 files changed, 99 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+index 310dafd2e..996205126 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+@@ -50,7 +50,11 @@
+ //! A watch runs beside the gates ([`Pon::tick`]): three independent
+ //! counters of what the MAC transmits, the registration map, and, where a
+ //! board wires it, the detector of the SoC for a laser that stays on. Any of
+-//! them moving while nothing is armed trips the port.
++//! them moving while nothing is armed trips the port. The counters count
++//! what the MAC builds, gated or not: when a registration ends, the MAC
++//! still answers the grants it had been given, behind the closed gates, and
++//! the counters are given a bounded time to come to rest before they are
++//! watched again.
+ //!
+ //! Another gate, outside the MAC, belongs to the forwarding engine: the
+ //! logical PON ports are routed to a sink until user traffic is opened.
+@@ -525,8 +529,12 @@ mod txreg {
+ const PSDS_MONITOR_CTRL: u32 = 0xa234;
+ const MONITOR_CLK156: u32 = bit(0);
+ 
+-/// Ticks the MAC is given to drop a registration that was taken back.
++/// Ticks the MAC is given to drop a registration that was taken back, and
++/// its transmit counters to come to rest.
+ const LINGER_TICKS: u32 = 50;
++/// Consecutive ticks without a transmit counter moving after which the MAC
++/// is taken to be at rest.
++const QUIET_TICKS: u32 = 5;
+ 
+ /// Reads allowed before an indirect access is declared stuck.
+ const POLL_TRIES: u32 = 1000;
+@@ -1209,6 +1217,11 @@ pub(crate) struct Pon {
+     /// the MAC still has to show them unregistered.
+     linger: u32,
+     linger_ticks: u32,
++    /// Ticks the transmit counters still have to come to rest after the
++    /// gates were closed on an armed port, and the consecutive ticks they
++    /// have been at rest for.
++    settle_ticks: u32,
++    quiet_ticks: u32,
+     /// FEC as a session left it: the upstream encoder, off unless the OLT
+     /// asked for it, and the downstream decoder, on from bring-up.
+     fec_up: bool,
+@@ -1240,6 +1253,8 @@ pub(crate) const fn new(cfg: Config) -> Self {
+             unsynced: 0,
+             linger: 0,
+             linger_ticks: 0,
++            settle_ticks: 0,
++            quiet_ticks: 0,
+             fec_up: false,
+             fec_down: false,
+         }
+@@ -1326,14 +1341,19 @@ fn go_dark(&mut self, hw: &mut impl Hw, reason: Reason, ev: &mut Events) {
+         let was_open = self.armed.is_some() || self.traffic != 0 || self.encrypted != 0;
+         let was_armed = self.armed.is_some();
+         if let Some(index) = self.armed {
+-            // The MAC needs a moment to notice that it is offline, and the
+-            // transmit counter may have moved since it was last read.
++            // The MAC needs a moment to notice that it is offline, and goes
++            // on counting what it builds for the grants it still holds.
+             self.linger |= bit(index as u32);
+             self.linger_ticks = LINGER_TICKS;
++            self.settle_ticks = LINGER_TICKS;
++            self.quiet_ticks = 0;
+         }
+         self.darken(hw);
+         if self.phase == Phase::Listening {
+             let _ = self.cleanup(hw, was_armed);
++            // What the counters showed before the gates closed says nothing
++            // of what happens behind them.
++            self.watch = read_watch(hw);
+         }
+         let audit = self.audit(hw);
+         if audit != 0 {
+@@ -2003,8 +2023,19 @@ pub(crate) fn tick(&mut self, hw: &mut impl Hw, now: u64, ev: &mut Events) {
+                 self.linger = 0;
+                 self.linger_ticks = 0;
+             }
+-        } else if self.armed.is_none() {
+-            audit |= watch.moved(&self.watch);
++        }
++        let moved = watch.moved(&self.watch);
++        if self.armed.is_some() {
++            // Transmitting is what an armed port does.
++        } else if self.settle_ticks > 0 {
++            // Just disarmed: the counters may still move, for a while.
++            self.settle_ticks -= 1;
++            self.quiet_ticks = if moved == 0 { self.quiet_ticks + 1 } else { 0 };
++            if self.quiet_ticks >= QUIET_TICKS {
++                self.settle_ticks = 0;
++            }
++        } else {
++            audit |= moved;
+         }
+         self.watch = watch;
+         if self.laser_stuck(hw) {
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+index 82d331211..a2c59e716 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+@@ -2547,6 +2547,68 @@ fn every_way_out_ends_dark() {
+         }
+     }
+ 
++    #[test]
++    fn what_the_mac_still_builds_after_a_registration_ends_does_not_trip() {
++        type Exit = fn(&mut Pon, &mut Sim, &mut Events);
++        let exits: [Exit; 3] = [
++            |p, h, e| p.disarm(h, OWNER, 300, e).unwrap(),
++            |p, h, e| p.owner_gone(h, OWNER, e),
++            |p, h, e| {
++                h.olt_deregisters();
++                p.tick(h, 300, e)
++            },
++        ];
++        for (n, exit) in exits.into_iter().enumerate() {
++            let (mut pon, mut hw) = registered();
++            let mut ev = Events::new();
++            // Bursts since the counters were last read, then the end.
++            hw.transmitted(7);
++            exit(&mut pon, &mut hw, &mut ev);
++            hw.epon.insert(MPCP_REG_BITMAP, 0);
++            // The MAC answers the grants it still holds, behind the gates.
++            for t in 0..4u64 {
++                hw.transmitted(1);
++                pon.tick(&mut hw, 400 + 100 * t, &mut ev);
++            }
++            for t in 0..QUIET_TICKS as u64 + 2 {
++                pon.tick(&mut hw, 800 + 100 * t, &mut ev);
++            }
++            assert!(
++                !events(&ev).iter().any(|e| matches!(e, Event::Tripped(_))),
++                "exit {n}: {:?}",
++                events(&ev)
++            );
++            assert!(hw.dark() && hw.power, "exit {n}");
++            // At rest, the counters are watched again.
++            hw.transmitted(1);
++            pon.tick(&mut hw, 5000, &mut ev);
++            assert!(
++                events(&ev).iter().any(|e| matches!(e, Event::Tripped(_))),
++                "exit {n}"
++            );
++            assert!(!hw.power, "exit {n}");
++        }
++    }
++
++    #[test]
++    fn counters_that_never_come_to_rest_after_a_registration_trip_the_port() {
++        let (mut pon, mut hw) = registered();
++        let mut ev = Events::new();
++        pon.disarm(&mut hw, OWNER, 300, &mut ev).unwrap();
++        hw.epon.insert(MPCP_REG_BITMAP, 0);
++        for t in 0..LINGER_TICKS as u64 {
++            hw.transmitted(1);
++            pon.tick(&mut hw, 400 + 100 * t, &mut ev);
++        }
++        assert!(!events(&ev).iter().any(|e| matches!(e, Event::Tripped(_))));
++        hw.transmitted(1);
++        pon.tick(&mut hw, 400 + 100 * LINGER_TICKS as u64, &mut ev);
++        assert!(events(&ev)
++            .iter()
++            .any(|e| *e == Event::Tripped(AUDIT_TX_COUNTER | AUDIT_BURST_COUNTER | AUDIT_MPCP_TX)));
++        assert!(!hw.power);
++    }
++
+     #[test]
+     fn a_registration_that_does_not_go_away_trips_the_port() {
+         let (mut pon, mut hw) = provisioned();
