@@ -18,6 +18,7 @@ or to the one-time-programmable memory (OTP): see [What the programs write](#wha
 | `dump` | U-Boot `go` | Memory ranges (boot ROM, OTP, SRAM, registers, RAM) over the console, in checked lines |
 | `wdt` | U-Boot `go` | State of the external watchdog input (GPIO3); optionally measures its reset delay (resets the board) |
 | `memwin` | U-Boot `go` | Physical memory from `0x20000000` through one TLB entry: which windows return the DDR, which address bits they change, which reads fault; optionally writes one DDR word to check the aliases |
+| `smpprobe` | U-Boot `go` | Starts the second core and measures, one step per run, what a multiprocessor kernel needs from it: memory view, exceptions, TLB, timer, caches, `ll`/`sc`, hardware semaphores, interrupts between the cores, peripheral interrupt routing ([below](#smpprobe-the-second-core)) |
 | `sfu-probe` | Linux shell | The same probes from user space, plus SFP EEPROMs and a network backup of the flash partitions |
 | `sfu-payload` | host | Sends payloads (XMODEM), captures the console, decodes dumps, receives the flash backup, checks images |
 
@@ -28,7 +29,7 @@ or to the one-time-programmable memory (OTP): see [What the programs write](#wha
 | `common/` | Wire formats shared by board and host: dump lines, backup frames, CRC-32, SHA-256 (`no_std`) |
 | `onboard/` | Code that runs on the board: bare-metal runtime (`src/bare/`), Linux runtime (`src/user/`), instruction probes (`src/isa.rs`), programs (`src/bin/`) |
 | `host/` | The `sfu-payload` tool and its library: instruction decoder and checks, dump decoder, backup receiver, XMODEM sender |
-| `second-core/` | Two programs that start the second core of the SoC from the boot loader prompt and identify it ([README](second-core/README.md)) |
+| `second-core/` | Two programs that start the second core of the SoC from the boot loader prompt and identify it ([README](second-core/README.md)); `smpprobe` goes further from the same start |
 | `sim/` | Test bench: a Unicorn MIPS core with the Taroko exception model and simulated peripherals, and the tests of every bare-metal program |
 | `histograms/` | Instruction histogram of each image (`<name>.txt`) and of each simulated run (`<name>.executed.txt`) |
 | `build.sh` | Builds, checks and tests everything |
@@ -49,8 +50,8 @@ The image for `--qemu` only needs `qemu-user`, for instance
 named with `QEMU_IMAGE`.
 
 `out/` then holds `hello.bin`, `cpuinfo.bin`, `isaprobe.bin`, `dump.bin`,
-`wdt.bin`, `memwin.bin` (raw images for `go`) and `sfu-probe` (static ELF for
-Linux).
+`wdt.bin`, `memwin.bin`, `smpprobe.bin` (raw images for `go`) and `sfu-probe`
+(static ELF for Linux).
 `sfu-payload info out/*` prints the size, CRC-32 and SHA-256 of each image, and the
 U-Boot `crc32` command that checks it once loaded.
 
@@ -72,17 +73,18 @@ command runs a static census of stores (below).
 
 | Address (KSEG1) | Size | Use |
 | --- | --- | --- |
-| `0xa2000000` | 64 KiB | `hello` or `memwin` |
+| `0xa2000000` | 64 KiB | `hello`, `memwin` or `smpprobe` |
 | `0xa2010000` | 64 KiB | `cpuinfo` |
 | `0xa2020000` | 64 KiB | `isaprobe` |
 | `0xa2030000` | 64 KiB | `dump` |
 | `0xa2040000` | 64 KiB | `wdt` |
-| `0x82100000` (KSEG0) | 1 MiB | scratch (cache and timing probes) |
+| `0x82100000` (KSEG0) | 1 MiB | scratch (cache and timing probes); `smpprobe` uses its first 128 KiB (mailbox, stack of the second core, test pages) |
 | `0x80000000` | 512 bytes | RAM exception vectors, saved and restored |
 
-Each program is linked at its own slot, except `memwin`, which uses the slot
-of `hello`: `hello`, `cpuinfo`, `isaprobe`, `dump` and `wdt` can be loaded
-once and started in any order, and `memwin` replaces `hello` when loaded. They are loaded and run through KSEG1 (uncached): what
+Each program is linked at its own slot, except `memwin` and `smpprobe`, which
+use the slot of `hello`: `hello`, `cpuinfo`, `isaprobe`, `dump` and `wdt` can
+be loaded once and started in any order, and `memwin` or `smpprobe` replaces
+`hello` when loaded. They are loaded and run through KSEG1 (uncached): what
 the loader wrote is what the CPU fetches, without any cache maintenance.
 Always load them at these KSEG1 addresses, never at the KSEG0 aliases.
 
@@ -133,6 +135,7 @@ log.
 | 11 | `loadx a2000000`, send `memwin.bin`, `go a2000000`, then `go a2000000 write` | 10 s | Self-test of the TLB mapping, one line per point, a summary; with `write`, the alias and high window tests; `read back equal`, rc = 0x0 |
 | 12 | `go a2040000 kick 10` | 12 s | One dot per second, `no reset while toggling; GPIO3 restored` |
 | 13 | `go a2040000 bite reset` | 3 s | **Resets the board.** `t=0`, `t=20`... then the boot ROM banner: the last `t=` value is the reset delay |
+| 14 | `loadx a2000000`, send `smpprobe.bin`, then `go a2000000 <step>` for each step, in the order of the table below | 10 s per step | One report per step, `second core back in reset: ... everything restored`, `rc = 0x0` |
 
 Then, on the host:
 
@@ -215,6 +218,95 @@ self-test: entry 63 maps 7e000000 to 02000000 (EntryLo N V G): same words as KSE
   interrupted (Ctrl-C or `q` between points), `0xdead0303` a DDR word not
   restored.
 
+### `smpprobe`: the second core
+
+The SoC has a second Taroko core (processor ID `0x0001dc02`), held in reset
+by bits 19 and 21 of GLOBAL `+0x28` ([soc.md](../../docs/soc.md)). It sees
+the bus through its own address translation unit (GLOBAL `+0x1200`, eight
+entries). `smpprobe` runs on the first core and, for each step:
+
+1. checks that the second core is in reset (otherwise stops, `0xdead0501`);
+2. takes the translation unit out of reset (bit 24) and saves entry 7;
+3. copies a stub of 512 bytes to the on-chip SRAM at `0xb8000000` (the first
+   `0x500` bytes are saved and restored), or with `vec=ddr` to the scratch
+   DRAM at `0x02100000`, and points entry 7 (`0x1fc0`/`0xfff0`) at it, so
+   that the reset vector of the second core lands on the stub;
+4. releases bits 19 and 21. The stub records the state of the core at reset
+   (PRId, Status, Cause, Count), clears Cause (the Count of a core leaving
+   reset is stopped by Cause.DC), sets Status (BEV, CU0), and jumps to the
+   program of the second core, in the slot of `smpprobe` itself, through
+   KSEG1. That program invalidates its caches through CCTL, then serves
+   commands from a mailbox in the scratch DRAM;
+5. runs the step: each command has a time-out of 2 s on the first core;
+6. sets bits 19 and 21 again (the second core is back in reset: a warm
+   reboot does not complete with the second core running), restores entry
+   7, bit 24, the SRAM, every register it changed, and returns.
+
+The exceptions of the second core go, with Status.BEV set, to `0xbfc00100`
+and `0xbfc00180` of its reset window, that is the stub, which jumps to a
+handler in the program; with BEV clear, to the RAM vectors at `0x80000000`,
+which `smpprobe` shares between the cores (the handler checks the core
+number in PRId bits 25:16). An exception of the second core outside a test
+parks it (`0xdead0504`); an exception of the first core puts the second core
+back in reset before the runtime reports it.
+
+| Step | Options | What it measures | Writes, besides the start |
+| --- | --- | --- | --- |
+| `regs` | | Reset and strap registers, interrupt aggregators of both cores, mailbox registers, the translation unit. Does not start the core | read pulses of the translation unit, bit 24 (restored) |
+| `boot` | `vec=ddr` | State at reset and in the program, Count of both cores side by side over 200 ms, a call through KSEG0 | |
+| `view` | `at=<hex>` | 16 DRAM points and 11 registers read by both cores; one scratch word and the DRAM word `at` written by one core and read by the other | the word `at` and the next (default physical `0x06000000`, from `2200000` to `dffffff`; saved and restored) |
+| `exc` | `ram` | `break`, `syscall`, misaligned load, a reserved instruction (`mul`), coprocessor 1, a TLB miss: vector, Cause, EPC, BadVAddr; the KU/IE stack and `rfe`. With `ram`, again with Status.BEV clear | |
+| `tlb` | | TLB contents after reset; write, read back, probe and translated load on the second core; a page mapped by the first core only; Mod; ASID; Context | TLB entry 63 of the first core and its CP0 registers (restored) |
+| `timer` | `ram` | Count drift between the cores; Compare: Cause and TAROKO_INT pending bits; the timer interrupt, spinning and in `wait`; writing Count | |
+| `cache` | | A stale line after the other core writes; write-back or write-through; CCTL `0x200`; code rewritten by the other core, before and after Hit_Invalidate_I and CCTL `0x2` | |
+| `llsc` | `n=<count>` | `n` (default 20000) atomic increments on each core, uncached and cached; which accesses of the other core break a link | |
+| `sem` | `sem=<1..47>`, `n=<count>` | One hardware semaphore (default 8, never 0): who gets it, release by writing `0xffffffff`, then `n` (default 5000) increments on each core under it | the semaphore word |
+| `ipi` | `route` | Mailbox doorbells, SW_INTERRUPT_0/1 and SW_INTERRUPT_EXT_0/1, in both directions: which registers change, whether the second core takes an interrupt (all lines enabled, its vectored table in INTVEC), round trip in Count ticks. With `route`, also the soft-interrupt aggregator enables of both cores | mailbox doorbell, status and enable registers, the software interrupt registers, the soft-interrupt aggregator status (write one to clear, only the bits the step set) and enables (saved and restored) |
+| `perirq` | | The software interrupt of PER (bit 0) with the PER aggregator mask of either core: which core sees it | PER software interrupt register and both PER aggregator masks (saved and restored), status bits it set |
+
+Run them in the order of the table: each step starts from the second core in
+reset and is independent of the others, so the first step that misbehaves
+names the part that does. The first core never enables interrupts.
+
+Return codes: `0` done, `0xdead0500` bad arguments, `0xdead0501` the second
+core was not in reset (nothing done), `0xdead0502` it did not reach its
+program within 200 ms, `0xdead0503` it did not answer a command within 2 s,
+`0xdead0504` it took an unexpected exception, `0xdead0505` a restore did not
+read back, `0xdead0506` a store outside the list was refused (nothing
+written), `0xdead0507` the second core refused a command, `0xdead0508` the
+semaphore read 0 at the first attempt.
+
+Reading the output:
+
+- `stub:` is what the second core found at reset; `program reached` adds its
+  registers once in the program. A core that never reaches its program prints
+  `stub: 00000000 ...` (it did not run the stub: entry 7 not honoured) or a
+  stub line without `program reached` (it ran the stub but not the program).
+- Count: `offset` is the Count of the second core minus the first at the
+  same instant (within `+/-`); the last line compares the two rates.
+- Exceptions: `ok` when the vector, the cause and EPC are as the R3000 model
+  predicts; any other line is the finding.
+- `separate TLBs`, `missed with ASID 6, hit with ASID 5`: as for the first
+  core. A load of a page only the first core maps that succeeds would mean a
+  shared TLB.
+- Caches: `stale` and `write-back` mean that the data caches do not snoop
+  each other: a kernel must then keep shared data uncached or flush and
+  invalidate by hand. `fresh` and `write-through` together mean that memory
+  written by one core reaches the other.
+- `llsc`: `= exact` on the uncached word means that `ll`/`sc` of both cores
+  exclude each other there; on the cached word, `exact somewhere` with the
+  two copies different points to non-coherent caches. `GAVE UP` means an
+  `sc` that never succeeds. In the link table, `0` means the event broke the
+  link of the first core.
+- `ipi`: the registers that changed show where a request of each mechanism
+  lands; `INTERRUPT TAKEN` gives the line (`lexra-vectored` with the line
+  number in the low bits of the identifier, or the IP bits of Cause); `no
+  interrupt taken` with a pending bit means the line is masked further up
+  (try `route`).
+
+`smpprobe` does not touch the flash, the OTP, the memory controller, nor the
+DRAM aliases above `0x20000000`.
+
 ### If the console stops
 
 | Symptom | Meaning | Action |
@@ -296,6 +388,7 @@ read error, partition end (size, CRC-32, SHA-256), end.
 | `isaprobe` | scratch words at `0x821f0000` |
 | `cpuinfo` | scratch RAM at `0x82100000`; TLB entries, EntryHi, Index (restored) |
 | `memwin` | TLB entry 63, Index, EntryHi, EntryLo, Context, EPC (restored); with `write` only, the DDR word `at` (default physical `0x06000000`), through KSEG1 and through its alias at `0x20000000 + at` (saved and restored) |
+| `smpprobe` | GLOBAL `+0x28` bits 19, 21 and 24 (restored), entry 7 of the translation unit of the second core and its command register (restored), the first `0x500` bytes of the SRAM (restored), scratch RAM `0x82100000`-`0x8211ffff`; per step, the registers listed in [the step table](#smpprobe-the-second-core); TLB entry 63 and CP0 registers of the first core in `tlb` (restored). The second core stores only to the scratch RAM, the report words of its stub, the semaphores, the mailbox and software interrupt registers of its own side |
 | `wdt` | GPIO bank 0 `CFG` and `OUT`, bit 3 only, in `kick`, `bite` and `float` (restored unless the board resets) |
 | `sfu-probe` | standard output, a TCP socket; for EEPROMs without a kernel driver, the one-byte address write of an EEPROM read |
 
@@ -314,9 +407,14 @@ How this is enforced:
 - Linux: files can only be opened read-only, memory mappings are read-only,
   and `ioctl` only accepts four requests that read (`MEMGETINFO`,
   `MEMGETBADBLOCK`, `ECCGETSTATS`, `I2C_RDWR`). See `onboard/src/user/sys.rs`.
+- `smpprobe` has its own store helper on each core, with the list above;
+  the first core sets the reset bits of the second core before stopping on a
+  refused store. `sfu-payload isa` allows it two more constant targets: GLOBAL
+  `+0x28` (set by the exception dispatcher) and the report words of the
+  stub in the reset window of the second core.
 - In the simulator, every store to I/O space is logged; the tests fail on any
-  store outside UART0 and GPIO bank 0, and on any store to ROM, OTP or
-  unmodelled space.
+  store outside UART0 and GPIO bank 0 (for `smpprobe`, outside its list), and
+  on any store to ROM, OTP or unmodelled space.
 
 ## Tests
 
@@ -345,7 +443,26 @@ of the probes, not a description of the silicon.
 
 Not modelled: caches (the cache probes find no knee), bus stalls (an
 unmodelled address reads as a bus error), the boot ROM exception handler
-(reported as a stop), interrupts.
+(reported as a stop), interrupts (except with the second core).
+
+With `Config::smp`, the bench adds the second core: a second Unicorn
+instance mapping the same DRAM and SRAM, its own coprocessor 0 and TLB
+(PRId `0x0001dc02`, the TLB holding leftovers at reset), the reset bits and
+the translation unit (entry 7 decides where its reset window points; a reset
+vector left on the boot ROM stops the run), the BEV vectors of its reset
+window, Count and Compare per core with the timer on IP7, the interrupt entry
+through Status.IM or the Lexra vectored lines (ESTATUS, INTVEC), `wait`, and
+the two cores alternating every few instructions. The semaphores, the
+mailbox, the software interrupt registers, the soft-interrupt and PER
+aggregators follow stated assumptions (see `Smp` in `sim/src/lib.rs`); there
+are no caches, so the data cache results are those of coherent memory, and
+the translated code of each core stands for an instruction cache that does
+not see the stores of the other core until a cache operation. The
+`smpprobe` tests run every step and check that the second core starts,
+every command completes, a silent second core ends in `0xdead0502`, and that
+on every path the second core is back in reset with everything restored and
+no store outside the list. What the silicon answers at each step is what the
+program measures, not what the tests check.
 
 `host/` tests the dump decoder against a stream with flipped bits, dropped and
 inserted bytes, then completes it with the retry commands it prints; the

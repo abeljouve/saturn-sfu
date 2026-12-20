@@ -194,15 +194,16 @@ fn netdump(args: &[String]) -> Result<bool, String> {
     Ok(b.ended && b.parts.values().all(|p| p.complete()))
 }
 
-/// Load address of each bare-metal payload, by file name (`memwin` shares
-/// the slot of `hello`).
-const LOAD: [(&str, u32); 6] = [
+/// Load address of each bare-metal payload, by file name (`memwin` and
+/// `smpprobe` share the slot of `hello`).
+const LOAD: [(&str, u32); 7] = [
     ("hello", 0xa200_0000),
     ("cpuinfo", 0xa201_0000),
     ("isaprobe", 0xa202_0000),
     ("dump", 0xa203_0000),
     ("wdt", 0xa204_0000),
     ("memwin", 0xa200_0000),
+    ("smpprobe", 0xa200_0000),
 ];
 
 fn info(args: &[String]) -> Result<bool, String> {
@@ -243,16 +244,17 @@ fn isa_cmd(args: &[String]) -> Result<bool, String> {
                 for c in s.data.chunks_exact(4) {
                     probes.add(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
                 }
-                continue;
-            }
-            for (k, c) in s.data.chunks_exact(4).enumerate() {
-                let w = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                text.add(w);
-                let d = isa::decode(w);
-                if !isa::harness_allowed(&d) {
-                    bad.push((s.addr + 4 * k as u32, w, d.mnemonic));
+            } else {
+                for (k, c) in s.data.chunks_exact(4).enumerate() {
+                    let w = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    text.add(w);
+                    let d = isa::decode(w);
+                    if !isa::harness_allowed(&d) {
+                        bad.push((s.addr + 4 * k as u32, w, d.mnemonic));
+                    }
                 }
             }
+            // The census covers the instructions under test too.
             let c = isa::census(s.addr, &s.data);
             census.const_stores.extend(c.const_stores);
             census.dynamic_stores += c.dynamic_stores;
@@ -281,7 +283,8 @@ fn isa_cmd(args: &[String]) -> Result<bool, String> {
             let p = a & 0x1fff_ffff;
             let io = a >= 0xa000_0000 && p >= 0x1000_0000;
             let forbidden = isa::FORBIDDEN_STORE.iter().find(|f| (f.0..f.1).contains(&p));
-            let allowed = isa::ALLOWED_IO_STORE.contains(&p);
+            let image = name.split('.').next().unwrap_or("");
+            let allowed = isa::io_store_allowed(image, p);
             if let Some(f) = forbidden {
                 census_ok = false;
                 report += &format!("  {pc:08x}: {m} to {a:08x}: FORBIDDEN ({})\n", f.2);

@@ -15,7 +15,7 @@ Evidence levels: **static** means read in the vendor binaries; **emulated** mean
 | TLB | R3000 style, 64 entries; the size is hard-coded by the vendor kernel, not read from the hardware | static, measured |
 | Caches | 64 kB instruction, 32 kB data, 32-byte lines, no L2; not described by `Config1` | console, static, measured |
 | FPU | None used: the vendor kernel removes FPU support and the userspace is soft-float | static |
-| SMP | One core for Linux. A second core of the same family exists as a packet engine, see [network.md](network.md#packet-engine); started with a program of one's own, it reports PRId `0x0001dc02` | measured |
+| SMP | One core for Linux. A second core of the same family exists as a packet engine, see [network.md](network.md#packet-engine); started with a program of one's own, it reports PRId `0x0001dc02`, and has its own TLB, timer and interrupt masks. The data caches of the two cores are not coherent and `ll`/`sc` is not atomic across them: no symmetric multiprocessing as they are. See [tools/payloads/second-core](../tools/payloads/second-core/README.md#what-smpprobe-measures) | measured |
 
 The device tree declares `mips,mips24KEc`. The vendor kernel ignores it and handles the core as an RLX/R3000.
 

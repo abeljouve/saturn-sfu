@@ -1,0 +1,135 @@
+smpprobe
+code (instruction set of the vendor firmware required): 11725 words
+  MIPS I     11460
+  MIPS IV/32 95
+  CP0        170
+    MIPS I     addiu          2558
+    MIPS I     addu           208
+    MIPS I     and            92
+    MIPS I     andi           93
+    MIPS I     b              4
+    MIPS I     beq            272
+    MIPS I     bgez           1
+    MIPS I     bltz           6
+    MIPS I     bne            322
+    MIPS I     divu           7
+    MIPS I     j              237
+    MIPS I     jal            1367
+    MIPS I     jalr           5
+    MIPS I     jr             87
+    MIPS I     lbu            102
+    MIPS I     lhu            1
+    MIPS I     lui            937
+    MIPS I     lw             1061
+    MIPS I     mfhi           11
+    MIPS I     mflo           10
+    MIPS I     mthi           1
+    MIPS I     mtlo           1
+    MIPS I     mult           1
+    MIPS I     multu          3
+    MIPS I     nop            1079
+    MIPS I     nor            10
+    MIPS I     or             901
+    MIPS I     ori            468
+    MIPS I     sb             24
+    MIPS I     sh             1
+    MIPS I     sll            83
+    MIPS I     sllv           9
+    MIPS I     slt            7
+    MIPS I     slti           3
+    MIPS I     sltiu          61
+    MIPS I     sltu           83
+    MIPS I     srl            67
+    MIPS I     srlv           6
+    MIPS I     subu           75
+    MIPS I     sw             1142
+    MIPS I     xor            36
+    MIPS I     xori           18
+    MIPS IV/32 movn           53
+    MIPS IV/32 movz           42
+    CP0        mfc0           134
+    CP0        mtc0           36
+.isaprobe (instructions under test, not checked): 516 words
+  MIPS I     431
+  MIPS II    12
+  MIPS IV/32 3
+  MIPS32     13
+  MIPS32r2   14
+  CP0        25
+  Lexra      14
+  FPU        2
+  unknown    2
+    MIPS I     addiu          43
+    MIPS I     addu           14
+    MIPS I     and            2
+    MIPS I     andi           3
+    MIPS I     b              2
+    MIPS I     beq            4
+    MIPS I     bne            6
+    MIPS I     break          2
+    MIPS I     j              8
+    MIPS I     jalr           1
+    MIPS I     jr             71
+    MIPS I     lui            7
+    MIPS I     lw             10
+    MIPS I     lwl            1
+    MIPS I     lwr            1
+    MIPS I     mflo           6
+    MIPS I     mthi           4
+    MIPS I     mtlo           4
+    MIPS I     mult           2
+    MIPS I     nop            210
+    MIPS I     ori            7
+    MIPS I     sll            3
+    MIPS I     sltu           1
+    MIPS I     sw             17
+    MIPS I     syscall        2
+    MIPS II    beql           1
+    MIPS II    bnel           1
+    MIPS II    ll             3
+    MIPS II    sc             3
+    MIPS II    sync           1
+    MIPS II    teq            1
+    MIPS II    teqi           1
+    MIPS II    tne            1
+    MIPS IV/32 movn           1
+    MIPS IV/32 movz           1
+    MIPS IV/32 pref           1
+    MIPS32     cache          4
+    MIPS32     clo            1
+    MIPS32     clz            1
+    MIPS32     madd           1
+    MIPS32     maddu          1
+    MIPS32     msub           1
+    MIPS32     msubu          1
+    MIPS32     mul            2
+    MIPS32     wait           1
+    MIPS32r2   di             1
+    MIPS32r2   ext            1
+    MIPS32r2   ins            1
+    MIPS32r2   jr.hb          1
+    MIPS32r2   rdhwr          4
+    MIPS32r2   rotr           1
+    MIPS32r2   rotrv          1
+    MIPS32r2   seb            1
+    MIPS32r2   seh            1
+    MIPS32r2   synci          1
+    MIPS32r2   wsbh           1
+    CP0        mfc0           13
+    CP0        mtc0           7
+    CP0        rfe            2
+    CP0        tlbp           1
+    CP0        tlbr           1
+    CP0        tlbwi          1
+    Lexra      mflxc0         7
+    Lexra      mtlxc0         3
+    Lexra      radiax.absr    1
+    Lexra      radiax.cls     1
+    Lexra      radiax.max     1
+    Lexra      radiax.min     1
+    FPU        cop1           2
+    unknown    op?            2
+instruction-set check: PASS
+store census: 71 stores through a constant address, 1116 through a computed one
+I/O addresses formed by the code (loads, arguments of the checked write helpers): b2224004 b2224008 b222400c b2224010 b2224018 b2224158 b2224160 bbbb0001 bc100028 bc100070 bc10007c bc100080 bc1000a4 bc1000af bc1000b0 bc1000b4 bc1000d8 bc101200 bc101204 bc101208 bc10120c bc1100fc bc110100 bc110108 bc11010c bfc003e4 bfc003f0 bfc003f4 bfc003fc bfffffff
+store census: PASS

@@ -439,6 +439,21 @@ pub const FORBIDDEN_STORE: [(u32, u32, &str); 4] = [
 /// RX_SAMPLE; GPIO bank 0 CFG and OUT (physical).
 pub const ALLOWED_IO_STORE: [u32; 5] = [0x1222_4158, 0x1222_4148, 0x1222_4150, 0x1222_4280, 0x1222_4284];
 
+/// Further constant store targets of one image, physical ranges. `smpprobe`
+/// starts the second core: its exception dispatcher sets the two reset bits of
+/// the second core in GLOBAL+0x28 when the first core faults, and the reset
+/// stub of the second core writes its report in the reset vector window of
+/// that core, which entry 7 of its translation unit sends to the on-chip SRAM
+/// or to scratch DRAM.
+pub const ALLOWED_IO_STORE_BY_IMAGE: [(&str, u32, u32); 2] =
+    [("smpprobe", 0x1c10_0028, 0x1c10_002c), ("smpprobe", 0x1fc0_0400, 0x1fc0_0414)];
+
+/// Whether `image` may store to the physical address `p` by constant address.
+pub fn io_store_allowed(image: &str, p: u32) -> bool {
+    ALLOWED_IO_STORE.contains(&p)
+        || ALLOWED_IO_STORE_BY_IMAGE.iter().any(|&(name, from, to)| name == image && (from..to).contains(&p))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

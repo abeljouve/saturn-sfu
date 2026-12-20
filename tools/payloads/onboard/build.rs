@@ -4,14 +4,15 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 /// Bare-metal payloads and their load addresses (KSEG1, 64 KiB slots).
-/// `memwin` shares the slot of `hello`.
-const BARE: [(&str, u32); 6] = [
+/// `memwin` and `smpprobe` share the slot of `hello`.
+const BARE: [(&str, u32); 7] = [
     ("hello", 0xa200_0000),
     ("cpuinfo", 0xa201_0000),
     ("isaprobe", 0xa202_0000),
     ("dump", 0xa203_0000),
     ("wdt", 0xa204_0000),
     ("memwin", 0xa200_0000),
+    ("smpprobe", 0xa200_0000),
 ];
 
 /// Blocks never read by the register snapshot: data and FIFO registers of

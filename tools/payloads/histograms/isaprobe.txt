@@ -114,6 +114,6 @@ code (instruction set of the vendor firmware required): 2440 words
     FPU        cop1           1
     unknown    op?            2
 instruction-set check: PASS
-store census: 30 stores through a constant address, 170 through a computed one
+store census: 30 stores through a constant address, 171 through a computed one
 I/O addresses formed by the code (loads, arguments of the checked write helpers): b2224158 b2224160
 store census: PASS

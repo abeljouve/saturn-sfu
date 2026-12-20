@@ -1,0 +1,43 @@
+smpprobe, run in the simulator (Taroko model)
+executed instructions: 4254088
+  MIPS I     addiu          9079
+  MIPS I     addu           351527
+  MIPS I     and            583
+  MIPS I     andi           2821
+  MIPS I     b              517
+  MIPS I     beq            877707
+  MIPS I     bgez           1
+  MIPS I     bne            8541
+  MIPS I     divu           49
+  MIPS I     j              280
+  MIPS I     jal            1304
+  MIPS I     jalr           2
+  MIPS I     jr             1314
+  MIPS I     lbu            1839
+  MIPS I     lui            3699
+  MIPS I     lw             355781
+  MIPS I     mfhi           49
+  MIPS I     mflo           54
+  MIPS I     mult           5
+  MIPS I     nop            883838
+  MIPS I     or             348816
+  MIPS I     ori            2560
+  MIPS I     sb             452
+  MIPS I     sll            222
+  MIPS I     sllv           24
+  MIPS I     slt            40
+  MIPS I     slti           1
+  MIPS I     sltiu          1467
+  MIPS I     sltu           521762
+  MIPS I     srl            352875
+  MIPS I     srlv           394
+  MIPS I     subu           173907
+  MIPS I     sw             4263
+  MIPS I     xor            325
+  MIPS I     xori           10
+  MIPS IV/32 movn           16
+  MIPS IV/32 movz           173870
+  MIPS32     cache          16
+  CP0        mfc0           174064
+  CP0        mtc0           8
+  Lexra      mflxc0         6

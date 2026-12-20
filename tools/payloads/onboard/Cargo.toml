@@ -73,6 +73,13 @@ test = false
 bench = false
 
 [[bin]]
+name = "smpprobe"
+path = "src/bin/smpprobe.rs"
+required-features = ["bare"]
+test = false
+bench = false
+
+[[bin]]
 name = "sfu-probe"
 path = "src/bin/sfu-probe.rs"
 required-features = ["user"]

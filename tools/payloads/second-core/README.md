@@ -85,9 +85,34 @@ Set bits 19 and 21 before any `reset` or `reboot`. GLOBAL+0x28 keeps its value t
 - Count is stopped at reset (the `Cause` bit that stops it is set) and starts when the stub clears `Cause`.
 - While the core runs, only GLOBAL+0x28 and the pending bits of the per-core interrupt word (GLOBAL+0xd8) change in the SoC control block.
 
+## From a single `go`
+
+[`smpprobe`](../README.md#smpprobe-the-second-core) starts the core with the same sequence (stub in the SRAM or in the DDR, entry 7, bits 19 and 21), from one `go` command and without `mw`, then probes what a multiprocessor kernel needs: the memory view of both cores, exceptions with vectors at the reset window and in RAM, the TLB, Count and Compare and the timer interrupt, the caches across the cores, `ll`/`sc`, the hardware semaphores, the mailbox and the software interrupts, the routing of a peripheral interrupt. It puts the core back in reset and restores what it changed before returning. Its results are not recorded on this page.
+
+## What `smpprobe` measures
+
+Every step of `smpprobe` completes on the board and leaves the second core in reset.
+
+| Subject | Result |
+| --- | --- |
+| Memory view | The same as the first core: the DDR at sixteen points across 256 MiB, the SoC control block, the clock generator, the peripheral block and the on-chip SRAM read the same words, and a word written by one core is read by the other. Only the reset vector window differs, as entry 7 of the ATU sets it |
+| Start | From a stub in the SRAM or in the DDR alike |
+| Exceptions | The R3000 model of the first core, at the reset vector window with `Status.BEV` set and at `0x80000000` and `0x80000080` with it clear; the interrupt enable stack is pushed and popped by `rfe` |
+| TLB | Its own 64 entries, in the R3000 format: an entry of one core is not seen by the other; `tlbp`, the dirty bit and the ASID behave as expected. The entries are not cleared by reset |
+| Count, Compare | Its own, at the rate of the first core (a few hundred ticks apart over 143 million). A match raises `Cause` bit 15 and is taken as an interrupt, spinning or in `wait`; writing Compare clears it. Count is writable |
+| Data caches | **Not coherent across the cores.** A line one core holds does not see what the other writes to memory, and a store stays in the cache of the core that made it until that core writes the line back |
+| Instruction caches | Code rewritten by one core runs stale on the other until that core invalidates the line or its whole cache |
+| `ll`/`sc` | **Not atomic across the cores.** `sc` succeeds after the other core has written the word, through memory or through its own `ll`/`sc`: of 20000 increments made by each core on one uncached word, 20004 are left |
+| Mailbox doorbells | A doorbell written by one core sets the status of the other and the IPC soft-interrupt aggregators of both. With the aggregator of the second core enabled it takes a Lexra vectored interrupt (`ECAUSE` bit 22). Polled, a round trip takes 9 µs |
+| Software interrupt registers | `SW_INTERRUPT` and `SW_INTERRUPT_EXT` of each core set the pending bit of the other core; no interrupt is taken with the aggregators as found |
+| Peripheral interrupts | Routed per core: the peripheral block has one mask per core, and a source enabled for the second core only interrupts that core alone (`Cause` bit 11) |
+| Hardware semaphores | The first read of a free semaphore returns all ones; what releases it is not established: after the release the vendor software uses, both cores read zero |
+
+**A symmetric multiprocessor kernel cannot run on these two cores as they are**: it needs caches that agree and an atomic primitive that works across the cores, and the board gives neither. The second core is usable as the vendor software uses it: a program of its own, with its own memory, that shares uncached memory and doorbells with the first.
+
 ## Not tried
 
-- Starting it from Linux: the 2 MiB at `0x02000000` have to be kept out of the kernel memory, and the core put back in reset before a reboot.
-- Exceptions and interrupts on the second core (the handler of the stub exists and has never run), vectors in RAM.
-- The mailbox, the hardware semaphores, the local memories, the TLB, the second UART, any access to the network engine.
+- Starting it from Linux: the memory of its program has to be kept out of the kernel memory, and the core put back in reset before a reboot.
+- Whether a cache mode or a register of the SoC makes the caches coherent; the release of a hardware semaphore.
+- The local memories, the second UART, any access to the network engine.
 - The vendor firmware images.
