@@ -1,0 +1,248 @@
+From ae92376ca4af3a241883c71ce1b1eed6479d304a Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 00:16:24 +0100
+Subject: [PATCH 39/47] netfilter: flowtable: carry IPv4 through an IPv6 tunnel
+
+The flow table forwards IPv4 in IPv4 and IPv6 in IPv6. With an inner
+family that is not the outer one, as IPv4 in IPv6:
+
+- a received outer IPv6 packet whose next header is IPv4 is not taken for
+  a tunnel: accept it, and hand the inner packet to the IPv4 forwarding
+  from the IPv6 hook, the only one that sees the outer ethertype;
+- the route kept for the direction that enters the tunnel is the one of
+  the outer header. Its cookie and its MTU are read as those of an IPv4
+  route because the flow is IPv4, and the neighbour of the encapsulated
+  packet is looked up as an IPv4 one: go by the family of the route;
+- the room the outer header takes in the MTU is the size of an IPv4
+  header: take the one of the tunnel.
+
+The flow table then carries both directions of an IPv4 flow that leaves
+through an ip6tnl device, with NAT. The outer header is IPv6, so only a
+flow table of the inet family sees the receive side.
+
+---
+ net/netfilter/nf_flow_table_core.c | 12 +++--
+ net/netfilter/nf_flow_table_ip.c   | 85 +++++++++++++++++++++---------
+ 2 files changed, 69 insertions(+), 28 deletions(-)
+
+diff --git a/net/netfilter/nf_flow_table_core.c b/net/netfilter/nf_flow_table_core.c
+index 2aa2647ed..81f12c3dc 100644
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -78,7 +78,10 @@ EXPORT_SYMBOL_GPL(flow_offload_alloc);
+ 
+ static u32 flow_offload_dst_cookie(struct flow_offload_tuple *flow_tuple)
+ {
+-	if (flow_tuple->l3proto == NFPROTO_IPV6)
++	/* The route of a flow that goes into a tunnel is the one of the
++	 * outer header: its family tells what it is, not the flow.
++	 */
++	if (flow_tuple->dst_cache->ops->family == AF_INET6)
+ 		return rt6_get_cookie(dst_rt6_info(flow_tuple->dst_cache));
+ 
+ 	return 0;
+@@ -102,11 +105,12 @@ static int flow_offload_fill_route(struct flow_offload *flow,
+ 	struct dst_entry *dst = nft_route_dst_fetch(route, dir);
+ 	int i, j = 0;
+ 
+-	switch (flow_tuple->l3proto) {
+-	case NFPROTO_IPV4:
++	/* As for the cookie below, by the family of the route. */
++	switch (dst->ops->family) {
++	case AF_INET:
+ 		flow_tuple->mtu = ip_dst_mtu_maybe_forward(dst, true);
+ 		break;
+-	case NFPROTO_IPV6:
++	case AF_INET6:
+ 		flow_tuple->mtu = ip6_dst_mtu_maybe_forward(dst, true);
+ 		break;
+ 	}
+diff --git a/net/netfilter/nf_flow_table_ip.c b/net/netfilter/nf_flow_table_ip.c
+index 19cafae74..5b2d01b9b 100644
+--- a/net/netfilter/nf_flow_table_ip.c
++++ b/net/netfilter/nf_flow_table_ip.c
+@@ -353,7 +353,7 @@ static bool nf_flow_ip6_tunnel_proto(struct nf_flowtable_ctx *ctx,
+ 	if (ipv6_ext_hdr(ip6h->nexthdr))
+ 		return false;
+ 
+-	if (ip6h->nexthdr == IPPROTO_IPV6) {
++	if (ip6h->nexthdr == IPPROTO_IPV6 || ip6h->nexthdr == IPPROTO_IPIP) {
+ 		ctx->tun.inner_proto = ip6h->nexthdr;
+ 		ctx->tun.hdr_size = sizeof(*ip6h);
+ 		ctx->offset += ctx->tun.hdr_size;
+@@ -472,6 +472,16 @@ nf_flow_offload_lookup(struct nf_flowtable_ctx *ctx,
+ 	return flow_offload_lookup(flow_table, &tuple);
+ }
+ 
++/* Size of the header the tunnel of a tuple puts in front of a packet. */
++static unsigned int nf_flow_tunnel_hdr_size(const struct flow_offload_tuple *tuple)
++{
++	if (!tuple->tun_num)
++		return 0;
++
++	return tuple->tun.encap_proto == AF_INET6 ? sizeof(struct ipv6hdr) :
++						    sizeof(struct iphdr);
++}
++
+ static int nf_flow_offload_forward(struct nf_flowtable_ctx *ctx,
+ 				   struct nf_flowtable *flow_table,
+ 				   struct flow_offload_tuple_rhash *tuplehash,
+@@ -486,8 +496,7 @@ static int nf_flow_offload_forward(struct nf_flowtable_ctx *ctx,
+ 	flow = container_of(tuplehash, struct flow_offload, tuplehash[dir]);
+ 
+ 	mtu = flow->tuplehash[dir].tuple.mtu + ctx->offset;
+-	if (flow->tuplehash[!dir].tuple.tun_num)
+-		mtu -= sizeof(*iph);
++	mtu -= nf_flow_tunnel_hdr_size(&flow->tuplehash[!dir].tuple);
+ 
+ 	if (unlikely(nf_flow_exceeds_mtu(skb, mtu)))
+ 		return 0;
+@@ -765,6 +774,21 @@ static int nf_flow_encap_push(struct sk_buff *skb,
+ 	return 0;
+ }
+ 
++/* The route of a packet that went into a tunnel is the one of its outer
++ * header, whose family need not be the one of the flow.
++ */
++static struct neighbour *nf_flow_neigh(struct dst_entry *dst,
++				       const union nf_inet_addr *addr)
++{
++	if (dst->ops->family == AF_INET6) {
++		struct rt6_info *rt6 = dst_rt6_info(dst);
++
++		return ip_neigh_gw6(dst->dev, rt6_nexthop(rt6, &addr->in6));
++	}
++
++	return ip_neigh_gw4(dst->dev, rt_nexthop(dst_rtable(dst), addr->ip));
++}
++
+ struct nf_flow_xmit {
+ 	const void		*dest;
+ 	const void		*source;
+@@ -866,20 +890,19 @@ static int nf_flow_queue_xmit4(struct sk_buff *skb,
+ 
+ 	switch (tuplehash->tuple.xmit_type) {
+ 	case FLOW_OFFLOAD_XMIT_NEIGH:
+-		rt = dst_rtable(tuplehash->tuple.dst_cache);
+ 		xmit.outdev = dev_get_by_index_rcu(state->net, tuplehash->tuple.ifidx);
+ 		if (!xmit.outdev) {
+ 			flow_offload_teardown(flow);
+ 			return NF_DROP;
+ 		}
+-		neigh = ip_neigh_gw4(rt->dst.dev, rt_nexthop(rt, ip_addr->ip));
++		neigh = nf_flow_neigh(tuplehash->tuple.dst_cache, ip_addr);
+ 		if (IS_ERR(neigh)) {
+ 			flow_offload_teardown(flow);
+ 			return NF_DROP;
+ 		}
+ 		xmit.dest = neigh->ha;
+ 		skb_dst_drop(skb);
+-		skb_dst_set_noref(skb, &rt->dst);
++		skb_dst_set_noref(skb, tuplehash->tuple.dst_cache);
+ 		break;
+ 	case FLOW_OFFLOAD_XMIT_DIRECT:
+ 		xmit.outdev = dev_get_by_index_rcu(state->net, tuplehash->tuple.out.ifidx);
+@@ -900,16 +923,38 @@ static int nf_flow_queue_xmit4(struct sk_buff *skb,
+ 	return nf_flow_queue_xmit(state->net, skb, &xmit);
+ }
+ 
++/* Forwards an IPv4 packet, which is the inner one of a tunnel when the
++ * context says so.
++ */
++static unsigned int nf_flow_offload_ip(struct nf_flowtable_ctx *ctx,
++				       struct nf_flowtable *flow_table,
++				       struct sk_buff *skb,
++				       const struct nf_hook_state *state)
++{
++	struct flow_offload_tuple_rhash *tuplehash;
++	int ret;
++
++	tuplehash = nf_flow_offload_lookup(ctx, flow_table, skb);
++	if (!tuplehash)
++		return NF_ACCEPT;
++
++	ret = nf_flow_offload_forward(ctx, flow_table, tuplehash, skb);
++	if (ret < 0)
++		return NF_DROP;
++	else if (ret == 0)
++		return NF_ACCEPT;
++
++	return nf_flow_queue_xmit4(skb, tuplehash, state);
++}
++
+ unsigned int
+ nf_flow_offload_ip_hook(void *priv, struct sk_buff *skb,
+ 			const struct nf_hook_state *state)
+ {
+-	struct flow_offload_tuple_rhash *tuplehash;
+ 	struct nf_flowtable *flow_table = priv;
+ 	struct nf_flowtable_ctx ctx = {
+ 		.in	= state->in,
+ 	};
+-	int ret;
+ 
+ 	if (!nf_flow_skb_encap_protocol(&ctx, skb))
+ 		return NF_ACCEPT;
+@@ -917,17 +962,7 @@ nf_flow_offload_ip_hook(void *priv, struct sk_buff *skb,
+ 	if (unlikely(ctx.ether_type != htons(ETH_P_IP)))
+ 		return NF_ACCEPT;
+ 
+-	tuplehash = nf_flow_offload_lookup(&ctx, flow_table, skb);
+-	if (!tuplehash)
+-		return NF_ACCEPT;
+-
+-	ret = nf_flow_offload_forward(&ctx, flow_table, tuplehash, skb);
+-	if (ret < 0)
+-		return NF_DROP;
+-	else if (ret == 0)
+-		return NF_ACCEPT;
+-
+-	return nf_flow_queue_xmit4(skb, tuplehash, state);
++	return nf_flow_offload_ip(&ctx, flow_table, skb, state);
+ }
+ EXPORT_SYMBOL_GPL(nf_flow_offload_ip_hook);
+ 
+@@ -1115,8 +1150,7 @@ static int nf_flow_offload_ipv6_forward(struct nf_flowtable_ctx *ctx,
+ 	flow = container_of(tuplehash, struct flow_offload, tuplehash[dir]);
+ 
+ 	mtu = flow->tuplehash[dir].tuple.mtu + ctx->offset;
+-	if (flow->tuplehash[!dir].tuple.tun_num)
+-		mtu -= sizeof(*ip6h);
++	mtu -= nf_flow_tunnel_hdr_size(&flow->tuplehash[!dir].tuple);
+ 
+ 	if (unlikely(nf_flow_exceeds_mtu(skb, mtu)))
+ 		return 0;
+@@ -1195,20 +1229,19 @@ static int nf_flow_queue_xmit6(struct sk_buff *skb,
+ 
+ 	switch (tuplehash->tuple.xmit_type) {
+ 	case FLOW_OFFLOAD_XMIT_NEIGH:
+-		rt = dst_rt6_info(tuplehash->tuple.dst_cache);
+ 		xmit.outdev = dev_get_by_index_rcu(state->net, tuplehash->tuple.ifidx);
+ 		if (!xmit.outdev) {
+ 			flow_offload_teardown(flow);
+ 			return NF_DROP;
+ 		}
+-		neigh = ip_neigh_gw6(rt->dst.dev, rt6_nexthop(rt, &ip_addr->in6));
++		neigh = nf_flow_neigh(tuplehash->tuple.dst_cache, ip_addr);
+ 		if (IS_ERR(neigh)) {
+ 			flow_offload_teardown(flow);
+ 			return NF_DROP;
+ 		}
+ 		xmit.dest = neigh->ha;
+ 		skb_dst_drop(skb);
+-		skb_dst_set_noref(skb, &rt->dst);
++		skb_dst_set_noref(skb, tuplehash->tuple.dst_cache);
+ 		break;
+ 	case FLOW_OFFLOAD_XMIT_DIRECT:
+ 		xmit.outdev = dev_get_by_index_rcu(state->net, tuplehash->tuple.out.ifidx);
+@@ -1246,6 +1279,10 @@ nf_flow_offload_ipv6_hook(void *priv, struct sk_buff *skb,
+ 	if (unlikely(ctx.ether_type != htons(ETH_P_IPV6)))
+ 		return NF_ACCEPT;
+ 
++	/* IPv4 in an IPv6 tunnel: the flow is the one of the inner packet. */
++	if (ctx.tun.inner_proto == IPPROTO_IPIP)
++		return nf_flow_offload_ip(&ctx, flow_table, skb, state);
++
+ 	tuplehash = nf_flow_offload_ipv6_lookup(&ctx, flow_table, skb);
+ 	if (!tuplehash)
+ 		return NF_ACCEPT;

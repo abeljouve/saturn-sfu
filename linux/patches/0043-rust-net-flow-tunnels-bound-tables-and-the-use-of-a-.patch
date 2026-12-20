@@ -1,0 +1,352 @@
+From 2a55702904e179d5d8e27ebb64c97fc19cffbb78 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 00:43:47 +0100
+Subject: [PATCH 43/47] rust: net: flow: tunnels, bound tables and the use of a
+ flow
+
+Give a driver that takes the flows of a flow table what it lacks to carry
+those that go through an IP tunnel device and to keep its flows in the
+table:
+
+- the outer addresses a rule matches (Rule::enc_ipv4_addrs(),
+  Rule::enc_ipv6_addrs()), whether it matches a tunnel key
+  (Rule::enc_keyed()), and the actions Action::TunnelEncap, with the outer
+  header of the tunnel, and Action::TunnelDecap;
+- Offload::flow_bind(), called when a table takes the device, which may
+  refuse it. Each success is undone by one Offload::flow_unbind(), also
+  when the block could not be bound after all;
+- Offload::flow_stats(), which answers the FLOW_CLS_STATS request of the
+  table: frames, bytes, and how long ago the hardware saw the flow. The
+  table extends the life of a flow from that last time alone.
+
+Both new calls have a default, so that a driver states only what it does.
+
+---
+ rust/helpers/net/flow.c |  45 +++++++++++
+ rust/kernel/net/flow.rs | 172 +++++++++++++++++++++++++++++++++++-----
+ 2 files changed, 199 insertions(+), 18 deletions(-)
+
+diff --git a/rust/helpers/net/flow.c b/rust/helpers/net/flow.c
+index d2ccabc73..6b3c3fa8b 100644
+--- a/rust/helpers/net/flow.c
++++ b/rust/helpers/net/flow.c
+@@ -7,10 +7,13 @@
+  * of anonymous structures, none of which a Rust caller can name. The block
+  * of a device is bound with flow_block_cb_setup_simple(), which wants the
+  * list of the blocks its caller bound: one list serves every Rust driver.
++ * The statistics of a flow are dated in jiffies.
+  */
+ 
++#include <linux/jiffies.h>
+ #include <linux/netdevice.h>
+ #include <net/flow_offload.h>
++#include <net/ip_tunnels.h>
+ 
+ #ifdef CONFIG_NET
+ 
+@@ -71,4 +74,46 @@ rust_helper_net_flow_action_mangle(const struct flow_action_entry *entry,
+ 	*val = entry->mangle.val;
+ }
+ 
++/*
++ * The outer header of a tunnel encapsulation. An IPv4 address is the last
++ * four bytes of its sixteen. "plain" tells an IP-in-IP encapsulation: no
++ * key, no transport ports, no option.
++ */
++__rust_helper void
++rust_helper_net_flow_action_tunnel(const struct flow_action_entry *entry,
++				   bool *v6, u8 *src, u8 *dst, u8 *ttl,
++				   bool *plain)
++{
++	const struct ip_tunnel_info *info = entry->tunnel;
++	const struct ip_tunnel_key *key = &info->key;
++
++	*v6 = ip_tunnel_info_af(info) == AF_INET6;
++	memset(src, 0, 16);
++	memset(dst, 0, 16);
++	if (*v6) {
++		memcpy(src, &key->u.ipv6.src, 16);
++		memcpy(dst, &key->u.ipv6.dst, 16);
++	} else {
++		memcpy(src + 12, &key->u.ipv4.src, 4);
++		memcpy(dst + 12, &key->u.ipv4.dst, 4);
++	}
++	*ttl = key->ttl;
++	*plain = !key->tun_id && !key->tp_src && !key->tp_dst &&
++		 ip_tunnel_flags_empty(key->tun_flags) && !info->options_len;
++}
++
++/*
++ * Reports the use of a flow: frames and bytes since the last report, and
++ * when "used" is set, that its last frame was seen "idle_ms" ago.
++ */
++__rust_helper void
++rust_helper_net_flow_stats_update(struct flow_cls_offload *cls, u64 pkts,
++				  u64 bytes, bool used, unsigned int idle_ms)
++{
++	u64 lastused = used ? jiffies - msecs_to_jiffies(idle_ms) : 0;
++
++	flow_stats_update(&cls->stats, bytes, pkts, 0, lastused,
++			  FLOW_ACTION_HW_STATS_DELAYED);
++}
++
+ #endif /* CONFIG_NET */
+diff --git a/rust/kernel/net/flow.rs b/rust/kernel/net/flow.rs
+index 8fef0db0d..63fcccdba 100644
+--- a/rust/kernel/net/flow.rs
++++ b/rust/kernel/net/flow.rs
+@@ -6,13 +6,24 @@
+ //! each of its devices, then gives the driver every flow it carries, one
+ //! direction at a time, as a rule: what identifies the frames of the flow
+ //! and what is done to them. This module turns that into calls of a driver,
+-//! [`Offload::flow_replace`] and [`Offload::flow_destroy`] for a flow and
+-//! [`Offload::flow_unbind`] when the table lets go of the device, and gives
+-//! a read-only view of a rule.
++//! [`Offload::flow_bind`] and [`Offload::flow_unbind`] when a table takes the
++//! device and lets go of it, [`Offload::flow_replace`] and
++//! [`Offload::flow_destroy`] for a flow, and gives a read-only view of a
++//! rule.
+ //!
+-//! Nothing here reports the use of a flow back: a flow whose driver says
+-//! nothing expires from its table as an idle one does, and is offered
+-//! again by the next frame the stack sees.
++//! A table asks about each flow it gave, about once a second while the flow
++//! nears its expiry: [`Offload::flow_stats`] tells whether the hardware saw
++//! frames of it. A flow whose driver reports no use expires from its table
++//! as an idle one does, is destroyed, and is offered again by the next frame
++//! the stack sees.
++//!
++//! A flow that goes through an IP tunnel device comes as two rules. The one
++//! of the direction that enters the tunnel has [`Action::TunnelEncap`] among
++//! its actions, and its redirection names the device the outer packets leave
++//! through. The one of the direction that leaves the tunnel matches the
++//! inner packet, gives the outer header as [`Rule::enc_ipv6_addrs`] or
++//! [`Rule::enc_ipv4_addrs`], and has [`Action::TunnelDecap`] among its
++//! actions.
+ //!
+ //! C header: [`include/net/flow_offload.h`](srctree/include/net/flow_offload.h)
+ 
+@@ -45,6 +56,36 @@ pub enum Header {
+     Other(u32),
+ }
+ 
++/// The outer header a tunnel puts in front of a packet.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub struct TunnelHeader {
++    /// IPv6, and IPv4 otherwise.
++    pub v6: bool,
++    /// Source address: the local end. An IPv4 address is the last four
++    /// bytes, the others being zero.
++    pub src: [u8; 16],
++    /// Destination address: the far end.
++    pub dst: [u8; 16],
++    /// Time to live or hop limit; zero when the rule gives none.
++    pub ttl: u8,
++    /// The packet follows the outer header at once (IP in IP): the tunnel
++    /// has no key, no transport header and no option.
++    pub plain: bool,
++}
++
++/// What a driver knows of the use of a flow since it last told.
++#[derive(Clone, Copy, Default, Debug)]
++pub struct Stats {
++    /// Frames the hardware forwarded.
++    pub packets: u64,
++    /// Their bytes.
++    pub bytes: u64,
++    /// How long ago, in milliseconds, the hardware saw the last frame of
++    /// the flow. `None` when it saw none since the last report, or cannot
++    /// tell.
++    pub idle_ms: Option<u32>,
++}
++
+ /// One thing a rule does to the frames of its flow.
+ pub enum Action<'a> {
+     /// Rewrites up to four bytes at `offset` of a header: byte `i` takes
+@@ -74,6 +115,11 @@ pub enum Action<'a> {
+     /// Recomputes checksums, which a device that rewrites addresses does
+     /// anyway.
+     Csum,
++    /// Puts the packet in a tunnel.
++    TunnelEncap(TunnelHeader),
++    /// Takes the packet out of the tunnel whose outer header the match
++    /// gives.
++    TunnelDecap,
+     /// Anything else, by its C value.
+     Other(u32),
+ }
+@@ -173,6 +219,38 @@ pub fn ip_proto(&self) -> Option<Masked<u8>> {
+         }
+     }
+ 
++    /// Source and destination addresses of the outer header of a tunnel,
++    /// IPv4.
++    pub fn enc_ipv4_addrs(&self) -> Option<Masked<([u8; 4], [u8; 4])>> {
++        let (k, m) = matched!(self, flow_dissector_key_id_FLOW_DISSECTOR_KEY_ENC_IPV4_ADDRS,
++            flow_rule_match_enc_ipv4_addrs, flow_match_ipv4_addrs);
++        // Both are stored in network order.
++        Some(Masked {
++            key: (k.src.to_ne_bytes(), k.dst.to_ne_bytes()),
++            mask: (m.src.to_ne_bytes(), m.dst.to_ne_bytes()),
++        })
++    }
++
++    /// Source and destination addresses of the outer header of a tunnel,
++    /// IPv6.
++    pub fn enc_ipv6_addrs(&self) -> Option<Masked<([u8; 16], [u8; 16])>> {
++        let (k, m) = matched!(self, flow_dissector_key_id_FLOW_DISSECTOR_KEY_ENC_IPV6_ADDRS,
++            flow_rule_match_enc_ipv6_addrs, flow_match_ipv6_addrs);
++        // SAFETY: every view of the address union is plain bytes.
++        unsafe {
++            Some(Masked {
++                key: (k.src.in6_u.u6_addr8, k.dst.in6_u.u6_addr8),
++                mask: (m.src.in6_u.u6_addr8, m.dst.in6_u.u6_addr8),
++            })
++        }
++    }
++
++    /// Whether the rule matches the key of a tunnel, which an IP-in-IP
++    /// tunnel does not have.
++    pub fn enc_keyed(&self) -> bool {
++        self.uses(bindings::flow_dissector_key_id_FLOW_DISSECTOR_KEY_ENC_KEYID)
++    }
++
+     /// Source and destination ports, in host order.
+     pub fn ports(&self) -> Option<Masked<(u16, u16)>> {
+         let (k, m) = matched!(self, flow_dissector_key_id_FLOW_DISSECTOR_KEY_PORTS,
+@@ -241,7 +319,8 @@ fn next(&mut self) -> Option<Action<'a>> {
+         // SAFETY: a valid entry of the rule, which outlives `'a`.
+         let id = unsafe { (*entry).id };
+         // SAFETY: in each arm the view of the entry that its identifier
+-        // names is read. The device of a redirection is held by the rule.
++        // names is read. The device of a redirection is held by the rule,
++        // and so is the tunnel of an encapsulation.
+         Some(unsafe {
+             match id {
+                 bindings::flow_action_id_FLOW_ACTION_MANGLE => {
+@@ -288,6 +367,25 @@ fn next(&mut self) -> Option<Action<'a>> {
+                 },
+                 bindings::flow_action_id_FLOW_ACTION_VLAN_POP => Action::VlanPop,
+                 bindings::flow_action_id_FLOW_ACTION_CSUM => Action::Csum,
++                bindings::flow_action_id_FLOW_ACTION_TUNNEL_ENCAP => {
++                    let mut header = TunnelHeader {
++                        v6: false,
++                        src: [0; 16],
++                        dst: [0; 16],
++                        ttl: 0,
++                        plain: false,
++                    };
++                    bindings::net_flow_action_tunnel(
++                        entry,
++                        &mut header.v6,
++                        header.src.as_mut_ptr(),
++                        header.dst.as_mut_ptr(),
++                        &mut header.ttl,
++                        &mut header.plain,
++                    );
++                    Action::TunnelEncap(header)
++                }
++                bindings::flow_action_id_FLOW_ACTION_TUNNEL_DECAP => Action::TunnelDecap,
+                 other => Action::Other(other),
+             }
+         })
+@@ -296,10 +394,18 @@ fn next(&mut self) -> Option<Action<'a>> {
+ 
+ /// A network driver that takes the flows of a flow table in hardware.
+ ///
+-/// Both calls come from a work queue and may sleep.
++/// The calls about a flow come from a work queue, those about a table from
++/// whoever configures it; all may sleep.
+ pub trait Offload: dev::Driver {
+-    /// Adds a flow under the name `cookie`. An error leaves the flow to the
+-    /// stack.
++    /// A flow table takes the device. An error refuses it; each success is
++    /// undone by one [`Offload::flow_unbind`].
++    fn flow_bind(_dev: &dev::Device, _data: &Self::Data) -> Result {
++        Ok(())
++    }
++
++    /// Adds a flow under the name `cookie`, or gives again one that was
++    /// added: a table does so when the stack sees a frame of a flow it
++    /// gave. An error leaves the flow to the stack.
+     fn flow_replace(
+         dev: &dev::Device,
+         data: &Self::Data,
+@@ -310,8 +416,15 @@ fn flow_replace(
+     /// Removes the flow added under `cookie`.
+     fn flow_destroy(dev: &dev::Device, data: &Self::Data, cookie: u64) -> Result;
+ 
+-    /// The flow table lets go of the device. No call comes for the flows
+-    /// it still had there: the driver removes them all.
++    /// Tells the use of the flow added under `cookie` since the last call.
++    /// A driver that cannot tell leaves this out: its flows expire from
++    /// their table as idle ones do.
++    fn flow_stats(_dev: &dev::Device, _data: &Self::Data, _cookie: u64) -> Result<Stats> {
++        Err(EOPNOTSUPP)
++    }
++
++    /// A flow table lets go of the device. No call comes for the flows it
++    /// still had there: the driver removes them.
+     fn flow_unbind(dev: &dev::Device, data: &Self::Data);
+ }
+ 
+@@ -331,14 +444,21 @@ pub const fn setup_tc<T: Offload>() -> dev::SetupTc {
+     }
+     let request = type_data.cast::<bindings::flow_block_offload>();
+     // SAFETY: for this type the data is a block offload request.
+-    let unbind =
+-        unsafe { (*request).command } == bindings::flow_block_command_FLOW_BLOCK_UNBIND;
++    let command = unsafe { (*request).command };
++    let bind = command == bindings::flow_block_command_FLOW_BLOCK_BIND;
++    let unbind = command == bindings::flow_block_command_FLOW_BLOCK_UNBIND;
++    // SAFETY: the callback of a registered device of driver `T`.
++    let (dev, data) = unsafe { dev::dev_and_data::<T>(ndev) };
++    if bind {
++        if let Err(e) = T::flow_bind(dev, data) {
++            return e.to_errno();
++        }
++    }
+     // SAFETY: a valid request. The block is unbound before the device goes
+     // away, so the device is a valid private pointer of the callback.
+     let r = unsafe { bindings::net_flow_block_setup(request, Some(block_cb::<T>), ndev.cast()) };
+-    if r == 0 && unbind {
+-        // SAFETY: the callback of a registered device of driver `T`.
+-        let (dev, data) = unsafe { dev::dev_and_data::<T>(ndev) };
++    // A table that was not bound after all, or one that goes.
++    if (r != 0 && bind) || (r == 0 && unbind) {
+         T::flow_unbind(dev, data);
+     }
+     r
+@@ -355,8 +475,9 @@ pub const fn setup_tc<T: Offload>() -> dev::SetupTc {
+     // SAFETY: the private pointer is the device the block was bound for, a
+     // registered device of driver `T`.
+     let (dev, data) = unsafe { dev::dev_and_data::<T>(cb_priv.cast()) };
++    let request = type_data.cast::<bindings::flow_cls_offload>();
+     // SAFETY: for this type the data is a classifier offload request.
+-    let cls = unsafe { &*type_data.cast::<bindings::flow_cls_offload>() };
++    let cls = unsafe { &*request };
+     let cookie = cls.cookie as u64;
+     let r = match cls.command {
+         bindings::flow_cls_command_FLOW_CLS_REPLACE => {
+@@ -365,6 +486,21 @@ pub const fn setup_tc<T: Offload>() -> dev::SetupTc {
+             T::flow_replace(dev, data, cookie, rule)
+         }
+         bindings::flow_cls_command_FLOW_CLS_DESTROY => T::flow_destroy(dev, data, cookie),
++        bindings::flow_cls_command_FLOW_CLS_STATS => {
++            T::flow_stats(dev, data, cookie).map(|stats| {
++                // SAFETY: a valid request, whose statistics the caller
++                // reads when the callback returns.
++                unsafe {
++                    bindings::net_flow_stats_update(
++                        request,
++                        stats.packets,
++                        stats.bytes,
++                        stats.idle_ms.is_some(),
++                        stats.idle_ms.unwrap_or(0),
++                    )
++                }
++            })
++        }
+         _ => Err(EOPNOTSUPP),
+     };
+     match r {

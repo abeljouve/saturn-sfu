@@ -1,7 +1,7 @@
 From 1dbcc3f95e86aecbf6cdf015bacf8e811feb1103 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sat, 19 Dec 2026 23:45:42 +0100
-Subject: [PATCH 37/37] net: ethernet: cortina: take the flows of a flow table
+Subject: [PATCH 37/47] net: ethernet: cortina: take the flows of a flow table
  in hardware
 
 A netfilter flow table with "flags offload" whose device is the front

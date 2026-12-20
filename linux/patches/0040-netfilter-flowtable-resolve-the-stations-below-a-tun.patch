@@ -1,0 +1,87 @@
+From 4617292357ce7d3923d3b5eabedce216037d3541 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 00:39:30 +0100
+Subject: [PATCH 40/47] netfilter: flowtable: resolve the stations below a
+ tunnel
+
+A flow table that offloads to hardware gives each direction of a flow the
+Ethernet addresses of its frames. For a direction that enters an IP tunnel
+device they are wrong: the source is read from the address of the tunnel
+device, which is an IP address, and the destination is left empty, the
+route of the inner packet resolving no station.
+
+Take the source from the first device below the tunnel, and resolve the
+far end of the tunnel on its own route for the destination. A tunnel whose
+next hop is not resolved yet leaves the flow to the stack, as any other
+flow without a valid neighbour.
+
+---
+ net/netfilter/nf_flow_table_path.c | 40 ++++++++++++++++++++++++++++--
+ 1 file changed, 38 insertions(+), 2 deletions(-)
+
+diff --git a/net/netfilter/nf_flow_table_path.c b/net/netfilter/nf_flow_table_path.c
+index 841f09943..eb27ad771 100644
+--- a/net/netfilter/nf_flow_table_path.c
++++ b/net/netfilter/nf_flow_table_path.c
+@@ -102,6 +102,30 @@ struct nft_forward_info {
+ static bool nft_flowtable_find_dev(const struct net_device *dev,
+ 				   struct nft_flowtable *ft);
+ 
++/* Ethernet address of the station the outer packets of a tunnel are sent
++ * to: the one that resolves the far end of the tunnel on its route.
++ */
++static int nft_tun_neigh(const struct nft_forward_info *info, u8 *ha)
++{
++	struct neighbour *n;
++	u8 nud_state;
++
++	if (info->tun.encap_proto == AF_INET6)
++		n = dst_neigh_lookup(info->tun_dst, &info->tun.dst_v6);
++	else
++		n = dst_neigh_lookup(info->tun_dst, &info->tun.dst_v4);
++	if (!n)
++		return -1;
++
++	read_lock_bh(&n->lock);
++	nud_state = n->nud_state;
++	ether_addr_copy(ha, n->ha);
++	read_unlock_bh(&n->lock);
++	neigh_release(n);
++
++	return nud_state & NUD_VALID ? 0 : -1;
++}
++
+ static int nft_dev_path_info(struct net_device_path_stack *stack,
+ 			     struct nft_forward_info *info,
+ 			     unsigned char *ha, struct nft_flowtable *ft)
+@@ -121,7 +145,11 @@ static int nft_dev_path_info(struct net_device_path_stack *stack,
+ 		case DEV_PATH_PPPOE:
+ 		case DEV_PATH_TUN:
+ 			info->dev = path->dev;
+-			if (is_zero_ether_addr(info->h_source))
++			/* The address of a tunnel device is not an Ethernet
++			 * one: the device below it gives the source.
++			 */
++			if (path->type != DEV_PATH_TUN &&
++			    is_zero_ether_addr(info->h_source))
+ 				memcpy(info->h_source, path->dev->dev_addr, ETH_ALEN);
+ 
+ 			if (path->type == DEV_PATH_ETHERNET ||
+@@ -192,8 +220,16 @@ static int nft_dev_path_info(struct net_device_path_stack *stack,
+ 	}
+ 
+ 	if (nf_flowtable_hw_offload(&ft->data) &&
+-	    nft_is_valid_ether_device(info->dev))
++	    nft_is_valid_ether_device(info->dev)) {
++		/* The route of the inner packet resolved no station, and
++		 * nothing below the tunnel may have named one.
++		 */
++		if (info->num_tuns && is_zero_ether_addr(info->h_dest) &&
++		    nft_tun_neigh(info, info->h_dest) < 0)
++			goto err_out;
++
+ 		info->xmit_type = FLOW_OFFLOAD_XMIT_DIRECT;
++	}
+ 
+ 	if (!nft_flowtable_find_dev(info->dev, ft))
+ 		goto err_out;

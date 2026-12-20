@@ -1,0 +1,536 @@
+From 9715a15c3a538ef7efc4178c7cc23a0e526a416a Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 01:04:29 +0100
+Subject: [PATCH 47/47] net: ethernet: cortina: bring the EPON port up as the
+ hardware answers
+
+On a board, most registers of the EPON MAC are in the clock domains of
+the PON serdes: read or written before the serdes gives its three
+clocks, they stop the bus and the system with it. The registers of the
+serdes take writes as soon as they leave reset and can only be read once
+the serdes is powered. A few registers of the MAC answer as soon as the
+block is out of reset: the two that hold the lines of the optical
+module, and the registration ones of MPCP.
+
+The port was brought up the other way round, the MAC first and the
+serdes held in reset until the MAC was closed, and stopped the board at
+the first transmit gate of the 1G MAC.
+
+Keep the MAC in reset until the serdes runs, then release it and close
+its gates. Until then the transmit path is held off by the gates of the
+system controller, by the MAC being in reset, and by the supply of the
+optical module, which comes last as before. A register that would not
+answer is never touched: the gates behind it hold their reset values,
+and the register access of the driver refuses it, so that no request of
+user space can reach one either. When the port is quiesced the gates of
+the MAC are closed before the serdes loses its clocks.
+
+The serdes also needs more than its analog settings to give a clock:
+power it with its lanes disabled and its receiver off, then enable them
+with the values of the settings, which may now hold the first control
+registers of the page, without any transmit test mode.
+
+The simulated hardware of the host tests fails on any access a board
+does not answer.
+
+---
+ arch/mips/boot/dts/cortina/f-mdonu05a-pon.dts |  12 +-
+ .../ethernet/cortina/saturn_ne/epon_core.rs   | 166 +++++++++++++++---
+ .../cortina/saturn_ne/epon_core_test.rs       |  99 ++++++++++-
+ drivers/net/ethernet/cortina/saturn_ne/pon.rs |  22 ++-
+ .../ethernet/cortina/saturn_ne/saturn_ne.rs   |   2 +-
+ 5 files changed, 260 insertions(+), 41 deletions(-)
+
+diff --git a/arch/mips/boot/dts/cortina/f-mdonu05a-pon.dts b/arch/mips/boot/dts/cortina/f-mdonu05a-pon.dts
+index 1ec796cf0..bc8020e4a 100644
+--- a/arch/mips/boot/dts/cortina/f-mdonu05a-pon.dts
++++ b/arch/mips/boot/dts/cortina/f-mdonu05a-pon.dts
+@@ -19,11 +19,13 @@
+  *
+  *	cortina,serdes-epon = <offset value  offset value ...>;
+  *
+- * (offsets in the register page of the PON serdes, below 0x200, written in
+- * order), or as the firmware file cortina/ca8271a-pon-epon-10g-1g.bin
+- * holding the same pairs as little-endian 32-bit words. The driver refuses a
+- * list that touches a test mode, an override or the stage of the serdes
+- * that drives the burst-enable line.
++ * (offsets in the register page of the PON serdes, written in order: the
++ * analog registers below 0x200 and the control registers up to 0x234), or as
++ * the firmware file cortina/ca8271a-pon-epon-10g-1g.bin holding the same
++ * pairs as little-endian 32-bit words. The driver refuses a list that
++ * touches a test mode, an override or the stage of the serdes that drives
++ * the burst-enable line. Without the lane enables (0x20c) and the receiver
++ * control (0x208) the serdes gives no clock and the port does not come up.
+  */
+ /dts-v1/;
+ 
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+index bab02b0bc..e8a1b0454 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+@@ -321,10 +321,16 @@ const fn mask(hi: u32, lo: u32) -> u32 {
+ /// Drive and output type of the stage, as at reset and in service.
+ const PSDS_BURST_STAGE_FIXED: u32 = bit(2) | 1;
+ const PSDS_BURST_SELECT_SHIFT: u32 = 4;
++/// End of the control registers a list of settings may write, after the
++/// analog ones: enables, receiver control, bit orders, monitor.
++const PSDS_CONTROL_END: u32 = 0x238;
+ /// Receiver control: power-down and enable.
+ const PSDS_RX_CTRL: u32 = 0xa208;
+ const PSDS_RX_POWER_DOWN: u32 = bit(11);
+ const PSDS_RX_ENABLE: u32 = bit(15);
++/// Enables of the lanes: zero while the serdes is powered up, then the
++/// value of the settings in service.
++const PSDS_LANE_CTRL: u32 = 0xa20c;
+ pub(crate) const PSDS_STATUS: u32 = 0xa214;
+ const PSDS_LOS: u32 = bit(0);
+ const PSDS_CLK_RDY: u32 = mask(12, 10);
+@@ -650,16 +656,68 @@ fn block_live(hw: &mut impl Hw) -> bool {
+ 
+ /// Whether the registers of the serdes are out of reset. In reset they hold
+ /// their reset values, which enable no test mode.
+-fn serdes_live(hw: &mut impl Hw) -> bool {
++fn serdes_regs_live(hw: &mut impl Hw) -> bool {
+     hw.rd(Soc(SOC_PON_CNTL)) & PON_CNTL_SERDES_REG_RST_N != 0
+ }
+ 
++/// Whether the registers of the serdes can be read: out of reset, and the
++/// serdes powered. Before that they take writes only.
++fn serdes_readable(hw: &mut impl Hw) -> bool {
++    serdes_regs_live(hw) && hw.rd(Soc(SOC_CLOCK_PON)) & CLOCK_PON_SERDES_POWER != 0
++}
++
++/// Whether the serdes gives its three clocks, which most of the MAC runs on.
++fn clocks_ready(hw: &mut impl Hw) -> bool {
++    serdes_readable(hw) && hw.rd(Epon(PSDS_STATUS)) & PSDS_CLK_RDY == PSDS_CLK_RDY
++}
++
++/// The registers of the MAC that answer as soon as the block is out of
++/// reset, as found on a board. Any other one is taken to be in a clock
++/// domain of the serdes.
++const BUS_REGISTERS: [u32; 6] = [
++    GLB_STATIC_CFG,
++    GLB_MISC_CTRL,
++    MPCP_REG_START,
++    MPCP_REG_BITMAP,
++    MPCP_CFG1,
++    MPCP_OFFLINE,
++];
++
++/// First register of the upstream controller, then of the downstream one.
++const PUC_PAGE: u32 = 0x8000;
++const PDC_PAGE: u32 = 0x9000;
++
++/// Whether the register at `off` of the EPON block answers now. An access
++/// to one that does not stops the bus, and the system with it: a block in
++/// reset, a register of the MAC while the serdes gives no clock, a register
++/// of the serdes read before the serdes is powered. The driver never makes
++/// such an access; what it would have read or written is then left as it
++/// is, which for a gate is its reset value.
++pub(crate) fn reachable(hw: &mut impl Hw, off: u32, write: bool) -> bool {
++    if off >= PSDS_PAGE {
++        return if write {
++            serdes_regs_live(hw)
++        } else {
++            serdes_readable(hw)
++        };
++    }
++    if !block_live(hw) {
++        return false;
++    }
++    if off >= PDC_PAGE {
++        return hw.rd(Soc(SOC_PON_CNTL)) & PON_CNTL_PDC_RUN != 0;
++    }
++    if off >= PUC_PAGE {
++        return hw.rd(Soc(SOC_PON_CNTL)) & PON_CNTL_PUC_RUN != 0;
++    }
++    BUS_REGISTERS.contains(&off) || clocks_ready(hw)
++}
++
+ /// Whether the register of a gate can be read and written now.
+ fn gate_live(hw: &mut impl Hw, g: &Gate) -> bool {
+     match g.reg {
+         Soc(_) => true,
+-        Epon(off) if off >= PSDS_PAGE => serdes_live(hw),
+-        Epon(_) => block_live(hw),
++        Epon(off) => reachable(hw, off, false),
+     }
+ }
+ 
+@@ -705,7 +763,9 @@ fn close_gates(hw: &mut impl Hw, select: Option<u8>) {
+ pub(crate) fn quiesce(hw: &mut impl Hw) {
+     hw.pin(Pin::TxDisable, true);
+     hw.pin(Pin::ModulePower, false);
+-    // The serdes first: in reset its registers enable no test mode, and its
++    // The gates of the MAC first, while the serdes still clocks them.
++    close_gates(hw, None);
++    // Then the serdes: in reset its registers enable no test mode, and its
+     // polarity select does not matter.
+     rmw(
+         hw,
+@@ -1154,8 +1214,9 @@ fn bring_up_steps(&mut self, hw: &mut impl Hw, profile: &[u32]) -> Result<(), Er
+             0,
+         );
+ 
+-        // Reset of the MAC, mode selection. The registers hold their reset
+-        // values from the release of the resets to the next statement.
++        // The MAC is held in reset and told its mode. Most of its registers
++        // are in the clock domains of the serdes and stop the bus without
++        // them: it leaves reset only once the serdes runs.
+         rmw(hw, Soc(SOC_EPON_CNTL), EPON_CNTL_RESETS, 0);
+         self.close_gates(hw);
+         hw.sleep_ms(100);
+@@ -1169,17 +1230,26 @@ fn bring_up_steps(&mut self, hw: &mut impl Hw, profile: &[u32]) -> Result<(), Er
+             EPON_CNTL_ONU_MODE | EPON_CNTL_ETHERNET_MODE,
+             onu_mode << 16,
+         );
++        rmw(hw, Soc(SOC_PON_CNTL), 0, PON_CNTL_EPON_MODE);
++
++        // The serdes, with its own test modes closed and read back. Its
++        // burst-enable output stays released, and nothing in the MAC can
++        // ask for a burst: it is in reset.
++        self.serdes_init(hw, profile)?;
++
++        // The MAC leaves reset with its clocks present. The registers hold
++        // their reset values from the release to the next statement.
+         rmw(hw, Soc(SOC_EPON_CNTL), 0, EPON_CNTL_RESETS);
+         self.close_gates(hw);
+         hw.sleep_ms(100);
+         self.check_dark(hw)?;
+ 
+-        // Upstream and downstream controllers running, EPON mode.
++        // Upstream and downstream controllers running.
+         rmw(
+             hw,
+             Soc(SOC_PON_CNTL),
+             0,
+-            PON_CNTL_EPON_MODE | PON_CNTL_PTP_RST_N | PON_CNTL_PUC_RUN | PON_CNTL_PDC_RUN,
++            PON_CNTL_PTP_RST_N | PON_CNTL_PUC_RUN | PON_CNTL_PDC_RUN,
+         );
+         hw.sleep_ms(100);
+ 
+@@ -1189,9 +1259,6 @@ fn bring_up_steps(&mut self, hw: &mut impl Hw, profile: &[u32]) -> Result<(), Er
+         self.close_gates(hw);
+         self.check_dark(hw)?;
+ 
+-        // The serdes, with its own test modes closed and read back.
+-        self.serdes_init(hw, profile)?;
+-
+         // The 10G receiver, and nothing else.
+         rmw(hw, Epon(XMAC_RX_CFG), 0, XMAC_RX_ENA);
+         self.close_gates(hw);
+@@ -1391,15 +1458,37 @@ fn serdes_init(&self, hw: &mut impl Hw, profile: &[u32]) -> Result<(), Error> {
+         hw.sleep_ms(1);
+         rmw(hw, Soc(SOC_PON_CNTL), 0, PON_CNTL_SERDES_REG_RST_N);
+         hw.sleep_ms(100);
+-        self.close_gates(hw);
+ 
++        // Until the serdes is powered its registers take writes and cannot
++        // be read: the output stage is written whole, the settings follow.
++        // The other gates of this page hold their reset values, which are
++        // dark, and are closed and read back once the clocks are there.
++        hw.wr(
++            Epon(PSDS_PAGE + PSDS_BURST_STAGE),
++            burst_stage(self.cfg.burst_select),
++        );
++        hw.sleep_ms(1);
+         for pair in profile.chunks_exact(2) {
+             let v = profile_word(pair[0], pair[1], self.cfg.burst_select);
+             hw.wr(Epon(PSDS_PAGE + pair[0]), v);
+             hw.sleep_ms(1);
+         }
+ 
++        // Power: off with the lanes disabled and the receiver off, then on,
++        // the lanes and the receiver enabled as the settings ask. Without
++        // these two settings the serdes is only powered, as it is at reset.
++        let lanes = profile_value(profile, PSDS_LANE_CTRL);
++        let receiver = profile_value(profile, PSDS_RX_CTRL);
++        rmw(hw, Soc(SOC_CLOCK_PON), CLOCK_PON_SERDES_POWER, 0);
++        if let (Some(_), Some(rx)) = (lanes, receiver) {
++            hw.wr(Epon(PSDS_LANE_CTRL), 0);
++            hw.wr(Epon(PSDS_RX_CTRL), rx & !PSDS_RX_ENABLE);
++        }
+         rmw(hw, Soc(SOC_CLOCK_PON), 0, CLOCK_PON_SERDES_POWER);
++        if let (Some(en), Some(rx)) = (lanes, receiver) {
++            hw.wr(Epon(PSDS_LANE_CTRL), en);
++            hw.wr(Epon(PSDS_RX_CTRL), rx | PSDS_RX_ENABLE);
++        }
+         hw.sleep_ms(100);
+         let mut ready = false;
+         for _ in 0..POLL_TRIES {
+@@ -1412,6 +1501,7 @@ fn serdes_init(&self, hw: &mut impl Hw, profile: &[u32]) -> Result<(), Error> {
+         if !ready {
+             return Err(Error::Timeout(Epon(PSDS_STATUS)));
+         }
++        self.close_gates(hw);
+ 
+         rmw(hw, Soc(SOC_PON_CNTL), PON_CNTL_SERDES_RST_N, 0);
+         hw.sleep_ms(1);
+@@ -2228,22 +2318,30 @@ fn profile_allowed(off: u32) -> u32 {
+ }
+ 
+ /// Checks a serdes profile: a list of pairs (offset, value) for the analog
+-/// registers of the serdes page, and for nothing else. It is a white list:
+-/// a pair passes only if its offset is a register of the analog page, its
+-/// value only sets bits that have a role there and are not test, override
+-/// or forcing bits, and, for the burst-enable output stage, if the value is
+-/// the one the driver programs for the polarity select of the board. An odd
+-/// length is refused as well.
++/// registers of the serdes page and for its first control registers, and
++/// for nothing else. It is a white list: a pair of the analog page passes
++/// only if its offset is a register there, its value only sets bits that
++/// have a role and are not test, override or forcing bits, and, for the
++/// burst-enable output stage, if the value is the one the driver programs
++/// for the polarity select of the board; a pair of the control registers
++/// passes if it sets no transmit test mode and does not name the status.
++/// An odd length is refused as well.
+ pub(crate) fn profile_check(profile: &[u32], select: u8) -> Result<(), Error> {
+     if profile.len() % 2 != 0 {
+         return Err(Error::Invalid);
+     }
+     for pair in profile.chunks_exact(2) {
+         let (off, v) = (pair[0], pair[1]);
+-        let ok = off < PSDS_PROFILE_END
+-            && off % 4 == 0
+-            && v & !profile_allowed(off) == 0
+-            && (off != PSDS_BURST_STAGE || v == burst_stage(select));
++        let ok = if off < PSDS_PROFILE_END {
++            off % 4 == 0
++                && v & !profile_allowed(off) == 0
++                && (off != PSDS_BURST_STAGE || v == burst_stage(select))
++        } else {
++            off < PSDS_CONTROL_END
++                && off % 4 == 0
++                && PSDS_PAGE + off != PSDS_STATUS
++                && v & !control_allowed(off) == 0
++        };
+         if !ok {
+             return Err(Error::Profile(off));
+         }
+@@ -2251,6 +2349,30 @@ pub(crate) fn profile_check(profile: &[u32], select: u8) -> Result<(), Error> {
+     Ok(())
+ }
+ 
++/// What a list of settings may write in a control register of the serdes:
++/// nothing in the status, no transmit test mode, no pattern generator, and
++/// nothing beyond the registers the settings in service hold.
++fn control_allowed(off: u32) -> u32 {
++    if off >= PSDS_CONTROL_END {
++        return 0;
++    }
++    match PSDS_PAGE + off {
++        PSDS_STATUS => 0,
++        PSDS_GEARBOX => 0xffff & !GEARBOX_TX_TESTS,
++        PSDS_PATTERN_CTRL => 0xffff & !PATTERN_TX,
++        _ => 0xffff,
++    }
++}
++
++/// The value a list of settings gives a control register, if it holds it.
++fn profile_value(profile: &[u32], reg: u32) -> Option<u32> {
++    profile
++        .chunks_exact(2)
++        .rev()
++        .find(|pair| PSDS_PAGE + pair[0] == reg)
++        .map(|pair| pair[1])
++}
++
+ /// The value written for a pair of a profile: whatever was checked, the
+ /// bits that belong to the driver are the driver's.
+ fn profile_word(off: u32, v: u32, select: u8) -> u32 {
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+index 0d8877929..18bf82c85 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+@@ -184,6 +184,38 @@ fn serdes_regs_live(&self) -> bool {
+         self.s(SOC_PON_CNTL) & PON_CNTL_SERDES_REG_RST_N != 0
+     }
+ 
++    /// The bus of the block as a board answers it, from measurements and
++    /// not from the driver: an access the hardware does not answer stops
++    /// the system, so no test may ever make one. The MAC does not answer in
++    /// reset; apart from a few registers it does not answer either while
++    /// the serdes gives no clock; the registers of the serdes take writes
++    /// out of reset and can only be read once the serdes is powered.
++    fn bus(&self, reg: Reg, write: bool) {
++        let Epon(o) = reg else { return };
++        let regs = self.serdes_regs_live();
++        let powered = self.s(SOC_CLOCK_PON) & (1 << 5) != 0;
++        if Self::serdes_page(o) {
++            assert!(regs, "serdes register {o:#x} touched in reset");
++            assert!(
++                write || powered,
++                "serdes register {o:#x} read before the serdes is powered"
++            );
++            return;
++        }
++        let mac = EPON_CNTL_RESETS & !EPON_CNTL_CORESEC_RESETS;
++        assert!(
++            self.s(SOC_EPON_CNTL) & mac == mac,
++            "register {o:#x} touched with the MAC in reset"
++        );
++        if o >= 0x8000 || [0x0014, 0x0180, 0x200c, 0x2014, 0x2024, 0x20e0].contains(&o) {
++            return;
++        }
++        assert!(
++            regs && powered && self.psds & (7 << 10) == 7 << 10,
++            "register {o:#x} touched without the clocks of the serdes"
++        );
++    }
++
+     fn e(&self, off: u32) -> u32 {
+         match off {
+             PSDS_STATUS => self.psds,
+@@ -431,6 +463,7 @@ fn note_light(&mut self) {
+ 
+ impl Hw for Sim {
+     fn rd(&mut self, reg: Reg) -> u32 {
++        self.bus(reg, false);
+         if reg == Soc(SOC_OPT_INTERRUPT) && self.s(SOC_OPT_CTRL) & OPT_STUCK_DETECT != 0 {
+             // The detector: a laser on outside any grant, or whatever the
+             // board wired there.
+@@ -448,6 +481,7 @@ fn rd(&mut self, reg: Reg) -> u32 {
+     }
+ 
+     fn wr(&mut self, reg: Reg, mut v: u32) {
++        self.bus(reg, true);
+         self.log.push((reg, v));
+         if let Some((r, m, held)) = self.frozen {
+             if r == reg {
+@@ -1012,15 +1046,56 @@ fn a_port_can_be_quiesced_before_anything_is_known_of_the_board() {
+     assert!(!hw.power);
+ }
+ 
++#[test]
++fn the_serdes_is_powered_with_its_lanes_off_then_enabled() {
++    let mut hw = Sim::new();
++    hw.link_down();
++    let mut pon = Pon::new(config(false));
++    let profile = [0x004, 0x1444, 0x208, 0x5754, 0x20c, 0x0006, 0x220, 0x0001];
++    assert_eq!(pon.bring_up(&mut hw, &profile), Ok(()));
++    assert!(hw.dark() && !hw.lit);
++
++    // Power off, lanes disabled and receiver off; power on; lanes as the
++    // settings say, receiver enabled.
++    let at = |reg: Reg, v: u32| {
++        hw.log
++            .iter()
++            .rposition(|w| *w == (reg, v))
++            .unwrap_or_else(|| panic!("{reg:?} never written {v:#x}"))
++    };
++    let power = 1 << 5;
++    let off = hw
++        .log
++        .iter()
++        .rposition(|(r, v)| *r == Soc(SOC_CLOCK_PON) && v & power == 0)
++        .unwrap();
++    let on = off
++        + hw.log[off..]
++            .iter()
++            .position(|(r, v)| *r == Soc(SOC_CLOCK_PON) && v & power != 0)
++            .unwrap();
++    assert!(off < at(Epon(0xa20c), 0) && at(Epon(0xa20c), 0) < at(Epon(0xa208), 0x5754));
++    assert!(at(Epon(0xa208), 0x5754) < on);
++    assert!(on < at(Epon(0xa20c), 6) && at(Epon(0xa20c), 6) < at(Epon(0xa208), 0xd754));
++    // The burst-enable output of the serdes stayed released throughout.
++    assert!(hw
++        .log
++        .iter()
++        .all(|(r, v)| *r != Soc(SOC_CLOCK_PON) || v & (1 << 4) == 0));
++}
++
+ #[test]
+ fn a_profile_may_only_hold_analog_settings() {
+-    let bad: [(&[u32], Error); 17] = [
++    let bad: [(&[u32], Error); 19] = [
+         // Not pairs.
+         (&[0x000], Error::Invalid),
+-        // Outside the analog registers: the receiver control, the gearbox
+-        // and its continuous mode, the pattern generator.
+-        (&[0x200, 0], Error::Profile(0x200)),
+-        (&[0x208, 0x8000], Error::Profile(0x208)),
++        // Outside the analog and the first control registers, the status,
++        // a value wider than a register, the continuous mode of the
++        // gearbox, the pattern generator.
++        (&[0x238, 0], Error::Profile(0x238)),
++        (&[0x214, 0x9c00], Error::Profile(0x214)),
++        (&[0x202, 0], Error::Profile(0x202)),
++        (&[0x208, 0x1_0000], Error::Profile(0x208)),
+         (&[0x218, 0x8000], Error::Profile(0x218)),
+         (&[0x21c, 1], Error::Profile(0x21c)),
+         (&[0xa208, 1], Error::Profile(0xa208)),
+@@ -1067,8 +1142,20 @@ fn a_profile_may_only_hold_analog_settings() {
+             assert_eq!(profile_check(&[off, 1 << b], SELECT).is_ok(), ok, "{off:#x} bit {b}");
+         }
+     }
+-    for off in (0x200..0x300).step_by(4) {
++    // The first control registers take a value of sixteen bits, but no
++    // transmit test mode; the status and anything beyond take nothing.
++    for off in (0x200..0x238).step_by(4).filter(|o| *o != 0x214) {
+         assert_eq!(profile_allowed(off), 0);
++        assert_eq!(profile_check(&[off, 0], SELECT), Ok(()));
++        assert_eq!(profile_check(&[off, 0x1_0000], SELECT), Err(Error::Profile(off)));
++    }
++    for b in [1, 13, 14, 15] {
++        assert_eq!(profile_check(&[0x218, 1 << b], SELECT), Err(Error::Profile(0x218)));
++    }
++    for b in 0..7 {
++        assert_eq!(profile_check(&[0x21c, 1 << b], SELECT), Err(Error::Profile(0x21c)));
++    }
++    for off in (0x238..0x300).step_by(4).chain([0x214]) {
+         assert_eq!(profile_check(&[off, 0], SELECT), Err(Error::Profile(off)));
+     }
+     // The six-bit thresholds of the settings in service pass.
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/pon.rs b/drivers/net/ethernet/cortina/saturn_ne/pon.rs
+index 6ee3cdc84..0b6313872 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/pon.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/pon.rs
+@@ -182,13 +182,18 @@ pub(crate) struct PonHw {
+ impl Hw for PonHw {
+     fn rd(&mut self, reg: Reg) -> u32 {
+         match reg {
+-            // A block that is gone reads as zero and ignores writes: the
+-            // device is being unbound and its gates were closed first.
+-            Reg::Epon(off) => self
+-                .io
+-                .try_access()
+-                .and_then(|g| (*g).try_read32(off as usize).ok())
+-                .unwrap_or(0),
++            // A register that would not answer is not touched: it would
++            // stop the bus. It reads as zero, like a block that is gone
++            // (the device is being unbound and its gates were closed first).
++            Reg::Epon(off) => {
++                if !core_::reachable(self, off, false) {
++                    return 0;
++                }
++                self.io
++                    .try_access()
++                    .and_then(|g| (*g).try_read32(off as usize).ok())
++                    .unwrap_or(0)
++            }
+             Reg::Soc(off) => self.soc.read(off).unwrap_or(0),
+         }
+     }
+@@ -196,6 +201,9 @@ fn rd(&mut self, reg: Reg) -> u32 {
+     fn wr(&mut self, reg: Reg, value: u32) {
+         match reg {
+             Reg::Epon(off) => {
++                if !core_::reachable(self, off, true) {
++                    return;
++                }
+                 if let Some(g) = self.io.try_access() {
+                     let _ = (*g).try_write32(value, off as usize);
+                 }
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+index 4abcd3051..fad79ca66 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+@@ -321,7 +321,7 @@ fn pon_probe(
+     if let Err(e) = epon_core::profile_check(&profile, select) {
+         dev_err!(
+             dev,
+-            "pon: list of serdes settings refused ({:?}): only analog registers and the bits that have a role there, no test, override or forcing bit, and the burst-enable output as the driver programs it\n",
++            "pon: list of serdes settings refused ({:?}): only analog registers and the bits that have a role there, the first control registers, no test, override or forcing bit, and the burst-enable output as the driver programs it\n",
+             e
+         );
+         return Err(EINVAL);

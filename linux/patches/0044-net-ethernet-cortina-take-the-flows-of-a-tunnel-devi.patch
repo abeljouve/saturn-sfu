@@ -1,0 +1,485 @@
+From d4256544e4f76f35cd3533ea1563897dd9ab4713 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 00:44:40 +0100
+Subject: [PATCH 44/47] net: ethernet: cortina: take the flows of a tunnel
+ device in hardware
+
+A flow table gives the IPv4 flows that leave through an IPv4-in-IPv6
+tunnel device set over the front port as two rules: the direction that
+enters the tunnel carries its outer header as an encapsulation, the one
+that leaves it matches the inner packet and the outer addresses and asks
+for the decapsulation.
+
+Read both. Either names the tunnel by its two ends and the VLAN of its
+outer frames, and brings it: the first flow that names a tunnel takes a
+free one of the layer-3 engine, with its egress interface and the
+classifier rule that takes its frames out of it, and the last flow that
+goes gives them back. The direction that enters is then an entry that
+translates the source and names the egress interface of the tunnel; the
+one that leaves is an entry on the inner packet that translates the
+destination and names the VLAN of the local network. These are the
+entries, and the tunnel, the l3fe file writes for the same commands.
+
+Nothing changes to what keeps the queue manager safe: no entry asks for
+the removal of a header, and a tunnel is refused, with its flow, while an
+entry sends frames of a flow to a CPU port.
+
+A flow the table gives again is left alone when it has not changed.
+
+---
+ .../net/ethernet/cortina/saturn_ne/l3fe.rs    | 141 ++++++++++++++++--
+ .../ethernet/cortina/saturn_ne/l3fe_ctl.rs    |   3 +
+ .../net/ethernet/cortina/saturn_ne/offload.rs |  82 +++++++++-
+ .../net/ethernet/cortina/saturn_ne/port.rs    |   6 +-
+ 4 files changed, 212 insertions(+), 20 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+index 622cc3743..fb1191217 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+@@ -21,6 +21,11 @@
+ //! reaches it until [`Engine::l3_set_path`] makes the layer-2 engine send it
+ //! the frames of the front port, which can be undone at any time.
+ //!
++//! A flow of a flow table that goes through an IPv4-in-IPv6 tunnel brings
++//! the tunnel with it: the first such flow, of either direction, takes a
++//! free tunnel of the engine and its classifier rule, and the last one that
++//! goes gives them back.
++//!
+ //! Formats are in `l3fe_core.rs`. This file owns the table: it is the only
+ //! writer, and keeps in memory what it wrote.
+ //!
+@@ -91,7 +96,7 @@ pub(crate) enum Out {
+ }
+ 
+ /// A flow to route in hardware.
+-#[derive(Clone, Copy)]
++#[derive(Clone, Copy, PartialEq, Eq)]
+ pub(crate) struct FlowSpec {
+     /// [`MASK_ROUTE`] or [`MASK_FLOW`].
+     pub(crate) mask: u32,
+@@ -112,14 +117,27 @@ fn to_cpu_flow(&self) -> bool {
+     }
+ }
+ 
++/// The tunnel a flow goes through, for a flow that brings its tunnel.
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub(crate) struct Via {
++    pub(crate) tunnel: Tunnel,
++    /// The flow enters the tunnel; it comes out of it otherwise.
++    pub(crate) enter: bool,
++}
++
+ struct Flow {
+     /// Name given by whoever added the flow; 0 for none.
+     cookie: u64,
++    /// What was asked for.
++    asked: (FlowSpec, Option<Via>),
++    /// What was written: the tunnel and the egress interface are chosen.
+     spec: FlowSpec,
+     hash: Hash,
+     way: u32,
+     /// Egress interface taken for the flow.
+     interface: Option<usize>,
++    /// Tunnel the flow needs, in either direction.
++    tunnel: Option<u32>,
+ }
+ 
+ /// What an egress interface of the driver does.
+@@ -136,7 +154,7 @@ impl Interface {
+ }
+ 
+ /// An IPv4-in-IPv6 tunnel.
+-#[derive(Clone, Copy)]
++#[derive(Clone, Copy, PartialEq, Eq)]
+ pub(crate) struct Tunnel {
+     pub(crate) local: [u8; 16],
+     pub(crate) remote: [u8; 16],
+@@ -147,6 +165,16 @@ pub(crate) struct Tunnel {
+     pub(crate) port: u32,
+ }
+ 
++impl Tunnel {
++    /// Whether `other` has the same ends on the same network.
++    fn same_ends(&self, other: &Tunnel) -> bool {
++        self.local == other.local
++            && self.remote == other.remote
++            && self.vid == other.vid
++            && self.port == other.port
++    }
++}
++
+ /// What the driver knows of the engine.
+ pub(crate) struct State {
+     /// The engine answered and is programmed.
+@@ -164,6 +192,8 @@ pub(crate) struct State {
+     interfaces: [Interface; EGRESS_IFS as usize],
+     if_refs: [u16; EGRESS_IFS as usize],
+     tunnels: [Option<Tunnel>; TUNNELS as usize],
++    /// Tunnels that came with a flow and go with the last one.
++    tunnel_brought: [bool; TUNNELS as usize],
+ }
+ 
+ impl State {
+@@ -178,6 +208,7 @@ pub(crate) const fn new() -> Self {
+             interfaces: [Interface { vid: None, ldpid: None }; EGRESS_IFS as usize],
+             if_refs: [0; EGRESS_IFS as usize],
+             tunnels: [None; TUNNELS as usize],
++            tunnel_brought: [false; TUNNELS as usize],
+         }
+     }
+ 
+@@ -210,7 +241,9 @@ fn interface(&self, what: &Interface) -> Result<(usize, bool)> {
+     }
+ 
+     fn tunnel_in_use(&self, n: u32) -> bool {
+-        self.flows.iter().any(|f| f.spec.out == Out::Tunnel(n))
++        self.flows
++            .iter()
++            .any(|f| f.tunnel == Some(n) || f.spec.out == Out::Tunnel(n))
+     }
+ }
+ 
+@@ -457,6 +490,14 @@ pub(crate) fn l3_set_tunnel(&self, n: u32, tunnel: Option<Tunnel>) -> Result {
+         if n >= TUNNELS {
+             return Err(EINVAL);
+         }
++        self.l3_tunnel_write(&mut st, n, tunnel)?;
++        st.tunnel_brought[n as usize] = false;
++        Ok(())
++    }
++
++    /// Writes tunnel `n` with its egress interface and its classifier
++    /// rule, or removes them.
++    fn l3_tunnel_write(&self, st: &mut State, n: u32, tunnel: Option<Tunnel>) -> Result {
+         if !st.ready {
+             return Err(ENODEV);
+         }
+@@ -480,7 +521,7 @@ pub(crate) fn l3_set_tunnel(&self, n: u32, tunnel: Option<Tunnel>) -> Result {
+         };
+         self.tbl_write(L3FE_TUNNEL, n, &words)?;
+         st.tunnels[n as usize] = tunnel;
+-        self.l3_write_tunnel_if(&st, n)?;
++        self.l3_write_tunnel_if(st, n)?;
+         if let Some(t) = &st.tunnels[n as usize] {
+             self.tbl_write(
+                 L3FE_CLS_FIB,
+@@ -502,6 +543,74 @@ pub(crate) fn l3_set_tunnel(&self, n: u32, tunnel: Option<Tunnel>) -> Result {
+     /// not tell from this one; `ENOSPC` that its bucket is full.
+     pub(crate) fn l3_flow_add(&self, cookie: u64, spec: &FlowSpec) -> Result {
+         let mut st = self.l3.lock();
++        self.l3_flow_insert(&mut st, cookie, (*spec, None), spec, None)
++    }
++
++    /// Adds the flow of a flow table under the name `cookie`, or takes it
++    /// again when the table gives a flow it already gave: one that changed
++    /// is replaced.
++    ///
++    /// With `via` the flow goes through that tunnel, which is one the
++    /// engine already has or takes a free one, and `spec.out` is not read
++    /// for a flow that enters it.
++    pub(crate) fn l3_flow_set(&self, cookie: u64, spec: &FlowSpec, via: Option<&Via>) -> Result {
++        let mut st = self.l3.lock();
++        let asked = (*spec, via.copied());
++        if let Some(pos) = st.flows.iter().position(|f| f.cookie == cookie) {
++            if st.flows[pos].asked == asked {
++                return Ok(());
++            }
++            self.l3_flow_remove(&mut st, pos)?;
++        }
++        let Some(via) = via else {
++            return self.l3_flow_insert(&mut st, cookie, asked, spec, None);
++        };
++
++        let found = (0..TUNNELS).find(|&n| {
++            st.tunnels[n as usize].is_some_and(|t| t.same_ends(&via.tunnel))
++        });
++        let n = match found {
++            Some(n) => n,
++            None => {
++                let n = (0..TUNNELS)
++                    .find(|&n| st.tunnels[n as usize].is_none())
++                    .ok_or(ENOSPC)?;
++                self.l3_tunnel_write(&mut st, n, Some(via.tunnel))?;
++                st.tunnel_brought[n as usize] = true;
++                n
++            }
++        };
++        let mut spec = *spec;
++        if via.enter {
++            spec.out = Out::Tunnel(n);
++        }
++        let r = self.l3_flow_insert(&mut st, cookie, asked, &spec, Some(n));
++        if r.is_err() {
++            self.l3_tunnel_release(&mut st, n);
++        }
++        r
++    }
++
++    /// Gives back tunnel `n` when it came with a flow and no flow needs it.
++    fn l3_tunnel_release(&self, st: &mut State, n: u32) {
++        if st.tunnel_brought[n as usize] && !st.tunnel_in_use(n) {
++            if let Err(e) = self.l3_tunnel_write(st, n, None) {
++                pr_warn!("tunnel {} left in the layer-3 engine ({:?})\n", n, e);
++            }
++            st.tunnel_brought[n as usize] = st.tunnels[n as usize].is_some();
++        }
++    }
++
++    /// Writes the entry of a flow and records it. `tunnel` is the tunnel
++    /// the flow needs.
++    fn l3_flow_insert(
++        &self,
++        st: &mut State,
++        cookie: u64,
++        asked: (FlowSpec, Option<Via>),
++        spec: &FlowSpec,
++        tunnel: Option<u32>,
++    ) -> Result {
+         if !st.ready {
+             return Err(ENODEV);
+         }
+@@ -596,20 +705,23 @@ pub(crate) fn l3_flow_add(&self, cookie: u64, spec: &FlowSpec) -> Result {
+         });
+         let flow = Flow {
+             cookie,
++            asked,
+             spec: FlowSpec { rewrite, ..*spec },
+             hash,
+             way,
+             interface,
++            tunnel,
+         };
+         // Room was reserved above.
+         st.flows.push_within_capacity(flow).map_err(|_| ENOMEM)
+     }
+ 
+-    /// Removes flow `pos` of the list: its age goes to zero.
++    /// Removes flow `pos` of the list: its age goes to zero. A tunnel that
++    /// came with a flow goes with the last flow that needs it.
+     fn l3_flow_remove(&self, st: &mut State, pos: usize) -> Result {
+-        let (bucket, way, interface) = {
++        let (bucket, way, interface, tunnel) = {
+             let f = &st.flows[pos];
+-            (f.hash.bucket, f.way, f.interface)
++            (f.hash.bucket, f.way, f.interface, f.tunnel)
+         };
+         self.l3_alive()?;
+         let mut ages = [0u32; 2];
+@@ -623,7 +735,11 @@ fn l3_flow_remove(&self, st: &mut State, pos: usize) -> Result {
+                 self.tbl_write(L3FE_EGRESS_IF, i as u32, &[0; EGRESS_IF_WORDS])?;
+             }
+         }
+-        st.flows.remove(pos).map(|_| ()).map_err(|_| EINVAL)
++        st.flows.remove(pos).map_err(|_| EINVAL)?;
++        if let Some(n) = tunnel {
++            self.l3_tunnel_release(st, n);
++        }
++        Ok(())
+     }
+ 
+     /// Removes the flow added under `cookie`, which is not 0.
+@@ -692,7 +808,11 @@ pub(crate) fn l3_show(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                 if let Some(vid) = t.vid {
+                     write!(f, " vlan {}", vid)?;
+                 }
+-                writeln!(f, " interface {}", EGRESS_IFS + n as u32)?;
++                write!(f, " interface {}", EGRESS_IFS + n as u32)?;
++                if st.tunnel_brought[n] {
++                    write!(f, " flows {}", st.flows.iter().filter(|f| f.tunnel == Some(n as u32)).count())?;
++                }
++                writeln!(f)?;
+             }
+         }
+         for i in IF_FIRST..EGRESS_IFS as usize {
+@@ -741,6 +861,9 @@ pub(crate) fn l3_show(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                 Out::Vlan(vid) => write!(f, " vlan {}", vid)?,
+                 Out::Tunnel(n) => write!(f, " tunnel {}", n)?,
+             }
++            if let (Some(n), false) = (flow.tunnel, matches!(flow.spec.out, Out::Tunnel(_))) {
++                write!(f, " from-tunnel {}", n)?;
++            }
+             if let Some(ip) = &r.snat_ip {
+                 write!(f, " snat {}", Addr(&v4(*ip), false))?;
+             }
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
+index d47b337a8..e015478fe 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
+@@ -31,6 +31,9 @@
+ //! that routes and translates nothing. `age` gives an entry another age
+ //! than the static one, 15, and `ageing` sets the period of the table: the
+ //! age the report shows then tells what the hardware does with it.
++//!
++//! A flow table brings the tunnels its flows go through; a tunnel set here
++//! stays until `tunnel <n> off`.
+ 
+ use kernel::prelude::*;
+ 
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/offload.rs b/drivers/net/ethernet/cortina/saturn_ne/offload.rs
+index d0bf8f1fe..6977c139a 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/offload.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/offload.rs
+@@ -12,7 +12,15 @@
+ //! What is carried: TCP and UDP over IPv4 and IPv6, between VLANs of the
+ //! front port or between its untagged networks, with both addresses of the
+ //! frame rewritten and, for IPv4, the addresses and ports a NAT changes.
+-//! A flow that goes through a tunnel device never comes as such a rule.
++//!
++//! An IPv4 flow may go through an IPv4-in-IPv6 tunnel device set over the
++//! port. The rule of the direction that enters the tunnel carries its outer
++//! header as an encapsulation, and the tag the rule adds is the one of the
++//! outer frame. The rule of the direction that leaves it matches the inner
++//! packet, gives the outer addresses and the VLAN the outer frame comes
++//! with, and asks for the decapsulation. Either rule names the tunnel by
++//! its two ends and its VLAN ([`Via`]), and the engine keeps one tunnel for
++//! all the flows that name it.
+ //!
+ //! What a rule asks and the engine does not do:
+ //!
+@@ -22,7 +30,10 @@
+ //!   hardware, and the stack only learns the end of a connection whose flow
+ //!   went back to it;
+ //! - the VLAN a frame comes with is not part of the key either: a flow is
+-//!   recognised by its addresses, protocol and ports alone;
++//!   recognised by its addresses, protocol and ports alone, and so is a
++//!   packet taken out of a tunnel, whatever the far end it came from;
++//! - a tunnel device gives its outer packets a hop limit the rule does not
++//!   tell: the engine writes [`HOP_LIMIT`];
+ //! - nothing tells the flow table that a flow is in use. A flow carried in
+ //!   hardware therefore expires from the table as an idle one, is removed,
+ //!   and comes back with the next frame the stack routes: a few frames of a
+@@ -32,10 +43,16 @@
+ use kernel::net::flow::{Action, Header, Masked, Rule};
+ use kernel::prelude::*;
+ 
+-use crate::l3fe::{FlowSpec, Out};
++use crate::l3fe::{FlowSpec, Out, Tunnel, Via};
+ use crate::l3fe_core::{v4, Exit, Rewrite, Tuple, MASK_FLOW};
+ use crate::regs::HL_AGE_STATIC;
+ 
++/// Hop limit of the outer packets of a tunnel, when the rule gives none:
++/// the one a tunnel device has unless it is told another.
++const HOP_LIMIT: u8 = 64;
++/// Bits of a VLAN identifier.
++const VID_MASK: u16 = 0xfff;
++
+ const ETH_P_IP: u16 = 0x0800;
+ const ETH_P_IPV6: u16 = 0x86dd;
+ const ETH_P_8021Q: u16 = 0x8100;
+@@ -107,8 +124,8 @@ fn other_than(&self, fields: &[(usize, usize)]) -> bool {
+ }
+ 
+ /// Reads `rule`, given to the device `dev` of front port `front`, as a flow
+-/// of the layer-3 engine.
+-pub(crate) fn spec(dev: &Device, front: u32, rule: &Rule) -> Result<FlowSpec> {
++/// of the layer-3 engine and the tunnel it goes through, if any.
++pub(crate) fn spec(dev: &Device, front: u32, rule: &Rule) -> Result<(FlowSpec, Option<Via>)> {
+     // Every device of a flow table is offered every flow: only those that
+     // come in through this port are for this engine.
+     if exact(rule.ingress_ifindex(), u32::MAX)? != dev.ifindex() {
+@@ -137,6 +154,8 @@ pub(crate) fn spec(dev: &Device, front: u32, rule: &Rule) -> Result<FlowSpec> {
+     let mut pop = false;
+     let mut out = Out::Unchanged;
+     let mut redirected = false;
++    let mut encap = None;
++    let mut decap = false;
+     for action in rule.actions() {
+         match action {
+             Action::Mangle { header, offset, mask, value } => match header {
+@@ -153,6 +172,8 @@ pub(crate) fn spec(dev: &Device, front: u32, rule: &Rule) -> Result<FlowSpec> {
+             // from.
+             Action::Redirect(to) if to.ifindex() == dev.ifindex() => redirected = true,
+             Action::Csum => {}
++            Action::TunnelEncap(header) if encap.is_none() => encap = Some(header),
++            Action::TunnelDecap => decap = true,
+             _ => return Err(EOPNOTSUPP),
+         }
+     }
+@@ -162,6 +183,52 @@ pub(crate) fn spec(dev: &Device, front: u32, rule: &Rule) -> Result<FlowSpec> {
+         return Err(EOPNOTSUPP);
+     }
+ 
++    // The only tunnel is IPv4 in IPv6, without a key, entered or left.
++    if rule.enc_keyed() || rule.enc_ipv4_addrs().is_some() {
++        return Err(EOPNOTSUPP);
++    }
++    let via = match (encap, decap, rule.enc_ipv6_addrs()) {
++        (None, false, None) => None,
++        (Some(header), false, None) if !v6 && header.v6 && header.plain => {
++            // The tag the rule adds is the one of the outer frame.
++            let vid = match out {
++                Out::Vlan(vid) => Some(vid),
++                _ => None,
++            };
++            out = Out::Unchanged;
++            Some(Via {
++                tunnel: Tunnel {
++                    local: header.src,
++                    remote: header.dst,
++                    hop_limit: if header.ttl != 0 { header.ttl } else { HOP_LIMIT },
++                    vid,
++                    port: front,
++                },
++                enter: true,
++            })
++        }
++        (None, true, Some(outer)) if !v6 => {
++            let (remote, local) = exact(Some(outer), ([0xff; 16], [0xff; 16]))?;
++            // The tag the outer frame comes with, which the rule removes.
++            let vid = match rule.vlan_id() {
++                Some(m) if pop => Some(exact(Some(m), VID_MASK)?),
++                None if !pop => None,
++                _ => return Err(EOPNOTSUPP),
++            };
++            Some(Via {
++                tunnel: Tunnel {
++                    local,
++                    remote,
++                    hop_limit: HOP_LIMIT,
++                    vid,
++                    port: front,
++                },
++                enter: false,
++            })
++        }
++        _ => return Err(EOPNOTSUPP),
++    };
++
+     // A router changes both addresses of the frame; of the IPv4 header,
+     // only the addresses; of the transport header, only the ports.
+     let mac_da = eth.field::<6>(0)?.ok_or(EOPNOTSUPP)?;
+@@ -182,7 +249,7 @@ pub(crate) fn spec(dev: &Device, front: u32, rule: &Rule) -> Result<FlowSpec> {
+     let dnat_ip = ip4.field::<4>(16)?.filter(|a| v4(*a) != dst);
+     let snat_port = ports.field::<2>(0)?.map(u16::from_be_bytes).filter(|p| *p != sport);
+     let dnat_port = ports.field::<2>(2)?.map(u16::from_be_bytes).filter(|p| *p != dport);
+-    Ok(FlowSpec {
++    let spec = FlowSpec {
+         mask: MASK_FLOW,
+         tuple,
+         rewrite: Rewrite {
+@@ -197,5 +264,6 @@ pub(crate) fn spec(dev: &Device, front: u32, rule: &Rule) -> Result<FlowSpec> {
+         out,
+         // The flow table removes the flows it gave.
+         age: HL_AGE_STATIC,
+-    })
++    };
++    Ok((spec, via))
+ }
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/port.rs b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+index 8c7efa640..d6fff8009 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/port.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+@@ -807,10 +807,8 @@ fn flow_replace(dev: &Device, data: &Self::Data, cookie: u64, rule: &Rule) -> Re
+         if data.ne.l3_port() != Some((data.port, data.cpu)) || !data.ne.l3_path() {
+             return Err(EOPNOTSUPP);
+         }
+-        let spec = offload::spec(dev, data.port, rule)?;
+-        // A flow given again replaces the one of the same name.
+-        let _ = data.ne.l3_flow_del(cookie);
+-        data.ne.l3_flow_add(cookie, &spec)
++        let (spec, via) = offload::spec(dev, data.port, rule)?;
++        data.ne.l3_flow_set(cookie, &spec, via.as_ref())
+     }
+ 
+     fn flow_destroy(_dev: &Device, data: &Self::Data, cookie: u64) -> Result {

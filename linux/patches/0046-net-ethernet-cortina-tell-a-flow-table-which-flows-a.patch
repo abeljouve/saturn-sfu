@@ -1,0 +1,335 @@
+From 017ad6f210b15f408eebdd7b3da6082b9b162dfb Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 00:46:31 +0100
+Subject: [PATCH 46/47] net: ethernet: cortina: tell a flow table which flows
+ are in use
+
+A flow carried by the layer-3 engine is never seen by the stack, and the
+driver reports nothing: the flow expires from its table as an idle one,
+is removed, and comes back with the next frame, which the CPU routes.
+
+An entry of the exact match table has an age: the engine takes it down by
+one every period of the table and brings it back to its start when a
+frame matches the entry; at zero the entry no longer matches. Give the
+flows of a flow table an age that moves instead of the static one, run
+the table with a period that makes an idle entry outlive an idle flow of
+the table, and answer the statistics request of the table from the age:
+a flow is in use when its age is at its start, or above the age read the
+time before. The engine counts no frames, so none are reported.
+
+A flow in use then stays in the table and in the engine, and an idle one
+expires from the table, which removes it. An entry the engine lets die
+first, under a longer timeout of the table, is written again when the
+table gives the flow again, which it does as soon as the stack sees a
+frame of it.
+
+---
+ .../net/ethernet/cortina/saturn_ne/l3fe.rs    | 116 ++++++++++++++----
+ .../ethernet/cortina/saturn_ne/l3fe_ctl.rs    |   6 +-
+ .../net/ethernet/cortina/saturn_ne/offload.rs |  12 +-
+ .../net/ethernet/cortina/saturn_ne/port.rs    |   7 ++
+ .../net/ethernet/cortina/saturn_ne/regs.rs    |  15 ++-
+ 5 files changed, 119 insertions(+), 37 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+index ec79410be..e21e1a9c5 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+@@ -28,6 +28,14 @@
+ //! free tunnel of the engine and its classifier rule, and the last one that
+ //! goes gives them back.
+ //!
++//! Entries age. Each has an age of four bits that the engine takes down by
++//! one every period of the table, and brings back to its start when a frame
++//! matches the entry; at zero the entry no longer matches. An entry with
++//! the top age never ages: flows added by hand are so. A flow of a flow
++//! table starts with the age below, and the age read back tells the table
++//! whether the flow is in use ([`Engine::l3_flow_stats`]); a flow the
++//! engine let die is made valid again when the table gives it again.
++//!
+ //! Formats are in `l3fe_core.rs`. This file owns the table: it is the only
+ //! writer, and keeps in memory what it wrote.
+ //!
+@@ -49,12 +57,11 @@
+ //!   one;
+ //! - a bucket of the table has 16 ways and its overflow is not used: a
+ //!   seventeenth flow of a bucket stays with the CPU;
+-//! - entries do not age: whoever adds a flow removes it. The table has an
+-//!   age per entry and a period, which the software in service sets to
+-//!   hours; whether a frame that matches an entry refreshes its age is not
+-//!   established. A flow can be given an age that is not the static one and
+-//!   the period can be set, so that it can be watched: the ages read from
+-//!   the table are part of the report.
++//! - the engine counts neither the frames nor the bytes of an entry: a flow
++//!   table learns that a flow is in use, not how much;
++//! - the age of an entry shares its word with those of seven others of its
++//!   bucket, and is written by reading that word and writing it back: an
++//!   age the engine changes in between is set back by one period at most.
+ 
+ use core::fmt;
+ 
+@@ -106,8 +113,9 @@ pub(crate) struct FlowSpec {
+     /// The egress interface is chosen here, from `out`.
+     pub(crate) rewrite: Rewrite,
+     pub(crate) out: Out,
+-    /// Age the entry starts with: [`HL_AGE_STATIC`] unless ageing is being
+-    /// looked at.
++    /// Age the entry starts with: [`HL_AGE_STATIC`] for one that stays
++    /// until it is removed, [`HL_AGE_START`] for one the engine lets die
++    /// when no frame matches it.
+     pub(crate) age: u32,
+ }
+ 
+@@ -140,6 +148,8 @@ struct Flow {
+     interface: Option<usize>,
+     /// Tunnel the flow needs, in either direction.
+     tunnel: Option<u32>,
++    /// Age last read for the statistics.
++    seen_age: u32,
+ }
+ 
+ /// What an egress interface of the driver does.
+@@ -368,7 +378,7 @@ fn l3_init_hash(&self, groups: u32, wide: bool) -> Result {
+             }
+         }
+         self.wr(L3FE_HL_SIZE, if wide { 0 } else { L3FE_HL_SIZE_2048 })?;
+-        self.wr(L3FE_HL_AGE_PERIOD, L3FE_HL_AGE_PERIOD_VALUE)?;
++        self.wr(L3FE_HL_AGE_PERIOD, L3FE_HL_AGE_PERIOD_FLOWS)?;
+ 
+         // A default action is 384 bits whatever the size of the table, and
+         // takes the same words in both halves. The first sends to CPU port
+@@ -593,8 +603,8 @@ pub(crate) fn l3_flow_add(&self, cookie: u64, spec: &FlowSpec) -> Result {
+     }
+ 
+     /// Adds the flow of a flow table under the name `cookie`, or takes it
+-    /// again when the table gives a flow it already gave: one that changed
+-    /// is replaced.
++    /// again when the table gives a flow it already gave: one the engine
++    /// let die is then made valid again, and one that changed is replaced.
+     ///
+     /// With `via` the flow goes through that tunnel, which is one the
+     /// engine already has or takes a free one, and `spec.out` is not read
+@@ -604,7 +614,7 @@ pub(crate) fn l3_flow_set(&self, cookie: u64, spec: &FlowSpec, via: Option<&Via>
+         let asked = (*spec, via.copied());
+         if let Some(pos) = st.flows.iter().position(|f| f.cookie == cookie) {
+             if st.flows[pos].asked == asked {
+-                return Ok(());
++                return self.l3_flow_revive(&mut st, pos);
+             }
+             self.l3_flow_remove(&mut st, pos)?;
+         }
+@@ -647,6 +657,47 @@ fn l3_tunnel_release(&self, st: &mut State, n: u32) {
+         }
+     }
+ 
++    /// Writes an entry: the signature, the action, then the age, which
++    /// makes the entry valid.
++    fn l3_entry_write(
++        &self,
++        wide: bool,
++        hash: &Hash,
++        way: u32,
++        action: &[u32; ACTION_WORDS],
++        start: u32,
++    ) -> Result {
++        let index = hash.bucket * WAYS + way;
++        self.hl_write(HL_MEM_HASH, index, &[hash.signature])?;
++        self.hl_write(HL_MEM_ACTION, index, &action[..6])?;
++        if wide {
++            self.hl_write(HL_MEM_ACTION | HL_SECOND_HALF, index, &action[6..])?;
++        }
++        let mut ages = [0u32; 2];
++        self.hl_read(HL_MEM_AGE, hash.bucket, &mut ages)?;
++        set_age(&mut ages, way, start);
++        self.hl_write(HL_MEM_AGE, hash.bucket, &ages)
++    }
++
++    /// Makes the entry of flow `pos` valid again if the engine let it die,
++    /// by writing it as it was.
++    fn l3_flow_revive(&self, st: &mut State, pos: usize) -> Result {
++        let (hash, way, spec) = {
++            let f = &st.flows[pos];
++            (f.hash, f.way, f.spec)
++        };
++        self.l3_alive()?;
++        let mut ages = [0u32; 2];
++        self.hl_read(HL_MEM_AGE, hash.bucket, &mut ages)?;
++        if age(&ages, way) != 0 {
++            return Ok(());
++        }
++        let action = route_action(st.groups, spec.mask, &spec.rewrite).map_err(|_| EOPNOTSUPP)?;
++        self.l3_entry_write(st.wide, &hash, way, &action, spec.age)?;
++        st.flows[pos].seen_age = spec.age;
++        Ok(())
++    }
++
+     /// Writes the entry of a flow and records it. `tunnel` is the tunnel
+     /// the flow needs.
+     fn l3_flow_insert(
+@@ -731,17 +782,7 @@ fn l3_flow_insert(
+         if let Some((i, what, true)) = &interface {
+             self.tbl_write(L3FE_EGRESS_IF, *i as u32, &what.words())?;
+         }
+-        // The signature, the action, then the age, which makes the entry
+-        // valid.
+-        let index = bucket * WAYS + way;
+-        self.hl_write(HL_MEM_HASH, index, &[hash.signature])?;
+-        self.hl_write(HL_MEM_ACTION, index, &action[..6])?;
+-        if st.wide {
+-            self.hl_write(HL_MEM_ACTION | HL_SECOND_HALF, index, &action[6..])?;
+-        }
+-        self.hl_read(HL_MEM_AGE, bucket, &mut ages)?;
+-        set_age(&mut ages, way, spec.age);
+-        self.hl_write(HL_MEM_AGE, bucket, &ages)?;
++        self.l3_entry_write(st.wide, &hash, way, &action, spec.age)?;
+ 
+         st.ways[bucket as usize] |= 1 << way;
+         let interface = interface.map(|(i, what, _)| {
+@@ -757,6 +798,7 @@ fn l3_flow_insert(
+             way,
+             interface,
+             tunnel,
++            seen_age: spec.age,
+         };
+         // Room was reserved above.
+         st.flows.push_within_capacity(flow).map_err(|_| ENOMEM)
+@@ -788,6 +830,34 @@ fn l3_flow_remove(&self, st: &mut State, pos: usize) -> Result {
+         Ok(())
+     }
+ 
++    /// Tells whether the engine saw frames of the flow added under
++    /// `cookie` since the last call: `Some` with how long ago at most, in
++    /// milliseconds.
++    ///
++    /// The age of the entry is at its start within one period of a frame
++    /// that matched it, and above the age last read when a frame matched
++    /// it since then, whatever the period.
++    pub(crate) fn l3_flow_stats(&self, cookie: u64) -> Result<Option<u32>> {
++        if cookie == 0 {
++            return Err(ENOENT);
++        }
++        let mut st = self.l3.lock();
++        let pos = st.flows.iter().position(|f| f.cookie == cookie).ok_or(ENOENT)?;
++        let (bucket, way, start, seen) = {
++            let f = &st.flows[pos];
++            (f.hash.bucket, f.way, f.spec.age, f.seen_age)
++        };
++        if start == HL_AGE_STATIC {
++            return Ok(None);
++        }
++        self.l3_alive()?;
++        let mut ages = [0u32; 2];
++        self.hl_read(HL_MEM_AGE, bucket, &mut ages)?;
++        let now = age(&ages, way);
++        st.flows[pos].seen_age = now;
++        Ok((now != 0 && (now >= start || now > seen)).then_some(0))
++    }
++
+     /// Removes the flow added under `cookie`, which is not 0.
+     pub(crate) fn l3_flow_del(&self, cookie: u64) -> Result {
+         if cookie == 0 {
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
+index cbd35006d..71d842397 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
+@@ -29,8 +29,10 @@
+ //! `layout wide` is the table of 1024 entries with the layout the driver
+ //! starts with, `layout narrow` the table of 2048 entries with a layout
+ //! that routes and translates nothing. `age` gives an entry another age
+-//! than the static one, 15, and `ageing` sets the period of the table: the
+-//! age the report shows then tells what the hardware does with it.
++//! than the static one, 15: the engine then lets it die when no frame
++//! matches it, and the report shows the age it has. `ageing` sets the
++//! period of the table from a duration, of which one step of an age is an
++//! eighteenth or so.
+ //!
+ //! None of this is needed for the flows of a flow table, which sends the
+ //! frames of the port through the engine while it holds the port and
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/offload.rs b/drivers/net/ethernet/cortina/saturn_ne/offload.rs
+index 6977c139a..c109f2c84 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/offload.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/offload.rs
+@@ -33,11 +33,7 @@
+ //!   recognised by its addresses, protocol and ports alone, and so is a
+ //!   packet taken out of a tunnel, whatever the far end it came from;
+ //! - a tunnel device gives its outer packets a hop limit the rule does not
+-//!   tell: the engine writes [`HOP_LIMIT`];
+-//! - nothing tells the flow table that a flow is in use. A flow carried in
+-//!   hardware therefore expires from the table as an idle one, is removed,
+-//!   and comes back with the next frame the stack routes: a few frames of a
+-//!   long connection go through the CPU at each expiry.
++//!   tell: the engine writes [`HOP_LIMIT`].
+ 
+ use kernel::net::dev::Device;
+ use kernel::net::flow::{Action, Header, Masked, Rule};
+@@ -45,7 +41,7 @@
+ 
+ use crate::l3fe::{FlowSpec, Out, Tunnel, Via};
+ use crate::l3fe_core::{v4, Exit, Rewrite, Tuple, MASK_FLOW};
+-use crate::regs::HL_AGE_STATIC;
++use crate::regs::HL_AGE_START;
+ 
+ /// Hop limit of the outer packets of a tunnel, when the rule gives none:
+ /// the one a tunnel device has unless it is told another.
+@@ -262,8 +258,8 @@ pub(crate) fn spec(dev: &Device, front: u32, rule: &Rule) -> Result<(FlowSpec, O
+             ..Rewrite::to(Exit::Port(front))
+         },
+         out,
+-        // The flow table removes the flows it gave.
+-        age: HL_AGE_STATIC,
++        // The age tells the flow table whether the flow is in use.
++        age: HL_AGE_START,
+     };
+     Ok((spec, via))
+ }
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/port.rs b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+index fedaec105..bcc439bd8 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/port.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+@@ -823,6 +823,13 @@ fn flow_destroy(_dev: &Device, data: &Self::Data, cookie: u64) -> Result {
+         data.ne.l3_flow_del(cookie)
+     }
+ 
++    fn flow_stats(_dev: &Device, data: &Self::Data, cookie: u64) -> Result<flow::Stats> {
++        Ok(flow::Stats {
++            idle_ms: data.ne.l3_flow_stats(cookie)?,
++            ..Default::default()
++        })
++    }
++
+     fn flow_unbind(_dev: &Device, data: &Self::Data) {
+         data.ne.l3_table_unbind();
+     }
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/regs.rs b/drivers/net/ethernet/cortina/saturn_ne/regs.rs
+index 6c894c58d..493bc55b3 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/regs.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/regs.rs
+@@ -200,9 +200,15 @@ pub(crate) const fn l3fe_hl_default_groups(i: usize) -> usize {
+ }
+ /// Period of the ageing of entries, in units of 0xe000 clock cycles.
+ pub(crate) const L3FE_HL_AGE_PERIOD: usize = 0x3e60;
+-/// 30000 seconds of a 250 MHz clock.
+-pub(crate) const L3FE_HL_AGE_PERIOD_VALUE: u32 = (30_000u64 * 250_000_000 / 0xe000) as u32;
+-/// Units in one second of that clock, rounded, and the largest period.
++/// The period the driver runs the table with. With it the age of an entry
++/// no frame matches was seen to go down by three in ten seconds: an idle
++/// entry that starts at [`HL_AGE_START`] dies after some 45 seconds, later
++/// than a flow table gives up an idle flow.
++pub(crate) const L3FE_HL_AGE_PERIOD_FLOWS: u32 = 0x4_0000;
++/// Units in one second of a 250 MHz clock, rounded, and the largest period.
++/// The software in service sets the period from a duration this way; the
++/// age of an entry then goes down by one every eighteenth of that duration
++/// or so.
+ pub(crate) const L3FE_HL_AGE_PERIOD_SECOND: u32 = 4360;
+ pub(crate) const L3FE_HL_AGE_PERIOD_MAX: u32 = mask(29, 0);
+ /// Access to the memories of the table: the memory, the half of a wide
+@@ -218,7 +224,8 @@ pub(crate) const fn l3fe_hl_default_groups(i: usize) -> usize {
+ /// age of zero makes the entry invalid; 15 never ages.
+ pub(crate) const HL_MEM_AGE: u32 = 0x6000;
+ pub(crate) const HL_AGE_STATIC: u32 = 15;
+-/// Age the software in service gives an entry that is meant to age.
++/// Age of an entry that is meant to age: the one it starts with, and the
++/// one the engine gives it back when a frame matches it.
+ pub(crate) const HL_AGE_START: u32 = 14;
+ pub(crate) const HL_SECOND_HALF: u32 = bit(10);
+ /// Clears the memories; the two bits read back as zero when done.

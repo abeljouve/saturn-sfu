@@ -1,0 +1,57 @@
+From c7c4e69d855f60ce6d65f338760bd7452404aa17 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 00:16:24 +0100
+Subject: [PATCH 38/47] ip6_tunnel: describe IPv4 over IPv6 in the forward path
+
+ip6_tnl_fill_forward_path() only resolves the path of an IPv6 packet, and
+names IPv6 as the inner protocol whatever the tunnel carries. A tunnel
+device also carries IPv4 (ipip6, or any), which is what a DS-Lite B4 does
+with all its IPv4 traffic.
+
+Take the inner protocol from the ethertype of the packet, and refuse a
+packet the tunnel is not configured to carry, as the transmit path of the
+device does.
+
+---
+ net/ipv6/ip6_tunnel.c | 19 +++++++++++++++++--
+ 1 file changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/net/ipv6/ip6_tunnel.c b/net/ipv6/ip6_tunnel.c
+index 64a184bca..b05e92cf1 100644
+--- a/net/ipv6/ip6_tunnel.c
++++ b/net/ipv6/ip6_tunnel.c
+@@ -1842,9 +1842,24 @@ static int ip6_tnl_fill_forward_path(struct net_device_path_ctx *ctx,
+ 	struct ip6_tnl *t = netdev_priv(ctx->dev);
+ 	struct dst_entry *dst;
+ 	struct flowi6 fl6;
++	u8 inner_proto;
++	u8 tproto;
+ 	int err;
+ 
+-	if (ctx->ether_type != cpu_to_be16(ETH_P_IPV6))
++	switch (ctx->ether_type) {
++	case htons(ETH_P_IP):
++		inner_proto = IPPROTO_IPIP;
++		break;
++	case htons(ETH_P_IPV6):
++		inner_proto = IPPROTO_IPV6;
++		break;
++	default:
++		return -EOPNOTSUPP;
++	}
++
++	/* The tunnel may be restricted to one of the two inner protocols. */
++	tproto = READ_ONCE(t->parms.proto);
++	if (tproto != inner_proto && tproto != 0)
+ 		return -EOPNOTSUPP;
+ 
+ 	if (t->parms.flags & (IP6_TNL_F_USE_ORIG_TCLASS |
+@@ -1867,7 +1882,7 @@ static int ip6_tnl_fill_forward_path(struct net_device_path_ctx *ctx,
+ 		path->type = DEV_PATH_TUN;
+ 		path->tun.src_v6 = fl6.saddr;
+ 		path->tun.dst_v6 = fl6.daddr;
+-		path->tun.inner_proto = IPPROTO_IPV6;
++		path->tun.inner_proto = inner_proto;
+ 		path->tun.encap_proto = AF_INET6;
+ 		path->tun.dst = dst;
+ 		path->dev = ctx->dev;

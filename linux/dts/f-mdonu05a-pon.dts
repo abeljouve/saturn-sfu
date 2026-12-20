@@ -19,11 +19,13 @@
  *
  *	cortina,serdes-epon = <offset value  offset value ...>;
  *
- * (offsets in the register page of the PON serdes, below 0x200, written in
- * order), or as the firmware file cortina/ca8271a-pon-epon-10g-1g.bin
- * holding the same pairs as little-endian 32-bit words. The driver refuses a
- * list that touches a test mode, an override or the stage of the serdes
- * that drives the burst-enable line.
+ * (offsets in the register page of the PON serdes, written in order: the
+ * analog registers below 0x200 and the control registers up to 0x234), or as
+ * the firmware file cortina/ca8271a-pon-epon-10g-1g.bin holding the same
+ * pairs as little-endian 32-bit words. The driver refuses a list that
+ * touches a test mode, an override or the stage of the serdes that drives
+ * the burst-enable line. Without the lane enables (0x20c) and the receiver
+ * control (0x208) the serdes gives no clock and the port does not come up.
  */
 /dts-v1/;
 

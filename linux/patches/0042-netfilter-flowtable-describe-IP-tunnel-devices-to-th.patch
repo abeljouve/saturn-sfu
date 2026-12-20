@@ -1,0 +1,224 @@
+From 112c13596b12785044a0148699ef29f69e2d5259 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 00:41:39 +0100
+Subject: [PATCH 42/47] netfilter: flowtable: describe IP tunnel devices to the
+ hardware
+
+A flow that goes through an IP tunnel device (IPIP, IP6IP6, IPv4 over
+IPv6) is carried by the flow table but never offered to the hardware: the
+rules built for a driver say nothing of the tunnel, so such flows are
+left out.
+
+Describe the tunnel in both rules instead:
+
+- the rule of the direction that comes out of the tunnel matches the inner
+  packet, as before, and gives the outer header as the encapsulation
+  control and address keys. It starts with FLOW_ACTION_TUNNEL_DECAP;
+- the rule of the direction that goes into the tunnel has
+  FLOW_ACTION_TUNNEL_ENCAP with the outer addresses in an ip_tunnel_info
+  that has neither key, nor transport ports, nor options, which is how an
+  IP-in-IP encapsulation reads there. The VLAN it pushes and the device it
+  redirects to are those of the outer packet.
+
+A driver that refuses the actions it does not know refuses these rules,
+and the flow stays with the software path as it does today.
+
+---
+ include/net/netfilter/nf_flow_table.h |   3 +
+ net/netfilter/nf_flow_table_offload.c | 106 ++++++++++++++++++++++----
+ 2 files changed, 96 insertions(+), 13 deletions(-)
+
+diff --git a/include/net/netfilter/nf_flow_table.h b/include/net/netfilter/nf_flow_table.h
+index 5b22d31cb..5944726d3 100644
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -16,6 +16,7 @@
+ struct nf_flowtable;
+ struct nf_flow_rule;
+ struct flow_offload;
++struct ip_tunnel_info;
+ enum flow_offload_tuple_dir;
+ 
+ struct nf_flow_key {
+@@ -47,6 +48,8 @@ struct nf_flow_match {
+ struct nf_flow_rule {
+ 	struct nf_flow_match	match;
+ 	struct flow_rule	*rule;
++	/* What FLOW_ACTION_TUNNEL_ENCAP points to for an IP tunnel device. */
++	struct ip_tunnel_info	*tun_info;
+ };
+ 
+ struct nf_flowtable_type {
+diff --git a/net/netfilter/nf_flow_table_offload.c b/net/netfilter/nf_flow_table_offload.c
+index 0fe1fccf4..697763425 100644
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -81,6 +81,40 @@ static void nf_flow_rule_lwt_match(struct nf_flow_match *match,
+ 	match->dissector.used_keys |= enc_keys;
+ }
+ 
++/* The outer header of the packets that come out of an IP tunnel device, as
++ * the encapsulation keys; the other keys are those of the inner packet.
++ */
++static void nf_flow_rule_tun_match(struct nf_flow_match *match,
++				   const struct flow_offload_tunnel *tun)
++{
++	struct nf_flow_key *mask = &match->mask;
++	struct nf_flow_key *key = &match->key;
++
++	NF_FLOW_DISSECTOR(match, FLOW_DISSECTOR_KEY_ENC_CONTROL, enc_control);
++	mask->enc_control.addr_type = 0xffff;
++	match->dissector.used_keys |= BIT_ULL(FLOW_DISSECTOR_KEY_ENC_CONTROL);
++
++	if (tun->encap_proto == AF_INET6) {
++		NF_FLOW_DISSECTOR(match, FLOW_DISSECTOR_KEY_ENC_IPV6_ADDRS,
++				  enc_ipv6);
++		key->enc_control.addr_type = FLOW_DISSECTOR_KEY_IPV6_ADDRS;
++		key->enc_ipv6.src = tun->src_v6;
++		key->enc_ipv6.dst = tun->dst_v6;
++		memset(&mask->enc_ipv6, 0xff, sizeof(mask->enc_ipv6));
++		match->dissector.used_keys |=
++			BIT_ULL(FLOW_DISSECTOR_KEY_ENC_IPV6_ADDRS);
++	} else {
++		NF_FLOW_DISSECTOR(match, FLOW_DISSECTOR_KEY_ENC_IPV4_ADDRS,
++				  enc_ipv4);
++		key->enc_control.addr_type = FLOW_DISSECTOR_KEY_IPV4_ADDRS;
++		key->enc_ipv4.src = tun->src_v4.s_addr;
++		key->enc_ipv4.dst = tun->dst_v4.s_addr;
++		memset(&mask->enc_ipv4, 0xff, sizeof(mask->enc_ipv4));
++		match->dissector.used_keys |=
++			BIT_ULL(FLOW_DISSECTOR_KEY_ENC_IPV4_ADDRS);
++	}
++}
++
+ static void nf_flow_rule_vlan_match(struct flow_dissector_key_vlan *key,
+ 				    struct flow_dissector_key_vlan *mask,
+ 				    u16 vlan_id, __be16 proto)
+@@ -113,6 +147,9 @@ static int nf_flow_rule_match(struct nf_flow_match *match,
+ 		nf_flow_rule_lwt_match(match, tun_info);
+ 	}
+ 
++	if (tuple->tun_num)
++		nf_flow_rule_tun_match(match, &tuple->tun);
++
+ 	if (tuple->xmit_type == FLOW_OFFLOAD_XMIT_TC)
+ 		key->meta.ingress_ifindex = tuple->tc.iifidx;
+ 	else
+@@ -627,14 +664,56 @@ static int flow_offload_redirect(struct net *net,
+ 	return 0;
+ }
+ 
++/* The packets of the flow go into an IP tunnel device: the outer header is
++ * given as the tunnel of an encapsulation without key nor transport ports,
++ * and the redirection that follows names the device the outer packets
++ * leave through.
++ */
++static int flow_offload_encap_ip_tunnel(const struct flow_offload_tunnel *tun,
++					struct nf_flow_rule *flow_rule)
++{
++	struct flow_action_entry *entry;
++	struct ip_tunnel_info *info;
++
++	info = kzalloc_obj(*info);
++	if (!info)
++		return -ENOMEM;
++
++	info->mode = IP_TUNNEL_INFO_TX;
++	if (tun->encap_proto == AF_INET6) {
++		info->mode |= IP_TUNNEL_INFO_IPV6;
++		info->key.u.ipv6.src = tun->dst_v6;
++		info->key.u.ipv6.dst = tun->src_v6;
++	} else {
++		info->key.u.ipv4.src = tun->dst_v4.s_addr;
++		info->key.u.ipv4.dst = tun->src_v4.s_addr;
++	}
++
++	entry = flow_action_entry_next(flow_rule);
++	if (!entry) {
++		kfree(info);
++		return -E2BIG;
++	}
++	entry->id = FLOW_ACTION_TUNNEL_ENCAP;
++	entry->tunnel = info;
++	flow_rule->tun_info = info;
++
++	return 0;
++}
++
+ static int flow_offload_encap_tunnel(const struct flow_offload *flow,
+ 				     enum flow_offload_tuple_dir dir,
+ 				     struct nf_flow_rule *flow_rule)
+ {
+-	const struct flow_offload_tuple *this_tuple;
++	const struct flow_offload_tuple *this_tuple, *other_tuple;
+ 	struct flow_action_entry *entry;
+ 	struct dst_entry *dst;
+ 
++	other_tuple = &flow->tuplehash[!dir].tuple;
++	if (other_tuple->tun_num)
++		return flow_offload_encap_ip_tunnel(&other_tuple->tun,
++						    flow_rule);
++
+ 	this_tuple = &flow->tuplehash[dir].tuple;
+ 	if (this_tuple->xmit_type == FLOW_OFFLOAD_XMIT_DIRECT)
+ 		return 0;
+@@ -664,6 +743,17 @@ static int flow_offload_decap_tunnel(const struct flow_offload *flow,
+ 	struct flow_action_entry *entry;
+ 	struct dst_entry *dst;
+ 
++	/* The packets of the flow come out of an IP tunnel device, whose
++	 * outer header the encapsulation keys of the match describe.
++	 */
++	if (flow->tuplehash[dir].tuple.tun_num) {
++		entry = flow_action_entry_next(flow_rule);
++		if (!entry)
++			return -E2BIG;
++		entry->id = FLOW_ACTION_TUNNEL_DECAP;
++		return 0;
++	}
++
+ 	other_tuple = &flow->tuplehash[!dir].tuple;
+ 	if (other_tuple->xmit_type == FLOW_OFFLOAD_XMIT_DIRECT)
+ 		return 0;
+@@ -839,6 +929,7 @@ nf_flow_offload_rule_alloc(struct net *net,
+ 	return flow_rule;
+ 
+ err_flow_match:
++	kfree(flow_rule->tun_info);
+ 	kfree(flow_rule->rule);
+ err_flow_rule:
+ 	kfree(flow_rule);
+@@ -858,6 +949,7 @@ static void __nf_flow_offload_destroy(struct nf_flow_rule *flow_rule)
+ 
+ 		dev_put(entry->dev);
+ 	}
++	kfree(flow_rule->tun_info);
+ 	kfree(flow_rule->rule);
+ 	kfree(flow_rule);
+ }
+@@ -1107,15 +1199,6 @@ nf_flow_offload_work_alloc(struct nf_flowtable *flowtable,
+ 	return offload;
+ }
+ 
+-static bool nf_flow_offload_unsupported(struct flow_offload *flow)
+-{
+-	if (flow->tuplehash[FLOW_OFFLOAD_DIR_ORIGINAL].tuple.tun_num ||
+-	    flow->tuplehash[FLOW_OFFLOAD_DIR_REPLY].tuple.tun_num)
+-		return true;
+-
+-	return false;
+-}
+-
+ void nf_flow_offload_refresh(struct nf_flowtable *flowtable,
+ 			     struct flow_offload *flow)
+ {
+@@ -1131,9 +1214,6 @@ void nf_flow_offload_refresh(struct nf_flowtable *flowtable,
+ void nf_flow_offload_add(struct nf_flowtable *flowtable,
+ 			 struct flow_offload *flow)
+ {
+-	if (nf_flow_offload_unsupported(flow))
+-		return;
+-
+ 	set_bit(NF_FLOW_HW, &flow->flags);
+ 	nf_flow_offload_refresh(flowtable, flow);
+ }

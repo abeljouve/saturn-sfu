@@ -1,7 +1,7 @@
 From 464daa7037fef7d0c5a9d1bc10c455cb1c963456 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Tue, 8 Dec 2026 02:10:23 +0100
-Subject: [PATCH 04/37] irqchip: add Cortina Access Saturn SFU interrupt
+Subject: [PATCH 04/47] irqchip: add Cortina Access Saturn SFU interrupt
  aggregator
 
 Add the two-register (status, mask) interrupt aggregator (cortina,per-ictl)

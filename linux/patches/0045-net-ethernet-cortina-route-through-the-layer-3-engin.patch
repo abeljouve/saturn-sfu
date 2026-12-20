@@ -1,0 +1,216 @@
+From c66302809d15d72a312d88dbe422529985a96579 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 00:45:27 +0100
+Subject: [PATCH 45/47] net: ethernet: cortina: route through the layer-3
+ engine for a flow table
+
+The frames of the front port only go through the layer-3 engine once the
+l3fe file of the driver, or the l3_path parameter, says so: a flow table
+that offloads to the port has its flows refused until then.
+
+Send them through the engine when the first flow table takes the port,
+and straight to the CPU port again when the last one lets go of it, with
+the flows it gave removed. A port the engine cannot serve, or an engine
+that is not available, refuses the table. What is asked by hand still
+holds: "path l3" keeps the frames in the engine when the table goes, and
+"path cpu" takes them out while a table holds the port, its flows being
+refused meanwhile.
+
+---
+ .../net/ethernet/cortina/saturn_ne/l3fe.rs    | 69 ++++++++++++++++---
+ .../ethernet/cortina/saturn_ne/l3fe_ctl.rs    |  6 +-
+ .../net/ethernet/cortina/saturn_ne/port.rs    | 14 +++-
+ .../ethernet/cortina/saturn_ne/saturn_ne.rs   |  6 +-
+ 4 files changed, 79 insertions(+), 16 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+index fb1191217..ec79410be 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+@@ -18,8 +18,10 @@
+ //! it goes to the CPU as it came, still in its tunnel.
+ //!
+ //! [`Engine::l3_init`] programs the engine from its reset state. Nothing
+-//! reaches it until [`Engine::l3_set_path`] makes the layer-2 engine send it
+-//! the frames of the front port, which can be undone at any time.
++//! reaches it until the layer-2 engine sends it the frames of the front
++//! port, which can be undone at any time: a flow table that takes the port
++//! does it ([`Engine::l3_table_bind`]) and the last one that goes undoes it,
++//! and so does [`Engine::l3_set_path`] for whoever routes by hand.
+ //!
+ //! A flow of a flow table that goes through an IPv4-in-IPv6 tunnel brings
+ //! the tunnel with it: the first such flow, of either direction, takes a
+@@ -181,6 +183,10 @@ pub(crate) struct State {
+     ready: bool,
+     /// The frames of the front port go through it.
+     path: bool,
++    /// They were asked to by hand, and not only by a flow table.
++    path_asked: bool,
++    /// Flow tables that hold the front port.
++    tables: u32,
+     /// Groups the actions of the entries are made of.
+     groups: u32,
+     /// 1024 entries with actions of 384 bits, instead of 2048 of 192.
+@@ -201,6 +207,8 @@ pub(crate) const fn new() -> Self {
+         Self {
+             ready: false,
+             path: false,
++            path_asked: false,
++            tables: 0,
+             groups: GROUPS_ROUTE,
+             wide: true,
+             ways: [0; BUCKETS],
+@@ -406,10 +414,7 @@ fn l3_init_hash(&self, groups: u32, wide: bool) -> Result {
+ 
+     // ---- Path ----
+ 
+-    /// Sends the frames of the front port through the layer-3 engine, or
+-    /// straight to the CPU port again. Flows stay in the table either way.
+-    pub(crate) fn l3_set_path(&self, on: bool) -> Result {
+-        let mut st = self.l3.lock();
++    fn l3_path_write(&self, st: &mut State, on: bool) -> Result {
+         if on {
+             if !st.ready {
+                 return Err(ENODEV);
+@@ -421,6 +426,47 @@ pub(crate) fn l3_set_path(&self, on: bool) -> Result {
+         Ok(())
+     }
+ 
++    /// Sends the frames of the front port through the layer-3 engine, or
++    /// straight to the CPU port again, whatever flow tables hold the port.
++    /// Flows stay in the table either way.
++    pub(crate) fn l3_set_path(&self, on: bool) -> Result {
++        let mut st = self.l3.lock();
++        self.l3_path_write(&mut st, on)?;
++        st.path_asked = on;
++        Ok(())
++    }
++
++    /// A flow table takes the front port: its frames go through the
++    /// layer-3 engine from the first table on.
++    pub(crate) fn l3_table_bind(&self) -> Result {
++        let mut st = self.l3.lock();
++        if st.tables == 0 && !st.path {
++            self.l3_path_write(&mut st, true)?;
++        }
++        st.tables += 1;
++        Ok(())
++    }
++
++    /// A flow table lets go of the front port. With the last one go the
++    /// flows that were added under a name, and the frames of the port go
++    /// straight to the CPU port again unless they were sent through the
++    /// engine by hand.
++    pub(crate) fn l3_table_unbind(&self) {
++        let mut st = self.l3.lock();
++        st.tables = st.tables.saturating_sub(1);
++        if st.tables != 0 {
++            return;
++        }
++        if let Err(e) = self.l3_flush_locked(&mut st, false) {
++            pr_warn!("flows of the flow table left in the layer-3 engine ({:?})\n", e);
++        }
++        if st.path && !st.path_asked {
++            if let Err(e) = self.l3_path_write(&mut st, false) {
++                pr_warn!("frames still go through the layer-3 engine ({:?})\n", e);
++            }
++        }
++    }
++
+     /// Egress interface of tunnel `n`: the VLAN of the outer frame, and the
+     /// port when the actions do not name it.
+     fn l3_write_tunnel_if(&self, st: &State, n: u32) -> Result {
+@@ -769,8 +815,12 @@ pub(crate) fn l3_path(&self) -> bool {
+     /// a name: the flows of a flow table, not those added by hand.
+     pub(crate) fn l3_flush(&self, all: bool) -> Result {
+         let mut st = self.l3.lock();
++        self.l3_flush_locked(&mut st, all)
++    }
++
++    fn l3_flush_locked(&self, st: &mut State, all: bool) -> Result {
+         while let Some(pos) = st.flows.iter().rposition(|f| all || f.cookie != 0) {
+-            self.l3_flow_remove(&mut st, pos)?;
++            self.l3_flow_remove(st, pos)?;
+         }
+         Ok(())
+     }
+@@ -782,9 +832,10 @@ pub(crate) fn l3_show(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         let st = self.l3.lock();
+         writeln!(
+             f,
+-            "engine {}, path {}",
++            "engine {}, path {}, flow tables {}",
+             if st.ready { "ready" } else { "unavailable" },
+-            if st.path { "l3" } else { "cpu" }
++            if st.path { "l3" } else { "cpu" },
++            st.tables
+         )?;
+         writeln!(
+             f,
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
+index e015478fe..cbd35006d 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
+@@ -32,8 +32,10 @@
+ //! than the static one, 15, and `ageing` sets the period of the table: the
+ //! age the report shows then tells what the hardware does with it.
+ //!
+-//! A flow table brings the tunnels its flows go through; a tunnel set here
+-//! stays until `tunnel <n> off`.
++//! None of this is needed for the flows of a flow table, which sends the
++//! frames of the port through the engine while it holds the port and
++//! brings the tunnels its flows go through. `path` overrides it either
++//! way, and a tunnel set here stays until `tunnel <n> off`.
+ 
+ use kernel::prelude::*;
+ 
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/port.rs b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+index d6fff8009..fedaec105 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/port.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+@@ -800,9 +800,17 @@ fn stat(data: &Self::Data, index: usize) -> u64 {
+     }
+ }
+ 
+-/// Flows of a flow table bound to the device, routed by the layer-3 engine
+-/// while the frames of the port go through it.
++/// Flows of a flow table bound to the device, routed by the layer-3 engine:
++/// the frames of the port go through it for as long as a table holds the
++/// port.
+ impl flow::Offload for Port {
++    fn flow_bind(_dev: &Device, data: &Self::Data) -> Result {
++        if data.ne.l3_port() != Some((data.port, data.cpu)) {
++            return Err(EOPNOTSUPP);
++        }
++        data.ne.l3_table_bind()
++    }
++
+     fn flow_replace(dev: &Device, data: &Self::Data, cookie: u64, rule: &Rule) -> Result {
+         if data.ne.l3_port() != Some((data.port, data.cpu)) || !data.ne.l3_path() {
+             return Err(EOPNOTSUPP);
+@@ -816,7 +824,7 @@ fn flow_destroy(_dev: &Device, data: &Self::Data, cookie: u64) -> Result {
+     }
+ 
+     fn flow_unbind(_dev: &Device, data: &Self::Data) {
+-        let _ = data.ne.l3_flush(false);
++        data.ne.l3_table_unbind();
+     }
+ }
+ 
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+index d07643b6b..4abcd3051 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+@@ -27,8 +27,10 @@
+ //!
+ //! The layer-3 engine of the SoC can route between the VLANs of one front
+ //! port without the CPU: see `l3fe.rs`. It is programmed at probe and left
+-//! out of the path of every frame; `l3_path=1` on the command line of the
+-//! kernel, or the `l3fe` file of the driver in debugfs, puts it in.
++//! out of the path of every frame. A flow table that offloads to the port
++//! puts it in for as long as it holds the port; `l3_path=1` on the command
++//! line of the kernel, or the `l3fe` file of the driver in debugfs, does so
++//! for whoever routes by hand.
+ //!
+ //! The register descriptions this driver follows are those of the open
+ //! CA8271A register map; the frame formats on the CPU side (receive
