@@ -66,6 +66,13 @@ test = false
 bench = false
 
 [[bin]]
+name = "memwin"
+path = "src/bin/memwin.rs"
+required-features = ["bare"]
+test = false
+bench = false
+
+[[bin]]
 name = "sfu-probe"
 path = "src/bin/sfu-probe.rs"
 required-features = ["user"]

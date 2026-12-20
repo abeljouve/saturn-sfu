@@ -1,0 +1,125 @@
+memwin
+code (instruction set of the vendor firmware required): 7444 words
+  MIPS I     7381
+  MIPS IV/32 26
+  CP0        37
+    MIPS I     addiu          1556
+    MIPS I     addu           256
+    MIPS I     and            38
+    MIPS I     andi           318
+    MIPS I     b              3
+    MIPS I     beq            188
+    MIPS I     bltz           4
+    MIPS I     bne            626
+    MIPS I     divu           8
+    MIPS I     j              83
+    MIPS I     jal            187
+    MIPS I     jr             37
+    MIPS I     lbu            213
+    MIPS I     lhu            1
+    MIPS I     lui            578
+    MIPS I     lw             691
+    MIPS I     lwl            3
+    MIPS I     lwr            3
+    MIPS I     mfhi           9
+    MIPS I     mflo           9
+    MIPS I     mthi           1
+    MIPS I     mtlo           1
+    MIPS I     multu          1
+    MIPS I     nop            548
+    MIPS I     nor            4
+    MIPS I     or             471
+    MIPS I     ori            488
+    MIPS I     sb             16
+    MIPS I     sh             2
+    MIPS I     sll            56
+    MIPS I     sllv           13
+    MIPS I     slt            3
+    MIPS I     sltiu          37
+    MIPS I     sltu           224
+    MIPS I     srl            62
+    MIPS I     srlv           5
+    MIPS I     subu           27
+    MIPS I     sw             581
+    MIPS I     xor            24
+    MIPS I     xori           6
+    MIPS IV/32 movn           16
+    MIPS IV/32 movz           10
+    CP0        mfc0           12
+    CP0        mtc0           25
+.isaprobe (instructions under test, not checked): 294 words
+  MIPS I     241
+  MIPS II    8
+  MIPS IV/32 3
+  MIPS32     8
+  MIPS32r2   14
+  CP0        11
+  Lexra      6
+  FPU        1
+  unknown    2
+    MIPS I     addiu          26
+    MIPS I     addu           12
+    MIPS I     and            1
+    MIPS I     andi           1
+    MIPS I     bne            3
+    MIPS I     break          1
+    MIPS I     jalr           1
+    MIPS I     jr             49
+    MIPS I     lui            2
+    MIPS I     lw             1
+    MIPS I     lwl            1
+    MIPS I     lwr            1
+    MIPS I     mflo           6
+    MIPS I     mthi           4
+    MIPS I     mtlo           4
+    MIPS I     mult           2
+    MIPS I     nop            120
+    MIPS I     ori            3
+    MIPS I     sll            2
+    MIPS I     syscall        1
+    MIPS II    beql           1
+    MIPS II    bnel           1
+    MIPS II    ll             1
+    MIPS II    sc             1
+    MIPS II    sync           1
+    MIPS II    teq            1
+    MIPS II    teqi           1
+    MIPS II    tne            1
+    MIPS IV/32 movn           1
+    MIPS IV/32 movz           1
+    MIPS IV/32 pref           1
+    MIPS32     cache          1
+    MIPS32     clo            1
+    MIPS32     clz            1
+    MIPS32     madd           1
+    MIPS32     maddu          1
+    MIPS32     msub           1
+    MIPS32     msubu          1
+    MIPS32     mul            1
+    MIPS32r2   di             1
+    MIPS32r2   ext            1
+    MIPS32r2   ins            1
+    MIPS32r2   jr.hb          1
+    MIPS32r2   rdhwr          4
+    MIPS32r2   rotr           1
+    MIPS32r2   rotrv          1
+    MIPS32r2   seb            1
+    MIPS32r2   seh            1
+    MIPS32r2   synci          1
+    MIPS32r2   wsbh           1
+    CP0        mfc0           3
+    CP0        mtc0           5
+    CP0        rfe            1
+    CP0        tlbr           1
+    CP0        tlbwi          1
+    Lexra      mflxc0         2
+    Lexra      radiax.absr    1
+    Lexra      radiax.cls     1
+    Lexra      radiax.max     1
+    Lexra      radiax.min     1
+    FPU        cop1           1
+    unknown    op?            2
+instruction-set check: PASS
+store census: 40 stores through a constant address, 559 through a computed one
+I/O addresses formed by the code (loads, arguments of the checked write helpers): b2224158 b2224160
+store census: PASS

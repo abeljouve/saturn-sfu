@@ -22,7 +22,7 @@ cargo_target bare
 cargo_target user
 elf="$here/onboard/target/mipsel-taroko-none/release"
 objcopy=$(command -v llvm-objcopy || command -v rust-objcopy)
-for b in hello cpuinfo isaprobe dump wdt; do
+for b in hello cpuinfo isaprobe dump wdt memwin; do
     "$objcopy" -O binary "$elf/$b" "$out/$b.bin"
 done
 cp "$elf/sfu-probe" "$out/sfu-probe"
@@ -34,7 +34,7 @@ printf '\001\020\000\000' | dd of="$out/sfu-probe" bs=1 seek=36 conv=notrunc 2>/
 cargo build --release -p sfu-payload-host
 host="$here/target/release/sfu-payload"
 "$host" isa --out "$here/histograms" \
-    "$elf/hello" "$elf/cpuinfo" "$elf/isaprobe" "$elf/dump" "$elf/wdt" "$elf/sfu-probe" >/dev/null
+    "$elf/hello" "$elf/cpuinfo" "$elf/isaprobe" "$elf/dump" "$elf/wdt" "$elf/memwin" "$elf/sfu-probe" >/dev/null
 
 cargo test --release -p sfu-payload-common -p sfu-payload-host
 SFU_HIST_DIR="$here/histograms" cargo test --release -p taroko-sim

@@ -194,9 +194,16 @@ fn netdump(args: &[String]) -> Result<bool, String> {
     Ok(b.ended && b.parts.values().all(|p| p.complete()))
 }
 
-/// Load address of each bare-metal payload, by file name.
-const LOAD: [(&str, u32); 5] =
-    [("hello", 0xa200_0000), ("cpuinfo", 0xa201_0000), ("isaprobe", 0xa202_0000), ("dump", 0xa203_0000), ("wdt", 0xa204_0000)];
+/// Load address of each bare-metal payload, by file name (`memwin` shares
+/// the slot of `hello`).
+const LOAD: [(&str, u32); 6] = [
+    ("hello", 0xa200_0000),
+    ("cpuinfo", 0xa201_0000),
+    ("isaprobe", 0xa202_0000),
+    ("dump", 0xa203_0000),
+    ("wdt", 0xa204_0000),
+    ("memwin", 0xa200_0000),
+];
 
 fn info(args: &[String]) -> Result<bool, String> {
     if args.is_empty() {

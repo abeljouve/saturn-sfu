@@ -17,6 +17,7 @@ or to the one-time-programmable memory (OTP): see [What the programs write](#wha
 | `cpuinfo` | U-Boot `go` | Coprocessor 0 and Lexra registers, exception model, Count rate, TLB size, cache sizes, SoC registers |
 | `dump` | U-Boot `go` | Memory ranges (boot ROM, OTP, SRAM, registers, RAM) over the console, in checked lines |
 | `wdt` | U-Boot `go` | State of the external watchdog input (GPIO3); optionally measures its reset delay (resets the board) |
+| `memwin` | U-Boot `go` | Physical memory from `0x20000000` through one TLB entry: which windows return the DDR, which address bits they change, which reads fault; optionally writes one DDR word to check the aliases |
 | `sfu-probe` | Linux shell | The same probes from user space, plus SFP EEPROMs and a network backup of the flash partitions |
 | `sfu-payload` | host | Sends payloads (XMODEM), captures the console, decodes dumps, receives the flash backup, checks images |
 
@@ -48,7 +49,8 @@ The image for `--qemu` only needs `qemu-user`, for instance
 named with `QEMU_IMAGE`.
 
 `out/` then holds `hello.bin`, `cpuinfo.bin`, `isaprobe.bin`, `dump.bin`,
-`wdt.bin` (raw images for `go`) and `sfu-probe` (static ELF for Linux).
+`wdt.bin`, `memwin.bin` (raw images for `go`) and `sfu-probe` (static ELF for
+Linux).
 `sfu-payload info out/*` prints the size, CRC-32 and SHA-256 of each image, and the
 U-Boot `crc32` command that checks it once loaded.
 
@@ -70,7 +72,7 @@ command runs a static census of stores (below).
 
 | Address (KSEG1) | Size | Use |
 | --- | --- | --- |
-| `0xa2000000` | 64 KiB | `hello` |
+| `0xa2000000` | 64 KiB | `hello` or `memwin` |
 | `0xa2010000` | 64 KiB | `cpuinfo` |
 | `0xa2020000` | 64 KiB | `isaprobe` |
 | `0xa2030000` | 64 KiB | `dump` |
@@ -78,8 +80,9 @@ command runs a static census of stores (below).
 | `0x82100000` (KSEG0) | 1 MiB | scratch (cache and timing probes) |
 | `0x80000000` | 512 bytes | RAM exception vectors, saved and restored |
 
-Each program is linked at its own slot, so all five can be loaded once and
-started in any order. They are loaded and run through KSEG1 (uncached): what
+Each program is linked at its own slot, except `memwin`, which uses the slot
+of `hello`: `hello`, `cpuinfo`, `isaprobe`, `dump` and `wdt` can be loaded
+once and started in any order, and `memwin` replaces `hello` when loaded. They are loaded and run through KSEG1 (uncached): what
 the loader wrote is what the CPU fetches, without any cache maintenance.
 Always load them at these KSEG1 addresses, never at the KSEG0 aliases.
 
@@ -127,8 +130,9 @@ log.
 | 8 | `go a2030000 sram` | 65 s | Boot SRAM, 256 KiB, where the second boot stage ran |
 | 9 | `loadx a2040000`, send `wdt.bin`, `go a2040000` | 4 s | GPIO3 and watchdog registers, read only |
 | 10 | `spi_nand probe`, `spi_nand read 83000000 0 400000`, `crc32 83000000 400000`, `go a2030000 83000000 400000` | 3 min at 921600 baud, 18 min at 115200 | The first 4 MiB of flash (boot loaders), copied to RAM by U-Boot then dumped; add `baud=921600` if the serial adapter supports it |
-| 11 | `go a2040000 kick 10` | 12 s | One dot per second, `no reset while toggling; GPIO3 restored` |
-| 12 | `go a2040000 bite reset` | 3 s | **Resets the board.** `t=0`, `t=20`... then the boot ROM banner: the last `t=` value is the reset delay |
+| 11 | `loadx a2000000`, send `memwin.bin`, `go a2000000`, then `go a2000000 write` | 10 s | Self-test of the TLB mapping, one line per point, a summary; with `write`, the alias and high window tests; `read back equal`, rc = 0x0 |
+| 12 | `go a2040000 kick 10` | 12 s | One dot per second, `no reset while toggling; GPIO3 restored` |
+| 13 | `go a2040000 bite reset` | 3 s | **Resets the board.** `t=0`, `t=20`... then the boot ROM banner: the last `t=` value is the reset delay |
 
 Then, on the host:
 
@@ -156,6 +160,60 @@ Notes:
 - `wdt bite` and `wdt float` require the word `reset` on the command line.
   `float` releases GPIO3 after arming it, which tells whether the watchdog
   stays disabled when its input floats.
+- `memwin` options, values in hexadecimal: `from=` (default `20000000`, at
+  least that), `to=` (inclusive, default `3fffffff`, at most `7fffffff`),
+  `step=` (default `1000000`), `off=` (added to each point), `words=` (1 to 8,
+  default 4), `write`, `at=` (the DDR word of the write tests, default
+  `6000000`, accepted from `2200000` to `dffffff`), `high=` (window of the
+  second write test, default `30000000`), `nohigh`. Without `write` nothing
+  is written outside the TLB, the vectors and the program's own slot.
+
+### Reading the output of `memwin`
+
+The DDR is 256 MiB at physical `0` to `0x0fffffff`. `memwin` borrows TLB
+entry 63 and maps one 4 KiB page at a time at a user address that no other
+entry uses (`7f000000` when free), as a global, valid, uncached page
+(EntryLo N, V, G set; D clear except for the one page the alias test writes).
+It assumes the R3000 layout: Index bits 13:8, EntryHi VPN 31:12 and ASID
+11:6, EntryLo PFN 31:12, N 11, D 10, V 9, G 8.
+
+```text
+self-test: entry 63 maps 7e000000 to 02000000 (EntryLo N V G): same words as KSEG1
+  20000000  3c1aa000 8f5a01f0 00000000 03400008  = ddr 00000000
+  30000000  bb0d77ee 346b912a ad49aa66 26a7c3a2  != ddr 00000000 (...); = ddr 00000800 (xor 00000800)
+  38000000  word 0: fault DBE cause=0000001c epc=a2000168 badvaddr=00000000
+```
+
+- `self-test`: the page of the program itself, read through the mapping,
+  must give the words read through KSEG1. `FAILED` means the TLB layout above
+  does not hold: nothing else is read, and the entry is restored.
+- One line per point: the physical address, the words read through the TLB,
+  then the comparison with the DDR words at the same address modulo 256 MiB,
+  read through KSEG1. `= ddr` means the same words. `!= ddr` shows the DDR
+  words, then every DDR address, at one or two flipped address bits (2 to
+  27), that holds the words read: `xor 00000800` means the window returns
+  the DDR word at the address with bit 11 flipped. `uniform words` marks a
+  block whose words are all equal, where a match proves little.
+- `fault`: the read raised an exception; Cause, EPC and BadVAddr follow.
+  `DBE` is a bus error. A TLB exception (`TLBL`, `Mod`) here would mean the
+  mapping itself is wrong.
+- `summary`: consecutive points with the same result, as address ranges.
+- `alias test` (with `write`): the alias `0x20000000 + at` must first read
+  the word KSEG1 reads; then `KSEG1 write <p>, alias reads <p>: same memory`
+  and `alias write <q>, KSEG1 reads <q>: same memory` show one memory behind
+  both addresses. `DIFFERENT` after the KSEG1 write, with the scan showing
+  `= ddr` for the same area, would point to a cached mapping (N not honoured).
+- `high window test` (with `write`): two patterns are written in turn at
+  `at` through KSEG1 and the window read at `high + (at xor m)` for m = 0,
+  each single bit from 2 to 27 and the masks the scan found. A line
+  `follows the patterns` gives the window address where the DDR word `at` is
+  read; `changes, not as the patterns` lists words that moved for another
+  reason. The window itself is only read.
+- Every write test ends with `restored`, and the program with
+  `read back equal` for the TLB entry. Return codes: `0` done, `0xdead0300`
+  bad arguments, `0xdead0301` TLB not usable as assumed, `0xdead0302`
+  interrupted (Ctrl-C or `q` between points), `0xdead0303` a DDR word not
+  restored.
 
 ### If the console stops
 
@@ -166,6 +224,7 @@ Notes:
 | A boot ROM register dump (`EPC`, `CAUSE`...) | An exception reached the boot ROM handler | Note EPC and CAUSE, power cycle |
 | `unexpected exception ...` | An exception outside a probe; the program restored vectors and Status itself | The prompt is back; report the line |
 | A long dump runs | Normal: about 11 KB/s of text | Ctrl-C or `q` stops it after the current line, with a `#A` record |
+| `memwin` stops after a point address, before its words | That read stalled the bus | Power cycle. Run again with `to=` below that address, or `from=` above it; the point is the finding |
 | Garbage after `switching the console to ...` | The terminal is still at the old rate | Switch the terminal; at the end, switch back |
 | The board reboots during `wdt bite`/`float` | Expected: that is the measurement | Read the last `t=` line |
 | The board reboots at another time | The external watchdog is armed after all, or an internal one | Note the time since power-on; `wdt` (status) shows GPIO3 and the internal watchdog |
@@ -236,6 +295,7 @@ read error, partition end (size, CRC-32, SHA-256), end.
 | `hello`, `isaprobe`, `dump` | UART0 transmit register; `dump` with `baud=`: UART0 `CFG` and `RX_SAMPLE` (restored) |
 | `isaprobe` | scratch words at `0x821f0000` |
 | `cpuinfo` | scratch RAM at `0x82100000`; TLB entries, EntryHi, Index (restored) |
+| `memwin` | TLB entry 63, Index, EntryHi, EntryLo, Context, EPC (restored); with `write` only, the DDR word `at` (default physical `0x06000000`), through KSEG1 and through its alias at `0x20000000 + at` (saved and restored) |
 | `wdt` | GPIO bank 0 `CFG` and `OUT`, bit 3 only, in `kick`, `bite` and `float` (restored unless the board resets) |
 | `sfu-probe` | standard output, a TCP socket; for EEPROMs without a kernel driver, the one-byte address write of an EEPROM read |
 
@@ -243,6 +303,10 @@ How this is enforced:
 
 - Bare metal: the only store helpers to I/O space (`onboard/src/bare/mmio.rs`)
   accept the registers above and stop the program on anything else.
+  `memwin` maps every page without the TLB dirty bit, so that a store through
+  it raises an exception, except the one page of the alias test, which it
+  maps writable only for the store and only inside `0x20000000`-`0x2fffffff`,
+  after it read there the word KSEG1 reads.
   `sfu-payload isa` lists every constant address an image stores to, and fails
   on the flash controllers, the OTP, the eFuse block, or any I/O register
   outside the list. This is a static bound: it does not see addresses
@@ -268,7 +332,13 @@ itself, with the R3000 model of this core (KU/IE stack, general vector at
 `0x80000080`) or the MIPS32 one. It emulates coprocessor 0, the Lexra
 registers, a 64-entry R3000 TLB, Count (one tick per instruction), UART0 with
 a character time, GPIO, a watchdog on GPIO3 that is disabled while its input
-floats, and fills boot ROM, OTP and SRAM with known patterns. The
+floats, and fills boot ROM, OTP and SRAM with known patterns. User-segment
+loads and stores are translated through the TLB (a miss, an invalid entry, a
+store without D and two matching entries are all modelled), and a test can
+place physical windows above the DRAM that alias it, with an address bit
+flipped, or raise bus errors; the `memwin` tests use one such map and check
+that only the expected DDR word and TLB state change, and that all of it is
+restored. The
 "Taroko" instruction model implements what the vendor firmware uses and
 raises RI for everything else; it is an assumption to exercise both paths
 of the probes, not a description of the silicon.

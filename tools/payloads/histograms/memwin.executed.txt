@@ -1,0 +1,45 @@
+memwin, run in the simulator (Taroko model)
+executed instructions: 183831
+  MIPS I     addiu          36656
+  MIPS I     addu           8857
+  MIPS I     and            978
+  MIPS I     andi           13500
+  MIPS I     b              137
+  MIPS I     beq            3138
+  MIPS I     bltz           1
+  MIPS I     bne            25784
+  MIPS I     break          1
+  MIPS I     divu           19
+  MIPS I     j              1202
+  MIPS I     jal            1890
+  MIPS I     jr             1897
+  MIPS I     lbu            7746
+  MIPS I     lui            2244
+  MIPS I     lw             21604
+  MIPS I     lwl            1
+  MIPS I     lwr            1
+  MIPS I     mfhi           19
+  MIPS I     mflo           19
+  MIPS I     multu          1
+  MIPS I     nop            16670
+  MIPS I     or             9959
+  MIPS I     ori            1753
+  MIPS I     sb             2943
+  MIPS I     sh             1
+  MIPS I     sll            657
+  MIPS I     sllv           508
+  MIPS I     slt            21
+  MIPS I     sltiu          386
+  MIPS I     sltu           6081
+  MIPS I     srl            73
+  MIPS I     srlv           2656
+  MIPS I     subu           308
+  MIPS I     sw             14594
+  MIPS I     xor            717
+  MIPS I     xori           2
+  MIPS IV/32 movn           100
+  MIPS IV/32 movz           25
+  CP0        mfc0           145
+  CP0        mtc0           382
+  CP0        tlbr           65
+  CP0        tlbwi          90

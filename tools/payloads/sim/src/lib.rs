@@ -8,16 +8,21 @@
 //! - instructions the selected [`IsaModel`] does not implement raise RI;
 //!   coprocessor 1 raises CpU; `break`, `syscall` and the conditional traps
 //!   raise Bp, Sys and Tr; misaligned loads and stores raise AdEL and AdES;
-//!   loads in [`Config::bus_error`] raise DBE; user-segment accesses raise a
-//!   TLB miss;
+//!   loads in [`Config::bus_error`] raise DBE;
+//! - user-segment loads and stores go through the 64-entry TLB with the
+//!   R3000 layout (EntryHi VPN 31:12, ASID 11:6; EntryLo PFN 31:12, N, D, V,
+//!   G at bits 11 to 8): no match raises a TLB miss (vector 0x80000000), a
+//!   match without V raises TLBL/TLBS and a store without D raises Mod
+//!   (general vector), two matches stop the run (TLB shutdown). The bench
+//!   performs the translated access itself: the DRAM, or a physical window of
+//!   [`Config::windows`] that aliases the DRAM or raises a bus error;
 //! - exception entry follows the R3000 model of the Taroko core (KU/IE stack
 //!   pushed in Status, general vector at 0x80000080, TLB miss at 0x80000000),
 //!   or the MIPS32 model (EXL, vector 0x80000180) with [`IsaModel::Mips32r2`];
 //!   with Status.BEV set the run stops, as the boot ROM handler would take it;
 //! - coprocessor 0 (`mfc0`, `mtc0`, `rfe`, the TLB instructions) and the Lexra
 //!   registers (`mflxc0`, `mtlxc0`) are emulated by the bench: PRId 0xdc02,
-//!   64 TLB entries with the R3000 layout, Count advancing by one per
-//!   instruction.
+//!   64 TLB entries, Count advancing by one per instruction.
 //!
 //! Peripherals: UART0 with a one-byte holding register and a shift register
 //! whose character time is [`Config::ticks_per_char`]; GPIO bank 0..3; an
@@ -36,7 +41,7 @@ use std::rc::Rc;
 use sfu_payload_host::isa::{self, Class, Mem};
 use unicorn_engine::{Arch, Mips32CpuModel, Mode, Prot, Unicorn};
 
-pub const DRAM_SIZE: u64 = 64 << 20;
+pub const DRAM_SIZE: u64 = 256 << 20;
 pub const RET_MAGIC: u32 = 0x8000_1000;
 pub const UBOOT_SP: u32 = 0x83f0_0000;
 pub const UBOOT_GD: u32 = 0x8f00_1234;
@@ -79,6 +84,29 @@ pub struct Config {
     pub bus_error: Vec<(u32, u32)>,
     /// Level of the GPIO inputs of bank 0.
     pub gpio0_in: u32,
+    /// Physical ranges above the DRAM reached through the TLB: (start, end,
+    /// behaviour). Any other physical address outside the DRAM raises DBE
+    /// when read through the TLB.
+    pub windows: Vec<(u32, u32, Window)>,
+    /// Initial TLB entries (EntryHi, EntryLo); all zero by default.
+    pub tlb: Vec<(u32, u32)>,
+    /// Bytes written to the DRAM before the image: (physical address, data).
+    pub dram_init: Vec<(u32, Vec<u8>)>,
+    /// Records every store to the DRAM, through any segment, in
+    /// [`Run::dram_stores`].
+    pub log_dram_stores: bool,
+    /// DRAM words read after the run into [`Run::read_back`] (physical).
+    pub read_back: Vec<u32>,
+}
+
+/// What a physical window above the DRAM does.
+#[derive(Clone, Copy, Debug)]
+pub enum Window {
+    /// Returns the DRAM at `(address - start + base) xor xor`, modulo the
+    /// DRAM size; stores reach the same word.
+    Dram { base: u32, xor: u32 },
+    /// Every access raises a bus error.
+    BusError,
 }
 
 impl Default for Config {
@@ -92,6 +120,11 @@ impl Default for Config {
             status: UBOOT_STATUS,
             bus_error: Vec::new(),
             gpio0_in: 0xffff_ff3f,
+            windows: Vec::new(),
+            tlb: Vec::new(),
+            dram_init: Vec::new(),
+            log_dram_stores: false,
+            read_back: Vec::new(),
         }
     }
 }
@@ -175,6 +208,10 @@ pub struct Model {
     prev_branch: bool,
     stop: Option<Stop>,
     redirect: Option<u32>,
+    mapped_reads: u64,
+    mapped_writes: Vec<(u32, u32)>,
+    mapped_cached: u64,
+    dram_stores: Vec<(u32, u32)>,
 }
 
 /// A finished run.
@@ -195,6 +232,21 @@ pub struct Run {
     pub wdt_edges: u64,
     pub tlb: Vec<(u32, u32)>,
     pub entryhi: u32,
+    pub entrylo: u32,
+    pub index: u32,
+    pub context: u32,
+    pub epc: u32,
+    /// Loads through the TLB.
+    pub mapped_reads: u64,
+    /// Stores through the TLB: (physical address, value).
+    pub mapped_writes: Vec<(u32, u32)>,
+    /// Accesses through a TLB entry without N (cacheable).
+    pub mapped_cached: u64,
+    /// Stores to the DRAM (physical address, size), with
+    /// [`Config::log_dram_stores`].
+    pub dram_stores: Vec<(u32, u32)>,
+    /// Values of [`Config::read_back`].
+    pub read_back: Vec<u32>,
 }
 
 impl Run {
@@ -268,7 +320,7 @@ pub fn run(image: &[u8], addr: u32, args: &[&str], cfg: Config) -> Run {
         context: 0,
         compare: 0,
         cctl: 0,
-        tlb: [(0, 0); 64],
+        tlb: core::array::from_fn(|i| cfg.tlb.get(i).copied().unwrap_or((0, 0))),
         lx: core::array::from_fn(|i| if i == 8 { 0x7f00_1000 } else { 0 }),
         insns: 0,
         uart: Uart {
@@ -294,6 +346,10 @@ pub fn run(image: &[u8], addr: u32, args: &[&str], cfg: Config) -> Run {
         prev_branch: false,
         stop: None,
         redirect: None,
+        mapped_reads: 0,
+        mapped_writes: Vec::new(),
+        mapped_cached: 0,
+        dram_stores: Vec::new(),
         cfg: cfg.clone(),
     }));
     {
@@ -348,7 +404,10 @@ pub fn run(image: &[u8], addr: u32, args: &[&str], cfg: Config) -> Run {
         .unwrap();
     }
 
-    // Image, vectors pattern, argv.
+    // DRAM contents, image, vectors pattern, argv.
+    for (a, data) in &cfg.dram_init {
+        uc.mem_write(*a as u64, data).unwrap();
+    }
     uc.mem_write(phys(addr) as u64, image).unwrap();
     let vec: Vec<u8> = (0..128).flat_map(|i| vector_pattern(i).to_le_bytes()).collect();
     uc.mem_write(0, &vec).unwrap();
@@ -376,6 +435,7 @@ pub fn run(image: &[u8], addr: u32, args: &[&str], cfg: Config) -> Run {
     }
 
     uc.add_code_hook(0, u64::MAX, |uc: &mut Uc<'_>, a: u64, sz: u32| code_hook(uc, a, sz)).unwrap();
+
     uc.add_intr_hook(|uc: &mut Uc<'_>, intno: u32| {
         // Unicorn raised an exception the decoder did not anticipate.
         let pc = uc.reg_read(PC).unwrap() as u32;
@@ -435,6 +495,15 @@ pub fn run(image: &[u8], addr: u32, args: &[&str], cfg: Config) -> Run {
     let mut vbuf = vec![0u8; 512];
     uc.mem_read(0, &mut vbuf).unwrap();
     let vectors_restored = vbuf == vec;
+    let read_back = cfg
+        .read_back
+        .iter()
+        .map(|&a| {
+            let mut b = [0u8; 4];
+            uc.mem_read(a as u64, &mut b).unwrap();
+            u32::from_le_bytes(b)
+        })
+        .collect();
     Run {
         stop,
         uart: {
@@ -457,6 +526,15 @@ pub fn run(image: &[u8], addr: u32, args: &[&str], cfg: Config) -> Run {
         wdt_edges: m.wdt.edges,
         tlb: m.tlb.to_vec(),
         entryhi: m.entryhi,
+        entrylo: m.entrylo,
+        index: m.index,
+        context: m.context,
+        epc: m.epc,
+        mapped_reads: m.mapped_reads,
+        mapped_writes: m.mapped_writes.clone(),
+        mapped_cached: m.mapped_cached,
+        dram_stores: m.dram_stores.clone(),
+        read_back,
     }
 }
 
@@ -561,6 +639,11 @@ impl Model {
     /// Exception entry. Returns the vector, or `None` when Status.BEV is set
     /// (the run stops: the boot ROM would take the exception).
     fn take_exception(&mut self, code: u32, pc: u32, badvaddr: u32) -> Option<u32> {
+        self.take_exception_at(code, pc, badvaddr, matches!(code, 2 | 3))
+    }
+
+    /// Exception entry; `refill` selects the TLB miss vector.
+    fn take_exception_at(&mut self, code: u32, pc: u32, badvaddr: u32, refill: bool) -> Option<u32> {
         let (epc, bd) = if self.prev_branch { (pc.wrapping_sub(4), 1u32 << 31) } else { (pc, 0) };
         self.exceptions.push((code, epc));
         self.epc = epc;
@@ -569,7 +652,7 @@ impl Model {
             self.badvaddr = badvaddr;
         }
         self.prev_branch = false;
-        let tlb_miss = matches!(code, 2 | 3);
+        let tlb_miss = refill;
         match self.cfg.isa {
             IsaModel::Taroko => {
                 self.status = (self.status & !0x3f) | ((self.status << 2) & 0x3c);
@@ -587,6 +670,62 @@ impl Model {
             (IsaModel::Taroko, false) => 0x8000_0080,
             (IsaModel::Mips32r2, false) => 0x8000_0180,
         })
+    }
+
+    /// R3000 TLB lookup of a user-segment address. Returns the physical
+    /// address and whether the entry is cacheable, or the exception: (code,
+    /// refill vector). Two matching entries stop the run.
+    fn translate(&mut self, va: u32, store: bool) -> Result<(u32, bool), (u32, bool)> {
+        let asid = self.entryhi & 0xfc0;
+        let mut hit = None;
+        let mut hits = 0;
+        for (i, &(h, l)) in self.tlb.iter().enumerate() {
+            if h & 0xffff_f000 == va & 0xffff_f000 && (l & 0x100 != 0 || h & 0xfc0 == asid) {
+                hits += 1;
+                hit = Some(i);
+            }
+        }
+        let code = if store { 3 } else { 2 };
+        let fail = |m: &mut Self, code: u32, refill: bool| {
+            m.entryhi = (va & 0xffff_f000) | asid;
+            m.context = (m.context & 0xffe0_0000) | ((va >> 10) & 0x001f_fffc);
+            Err((code, refill))
+        };
+        match (hits, hit) {
+            (1, Some(i)) => {
+                let l = self.tlb[i].1;
+                if l & 0x200 == 0 {
+                    fail(self, code, false)
+                } else if store && l & 0x400 == 0 {
+                    fail(self, 1, false)
+                } else {
+                    Ok(((l & 0xffff_f000) | (va & 0xfff), l & 0x800 == 0))
+                }
+            }
+            (0, _) => fail(self, code, true),
+            _ => {
+                self.status |= 1 << 21;
+                self.stop = Some(Stop::Error(format!("TLB shutdown: {hits} entries match {va:#x}")));
+                Err((code, false))
+            }
+        }
+    }
+
+    /// DRAM offset behind a physical address reached through the TLB, or
+    /// `None` for a bus error.
+    fn resolve(&self, p: u32) -> Option<u32> {
+        if (p as u64) < DRAM_SIZE {
+            return Some(p);
+        }
+        for &(s, e, w) in &self.cfg.windows {
+            if (s..e).contains(&p) {
+                return match w {
+                    Window::Dram { base, xor } => Some(((p - s).wrapping_add(base) ^ xor) & (DRAM_SIZE as u32 - 1)),
+                    Window::BusError => None,
+                };
+            }
+        }
+        None
     }
 
     fn implemented(&self, d: &isa::Insn, _w: u32) -> bool {
@@ -759,10 +898,15 @@ fn code_hook(uc: &mut Uc<'_>, address: u64, _size: u32) {
         let ea = gpr(uc, rs).wrapping_add((w & 0xffff) as i16 as i32 as u32);
         let store = matches!(d.mem, Mem::Store(_));
         let aligned = matches!(d.mnemonic, "lwl" | "lwr" | "swl" | "swr") || ea % size as u32 == 0;
+        if aligned && ea < 0x8000_0000 {
+            mapped_access(uc, &d, w, pc, ea, store, size as u32, in_slot);
+            return;
+        }
+        if store && aligned && (phys(ea) as u64) < DRAM_SIZE && m.borrow().cfg.log_dram_stores {
+            m.borrow_mut().dram_stores.push((phys(ea), size as u32));
+        }
         let code = if !aligned {
             Some(if store { 5 } else { 4 })
-        } else if ea < 0x8000_0000 {
-            Some(if store { 3 } else { 2 })
         } else if !store && {
             let p = phys(ea);
             m.borrow().cfg.bus_error.iter().any(|&(a, b)| (a..b).contains(&p)) || !mapped(p)
@@ -893,6 +1037,93 @@ fn code_hook(uc: &mut Uc<'_>, address: u64, _size: u32) {
         return;
     }
     m.borrow_mut().prev_branch = d.branch;
+}
+
+/// A load or store at a user-segment address: translated through the TLB,
+/// then performed by the bench on the DRAM or a window.
+#[allow(clippy::too_many_arguments)]
+fn mapped_access(uc: &mut Uc<'_>, d: &isa::Insn, w: u32, pc: u32, ea: u32, store: bool, size: u32, in_slot: bool) {
+    let m = uc.get_data().clone();
+    if in_slot || matches!(d.mnemonic, "lwl" | "lwr" | "swl" | "swr" | "ll" | "sc") {
+        m.borrow_mut().stop = Some(Stop::Error(format!("{} through the TLB at {pc:#x} not modelled", d.mnemonic)));
+        uc.emu_stop().ok();
+        return;
+    }
+    let tr = m.borrow_mut().translate(ea, store);
+    let (p, cached) = match tr {
+        Ok(v) => v,
+        Err((code, refill)) => {
+            if m.borrow().stop.is_some() {
+                uc.emu_stop().ok();
+                return;
+            }
+            let v = m.borrow_mut().take_exception_at(code, pc, ea, refill);
+            match v {
+                Some(v) => redirect(uc, v),
+                None => {
+                    uc.emu_stop().ok();
+                    uc.reg_write(PC, RET_MAGIC as u64 + 0x100).unwrap();
+                }
+            }
+            return;
+        }
+    };
+    let target = m.borrow().resolve(p);
+    let Some(off) = target else {
+        if store {
+            m.borrow_mut().forbidden.push((pc, p, gpr(uc, (w >> 16) & 31)));
+        } else {
+            let v = m.borrow_mut().take_exception_at(7, pc, 0, false);
+            match v {
+                Some(v) => redirect(uc, v),
+                None => {
+                    uc.emu_stop().ok();
+                    uc.reg_write(PC, RET_MAGIC as u64 + 0x100).unwrap();
+                }
+            }
+            return;
+        }
+        let mut mm = m.borrow_mut();
+        mm.prev_branch = false;
+        mm.redirect = Some(pc + 4);
+        drop(mm);
+        uc.emu_stop().ok();
+        uc.reg_write(PC, (pc + 4) as u64).unwrap();
+        return;
+    };
+    let rt = (w >> 16) & 31;
+    {
+        let mut mm = m.borrow_mut();
+        if cached {
+            mm.mapped_cached += 1;
+        }
+        if store {
+            mm.mapped_writes.push((p, gpr(uc, rt)));
+        } else {
+            mm.mapped_reads += 1;
+        }
+    }
+    if store {
+        let v = gpr(uc, rt).to_le_bytes();
+        uc.mem_write(off as u64, &v[..size as usize]).unwrap();
+    } else {
+        let mut b = [0u8; 4];
+        uc.mem_read(off as u64, &mut b[..size as usize]).unwrap();
+        let v = match d.mnemonic {
+            "lb" => b[0] as i8 as i32 as u32,
+            "lbu" => b[0] as u32,
+            "lh" => u16::from_le_bytes([b[0], b[1]]) as i16 as i32 as u32,
+            "lhu" => u16::from_le_bytes([b[0], b[1]]) as u32,
+            _ => u32::from_le_bytes(b),
+        };
+        set_gpr(uc, rt, v);
+    }
+    let mut mm = m.borrow_mut();
+    mm.prev_branch = false;
+    mm.redirect = Some(pc + 4);
+    drop(mm);
+    uc.emu_stop().ok();
+    uc.reg_write(PC, (pc + 4) as u64).unwrap();
 }
 
 /// Flattens the loadable segments of an ELF file into an image starting at

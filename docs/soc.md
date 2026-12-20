@@ -46,6 +46,20 @@ The vendor software uses three forms of the same address: physical, KSEG1 virtua
 
 Board wiring (GPIO roles, I2C devices) is in [`regs/boards/f-mdonu05a.json`](../regs/boards/f-mdonu05a.json).
 
+
+### Above the peripherals
+
+Physical addresses from `0x20000000` are out of reach of KSEG0 and KSEG1. Read through a TLB entry from the boot loader prompt, with the `memwin` program of [tools/payloads](../tools/payloads/README.md), on the reference board (256 MiB of DDR):
+
+| Physical range | Content | Evidence |
+| --- | --- | --- |
+| `0x20000000` to `0x2fffffff` | The whole DDR again, at the address modulo 256 MiB. The same memory: a word written through KSEG1 is read back here, and the other way round | measured |
+| `0x30000000` to `0x37ffffff` | Not the DDR at the matching address: every 512 KiB the words of the row the CPU last used are read back. A read there can upset the DDR accesses that follow (an unexpected exception in the reading program, a kernel panic from user space). **Not to be accessed** | measured |
+| `0x38000000` to `0x3fffffff` | The upper half of the DDR again (`0x08000000` + offset) | measured, read only |
+| `0x40000000` and above | The bus view of the SDK: on-chip SRAM, then the peripherals. Unmapped areas raise a bus error; a read at `0x60000000` stalls the bus | measured at a few points |
+
+Presumably the memory controller decodes a 512 MiB window from `0x20000000`, of which a 2 Gbit device fills half; whether a 4 Gbit device makes the second half usable is not established.
+
 ## Interrupts
 
 Three levels feed the CPU:
