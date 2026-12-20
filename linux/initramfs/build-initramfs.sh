@@ -50,8 +50,12 @@ set_cfg SHA1_HWACCEL '# CONFIG_SHA1_HWACCEL is not set'
 set_cfg SHA256_HWACCEL '# CONFIG_SHA256_HWACCEL is not set'
 yes '' | make oldconfig >/dev/null 2>&1 || true
 
+# busybox declares the pointer to the globals of an applet const and
+# assigns it all the same; clang then reads it before the assignment in some
+# applets (diff, arping, traceroute, top, httpd among them), which die on a
+# null pointer. BB_GLOBAL_CONST empty is the way out libbb.h provides.
 make -j"$(nproc)" CC="$CC" HOSTCC=cc STRIP="$STRIP" \
-	CONFIG_EXTRA_CFLAGS="$CFLAGS_EXTRA -Wno-unused-command-line-argument" \
+	CONFIG_EXTRA_CFLAGS="$CFLAGS_EXTRA -DBB_GLOBAL_CONST= -Wno-unused-command-line-argument" \
 	busybox busybox.links >/dev/null
 
 ir=$(mktemp -d)
