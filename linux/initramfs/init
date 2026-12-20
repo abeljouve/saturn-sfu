@@ -1,6 +1,7 @@
 #!/bin/sh
 # Minimal init for the Taroko bring-up initramfs: mount the pseudo file
-# systems, print a banner and open a shell on the console.
+# systems, print a banner, start what the mode of this start asks for and
+# open a shell on the console.
 
 # The archive carries no device node: the console only exists once devtmpfs
 # is mounted.
@@ -22,12 +23,52 @@ case "$(od -An -tx1 /proc/device-tree/memory@0/reg | tr -d ' \n')" in
 *0fff0000) devmem 0x0fff0100 32 0xb0010000 ;;
 esac
 
+# Programs start one another by name: the search path has to be in the
+# environment, the built-in default of the shell is not inherited.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+# The mode of this start: "saturn.mode=<mode>" on the kernel command line,
+# else the "saturn,mode" string of /chosen in the device tree, else "shell".
+# A device tree chooses the mode of every start made with it; the command
+# line overrides it, "saturn.mode=shell" included.
+mode=shell
+if [ -r /proc/device-tree/chosen/saturn,mode ]; then
+	mode=$(tr -d '\0' < /proc/device-tree/chosen/saturn,mode)
+fi
+for word in $(cat /proc/cmdline); do
+	case "$word" in
+	saturn.mode=*) mode=${word#saturn.mode=} ;;
+	esac
+done
+export SATURN_MODE=$mode
+
 echo
 echo "========================================"
 echo " Saturn SFU: user space reached."
 echo " $(uname -a)"
+echo " mode: $mode"
 echo "========================================"
 echo
+
+case "$mode" in
+shell) ;;
+line)
+	# The unit on its PON line, with nobody at the console: see
+	# saturn-line. It refuses to start, and says why, when something it
+	# needs is missing.
+	if [ -x /sbin/saturn-line ]; then
+		/sbin/saturn-line start
+	else
+		echo "mode line: this image has no /sbin/saturn-line"
+	fi
+	;;
+*) echo "mode $mode: unknown, nothing started" ;;
+esac
+
+# What an image adds to its start, with $SATURN_MODE set.
+if [ -r /etc/saturn/rc ]; then
+	. /etc/saturn/rc
+fi
 
 while :; do
 	setsid cttyhack sh

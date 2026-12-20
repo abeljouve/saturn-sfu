@@ -362,6 +362,11 @@ docker run --rm -e BUILTIN_DTB=f-mdonu05a-uni-10g -v <kernel tree>:/linux -v <ou
 
 `initramfs/build-initramfs.sh` builds a static busybox with the toolchain of this repository (MIPS II, soft float, musl, thread pointer in TLPTR) and an init that opens a shell on the console. That init also confirms the start to [the U-Boot of this repository](../u-boot/README.md#starts-that-nobody-confirms): it stops the watchdog of the SoC, and clears the count of starts when the memory described to the kernel shows that the boot loader keeps one. Run it in the toolchain image; see the comments in the script.
 
+
+The init reads the mode of the start: `saturn.mode=<mode>` on the kernel command line, else the string `saturn,mode` of `/chosen` in the device tree, else `shell`. In mode `shell` nothing more is started. In mode `line` it starts `saturn-line`, a service that takes the unit onto its PON line with nobody at the console: it waits for the downstream signal, starts the OAM daemon, waits for the registration and for the OLT to open user traffic, brings a router up through a hook, watches the port every second, and after a deregistration or a loss of signal takes everything down, checks that the port is dark and tries again after a delay that doubles from 30 s to 15 minutes. A port that tripped is left alone until the next start. `saturn-line start|stop|status|log` drive it by hand.
+
+The service refuses to start, and says why, unless everything a line needs is there: a daemon configuration and a router hook in `/etc/saturn/line` (which this archive leaves empty: the identity presented to an OLT and the addressing of a line belong to an image built for one unit), a kernel and a device tree that allow transmission, and a laser watch of the driver that is sampling the transmit-detect line of the optical module (`saturn_ne/pon_laser` in debugfs). An image adds its own steps to the start with `/etc/saturn/rc`.
+
 ## Booting
 
 The kernel accepts two entry conventions: UHI (`a0 = -2`, `a1` = device tree address), and anything else, in which case it uses the device tree built into it. The entry point is the first word of the raw image.

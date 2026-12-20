@@ -1,7 +1,9 @@
 #!/bin/sh
-# Build a small test initramfs for the Taroko target: a static busybox and an
+# Build a small test initramfs for the Taroko target: a static busybox, an
 # init that brings up the pseudo file systems and opens a shell on the
-# console.
+# console, and the line service the init starts in mode "line"
+# (saturn-line; it needs the OAM daemon and a line configuration, which
+# this archive does not carry).
 #
 # Run it in the toolchain image (see ../../toolchain), whose C compiler
 # driver produces MIPS II, soft-float, static musl executables that read the
@@ -61,6 +63,11 @@ while read -r link; do
 done < busybox.links
 cp "$here/init" "$ir/init"
 chmod +x "$ir/init"
+# The line service, started by the init in mode "line"; the configuration
+# of a line is not part of this archive: $ir/etc/saturn/line stays empty.
+cp "$here/saturn-line" "$ir/sbin/saturn-line"
+chmod +x "$ir/sbin/saturn-line"
+mkdir -p "$ir/etc/saturn/line" "$ir/run" "$ir/var/log"
 
 # Device nodes are created by devtmpfs; the archive is built without root.
 ( cd "$ir" && find . | cpio -o -H newc -R 0:0 2>/dev/null | gzip -9 ) \

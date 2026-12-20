@@ -1,0 +1,475 @@
+#!/bin/sh
+# saturn-line: the unit on its PON line, with nobody at the console.
+#
+#   saturn-line start    check what the line needs, then run in the background
+#   saturn-line stop     end the session: router down, OAM daemon stopped,
+#                        port dark; the service exits
+#   saturn-line status   state of the service, of the port, of the laser
+#                        watch, and the last lines of the log
+#   saturn-line log      the whole log
+#   saturn-line run      the service in the foreground
+#
+# The init starts it when the mode of the start is "line" (saturn.mode=line
+# on the kernel command line, or the "saturn,mode" string of /chosen in the
+# device tree). In any other mode nothing of this runs.
+#
+# A session: the OAM daemon is started with transmission allowed, the MAC
+# registers, the OLT provisions the link and opens its user traffic, then
+# the router hook brings the router up. The service then watches the port.
+# When the registration, the link or the user traffic is lost, or the daemon
+# ends, the router goes down, the daemon is stopped and the port is dark
+# again; a new session follows after a delay that doubles at every failure
+# (with some random spread), and goes back to its minimum after a session
+# that held. A port that tripped stays dark: the driver locks transmission
+# until the next boot, and the service only says so.
+#
+# The service never lights the laser by itself. The kernel refuses to arm
+# the port unless its laser watch is sampling the transmit-detect line of
+# the optical module; the service also checks it before every session, and
+# refuses to start without it.
+#
+# What a unit presents to its OLT and the addressing of its line are not
+# part of this image. They are read from $LINE_DIR (/etc/saturn/line):
+#
+#   oamd.toml    configuration of the OAM daemon (identity, policy); its
+#                [safety] laser_permit file is written at every session
+#                from its [identity] mac, and removed after it
+#   router       executable: "router check|up|down|status", the router of
+#                the line; "check" validates its own files
+#   line.conf    optional, shell assignments overriding the settings below
+#
+# Without oamd.toml and router, the service refuses to start and says why.
+#
+# Log: /var/log/saturn-line/line.log (the service) and oamd.log (the daemon),
+# each kept under LOG_MAX bytes with one older copy; the events of a session
+# also go to the kernel log.
+
+LINE_DIR=${LINE_DIR:-/etc/saturn/line}
+RUN=/run/saturn-line
+LOGDIR=/var/log/saturn-line
+LOG=$LOGDIR/line.log
+OAMD_LOG=$LOGDIR/oamd.log
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+# --- Settings (line.conf may override them) --------------------------------
+REG_TIMEOUT=30          # s from the start of the daemon to a registration
+TRAFFIC_TIMEOUT=60      # s from the registration to the user traffic open
+CLOSED_GRACE=60         # s the OLT may keep user traffic closed in service
+BACKOFF_MIN=30          # s before a new session, doubled at each failure
+BACKOFF_MAX=900
+STABLE=600              # s in service after which the delay is reset
+POLL=1                  # s between two looks at the port
+CPU_PORT=uni            # the PON receives only while this port is up
+PON_DEVS="pon pon-bc"
+OAMD=oamd               # the OAM daemon
+OAMD_ARGS=
+LOG_MAX=262144
+LASER_WATCH=/sys/kernel/debug/saturn_ne/pon_laser
+
+[ -r "$LINE_DIR/line.conf" ] && . "$LINE_DIR/line.conf"
+
+mkdir -p "$RUN" "$LOGDIR"
+
+now() {
+	read -r up _ < /proc/uptime
+	echo "${up%.*}"
+}
+
+# One line in the log; with -k also in the kernel log, so that it shows in
+# dmesg beside the events of the driver.
+say() {
+	if [ "$1" = -k ]; then
+		shift
+		echo "<5>saturn-line: $*" > /dev/kmsg 2>/dev/null
+	fi
+	echo "$(cut -d' ' -f1 /proc/uptime) $*" >> "$LOG"
+}
+
+rotate() {
+	for f in "$LOG" "$OAMD_LOG"; do
+		[ -f "$f" ] || continue
+		if [ "$(wc -c < "$f")" -gt "$LOG_MAX" ]; then
+			cp "$f" "$f.1"
+			# Writers append: truncating in place is enough.
+			: > "$f"
+		fi
+	done
+}
+
+state() {
+	echo "$1 $(now) $2" > "$RUN/state"
+}
+
+# Sleeps, and lets a signal end the sleep at once.
+pause() {
+	sleep "$1" &
+	wait $!
+}
+
+# --- The port, as the driver reports it ------------------------------------
+ST=
+read_port() {
+	ST=$(ponctl status 2>&1) || return 1
+}
+port_has() {
+	case "$ST" in
+	*"$1"*) return 0 ;;
+	esac
+	return 1
+}
+# Only from a status that was read: an error of ponctl is no trip.
+port_tripped() {
+	port_has "gates found open without cause:" &&
+		! port_has "gates found open without cause: none (0x0)"
+}
+port_link() { port_has ", link: true,"; }
+port_registered() { port_has "registered: true"; }
+port_armed() { port_has "armed: true,"; }
+port_traffic() { ! port_has "user traffic 0x0"; }
+
+laser_watched() {
+	grep -q '^watch: sampling' "$LASER_WATCH" 2>/dev/null
+}
+
+# A value of the OAM daemon configuration: key = "value".
+conf_value() {
+	sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\(.*\)\"[[:space:]]*\$/\1/p" \
+		"$LINE_DIR/oamd.toml" | head -n 1
+}
+
+# --- What the line needs ---------------------------------------------------
+refuse() {
+	say -k "REFUSED: $*"
+	echo "saturn-line: refused: $*" >&2
+	state refused "$*"
+	exit 1
+}
+
+check() {
+	[ -r "$LINE_DIR/oamd.toml" ] ||
+		refuse "no $LINE_DIR/oamd.toml: this image carries no line configuration"
+	[ -x "$LINE_DIR/router" ] ||
+		refuse "no $LINE_DIR/router: this image carries no router of the line"
+	for p in "$OAMD" ponctl; do
+		command -v "$p" > /dev/null || refuse "no $p in this image"
+	done
+	MAC=$(conf_value mac)
+	PERMIT=$(conf_value laser_permit)
+	[ -n "$MAC" ] || refuse "oamd.toml: no [identity] mac"
+	[ -n "$PERMIT" ] || refuse "oamd.toml: no [safety] laser_permit"
+	case "$PERMIT" in
+	/run/* | /tmp/*) ;;
+	*) refuse "oamd.toml: the laser permit must live on a volatile file system (/run or /tmp)" ;;
+	esac
+	"$OAMD" -c "$LINE_DIR/oamd.toml" --check > "$RUN/oamd-check.txt" 2>&1 ||
+		refuse "oamd.toml: oamd --check failed (see $RUN/oamd-check.txt)"
+	out=$("$LINE_DIR/router" check 2>&1) || refuse "router check: $out"
+	grep -qs ' /sys/kernel/debug ' /proc/mounts ||
+		mount -t debugfs none /sys/kernel/debug 2> /dev/null
+	[ -r "$LASER_WATCH" ] ||
+		refuse "the kernel has no laser watch ($LASER_WATCH)"
+	laser_watched ||
+		refuse "the laser watch of the kernel is not sampling: $(head -n 1 "$LASER_WATCH")"
+	read_port || refuse "the PON port does not answer: $ST"
+	port_has "transmit support: kernel true, device tree true" ||
+		refuse "this kernel or device tree does not allow transmission: $(echo "$ST" | grep '^transmit support')"
+	port_tripped && refuse "the port tripped at start: transmission is locked until the next boot"
+	port_has "port: DOWN" && refuse "the PON port is down: $(dmesg | grep 'pon:' | tail -n 1)"
+}
+
+# --- A session -------------------------------------------------------------
+OAMD_PID=
+ROUTER_UP=0
+SERVICE_SINCE=
+
+router() {
+	"$LINE_DIR/router" "$@" >> "$LOG" 2>&1
+}
+
+stop_oamd() {
+	[ -n "$OAMD_PID" ] || return 0
+	if kill -0 "$OAMD_PID" 2> /dev/null; then
+		# The daemon disarms and closes its session; if it does not, the
+		# driver takes the port dark when its socket goes away.
+		kill -TERM "$OAMD_PID" 2> /dev/null
+		i=0
+		while kill -0 "$OAMD_PID" 2> /dev/null && [ $i -lt 10 ]; do
+			sleep 0.5
+			i=$((i + 1))
+		done
+		kill -KILL "$OAMD_PID" 2> /dev/null
+	fi
+	wait "$OAMD_PID" 2> /dev/null
+	OAMD_PID=
+	rm -f "$RUN/oamd.pid"
+}
+
+# Ends whatever a session left: router, daemon, permit; checks the dark.
+teardown() {
+	if [ "$ROUTER_UP" = 1 ]; then
+		router down
+		ROUTER_UP=0
+		say -k "router down"
+	fi
+	stop_oamd
+	rm -f "$PERMIT"
+	i=0
+	until ponctl dark > /dev/null 2>&1; do
+		i=$((i + 1))
+		if [ $i -ge 10 ]; then
+			say -k "CRITICAL: the port does not read dark 5 s after the session: $(ponctl dark 2>&1 | head -n 1)"
+			return 1
+		fi
+		sleep 0.5
+	done
+	return 0
+}
+
+# Runs one session; sets REASON when it ends.
+session() {
+	REASON=
+	SERVICE_SINCE=
+	for d in $PON_DEVS; do
+		echo 1 > "/proc/sys/net/ipv6/conf/$d/disable_ipv6" 2> /dev/null
+		ip link set "$d" up 2> /dev/null
+	done
+	ip link set "$CPU_PORT" up 2> /dev/null
+	mkdir -p "$(dirname "$PERMIT")"
+	echo "$MAC" > "$PERMIT"
+	echo "--- $(cut -d' ' -f1 /proc/uptime) session" >> "$OAMD_LOG"
+	# shellcheck disable=SC2086
+	"$OAMD" -c "$LINE_DIR/oamd.toml" --transmit --arm-laser $OAMD_ARGS >> "$OAMD_LOG" 2>&1 &
+	OAMD_PID=$!
+	echo "$OAMD_PID" > "$RUN/oamd.pid"
+	say -k "session: OAM daemon started (pid $OAMD_PID)"
+	phase=registering
+	state registering
+	since=$(now)
+	closed_since=
+	unwatched=0
+	while :; do
+		pause "$POLL"
+		rotate
+		t=$(now)
+		if ! kill -0 "$OAMD_PID" 2> /dev/null; then
+			REASON="the OAM daemon ended: $(tail -n 1 "$OAMD_LOG")"
+			return
+		fi
+		if ! read_port; then
+			REASON="ponctl: $ST"
+			return
+		fi
+		if port_tripped; then
+			REASON=tripped
+			return
+		fi
+		# The kernel takes an armed port dark itself when its watch stops;
+		# here a few looks in a row, not one late sample, end the session.
+		if laser_watched; then
+			unwatched=0
+		else
+			unwatched=$((unwatched + 1))
+			if [ "$unwatched" -ge 3 ]; then
+				REASON="the laser watch stopped sampling"
+				return
+			fi
+		fi
+		if ! port_link; then
+			REASON="link lost"
+			return
+		fi
+		case $phase in
+		registering)
+			if port_registered; then
+				say -k "registered after $((t - since)) s"
+				phase=provisioning
+				state provisioning
+				since=$t
+			elif [ $((t - since)) -ge "$REG_TIMEOUT" ]; then
+				if port_armed; then
+					REASON="not registered after $REG_TIMEOUT s"
+				else
+					REASON="registration not armed: $(grep -i -E 'refused|error|denied' "$OAMD_LOG" | tail -n 1)"
+				fi
+				return
+			fi
+			;;
+		provisioning)
+			if ! port_registered; then
+				REASON="deregistered during the provisioning"
+				return
+			elif port_traffic; then
+				say -k "user traffic open after $((t - since)) s of provisioning"
+				if router up; then
+					ROUTER_UP=1
+					say -k "router up"
+				else
+					# The link holds; the router is tried again later,
+					# from a clean slate.
+					router down
+					say -k "router up failed, see the log"
+				fi
+				phase=service
+				state service
+				SERVICE_SINCE=$t
+				router_retry=$((t + 60))
+			elif [ $((t - since)) -ge "$TRAFFIC_TIMEOUT" ]; then
+				REASON="user traffic not opened $TRAFFIC_TIMEOUT s after the registration"
+				return
+			fi
+			;;
+		service)
+			if ! port_registered; then
+				REASON="deregistered"
+				return
+			fi
+			if port_traffic; then
+				[ -n "$closed_since" ] && say -k "user traffic open again"
+				closed_since=
+			elif [ -z "$closed_since" ]; then
+				say -k "user traffic closed by the OLT"
+				closed_since=$t
+			elif [ $((t - closed_since)) -ge "$CLOSED_GRACE" ]; then
+				REASON="user traffic closed for $CLOSED_GRACE s"
+				return
+			fi
+			if [ "$ROUTER_UP" = 0 ] && [ "$t" -ge "$router_retry" ] && [ -z "$closed_since" ]; then
+				router_retry=$((t + 60))
+				if router up; then
+					ROUTER_UP=1
+					say -k "router up"
+				else
+					router down
+				fi
+			fi
+			;;
+		esac
+	done
+}
+
+locked() {
+	say -k "TRIPPED: the port is locked dark until the next boot; nothing more is tried"
+	state tripped "transmission locked until the next boot"
+	while :; do
+		pause 3600
+	done
+}
+
+on_signal() {
+	say -k "stop asked"
+	teardown
+	say -k "stopped, port dark"
+	state stopped
+	rm -f "$RUN/pid"
+	exit 0
+}
+
+service() {
+	echo $$ > "$RUN/pid"
+	trap on_signal TERM INT HUP
+	say -k "service started (mode line, configuration in $LINE_DIR)"
+	backoff=$BACKOFF_MIN
+	n=0
+	while :; do
+		read_port
+		if port_tripped; then
+			locked
+		fi
+		if ! port_link; then
+			state waiting "no link"
+			say -k "waiting for a synchronised downstream signal"
+			until read_port && port_link; do
+				port_tripped && locked
+				pause 2
+				rotate
+			done
+			say -k "link up"
+		fi
+		if ! laser_watched; then
+			# Nothing could be armed: wait for the watch, never around it.
+			state waiting "laser watch not sampling"
+			say -k "the laser watch is not sampling: waiting"
+			until laser_watched; do
+				pause 5
+			done
+		fi
+		n=$((n + 1))
+		say -k "session $n"
+		session
+		say -k "session $n ended: $REASON"
+		teardown
+		# The session may have ended on a trip it did not see itself.
+		[ "$REASON" = tripped ] && locked
+		read_port && port_tripped && locked
+		if [ -n "$SERVICE_SINCE" ] && [ $(($(now) - SERVICE_SINCE)) -ge "$STABLE" ]; then
+			backoff=$BACKOFF_MIN
+		fi
+		spread=$(($(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % (backoff / 4 + 1)))
+		delay=$((backoff + spread))
+		state backoff "$delay s after: $REASON"
+		say -k "next session in $delay s"
+		pause "$delay"
+		backoff=$((backoff * 2))
+		[ "$backoff" -gt "$BACKOFF_MAX" ] && backoff=$BACKOFF_MAX
+	done
+}
+
+running() {
+	[ -r "$RUN/pid" ] && kill -0 "$(cat "$RUN/pid")" 2> /dev/null
+}
+
+case "$1" in
+start)
+	if running; then
+		echo "saturn-line: already running (pid $(cat "$RUN/pid"))"
+		exit 0
+	fi
+	check
+	setsid "$0" run < /dev/null > /dev/null 2>&1 &
+	echo "saturn-line: started, log in $LOG"
+	;;
+run)
+	check
+	service
+	;;
+stop)
+	if running; then
+		kill -TERM "$(cat "$RUN/pid")"
+		i=0
+		while running && [ $i -lt 20 ]; do
+			sleep 0.5
+			i=$((i + 1))
+		done
+	fi
+	ponctl dark
+	;;
+status)
+	if running; then
+		echo "service: running (pid $(cat "$RUN/pid"))"
+	else
+		echo "service: not running"
+	fi
+	if [ -r "$RUN/state" ]; then
+		read -r st since why < "$RUN/state"
+		echo "state: $st for $(($(now) - since)) s${why:+ ($why)}"
+	fi
+	echo "--- port"
+	ponctl status 2>&1 | grep -E '^(port|signal|gates found|armed|decryption|dark)'
+	echo "--- laser watch"
+	cat "$LASER_WATCH" 2>&1
+	if [ -x "$LINE_DIR/router" ]; then
+		echo "--- router"
+		"$LINE_DIR/router" status 2>&1 | tail -n 8
+	fi
+	echo "--- log"
+	tail -n "${2:-15}" "$LOG" 2> /dev/null
+	;;
+log)
+	cat "$LOG.1" "$LOG" 2> /dev/null
+	;;
+*)
+	echo "usage: saturn-line start|stop|status [lines]|log|run" >&2
+	exit 2
+	;;
+esac
