@@ -103,7 +103,7 @@ pub const STAT_NAMES: [&str; 26] = [
 
 /// Names of the transmit gates, by bit of the audit word, in the order the
 /// driver closes them; then, from bit 24, what the hardware did while gated.
-pub const GATE_NAMES: [(u32, &str); 21] = [
+pub const GATE_NAMES: [(u32, &str); 23] = [
     (0, "burst-enable and TX_DISABLE output enables"),
     (1, "optical transmitter power"),
     (2, "optical power-down pin"),
@@ -125,6 +125,8 @@ pub const GATE_NAMES: [(u32, &str); 21] = [
     (26, "an upstream burst was built while gated"),
     (27, "the MPCP engine sent a frame while gated"),
     (28, "the SoC saw the laser stay on"),
+    (29, "the forwarding engine routes to the PON otherwise than allowed"),
+    (30, "the transmit-detect line of the optical module stayed high"),
 ];
 
 /// What the driver did with the supply of the optical module.

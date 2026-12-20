@@ -235,6 +235,15 @@ session() {
 		ip link set "$d" up 2> /dev/null
 	done
 	ip link set "$CPU_PORT" up 2> /dev/null
+	# The OAM daemon draws an encryption key from the random source of the
+	# kernel in the middle of the provisioning. Until that source is
+	# initialised the read waits, longer than an OLT waits for the answer,
+	# and the OLT deregisters the unit. The wait is taken here, before
+	# anything is armed.
+	t0=$(now)
+	head -c 1 /dev/random > /dev/null 2>&1
+	[ $(($(now) - t0)) -gt 0 ] &&
+		say "waited $(($(now) - t0)) s for the random source of the kernel"
 	mkdir -p "$(dirname "$PERMIT")"
 	echo "$MAC" > "$PERMIT"
 	echo "--- $(cut -d' ' -f1 /proc/uptime) session" >> "$OAMD_LOG"
