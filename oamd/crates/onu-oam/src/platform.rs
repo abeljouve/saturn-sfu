@@ -120,6 +120,13 @@ pub trait Platform {
 
     // Provisioning.
 
+    /// Set the FEC of `link`: the decoder of the downstream and the encoder
+    /// of the upstream. A platform without such a function says so, and the
+    /// variable is then answered like any other that is not acted upon.
+    fn set_fec(&mut self, _link: u8, _downstream: bool, _upstream: bool) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
+
     fn set_queue_config(&mut self, config: &QueueConfig) -> Result<(), PlatformError>;
 
     fn set_report_thresholds(&mut self, link: u8, thresholds: &ReportThresholds) -> Result<(), PlatformError>;

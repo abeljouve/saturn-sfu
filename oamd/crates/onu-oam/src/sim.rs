@@ -16,6 +16,7 @@ pub enum Call {
     Laser(Laser),
     InstallKey { link: u8, key_number: u8 },
     Encryption { link: u8, mode: EncryptionMode },
+    Fec { link: u8, downstream: bool, upstream: bool },
     QueueConfig,
     ReportThresholds { link: u8, first: Option<u16> },
     AddRule { port: Object, vlans: Vec<u16> },
@@ -47,6 +48,8 @@ pub struct SimPlatform {
     pub laser: Laser,
     pub keys: BTreeMap<(u8, u8), Key>,
     pub encryption: BTreeMap<u8, EncryptionMode>,
+    /// Per link, the downstream decoder and the upstream encoder of FEC.
+    pub fec: BTreeMap<u8, (bool, bool)>,
     pub queue_config: Option<QueueConfig>,
     pub thresholds: BTreeMap<u8, ReportThresholds>,
     pub rules: Vec<(Object, Rule)>,
@@ -71,6 +74,7 @@ impl SimPlatform {
             laser: Laser::Off,
             keys: BTreeMap::new(),
             encryption: BTreeMap::new(),
+            fec: BTreeMap::new(),
             queue_config: None,
             thresholds: BTreeMap::new(),
             rules: Vec::new(),
@@ -171,6 +175,12 @@ impl Platform for SimPlatform {
             self.keys.retain(|(l, _), _| *l != link);
         }
         self.encryption.insert(link, mode);
+        Ok(())
+    }
+
+    fn set_fec(&mut self, link: u8, downstream: bool, upstream: bool) -> Result<(), PlatformError> {
+        self.step("set_fec", Call::Fec { link, downstream, upstream })?;
+        self.fec.insert(link, (downstream, upstream));
         Ok(())
     }
 

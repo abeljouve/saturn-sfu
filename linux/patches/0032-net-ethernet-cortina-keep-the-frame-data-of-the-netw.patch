@@ -1,7 +1,7 @@
 From a2d9c053b46d51dce8ddbf406cd74decde593682 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sat, 19 Dec 2026 20:57:02 +0100
-Subject: [PATCH 32/47] net: ethernet: cortina: keep the frame data of the
+Subject: [PATCH 32/50] net: ethernet: cortina: keep the frame data of the
  network engine in cached memory
 
 The buffer pools of the CPU ports and the transmit bounce area were

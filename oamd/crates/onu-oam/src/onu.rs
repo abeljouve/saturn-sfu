@@ -62,6 +62,7 @@ pub struct Output {
 enum Handler {
     EncryptionMode,
     KeyExpiry,
+    FecMode,
     QueueConfig,
     ReportThresholds,
     RulePart,
@@ -80,6 +81,7 @@ enum Handler {
 static SET_HANDLERS: &[(Variable, Handler)] = &[
     (Variable::attribute(0x0402), Handler::EncryptionMode),
     (Variable::attribute(0x0401), Handler::KeyExpiry),
+    (Variable::attribute(0x0605), Handler::FecMode),
     (Variable::attribute(0x010D), Handler::QueueConfig),
     (Variable::attribute(0x000B), Handler::ReportThresholds),
     (rule::ATTRIBUTE, Handler::RulePart),
@@ -96,6 +98,8 @@ static SET_HANDLERS: &[(Variable, Handler)] = &[
 /// What the Sets of one registration leave behind.
 #[derive(Debug, Default)]
 struct Provisioning {
+    /// Per link, the downstream and upstream FEC the OLT asked for.
+    fec: BTreeMap<u8, (bool, bool)>,
     queues: Option<QueueConfig>,
     thresholds: BTreeMap<u8, ReportThresholds>,
     assembler: Assembler,
@@ -519,6 +523,9 @@ impl Onu {
             }
             (branch::ATTRIBUTE, 0x010D) => self.provisioning.queues.as_ref()?.encode(),
             (branch::ATTRIBUTE, 0x0401) => Some(self.encryption.expiry_s.to_be_bytes().to_vec()),
+            (branch::ATTRIBUTE, 0x0605) => {
+                self.provisioning.fec.get(&link).map(|(down, up)| vec![u8::from(*down), u8::from(*up)])
+            }
             (branch::ATTRIBUTE, 0x0402) => Some(vec![if self.encryption.on { 2 } else { 0 }]),
             (branch::ATTRIBUTE, leaf @ 0x021D..=0x0221) => match p.optical_monitor() {
                 Some(m) => {
@@ -628,13 +635,12 @@ impl Onu {
     /// Carry out one container of a Set. Returns the status to answer.
     fn apply(&mut self, now: u64, object: Object, tlv: &Tlv<'_>, p: &mut impl Platform, out: &mut Output) -> u8 {
         let value = tlv.payload.value();
+        // A settable variable that nothing acts upon.
+        let unhandled =
+            if self.cfg.policy.unhandled_set == UnhandledSet::Acknowledge { status::OK } else { status::UNSUPPORTED };
         let Some(handler) = SET_HANDLERS.iter().find(|(v, _)| *v == tlv.variable).map(|(_, h)| *h) else {
             let settable = matches!(dict::lookup(tlv.variable), Some(e) if e.access != Access::Read);
-            return if settable && self.cfg.policy.unhandled_set == UnhandledSet::Acknowledge {
-                status::OK
-            } else {
-                status::UNSUPPORTED
-            };
+            return if settable { unhandled } else { status::UNSUPPORTED };
         };
         let link = link_of(object);
         match handler {
@@ -673,6 +679,21 @@ impl Onu {
                     }
                     status::OK
                 }
+                _ => status::BAD_PARAMETERS,
+            },
+            // One byte for the downstream, one for the upstream: 0 off, 1 on.
+            Handler::FecMode => match value {
+                [down @ (0 | 1), up @ (0 | 1), ..] => match p.set_fec(link, *down == 1, *up == 1) {
+                    // The hardware has no say in its FEC.
+                    Err(PlatformError::Unsupported) => unhandled,
+                    result => {
+                        let st = self.applied(out, "set_fec", result);
+                        if st == status::OK {
+                            self.provisioning.fec.insert(link, (*down == 1, *up == 1));
+                        }
+                        st
+                    }
+                },
                 _ => status::BAD_PARAMETERS,
             },
             Handler::QueueConfig => match QueueConfig::parse(value) {

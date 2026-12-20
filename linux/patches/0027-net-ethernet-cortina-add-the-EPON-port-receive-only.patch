@@ -1,7 +1,7 @@
 From e2377e545da9e464d3be5546df0a8584ffa90bc2 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Tue, 8 Dec 2026 02:10:28 +0100
-Subject: [PATCH 27/47] net: ethernet: cortina: add the EPON port, receive only
+Subject: [PATCH 27/50] net: ethernet: cortina: add the EPON port, receive only
 
 The PON port of the CA8271x is a 10G-EPON MAC with its own serdes. Add it
 to the network engine driver, as a port that listens.

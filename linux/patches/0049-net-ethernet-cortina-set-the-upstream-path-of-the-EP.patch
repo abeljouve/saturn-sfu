@@ -1,0 +1,846 @@
+From 95ae383cc8b42885a9bfed8a255b915858ac8d56 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 01:42:46 +0100
+Subject: [PATCH 49/50] net: ethernet: cortina: set the upstream path of the
+ EPON port up when arming
+
+A registration only holds if the unit answers its grants with well-formed
+bursts and REPORT frames. Both come from the upstream controller of the
+block, which queues the frames of each LLID index, builds the bursts
+inside the grants of the MPCP engine and fills the REPORT frames; out of
+its reset it has no valid queue and builds nothing.
+
+Arming now resets the controller, waits for its buffer memory and its
+shaper, and sets it up for the armed index before any gate opens: three
+buffer limits and the limit each queue obeys, the layout of eight queues
+per index, the eight queues of the index in strict priority, REPORT
+frames with two queue sets whose first holds totals and thresholds at
+their highest, backpressure towards the queue of the same priority of
+the forwarding engine, and bursts with 20 bytes of overhead per frame.
+The framing of the upstream transmitter is set with it: a gap of 12
+bytes, and for the 1G transmitter frames limited to the maximum size the
+receiver already uses. The delay of the laser control keeps its reset
+value.
+
+None of this is a gate: the controller sends nothing without a grant,
+and the grants stay behind the gates of the MPCP engine. A controller
+that does not get ready fails the arming with every gate still closed.
+The controller is reset again whenever the port goes dark, so that no
+queue stays valid, and the drain bit of the 1G transmitter joins its
+gate, held clear.
+
+A kernel built without CONFIG_CORTINA_SATURN_EPON_TX contains none of
+it and never resets the controller.
+
+The simulated hardware of the host tests gains the controller: its
+reset, its ready flags, its two indirect tables, an assertion that its
+registers are only touched while it runs, and a judgement of whether a
+queued frame would leave in a grant.
+
+---
+ .../ethernet/cortina/saturn_ne/epon_core.rs   | 292 +++++++++++++++++-
+ .../cortina/saturn_ne/epon_core_test.rs       | 281 ++++++++++++++++-
+ 2 files changed, 551 insertions(+), 22 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+index cd1b979a4..8d540036c 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+@@ -63,6 +63,13 @@
+ //! man's switch: when its owner stops showing up or goes away, the port goes
+ //! dark again.
+ //!
++//! Arming also sets up what a registration needs to hold: the framing of the
++//! upstream transmitter, and the upstream controller, which queues the
++//! frames of the link, builds its bursts inside the grants of the MPCP engine
++//! and fills its REPORT frames. None of that is a gate: without a grant the
++//! controller sends nothing. It is undone, by the reset of the controller,
++//! whenever the port goes dark.
++//!
+ //! This file depends on nothing but `core`. The hardware is reached through
+ //! the [`Hw`] trait, so that the same code runs in the kernel and, with a
+ //! simulated register file that can fail at any point, on a build machine
+@@ -154,7 +161,11 @@ const fn mask(hi: u32, lo: u32) -> u32 {
+ const CORESEC_RX_MODE: u32 = mask(1, 0);
+ const CORESEC_RX_AES_CTR: u32 = 1;
+ const CORESEC_RX_OFF: u32 = 3;
++/// FEC of the 10G PCS: transmit encoder off, mode of the receive decoder.
+ const GLB_XGPCS_FEC_CFG: u32 = 0x0024;
++const XGPCS_FEC_TX_OFF: u32 = bit(0);
++const XGPCS_FEC_RX_MODE: u32 = mask(5, 4);
++const XGPCS_FEC_RX_ON: u32 = 2 << 4;
+ /// Upstream bursts built by the upstream controller.
+ pub(crate) const GLB_BURST_COUNT: u32 = 0x0058;
+ const GLB_LLID_TABLE: u32 = 0x0064;
+@@ -190,6 +201,8 @@ const fn mask(hi: u32, lo: u32) -> u32 {
+ // 1G MAC: the upstream transmitter in 10G down / 1G up mode.
+ const MAC1G_TX_CFG: u32 = 0x0834;
+ const MAC1G_TX_ENA: u32 = bit(0);
++/// Empties the transmit FIFO instead of sending it. Clear in service.
++const MAC1G_TX_DRAIN: u32 = bit(3);
+ /// Polarity of the laser control of the 1G MAC. Clear at reset and in
+ /// service.
+ const MAC1G_LASER_POLARITY: u32 = bit(18);
+@@ -201,6 +214,9 @@ const fn mask(hi: u32, lo: u32) -> u32 {
+ // 10G MAC.
+ const XMAC_TX_CFG: u32 = 0x1004;
+ const XMAC_TX_ENA: u32 = bit(3);
++/// Inter-packet gap, in bytes, and its two short-gap flags.
++#[cfg(CONFIG_CORTINA_SATURN_EPON_TX)]
++const XMAC_TX_IPG: u32 = mask(18, 12);
+ const XMAC_RX2TX_LOOPBACK: u32 = bit(7);
+ /// Test modes of the burst generator.
+ const XMAC_TX_BURST_TEST: u32 = bit(25) | bit(31);
+@@ -297,6 +313,109 @@ const fn mask(hi: u32, lo: u32) -> u32 {
+ /// MPCP frames sent by the engine.
+ pub(crate) const MPCP_TX_PKTS: u32 = 0x2104;
+ 
++// ---- Registers of the transmit path ----
++
++/// What only a kernel built to transmit writes: the framing of the 1G
++/// transmitter, its FEC, and the upstream controller.
++#[cfg(CONFIG_CORTINA_SATURN_EPON_TX)]
++mod txreg {
++    use super::{bit, mask};
++
++    /// Framing of the 1G transmitter: eight-byte preamble, inter-packet gap (0
++    /// is 12 bytes), order of the preamble CRC, regeneration of the frame
++    /// check sequence switched off, frames limited to the maximum size.
++    pub(super) const MAC1G_TX_FRAMING: u32 =
++        bit(1) | mask(21, 20) | mask(23, 22) | bit(25) | MAC1G_TX_SIZE_LIMIT;
++    pub(super) const MAC1G_TX_SIZE_LIMIT: u32 = bit(30);
++    /// Maximum frame sizes of the 1G MAC, receive above transmit.
++    pub(super) const MAC1G_FRAME_SIZE: u32 = 0x0838;
++    pub(super) const MAC1G_RX_CFG: u32 = 0x088c;
++    /// The maximum size grows by the length of the tags of a frame.
++    pub(super) const MAC1G_MAX_SIZE_WITH_TAGS: u32 = bit(8);
++
++    // Upstream controller: the queues of each LLID index, the bursts built
++    // from them inside the grants and the content of the REPORT frames. Its
++    // reset is its own, and takes all of this back to reset values.
++    /// Queue table, one entry per LLID index, indirect: command, then five
++    /// data words. Per queue a byte (valid bit and upstream queue number) in
++    /// the two last words and a weight byte in the three first; the third from
++    /// last also holds the scheduling mode and the valid bit of the entry.
++    pub(super) const PUC_QUEUES_CMD: u32 = 0x8000;
++    pub(super) const PUC_QUEUES_DATA_4: u32 = 0x8004;
++    pub(super) const PUC_QUEUES_DATA_3: u32 = 0x8008;
++    pub(super) const PUC_QUEUES_DATA_2: u32 = 0x800c;
++    pub(super) const PUC_QUEUES_DATA_1: u32 = 0x8010;
++    pub(super) const PUC_QUEUES_DATA_0: u32 = 0x8014;
++    pub(super) const PUC_QUEUES_WEIGHTED: u32 = bit(0);
++    pub(super) const PUC_QUEUES_VALID: u32 = bit(4);
++    pub(super) const PUC_QUEUE_VALID: u32 = bit(7);
++    /// Busy flag and write flag of the indirect accesses of the controller.
++    pub(super) const PUC_GO: u32 = bit(31);
++    pub(super) const PUC_WRITE: u32 = bit(30);
++    /// How LLID indexes and queues share the upstream queues: 2 is eight
++    /// queues for each of sixteen indexes.
++    pub(super) const PUC_QUEUE_LAYOUT: u32 = 0x804c;
++    /// Burst builder: per-frame overhead, scheduling mode, word alignment,
++    /// overhead of the 1G FEC in the payload, smallest window left worth
++    /// using.
++    pub(super) const PUC_BURST_CFG: u32 = 0x8050;
++    pub(super) const BURST_FRAME_OVERHEAD: u32 = mask(5, 0);
++    pub(super) const BURST_SCHEDULE_MODE: u32 = bit(8);
++    pub(super) const BURST_WORD_ALIGNED: u32 = bit(12);
++    pub(super) const BURST_FEC_1G: u32 = bit(20);
++    pub(super) const BURST_MIN_WINDOW: u32 = mask(31, 27);
++    /// REPORT frames: number of queue sets less one, which sets hold totals,
++    /// the two other report formats, overhead of the 1G FEC.
++    pub(super) const PUC_REPORT_CFG: u32 = 0x8054;
++    pub(super) const REPORT_QUEUE_SETS: u32 = mask(1, 0);
++    pub(super) const REPORT_FEC_1G: u32 = bit(20);
++    pub(super) const REPORT_FIRST_SET_TOTAL: u32 = bit(24);
++    pub(super) const REPORT_LAST_SET_TOTAL: u32 = bit(28);
++    pub(super) const REPORT_OTHER_FORMATS: u32 = bit(30) | bit(31);
++    /// Thresholds of the queue sets of a REPORT: sets 1 and 2, then 3 and 4.
++    pub(super) const PUC_REPORT_THRESHOLDS: u32 = 0x8078;
++    /// The buffer memory of the controller is initialised.
++    pub(super) const PUC_BUFFERS_STATUS: u32 = 0x8088;
++    pub(super) const PUC_BUFFERS_READY: u32 = bit(0);
++    /// What the controller checks and counts.
++    pub(super) const PUC_CFG: u32 = 0x808c;
++    pub(super) const PUC_CFG_CRC: u32 = mask(1, 0);
++    pub(super) const PUC_CFG_COUNT: u32 = mask(18, 16);
++    /// Which of the three buffer limits each upstream queue obeys, two bits
++    /// per queue, sixteen queues per word; then the three limits.
++    pub(super) const PUC_LIMIT_SELECT: u32 = 0x8090;
++    pub(super) const PUC_LIMITS: u32 = 0x80a0;
++    /// Backpressure towards the queue manager of the forwarding engine:
++    /// enable, drop instead, threshold.
++    pub(super) const PUC_BACKPRESSURE: u32 = 0x80b4;
++    pub(super) const BACKPRESSURE_ENABLE: u32 = bit(0);
++    pub(super) const BACKPRESSURE_DROP: u32 = bit(4);
++    pub(super) const BACKPRESSURE_THRESHOLD: u32 = mask(30, 16);
++    /// Queue of the forwarding engine each upstream queue holds back,
++    /// indirect.
++    pub(super) const PUC_BACKPRESSURE_MAP_CMD: u32 = 0x80b8;
++    pub(super) const PUC_BACKPRESSURE_MAP_DATA: u32 = 0x80bc;
++    pub(super) const PUC_BACKPRESSURE_MAP_ENTRIES: u32 = 64;
++    pub(super) const PUC_IRQ_ENABLE: u32 = 0x80c4;
++    /// The shaper of the controller is initialised.
++    pub(super) const PUC_STATUS: u32 = 0x8110;
++    pub(super) const PUC_SHAPER_READY: u32 = bit(31);
++
++    /// The buffer limits of the upstream queues, in buffers, and the limit
++    /// each queue of an index obeys, from its lowest queue: the values of the
++    /// software in service.
++    pub(super) const UPSTREAM_LIMITS: [u32; 3] = [0x5000, 0x800, 0x400];
++    pub(super) const UPSTREAM_LIMIT_OF_QUEUE: [u32; 8] = [1, 2, 2, 2, 2, 3, 3, 3];
++
++    /// What the counters of the downstream controller count.
++    pub(super) const PDC_COUNT_CFG: u32 = 0x9000;
++
++    /// Upstream queues of an LLID index.
++    pub(super) const UPSTREAM_QUEUES: u8 = 8;
++}
++#[cfg(CONFIG_CORTINA_SATURN_EPON_TX)]
++use txreg::*;
++
+ // Downstream controller.
+ pub(crate) const PDC_GOOD_PKTS: u32 = 0x9004;
+ pub(crate) const PDC_ERROR_PKTS: u32 = 0x9008;
+@@ -503,7 +622,7 @@ pub(crate) struct Gate {
+     },
+     Gate {
+         reg: Epon(MAC1G_TX_CFG),
+-        mask: MAC1G_TX_ENA | MAC1G_LASER_POLARITY,
++        mask: MAC1G_TX_ENA | MAC1G_TX_DRAIN | MAC1G_LASER_POLARITY,
+         dark: 0,
+         open: Open::Laser(MAC1G_TX_ENA, Some(Mode::Down10Up1)),
+         level: Level::Transmitter,
+@@ -685,6 +804,16 @@ fn wait_clear(hw: &mut impl Hw, reg: Reg, busy: u32) -> Result<(), Error> {
+     Err(Error::Timeout(reg))
+ }
+ 
++/// Takes the upstream controller through its reset: its queues are emptied
++/// and its registers go back to their reset values, in which no queue of
++/// any LLID index is valid.
++fn upstream_reset(hw: &mut impl Hw) {
++    rmw(hw, Soc(SOC_PON_CNTL), PON_CNTL_PUC_RUN, 0);
++    hw.sleep_ms(10);
++    rmw(hw, Soc(SOC_PON_CNTL), 0, PON_CNTL_PUC_RUN);
++    hw.sleep_ms(10);
++}
++
+ /// Whether the EPON block is out of reset. Its registers are left alone
+ /// while it is not: they will hold their reset values when it comes out,
+ /// which only [`Pon::bring_up`] does, closing the gates at once.
+@@ -1161,6 +1290,7 @@ fn trip(&mut self, hw: &mut impl Hw, audit: u32, ev: &mut Events) {
+     /// consequence for the fibre.
+     fn go_dark(&mut self, hw: &mut impl Hw, reason: Reason, ev: &mut Events) {
+         let was_open = self.armed.is_some() || self.traffic != 0 || self.encrypted != 0;
++        let was_armed = self.armed.is_some();
+         if let Some(index) = self.armed {
+             // The MAC needs a moment to notice that it is offline, and the
+             // transmit counter may have moved since it was last read.
+@@ -1169,7 +1299,7 @@ fn go_dark(&mut self, hw: &mut impl Hw, reason: Reason, ev: &mut Events) {
+         }
+         self.darken(hw);
+         if self.phase == Phase::Listening {
+-            let _ = self.cleanup(hw);
++            let _ = self.cleanup(hw, was_armed);
+         }
+         let audit = self.audit(hw);
+         if audit != 0 {
+@@ -1182,7 +1312,8 @@ fn go_dark(&mut self, hw: &mut impl Hw, reason: Reason, ev: &mut Events) {
+     }
+ 
+     /// Forgets registration, keys and queued upstream frames.
+-    fn cleanup(&mut self, hw: &mut impl Hw) -> Result<(), Error> {
++    /// `was_armed`: the upstream controller had been set up.
++    fn cleanup(&mut self, hw: &mut impl Hw, was_armed: bool) -> Result<(), Error> {
+         let mut result = Ok(());
+         for index in 0..LLID_INDEXES {
+             if self.encrypted & bit(index as u32) != 0 {
+@@ -1196,14 +1327,15 @@ fn cleanup(&mut self, hw: &mut impl Hw) -> Result<(), Error> {
+                     result = result.and(llid_delete(hw, index));
+                 }
+             }
+-            // Reset of the encryption core and flush of the upstream queues.
++            // Reset of the encryption core.
+             rmw(hw, Soc(SOC_EPON_CNTL), EPON_CNTL_CORESEC_RESETS, 0);
+             hw.sleep_ms(1);
+             rmw(hw, Soc(SOC_EPON_CNTL), 0, EPON_CNTL_CORESEC_RESETS);
+-            rmw(hw, Soc(SOC_PON_CNTL), PON_CNTL_PUC_RUN, 0);
+-            hw.sleep_ms(10);
+-            rmw(hw, Soc(SOC_PON_CNTL), 0, PON_CNTL_PUC_RUN);
+-            hw.sleep_ms(10);
++        }
++        if was_armed || self.reg_map != 0 || self.llid != 0 {
++            // The upstream controller goes back to its reset values: its
++            // queues are emptied and none of them is valid any more.
++            upstream_reset(hw);
+         }
+         self.reg_map = 0;
+         self.llid = 0;
+@@ -1413,7 +1545,12 @@ fn mac_init(&self, hw: &mut impl Hw) {
+         rmw(hw, Epon(MIB_CTL), bit(0), 0);
+ 
+         // Downstream FEC decoder on, upstream encoder off; no decryption.
+-        rmw(hw, Epon(GLB_XGPCS_FEC_CFG), mask(5, 4), 2 << 4 | bit(0));
++        rmw(
++            hw,
++            Epon(GLB_XGPCS_FEC_CFG),
++            XGPCS_FEC_RX_MODE,
++            XGPCS_FEC_RX_ON | XGPCS_FEC_TX_OFF,
++        );
+         rmw(hw, Epon(GLB_CORESEC10_CFG), CORESEC_RX_MODE, CORESEC_RX_OFF);
+         rmw(hw, Epon(SEC_RX_GLB_CFG), SEC_KEY_EXCHANGE_MODE, 0);
+     }
+@@ -1999,11 +2136,13 @@ pub(crate) fn arm(
+             return Err(Error::Gate(audit));
+         }
+ 
+-        // Nothing left in the upstream queues from an earlier life.
+-        rmw(hw, Soc(SOC_PON_CNTL), PON_CNTL_PUC_RUN, 0);
+-        hw.sleep_ms(10);
+-        rmw(hw, Soc(SOC_PON_CNTL), 0, PON_CNTL_PUC_RUN);
+-        hw.sleep_ms(10);
++        // Nothing left in the upstream queues from an earlier life: the
++        // upstream controller is reset, then set up as in service, with the
++        // framing of the transmitter. None of this opens a gate, and a
++        // failure leaves the port as dark as it was.
++        upstream_reset(hw);
++        self.upstream_init(hw, index)?;
++        self.tx_framing(hw);
+ 
+         self.armed = Some(index);
+         self.open_laser(hw);
+@@ -2175,6 +2314,131 @@ fn traffic_open(
+         Err(Error::Denied(Denied::NotBuilt))
+     }
+ 
++    // ---- Transmit path: framing, upstream queues, REPORT ----
++
++    /// The framing of the upstream transmitter, as the software in service
++    /// sets it. The delay of its laser control is left alone: in service it
++    /// holds its reset value.
++    #[cfg(CONFIG_CORTINA_SATURN_EPON_TX)]
++    fn tx_framing(&self, hw: &mut impl Hw) {
++        match self.cfg.mode {
++            Mode::Down10Up1 => {
++                // Gap of 12 bytes, frames limited to the maximum size.
++                rmw(hw, Epon(MAC1G_TX_CFG), MAC1G_TX_FRAMING, MAC1G_TX_SIZE_LIMIT);
++                rmw(
++                    hw,
++                    Epon(MAC1G_FRAME_SIZE),
++                    mask(29, 16) | mask(13, 0),
++                    0x3000 << 16 | 0x3000,
++                );
++                rmw(hw, Epon(MAC1G_RX_CFG), 0, MAC1G_MAX_SIZE_WITH_TAGS);
++            }
++            // Gap of 12 bytes.
++            Mode::Sym10 => rmw(hw, Epon(XMAC_TX_CFG), XMAC_TX_IPG, 12 << 12),
++        }
++    }
++
++    /// Sets the upstream controller up for LLID index `index`, from its
++    /// reset values: buffer limits, the eight queues of the index, the
++    /// REPORT format of two queue sets, backpressure towards the forwarding
++    /// engine, the burst builder. FEC is off. The controller only builds a
++    /// burst inside a grant of the MPCP engine: nothing here is a gate.
++    #[cfg(CONFIG_CORTINA_SATURN_EPON_TX)]
++    fn upstream_init(&self, hw: &mut impl Hw, index: u8) -> Result<(), Error> {
++        // Its buffer memory and its shaper initialise themselves.
++        let mut ready = false;
++        for _ in 0..POLL_TRIES {
++            if hw.rd(Epon(PUC_BUFFERS_STATUS)) & PUC_BUFFERS_READY != 0
++                && hw.rd(Epon(PUC_STATUS)) & PUC_SHAPER_READY != 0
++            {
++                ready = true;
++                break;
++            }
++            hw.sleep_ms(1);
++        }
++        if !ready {
++            return Err(Error::Timeout(Epon(PUC_STATUS)));
++        }
++        hw.wr(Epon(PUC_IRQ_ENABLE), 0);
++        rmw(hw, Epon(PUC_CFG), PUC_CFG_COUNT | PUC_CFG_CRC, 2 << 16 | 2);
++        rmw(hw, Epon(PDC_COUNT_CFG), mask(2, 0), 2);
++
++        // Three buffer limits, and which one each queue obeys.
++        for (n, limit) in UPSTREAM_LIMITS.into_iter().enumerate() {
++            hw.wr(Epon(PUC_LIMITS + 4 * n as u32), limit);
++        }
++        let mut select = 0;
++        for (q, limit) in UPSTREAM_LIMIT_OF_QUEUE.into_iter().enumerate() {
++            select |= limit << (2 * q) | limit << (2 * q + 16);
++        }
++        for word in 0..4 {
++            hw.wr(Epon(PUC_LIMIT_SELECT + 4 * word), select);
++        }
++        hw.wr(Epon(PUC_QUEUE_LAYOUT), 2);
++
++        // REPORT: two queue sets, the first holding totals; thresholds at
++        // their highest until the OLT provisions them.
++        rmw(
++            hw,
++            Epon(PUC_REPORT_CFG),
++            REPORT_QUEUE_SETS
++                | REPORT_FEC_1G
++                | REPORT_FIRST_SET_TOTAL
++                | REPORT_LAST_SET_TOTAL
++                | REPORT_OTHER_FORMATS,
++            1 | REPORT_FIRST_SET_TOTAL,
++        );
++        hw.wr(Epon(PUC_REPORT_THRESHOLDS), 0x8000_8000);
++        hw.wr(Epon(PUC_REPORT_THRESHOLDS + 4), 0x8000_8000);
++
++        // The eight queues of the index, strict priority, and the entry.
++        let i = index as u32;
++        hw.wr(Epon(PUC_QUEUES_CMD), PUC_GO | i);
++        wait_clear(hw, Epon(PUC_QUEUES_CMD), PUC_GO)?;
++        let queue = |q: u32| (PUC_QUEUE_VALID | (UPSTREAM_QUEUES as u32 * i + q)) << (8 * (q % 4));
++        hw.wr(Epon(PUC_QUEUES_DATA_0), queue(0) | queue(1) | queue(2) | queue(3));
++        hw.wr(Epon(PUC_QUEUES_DATA_1), queue(4) | queue(5) | queue(6) | queue(7));
++        rmw(
++            hw,
++            Epon(PUC_QUEUES_DATA_2),
++            mask(31, 8) | PUC_QUEUES_WEIGHTED,
++            PUC_QUEUES_VALID,
++        );
++        hw.wr(Epon(PUC_QUEUES_DATA_3), 0);
++        rmw(hw, Epon(PUC_QUEUES_DATA_4), mask(7, 0), 0);
++        hw.wr(Epon(PUC_QUEUES_CMD), PUC_GO | PUC_WRITE | i);
++        wait_clear(hw, Epon(PUC_QUEUES_CMD), PUC_GO)?;
++
++        // Each upstream queue holds back the queue of the forwarding engine
++        // of the same priority.
++        for voq in 0..PUC_BACKPRESSURE_MAP_ENTRIES {
++            hw.wr(Epon(PUC_BACKPRESSURE_MAP_CMD), PUC_GO | voq);
++            wait_clear(hw, Epon(PUC_BACKPRESSURE_MAP_CMD), PUC_GO)?;
++            rmw(hw, Epon(PUC_BACKPRESSURE_MAP_DATA), mask(5, 0), voq & 7);
++            hw.wr(Epon(PUC_BACKPRESSURE_MAP_CMD), PUC_GO | PUC_WRITE | voq);
++            wait_clear(hw, Epon(PUC_BACKPRESSURE_MAP_CMD), PUC_GO)?;
++        }
++        rmw(
++            hw,
++            Epon(PUC_BACKPRESSURE),
++            BACKPRESSURE_DROP | BACKPRESSURE_THRESHOLD | BACKPRESSURE_ENABLE,
++            0x100 << 16 | BACKPRESSURE_ENABLE,
++        );
++
++        // Bursts: 20 bytes of overhead per frame, no FEC.
++        rmw(
++            hw,
++            Epon(PUC_BURST_CFG),
++            BURST_FRAME_OVERHEAD
++                | BURST_SCHEDULE_MODE
++                | BURST_WORD_ALIGNED
++                | BURST_FEC_1G
++                | BURST_MIN_WINDOW,
++            0x14 | BURST_SCHEDULE_MODE,
++        );
++        Ok(())
++    }
++
+     // ---- Downstream decryption ----
+ 
+     /// Loads `key` in slot `slot` (0 or 1) of the association of LLID index
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+index 1dcfd996a..4a7bdd6a1 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+@@ -23,6 +23,10 @@
+ //! against the writes of the driver, come out of reset as a running system
+ //! leaves the block, keep a transmit counter at zero, and be a board whose
+ //! pull resistors turn the laser on.
++//!
++//! It also has an upstream controller with its own reset and its own
++//! judgement, [`Sim::upstream_serves`]: would a frame queued for an LLID
++//! index leave in a grant.
+ 
+ extern crate std;
+ 
+@@ -38,7 +42,7 @@
+ const SELECT: u8 = 2;
+ 
+ /// Registers whose top or bottom bit is a busy flag of an indirect access.
+-const COMMANDS: [(u32, u32); 8] = [
++const COMMANDS: [(u32, u32); 9] = [
+     (GLB_LLID_CMD, 1),
+     (MIB_RX_CMD, 1 << 31),
+     (MIB_TX_CMD, 1 << 31),
+@@ -47,6 +51,7 @@
+     (SEC_RX_STATS_CMD, 1 << 31),
+     (PDC_MAP_CMD, 1 << 31),
+     (0x8000, 1 << 31),
++    (0x80b8, 1 << 31),
+ ];
+ 
+ /// What the detector of the SoC watches on a board.
+@@ -128,6 +133,32 @@ struct Sim {
+     core_resets: u32,
+     /// The counter of MPCP frames of the MAC never counts.
+     blind_counter: bool,
++    /// Queue table of the upstream controller, by LLID index: its five data
++    /// words, from the one at the lowest address.
++    puc_queues: HashMap<u32, [u32; 5]>,
++    /// Backpressure map of the upstream controller, by upstream queue.
++    puc_backpressure: HashMap<u32, u32>,
++    /// The memories of the upstream controller initialise after its reset.
++    puc_ready: bool,
++    /// Resets the upstream controller went through.
++    puc_resets: u32,
++}
++
++/// Reset values of the registers of the upstream controller that are not
++/// zero, and of the counter configuration of the downstream one.
++fn controller_reset(off: u32) -> u32 {
++    match off {
++        0x8050 => 0x4100_0114,
++        0x8054 => 0x1000_c081,
++        0x8078 => 0x07d0_03e8,
++        0x807c => 0x0fa0_0bb8,
++        0x808c => 0x8004_0001,
++        0x80a0 | 0x80a4 | 0x80a8 => 0x7fff,
++        0x80b4 => 0x0200_0000,
++        0x80c4 => 0xfc1f_01fa,
++        0x9000 => 4,
++        _ => 0,
++    }
+ }
+ 
+ /// Reset values of the registers of the serdes that matter here.
+@@ -187,6 +218,10 @@ fn on(board: Board) -> Self {
+             pcs: 0,
+             core_resets: 0,
+             blind_counter: false,
++            puc_queues: HashMap::new(),
++            puc_backpressure: HashMap::new(),
++            puc_ready: true,
++            puc_resets: 0,
+         };
+         s.reset_block();
+         s
+@@ -223,7 +258,20 @@ fn bus(&self, reg: Reg, write: bool) {
+             self.s(SOC_EPON_CNTL) & mac == mac,
+             "register {o:#x} touched with the MAC in reset"
+         );
+-        if o >= 0x8000 || [0x0014, 0x0180, 0x200c, 0x2014, 0x2024, 0x20e0].contains(&o) {
++        // The two controllers answer once they are let run.
++        if o >= 0x8000 {
++            let (run, name) = if o < 0x9000 {
++                (1 << 8, "upstream")
++            } else {
++                (1 << 9, "downstream")
++            };
++            assert!(
++                self.s(SOC_PON_CNTL) & run != 0,
++                "register {o:#x} touched with the {name} controller held"
++            );
++            return;
++        }
++        if [0x0014, 0x0180, 0x200c, 0x2014, 0x2024, 0x20e0].contains(&o) {
+             return;
+         }
+         assert!(
+@@ -242,6 +290,9 @@ fn e(&self, off: u32) -> u32 {
+                 calibrated(self.e(0xa1b0) & 0x3f) << 5 | (self.slept as u32 & 0x1f)
+             }
+             0xa260 => 0,
++            0x8088 => (self.puc_ready && self.puc_runs()) as u32,
++            0x8110 => ((self.puc_ready && self.puc_runs()) as u32) << 31,
++            0x8000..=0x9000 => *self.epon.get(&off).unwrap_or(&controller_reset(off)),
+             _ if Self::serdes_page(off) => match self.epon.get(&off) {
+                 Some(v) if self.serdes_regs_live() => *v,
+                 _ => serdes_reset(off),
+@@ -294,6 +345,30 @@ fn serdes_alive(&self) -> bool {
+         self.s(SOC_PON_CNTL) & rst == rst
+     }
+ 
++    fn puc_runs(&self) -> bool {
++        self.s(SOC_PON_CNTL) & 1 << 8 != 0
++    }
++
++    /// Would a frame handed to the MAC for queue `queue` of LLID index
++    /// `index` leave in a grant: the controller runs with the layout of
++    /// eight queues per index, the entry of the index is valid and its
++    /// queue is valid and is the upstream queue 8 x index + queue, the
++    /// index is registered and its transmitter is on.
++    fn upstream_serves(&self, index: u32, queue: u32) -> bool {
++        let Some(entry) = self.puc_queues.get(&index) else {
++            return false;
++        };
++        let word = if queue < 4 { entry[4] } else { entry[3] };
++        let byte = word >> (8 * (queue % 4)) & 0xff;
++        self.puc_runs()
++            && self.puc_ready
++            && self.e(0x804c) & 3 == 2
++            && entry[2] & 0x10 != 0
++            && byte == 0x80 | (8 * index + queue)
++            && self.e(MPCP_REG_BITMAP) & 1 << index != 0
++            && self.mac_tx()
++    }
++
+     fn mac_live(&self) -> bool {
+         self.s(SOC_EPON_CNTL) & EPON_CNTL_RESETS == EPON_CNTL_RESETS
+     }
+@@ -534,6 +609,13 @@ fn wr(&mut self, reg: Reg, mut v: u32) {
+                     // The registers of the serdes go back to reset.
+                     self.epon.retain(|off, _| !Self::serdes_page(*off));
+                 }
++                if o == SOC_PON_CNTL && old & 1 << 8 != 0 && v & 1 << 8 == 0 {
++                    // So does the upstream controller, with its tables.
++                    self.epon.retain(|off, _| !(0x8000..0x9000).contains(off));
++                    self.puc_queues.clear();
++                    self.puc_backpressure.clear();
++                    self.puc_resets += 1;
++                }
+             }
+             Epon(o) => {
+                 if o == PSDS_STATUS {
+@@ -631,6 +713,25 @@ fn command(&mut self, o: u32, v: u32, busy: u32) {
+                 let entry = (self.e(PDC_MAP_DATA_0), self.e(PDC_MAP_DATA_1));
+                 self.pdc.insert(v & 0x7f, entry);
+             }
++            0x8000 => {
++                let data = [0x8004, 0x8008, 0x800c, 0x8010, 0x8014];
++                if v & 1 << 30 != 0 {
++                    self.puc_queues.insert(v & 0x3f, data.map(|a| self.e(a)));
++                } else {
++                    let entry = *self.puc_queues.get(&(v & 0x3f)).unwrap_or(&[0; 5]);
++                    for (a, w) in data.into_iter().zip(entry) {
++                        self.epon.insert(a, w);
++                    }
++                }
++            }
++            0x80b8 => {
++                if v & 1 << 30 != 0 {
++                    self.puc_backpressure.insert(v & 0x3f, self.e(0x80bc));
++                } else {
++                    let w = *self.puc_backpressure.get(&(v & 0x3f)).unwrap_or(&0);
++                    self.epon.insert(0x80bc, w);
++                }
++            }
+             _ => {}
+         }
+         self.epon.insert(o, v & !busy);
+@@ -1449,8 +1550,8 @@ fn every_bit_of_every_gate_is_watched() {
+     (Soc(0x9004), 1 << 4, 0),
+     // Continuous laser, laser polarity.
+     (Epon(0x0014), 0x6, 0),
+-    // 1G transmitter, its burst polarity.
+-    (Epon(0x0834), 1 | 1 << 18, 0),
++    // 1G transmitter, the drain of its FIFO, its burst polarity.
++    (Epon(0x0834), 1 | 1 << 3 | 1 << 18, 0),
+     // 10G transmitter, loopback, burst tests.
+     (Epon(0x1004), 1 << 3 | 1 << 7 | 1 << 25 | 1 << 31, 0),
+     // 10G PCS: forced codes, loopback, error injection, patterns; polarity.
+@@ -1673,6 +1774,26 @@ fn nothing_opens_a_gate() {
+         assert_eq!(pon.tx_index(), None);
+     }
+ 
++    #[test]
++    fn nothing_of_the_transmit_path_is_written() {
++        let (mut pon, mut hw) = listening(true);
++        let mut ev = Events::new();
++        let built = Err(Error::Denied(Denied::NotBuilt));
++        pon.open(OWNER, 1000, None, 0).unwrap();
++        assert_eq!(pon.arm(&mut hw, OWNER, 0, 1, &mut ev), built);
++        pon.close(&mut hw, OWNER, &mut ev).unwrap();
++        // No register of the upstream controller, of the framing or of the
++        // FEC of the 1G transmitter was written since the port came up, and
++        // the controller was never reset.
++        for (reg, _) in &hw.log {
++            let Epon(off) = *reg else { continue };
++            assert!(!(0x8000..=0x9000).contains(&off), "{off:#x} written");
++            assert!(![0x0810, 0x0838, 0x088c].contains(&off), "{off:#x} written");
++        }
++        assert_eq!(hw.puc_resets, 0);
++        assert!(hw.dark() && !hw.lit);
++    }
++
+     #[test]
+     fn no_sequence_of_commands_lights_the_laser() {
+         for seed in 1..=40u64 {
+@@ -1805,7 +1926,7 @@ fn an_armed_port_drives_its_lines_and_keeps_every_other_field() {
+         assert_eq!(hw.s(SOC_OPT_CTRL) & (OPT_TX_POWER_DOWN | OPT_STUCK_HW_ACTION), 0);
+         assert_ne!(hw.s(SOC_CLOCK_PON) & CLOCK_PON_BEN_OEN, 0);
+         // The 1G transmitter and not the 10G one; grants honoured.
+-        assert_eq!(hw.e(MAC1G_TX_CFG), MAC1G_TX_ENA);
++        assert_eq!(hw.e(MAC1G_TX_CFG), MAC1G_TX_ENA | MAC1G_TX_SIZE_LIMIT);
+         assert_eq!(hw.e(XMAC_TX_CFG), 0);
+         assert_eq!(
+             hw.e(MPCP_CFG1) & (CFG1_LLID_EN | CFG1_CLR_PERMIT | CFG1_DIS_GRANTING | 3),
+@@ -1854,7 +1975,8 @@ fn symmetric_mode_opens_the_other_transmitter_with_its_polarity() {
+         pon.tick(&mut hw, 0, &mut ev);
+         pon.open(OWNER, 1000, Some(&MAC), 0).unwrap();
+         pon.arm(&mut hw, OWNER, 0, 0, &mut ev).unwrap();
+-        assert_eq!(hw.e(XMAC_TX_CFG), XMAC_TX_ENA);
++        // With a gap of 12 bytes between frames.
++        assert_eq!(hw.e(XMAC_TX_CFG), XMAC_TX_ENA | 12 << 12);
+         assert_eq!(hw.e(MAC1G_TX_CFG), 0);
+         assert_eq!(hw.e(XGPCS_TX_CTRL) & XGPCS_TX_BUS_SWAP, 0);
+         assert_eq!(hw.e(XGPCS_TX_CTRL) >> 16 & 0x1f, 2);
+@@ -1890,6 +2012,146 @@ fn a_loss_is_only_blamed_on_the_olt_when_it_sent_a_register_frame() {
+         assert!(hw.dark());
+     }
+ 
++    #[test]
++    fn arming_sets_the_upstream_path_up_before_any_gate_opens() {
++        let (mut pon, mut hw) = listening(true);
++        let mut ev = Events::new();
++        pon.open(OWNER, 1000, Some(&MAC), 0).unwrap();
++        // Listening, the upstream controller holds its reset values and no
++        // queue of any index is valid.
++        assert_eq!(hw.puc_resets, 0);
++        assert!(hw.puc_queues.is_empty());
++        hw.log.clear();
++        pon.arm(&mut hw, OWNER, 0, 0, &mut ev).unwrap();
++        hw.run_mpcp();
++        pon.tick(&mut hw, 100, &mut ev);
++        assert_eq!(pon.tx_index(), Some(0));
++
++        // The controller was reset once, then set up: the eight queues of
++        // index 0 are the upstream queues 0 to 7, strict priority, and a
++        // frame of any of them leaves in a grant. No other index has one.
++        assert_eq!(hw.puc_resets, 1);
++        assert_eq!(hw.puc_queues[&0], [0, 0, 0x10, 0x8786_8584, 0x8382_8180]);
++        assert_eq!(hw.puc_queues.len(), 1);
++        for queue in 0..8 {
++            assert!(hw.upstream_serves(0, queue), "queue {queue}");
++            assert!(!hw.upstream_serves(1, queue));
++        }
++        assert_eq!(hw.e(0x804c), 2);
++        // Buffer limits and the limit each queue obeys.
++        assert_eq!([hw.e(0x80a0), hw.e(0x80a4), hw.e(0x80a8)], [0x5000, 0x800, 0x400]);
++        for word in 0..4 {
++            assert_eq!(hw.e(0x8090 + 4 * word), 0xfea9_fea9);
++        }
++        // Two queue sets, the first with totals, thresholds at their
++        // highest, no FEC overhead; the overheads of reset are kept.
++        assert_eq!(hw.e(0x8054), 0x0100_c081);
++        assert_eq!([hw.e(0x8078), hw.e(0x807c)], [0x8000_8000; 2]);
++        // Backpressure on, towards the queue of the same priority.
++        assert_eq!(hw.e(0x80b4), 0x0100_0001);
++        assert_eq!(hw.puc_backpressure.len(), 64);
++        assert!(hw.puc_backpressure.iter().all(|(voq, q)| *q == voq & 7));
++        // Bursts with 20 bytes of overhead per frame, scheduler on.
++        assert_eq!(hw.e(0x8050), 0x0100_0114);
++        // Counting modes, the single-LLID bit of reset kept; no interrupt.
++        assert_eq!(hw.e(0x808c), 0x8002_0002);
++        assert_eq!(hw.e(0x9000), 2);
++        assert_eq!(hw.e(0x80c4), 0);
++        // Framing of the 1G transmitter: 12 bytes of gap, frames limited to
++        // 0x3000 bytes, both ways. The delay of its laser control is never
++        // written.
++        assert_eq!(hw.e(0x0834), 1 << 30 | 1);
++        assert_eq!(hw.e(0x0838), 0x3000_3000);
++        assert_eq!(hw.e(0x088c), 1 << 8);
++        assert_eq!(hw.e(0x0810), 0);
++
++        // All of it before the first gate opens, and after the reset of
++        // the controller.
++        let open = hw
++            .log
++            .iter()
++            .position(|(r, v)| {
++                GATES
++                    .iter()
++                    .any(|g| g.reg == *r && v & g.mask != hw.gate_dark(g))
++            })
++            .unwrap();
++        let reset = hw
++            .log
++            .iter()
++            .position(|(r, v)| *r == Soc(SOC_PON_CNTL) && v & 1 << 8 == 0)
++            .unwrap();
++        for (n, (reg, _)) in hw.log.iter().enumerate() {
++            let Epon(off) = *reg else { continue };
++            if (0x8000..=0x9000).contains(&off) || [0x0838, 0x088c].contains(&off) {
++                assert!(reset < n && n < open, "{off:#x} written at {n}");
++            }
++        }
++        assert_eq!(pon.audit(&mut hw), 0);
++    }
++
++    #[test]
++    fn the_upstream_controller_is_reset_whenever_the_port_goes_dark() {
++        type Exit = fn(&mut Pon, &mut Sim, &mut Events);
++        let exits: [Exit; 4] = [
++            |p, h, e| p.close(h, OWNER, e).unwrap(),
++            |p, h, e| p.owner_gone(h, OWNER, e),
++            |p, h, e| p.tick(h, 5000, e),
++            |p, h, e| {
++                h.olt_deregisters();
++                p.tick(h, 300, e)
++            },
++        ];
++        for (n, exit) in exits.into_iter().enumerate() {
++            let (mut pon, mut hw) = registered();
++            let mut ev = Events::new();
++            assert!(hw.upstream_serves(0, 7));
++            exit(&mut pon, &mut hw, &mut ev);
++            assert_eq!(hw.puc_resets, 2, "exit {n}");
++            assert!(hw.puc_queues.is_empty(), "exit {n}");
++            assert_eq!(hw.e(0x8054), 0x1000_c081, "exit {n}");
++            assert!(!hw.upstream_serves(0, 7), "exit {n}");
++        }
++
++        // Armed and never registered: the same.
++        let (mut pon, mut hw) = listening(true);
++        let mut ev = Events::new();
++        pon.open(OWNER, 1000, Some(&MAC), 0).unwrap();
++        pon.arm(&mut hw, OWNER, 0, 0, &mut ev).unwrap();
++        assert_eq!(hw.puc_queues.len(), 1);
++        pon.disarm(&mut hw, OWNER, 100, &mut ev).unwrap();
++        assert!(hw.puc_queues.is_empty() && hw.dark());
++
++        // Armed again, it is set up again from its reset values.
++        pon.arm(&mut hw, OWNER, 0, 200, &mut ev).unwrap();
++        hw.run_mpcp();
++        pon.tick(&mut hw, 300, &mut ev);
++        assert!(hw.upstream_serves(0, 7));
++        assert_eq!(hw.puc_resets, 3);
++    }
++
++    #[test]
++    fn a_controller_that_never_gets_ready_leaves_the_port_dark() {
++        let (mut pon, mut hw) = listening(true);
++        let mut ev = Events::new();
++        pon.open(OWNER, 1000, Some(&MAC), 0).unwrap();
++        hw.puc_ready = false;
++        assert_eq!(
++            pon.arm(&mut hw, OWNER, 0, 0, &mut ev),
++            Err(Error::Timeout(Epon(0x8110)))
++        );
++        assert!(hw.dark() && !hw.lit);
++        let st = pon.status(&mut hw);
++        assert!(!st.armed && !st.laser && st.session == OWNER && st.tripped == 0);
++        // Nothing of it was written, and the port still listens.
++        assert!(hw.puc_queues.is_empty());
++        pon.tick(&mut hw, 100, &mut ev);
++        assert_eq!(events(&ev), []);
++        // Once it is ready, arming works.
++        hw.puc_ready = true;
++        assert_eq!(pon.arm(&mut hw, OWNER, 0, 200, &mut ev), Ok(()));
++    }
++
+     #[test]
+     fn a_registered_port_gets_keys_and_traffic() {
+         let (mut pon, mut hw) = registered();
+@@ -2052,7 +2314,10 @@ fn a_failure_at_any_point_of_a_session_still_ends_dark() {
+             hw.hang_at = hang.map(|k| start + k);
+             let mut ev = Events::new();
+             pon.open(OWNER, 1000, Some(&MAC), 0).unwrap();
+-            pon.arm(&mut hw, OWNER, 0, 0, &mut ev).unwrap();
++            // Arming fails when the access that hangs is one of the set-up
++            // of the upstream controller: nothing was opened then.
++            let armed = pon.arm(&mut hw, OWNER, 0, 0, &mut ev);
++            assert!(armed.is_ok() || (hw.dark() && !hw.light()), "hang {hang:?}");
+             hw.run_mpcp();
+             pon.tick(&mut hw, 100, &mut ev);
+             let _ = pon.set_key(&mut hw, OWNER, 0, 0, &[9; 16], 200, &mut ev);
+@@ -2069,7 +2334,7 @@ fn a_failure_at_any_point_of_a_session_still_ends_dark() {
+             hw.accesses - start
+         };
+         let n = run(None);
+-        assert!(n >= 8);
++        assert!(n >= 138);
+         for k in 0..n {
+             run(Some(k));
+         }

@@ -1,7 +1,7 @@
 From c66302809d15d72a312d88dbe422529985a96579 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 00:45:27 +0100
-Subject: [PATCH 45/47] net: ethernet: cortina: route through the layer-3
+Subject: [PATCH 45/50] net: ethernet: cortina: route through the layer-3
  engine for a flow table
 
 The frames of the front port only go through the layer-3 engine once the

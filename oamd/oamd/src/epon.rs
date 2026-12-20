@@ -30,6 +30,8 @@ pub mod cmd {
     pub const SET_KEY: u8 = 8;
     pub const SET_ENCRYPTION: u8 = 9;
     pub const SET_TRAFFIC: u8 = 10;
+    pub const SET_FEC: u8 = 12;
+    pub const SET_REPORT_THRESHOLDS: u8 = 13;
 }
 
 pub mod attr {
@@ -60,7 +62,14 @@ pub mod attr {
     pub const BOARD_GATES: u16 = 27;
     pub const MODULE: u16 = 28;
     pub const DETECTOR: u16 = 29;
+    pub const FEC_UP: u16 = 30;
+    pub const FEC_DOWN: u16 = 31;
+    pub const THRESHOLDS: u16 = 32;
+    pub const UP_QUEUES: u16 = 33;
 }
+
+/// Queue sets a REPORT frame can hold, each with its threshold.
+pub const QUEUE_SETS: usize = 4;
 
 /// Names of the words of the statistics, in order.
 pub const STAT_NAMES: [&str; 26] = [
@@ -341,6 +350,12 @@ pub struct Status {
     pub board_gates: u32,
     pub module: Module,
     pub detector: Detector,
+    /// The upstream FEC encoder and the downstream FEC decoder.
+    pub fec_up: bool,
+    pub fec_down: bool,
+    /// Upstream queues of an LLID index; 0 from a driver that does not
+    /// set the upstream path up.
+    pub up_queues: u8,
 }
 
 impl Status {
@@ -372,6 +387,9 @@ impl Status {
             board_gates: word(attr::BOARD_GATES),
             module: Module::parse(m.attr_u8(attr::MODULE).unwrap_or(0)),
             detector: Detector::parse(m.attr_u8(attr::DETECTOR).unwrap_or(0)),
+            fec_up: flag(attr::FEC_UP),
+            fec_down: flag(attr::FEC_DOWN),
+            up_queues: m.attr_u8(attr::UP_QUEUES).unwrap_or(0),
         }
     }
 
@@ -531,6 +549,27 @@ impl<T: Transport> Client<T> {
         self.set(cmd::SET_TRAFFIC, index, open)
     }
 
+    /// Switches the upstream FEC encoder, the downstream FEC decoder, or
+    /// both. The driver only switches the encoder on for a registered link.
+    pub fn set_fec(&mut self, up: Option<bool>, down: Option<bool>) -> Result<(), Error> {
+        let mut request = self.request(cmd::SET_FEC);
+        if let Some(on) = up {
+            request = request.u8(attr::FEC_UP, on.into());
+        }
+        if let Some(on) = down {
+            request = request.u8(attr::FEC_DOWN, on.into());
+        }
+        self.command(request)
+    }
+
+    /// Sets the thresholds of the queue sets of the REPORT frames of a
+    /// registered LLID index, from the first set; at most [`QUEUE_SETS`].
+    pub fn set_report_thresholds(&mut self, index: u8, thresholds: &[u16]) -> Result<(), Error> {
+        let words: Vec<u8> = thresholds.iter().flat_map(|t| t.to_ne_bytes()).collect();
+        let request = self.request(cmd::SET_REPORT_THRESHOLDS).u8(attr::INDEX, index).bytes(attr::THRESHOLDS, &words);
+        self.command(request)
+    }
+
     pub fn transport(&mut self) -> &mut T {
         &mut self.transport
     }
@@ -661,6 +700,11 @@ pub mod sim {
         pub encrypted: u32,
         pub traffic: u32,
         pub tripped: u32,
+        /// The upstream FEC encoder and the downstream FEC decoder.
+        pub fec_up: bool,
+        pub fec_down: bool,
+        /// Thresholds of the queue sets of the REPORT frames.
+        pub thresholds: [u16; super::QUEUE_SETS],
         /// Keys loaded, by (index, number).
         pub keys: Vec<(u8, u8, [u8; 16])>,
         /// Every command received, with its outcome.
@@ -688,6 +732,9 @@ pub mod sim {
                 encrypted: 0,
                 traffic: 0,
                 tripped: 0,
+                fec_up: false,
+                fec_down: true,
+                thresholds: [0x8000; super::QUEUE_SETS],
                 keys: Vec::new(),
                 journal: Vec::new(),
                 lit: false,
@@ -709,6 +756,9 @@ pub mod sim {
             self.traffic = 0;
             self.encrypted = 0;
             self.keys.clear();
+            self.fec_up = false;
+            self.fec_down = true;
+            self.thresholds = [0x8000; super::QUEUE_SETS];
         }
 
         /// Time passes: the dead man's switch, the OLT.
@@ -873,6 +923,43 @@ pub mod sim {
                     self.traffic &= !(1 << index);
                     Ok(())
                 }
+                cmd::SET_FEC => {
+                    self.session()?;
+                    let up = m.attr_u8(attr::FEC_UP).map(|v| v != 0);
+                    let down = m.attr_u8(attr::FEC_DOWN).map(|v| v != 0);
+                    if up.is_none() && down.is_none() {
+                        return Err(Refusal::Invalid);
+                    }
+                    if up == Some(true) {
+                        if !self.tx_built {
+                            return Err(Refusal::NotBuilt);
+                        }
+                        if !self.registered {
+                            return Err(Refusal::State);
+                        }
+                    }
+                    self.fec_up = up.unwrap_or(self.fec_up);
+                    self.fec_down = down.unwrap_or(self.fec_down);
+                    Ok(())
+                }
+                cmd::SET_REPORT_THRESHOLDS => {
+                    self.session()?;
+                    let words = m.attr(attr::THRESHOLDS).ok_or(Refusal::Invalid)?;
+                    let (words, rest) = words.as_chunks::<2>();
+                    if words.is_empty() || words.len() > super::QUEUE_SETS || !rest.is_empty() {
+                        return Err(Refusal::Invalid);
+                    }
+                    if !self.tx_built {
+                        return Err(Refusal::NotBuilt);
+                    }
+                    if !self.registered || index != 0 {
+                        return Err(Refusal::State);
+                    }
+                    for (t, w) in self.thresholds.iter_mut().zip(words) {
+                        *t = u16::from_ne_bytes(*w);
+                    }
+                    Ok(())
+                }
                 _ => Err(Refusal::NotBuilt),
             }
         }
@@ -900,6 +987,9 @@ pub mod sim {
                 .u32(attr::BOARD_GATES, 0xf)
                 .u8(attr::MODULE, 1)
                 .u8(attr::DETECTOR, 2)
+                .u8(attr::FEC_UP, self.fec_up.into())
+                .u8(attr::FEC_DOWN, self.fec_down.into())
+                .u8(attr::UP_QUEUES, 8)
                 .finish()
         }
     }
@@ -1045,7 +1135,38 @@ mod tests {
         assert_eq!(refused(c.set_traffic(0, true)), Refusal::NotBuilt);
         c.set_laser(false).unwrap();
         c.set_registration(0, false).unwrap();
+        // Nothing of the upstream path either; the decoder of the receiver
+        // can be switched.
+        assert_eq!(refused(c.set_fec(Some(true), None)), Refusal::NotBuilt);
+        assert_eq!(refused(c.set_report_thresholds(0, &[1])), Refusal::NotBuilt);
+        c.set_fec(Some(false), Some(false)).unwrap();
+        assert!(!c.status().unwrap().fec_down);
         assert!(shared.borrow().dark() && !shared.borrow().lit);
+    }
+
+    #[test]
+    fn fec_and_report_thresholds_belong_to_a_registered_link() {
+        let (mut c, shared) = client(State { tx_built: true, tx_allowed: true, ..State::default() });
+        assert_eq!(refused(c.set_fec(Some(true), None)), Refusal::NoSession);
+        c.open(Some(1000), Some(MAC)).unwrap();
+        assert_eq!(refused(c.set_fec(Some(true), None)), Refusal::State);
+        assert_eq!(refused(c.set_report_thresholds(0, &[1])), Refusal::State);
+        assert_eq!(refused(c.set_fec(None, None)), Refusal::Invalid);
+        c.set_registration(0, true).unwrap();
+        shared.borrow_mut().advance(100);
+        c.set_fec(Some(true), Some(true)).unwrap();
+        let st = c.status().unwrap();
+        assert!(st.fec_up && st.fec_down && st.up_queues == 8);
+        assert_eq!(refused(c.set_report_thresholds(0, &[])), Refusal::Invalid);
+        assert_eq!(refused(c.set_report_thresholds(0, &[1, 2, 3, 4, 5])), Refusal::Invalid);
+        assert_eq!(refused(c.set_report_thresholds(1, &[1])), Refusal::State);
+        c.set_report_thresholds(0, &[0x1234, 0x00ff]).unwrap();
+        assert_eq!(shared.borrow().thresholds, [0x1234, 0x00ff, 0x8000, 0x8000]);
+        // The end of the session takes both back.
+        c.close().unwrap();
+        let st = c.status().unwrap();
+        assert!(!st.fec_up && st.fec_down);
+        assert_eq!(shared.borrow().thresholds, [0x8000; 4]);
     }
 
     #[test]

@@ -1,0 +1,295 @@
+From fafd2a1b992a3f58d91bdbb2b273809007a8b845 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 01:29:26 +0100
+Subject: [PATCH 48/50] net: ethernet: cortina: freeze the receiver offsets of
+ the PON serdes
+
+The equaliser of the PON serdes calibrates the offsets of its summer and
+of its six samplers on its own once the lane leaves reset. The loop is
+meant to be stopped afterwards: what it found is shown by the coefficient
+monitor, one value per selector, and each offset has a register that
+holds a manual value and a bit that makes the receiver use it.
+
+Do so after the lane reset: hold the loop on its start code, switch the
+summer over, copy the summer offset and stop the loop, then copy the six
+sampler offsets and switch them over one at a time, a millisecond between
+two accesses. The start code is the one value the monitor does not show:
+it is read back from the second field of the selector register. Only
+registers of the receiver are written, the other fields of each register
+keep the values of the settings, and everything is read with the serdes
+powered and its lane out of reset.
+
+The simulated serdes of the host tests has reset values for these
+registers and a monitor that shows nothing while the lane is in reset.
+
+---
+ .../ethernet/cortina/saturn_ne/epon_core.rs   |  95 ++++++++++++++-
+ .../cortina/saturn_ne/epon_core_test.rs       | 109 ++++++++++++++++++
+ 2 files changed, 201 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+index e8a1b0454..cd1b979a4 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+@@ -321,6 +321,44 @@ const fn mask(hi: u32, lo: u32) -> u32 {
+ /// Drive and output type of the stage, as at reset and in service.
+ const PSDS_BURST_STAGE_FIXED: u32 = bit(2) | 1;
+ const PSDS_BURST_SELECT_SHIFT: u32 = 4;
++/// Offset calibration of the receiver equaliser. It runs on its own once
++/// the lane leaves reset; the driver then freezes what it found (see
++/// [`Pon::serdes_calibrate`]).
++///
++/// Calibration control: the mode of the calibration loop and the code it
++/// starts from.
++const PSDS_CAL_CTRL: u32 = 0xa100;
++const CAL_MODE: u32 = mask(5, 4);
++/// The loop holds the start code.
++const CAL_MODE_HOLD: u32 = 1 << 4;
++/// The loop is stopped on the frozen values.
++const CAL_MODE_FROZEN: u32 = 3 << 4;
++const CAL_START: u32 = mask(11, 8);
++/// Offset of the summer, then of the six samplers, two per register.
++const PSDS_OFFSET_SUMMER: u32 = 0xa128;
++const OFFSET_SUMMER: u32 = mask(7, 0);
++const PSDS_OFFSET_SAMPLERS: u32 = 0xa12c;
++const OFFSET_SAMPLER_EVEN: u32 = mask(12, 8);
++const OFFSET_SAMPLER_ODD: u32 = mask(4, 0);
++/// Which offsets are taken from the registers above instead of the loop:
++/// one bit per sampler, then the summer offset.
++const PSDS_OFFSET_CTRL: u32 = 0xa138;
++const OFFSET_MANUAL_SAMPLER: u32 = bit(8);
++const OFFSET_MANUAL_SUMMER: u32 = bit(14);
++const PSDS_SUMMER_CTRL: u32 = 0xa14c;
++const SUMMER_MANUAL: u32 = bit(15);
++/// Selector of the value shown by the coefficient monitor, and a second
++/// field the start code is read back from.
++const PSDS_COEF_SELECT: u32 = 0xa1b0;
++const COEF_SELECT: u32 = mask(5, 0);
++const COEF_SELECT_START: u32 = 0x0d;
++const COEF_SELECT_SUMMER: u32 = 0x0e;
++const COEF_SELECT_SAMPLER: u32 = 0x22;
++const COEF_START_SHIFT: u32 = 8;
++/// Coefficient monitor: the value the selector names, read only.
++const PSDS_COEF_MONITOR: u32 = 0xa260;
++const COEF_DATA_SHIFT: u32 = 5;
++const COEF_DATA: u32 = 0xff;
+ /// End of the control registers a list of settings may write, after the
+ /// analog ones: enables, receiver control, bit orders, monitor.
+ const PSDS_CONTROL_END: u32 = 0x238;
+@@ -1450,9 +1488,9 @@ fn pdc_init(&self, hw: &mut impl Hw) -> Result<(), Error> {
+     }
+ 
+     /// The serdes: register reset, gates, analog profile, clocks, lane
+-    /// reset, bit order. Its burst-enable output stays released, and the
+-    /// polarity select, the output stage and the test modes are the
+-    /// driver's: a profile cannot change them.
++    /// reset, calibration, bit order. Its burst-enable output stays
++    /// released, and the polarity select, the output stage and the test
++    /// modes are the driver's: a profile cannot change them.
+     fn serdes_init(&self, hw: &mut impl Hw, profile: &[u32]) -> Result<(), Error> {
+         rmw(hw, Soc(SOC_PON_CNTL), PON_CNTL_SERDES_REG_RST_N, 0);
+         hw.sleep_ms(1);
+@@ -1507,6 +1545,7 @@ fn serdes_init(&self, hw: &mut impl Hw, profile: &[u32]) -> Result<(), Error> {
+         hw.sleep_ms(1);
+         rmw(hw, Soc(SOC_PON_CNTL), 0, PON_CNTL_SERDES_RST_N);
+         hw.sleep_ms(100);
++        self.serdes_calibrate(hw);
+ 
+         // The whole gearbox register: the bit order of the receiver, and
+         // every test mode off.
+@@ -1519,6 +1558,56 @@ fn serdes_init(&self, hw: &mut impl Hw, profile: &[u32]) -> Result<(), Error> {
+         self.check_dark(hw)
+     }
+ 
++    /// Freezes the offset calibration of the receiver. The loop of the
++    /// equaliser has run since the lane left reset, with or without a
++    /// signal. What it found is read through the coefficient monitor, copied
++    /// to the registers that hold manual values, and the loop is switched
++    /// over to them one step at a time: the start code and the summer, the
++    /// summer offset, then the six sampler offsets. Nothing here belongs to
++    /// the transmitter, and every register is read with the serdes powered.
++    fn serdes_calibrate(&self, hw: &mut impl Hw) {
++        fn step(hw: &mut impl Hw, reg: u32, clear: u32, set: u32) {
++            rmw(hw, Epon(reg), clear, set);
++            hw.sleep_ms(1);
++        }
++        fn select(hw: &mut impl Hw, what: u32) {
++            step(hw, PSDS_COEF_SELECT, COEF_SELECT, what);
++        }
++        fn monitor(hw: &mut impl Hw, what: u32) -> u32 {
++            select(hw, what);
++            let v = hw.rd(Epon(PSDS_COEF_MONITOR)) >> COEF_DATA_SHIFT & COEF_DATA;
++            hw.sleep_ms(1);
++            v
++        }
++
++        // The start code is not shown by the monitor: it is read back from
++        // the selector register itself.
++        select(hw, COEF_SELECT_START);
++        let start = hw.rd(Epon(PSDS_COEF_SELECT)) >> COEF_START_SHIFT;
++        hw.sleep_ms(1);
++        step(hw, PSDS_CAL_CTRL, CAL_START, start << 8 & CAL_START);
++        step(hw, PSDS_CAL_CTRL, CAL_MODE, CAL_MODE_HOLD);
++        step(hw, PSDS_SUMMER_CTRL, 0, SUMMER_MANUAL);
++
++        let summer = monitor(hw, COEF_SELECT_SUMMER);
++        step(hw, PSDS_OFFSET_SUMMER, OFFSET_SUMMER, summer & OFFSET_SUMMER);
++        step(hw, PSDS_CAL_CTRL, CAL_MODE, CAL_MODE_FROZEN);
++        step(hw, PSDS_OFFSET_CTRL, 0, OFFSET_MANUAL_SUMMER);
++
++        for sampler in 0..6 {
++            let offset = monitor(hw, COEF_SELECT_SAMPLER + sampler);
++            let reg = PSDS_OFFSET_SAMPLERS + 4 * (sampler / 2);
++            if sampler % 2 == 0 {
++                step(hw, reg, OFFSET_SAMPLER_EVEN, offset << 8 & OFFSET_SAMPLER_EVEN);
++            } else {
++                step(hw, reg, OFFSET_SAMPLER_ODD, offset & OFFSET_SAMPLER_ODD);
++            }
++        }
++        for sampler in 0..6 {
++            step(hw, PSDS_OFFSET_CTRL, 0, OFFSET_MANUAL_SAMPLER << sampler);
++        }
++    }
++
+     /// Restarts the receiver of the serdes after a loss of synchronisation.
+     fn serdes_restart(&self, hw: &mut impl Hw) {
+         rmw(hw, Epon(PSDS_RX_CTRL), 0, PSDS_RX_POWER_DOWN);
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+index 18bf82c85..1dcfd996a 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+@@ -135,11 +135,27 @@ fn serdes_reset(off: u32) -> u32 {
+     match off - PSDS_PAGE {
+         PSDS_TX_ANALOG => 0x50,
+         PSDS_BURST_STAGE => 0x25,
++        0x100 => 0x3d20,
++        0x128 => 0x0080,
++        0x138 => 0x0070,
++        0x14c => 0x1000,
++        0x1b0 => 0x0018,
+         0x218 => 0x450,
+         _ => 0,
+     }
+ }
+ 
++/// What the calibration loop of the simulated receiver settled on, as the
++/// coefficient monitor shows it for a selector: the summer offset on eight
++/// bits, the six sampler offsets on five, nothing for any other selector.
++fn calibrated(select: u32) -> u32 {
++    match select {
++        0x0e => 0xa7,
++        0x22..=0x27 => 0x0b + 3 * (select - 0x22),
++        _ => 0,
++    }
++}
++
+ impl Sim {
+     fn new() -> Self {
+         Self::on(Board::SOUND)
+@@ -220,6 +236,12 @@ fn e(&self, off: u32) -> u32 {
+         match off {
+             PSDS_STATUS => self.psds,
+             GLB_STATUS => self.pcs,
++            // The monitor shows nothing of a lane held in reset. Its low
++            // bits are a step counter that keeps moving.
++            0xa260 if self.serdes_alive() => {
++                calibrated(self.e(0xa1b0) & 0x3f) << 5 | (self.slept as u32 & 0x1f)
++            }
++            0xa260 => 0,
+             _ if Self::serdes_page(off) => match self.epon.get(&off) {
+                 Some(v) if self.serdes_regs_live() => *v,
+                 _ => serdes_reset(off),
+@@ -1084,6 +1106,93 @@ fn the_serdes_is_powered_with_its_lanes_off_then_enabled() {
+         .all(|(r, v)| *r != Soc(SOC_CLOCK_PON) || v & (1 << 4) == 0));
+ }
+ 
++#[test]
++fn the_offset_calibration_of_the_receiver_is_frozen_after_the_lane_reset() {
++    let mut hw = Sim::new();
++    hw.link_down();
++    let mut pon = Pon::new(config(false));
++    // Settings that hold a divisor next to the summer offset, a start code
++    // in the second field of the selector register, and a loop left to run.
++    let profile = [0x100, 0x3ff0, 0x128, 0x2080, 0x138, 0x0070, 0x14c, 0x1000, 0x1b0, 0x0b0d];
++    assert_eq!(pon.bring_up(&mut hw, &profile), Ok(()));
++    assert!(hw.dark() && !hw.lit);
++
++    // The start code read back from the selector register, the loop
++    // stopped; the other fields of the register are those of the settings.
++    assert_eq!(hw.e(0xa100), 0x3bf0);
++    // The summer offset, with the divisor of the settings left alone.
++    assert_eq!(hw.e(0xa128), 0x2000 | calibrated(0x0e));
++    // The six sampler offsets, even ones in the upper field.
++    assert_eq!(hw.e(0xa12c), calibrated(0x22) << 8 | calibrated(0x23));
++    assert_eq!(hw.e(0xa130), calibrated(0x24) << 8 | calibrated(0x25));
++    assert_eq!(hw.e(0xa134), calibrated(0x26) << 8 | calibrated(0x27));
++    // Every offset is now taken from these registers.
++    assert_eq!(hw.e(0xa138), 0x7f70);
++    assert_eq!(hw.e(0xa14c), 0x9000);
++
++    // All of it between the release of the lane reset and the gearbox, and
++    // the loop is switched over in order: held on its start code, the
++    // summer, stopped, the summer offset, then the samplers one by one.
++    let at = |reg: Reg, v: u32| {
++        hw.log
++            .iter()
++            .rposition(|w| *w == (reg, v))
++            .unwrap_or_else(|| panic!("{reg:?} never written {v:#x}"))
++    };
++    let held = hw
++        .log
++        .iter()
++        .rposition(|(r, v)| *r == Soc(SOC_PON_CNTL) && v & PON_CNTL_SERDES_RST_N == 0)
++        .unwrap();
++    let lane = held
++        + hw.log[held..]
++            .iter()
++            .position(|(r, v)| *r == Soc(SOC_PON_CNTL) && v & PON_CNTL_SERDES_RST_N != 0)
++            .unwrap();
++    let gearbox = lane
++        + hw.log[lane..]
++            .iter()
++            .position(|(r, _)| *r == Epon(PSDS_GEARBOX))
++            .unwrap();
++    let order = [
++        lane,
++        at(Epon(0xa100), 0x3bf0),
++        at(Epon(0xa100), 0x3bd0),
++        at(Epon(0xa14c), 0x9000),
++        at(Epon(0xa128), 0x20a7),
++        at(Epon(0xa100), 0x3bf0),
++        at(Epon(0xa138), 0x4070),
++        at(Epon(0xa134), calibrated(0x26) << 8 | calibrated(0x27)),
++        at(Epon(0xa138), 0x4170),
++        at(Epon(0xa138), 0x7f70),
++        gearbox,
++    ];
++    // The stopped mode is written once, after the held one.
++    assert!(order[1] > order[2]);
++    let order = [&order[..1], &order[2..]].concat();
++    assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
++    // Nothing else of the serdes is written in between, and no transmit
++    // register of the page.
++    for (reg, _) in &hw.log[lane + 1..gearbox] {
++        let Epon(off) = *reg else {
++            panic!("{reg:?} written during the calibration")
++        };
++        assert!(
++            [0xa100, 0xa128, 0xa12c, 0xa130, 0xa134, 0xa138, 0xa14c, 0xa1b0].contains(&off),
++            "{off:#x} written during the calibration"
++        );
++    }
++
++    // A lane that shows nothing gives offsets of zero, and still ends with
++    // the loop stopped: the port comes up.
++    let mut hw = Sim::new();
++    hw.link_down();
++    let mut pon = Pon::new(config(false));
++    assert_eq!(pon.bring_up(&mut hw, &[0x1b0, 0x000d]), Ok(()));
++    assert_eq!(hw.e(0xa100) & 0xf30, 0x030);
++    assert_eq!(hw.e(0xa138) & 0x7f00, 0x7f00);
++}
++
+ #[test]
+ fn a_profile_may_only_hold_analog_settings() {
+     let bad: [(&[u32], Error); 19] = [

@@ -130,6 +130,10 @@ impl Platform for Bench {
         self.note(format!("encryption of link {link}: {mode:?}"))
     }
 
+    fn set_fec(&mut self, link: u8, downstream: bool, upstream: bool) -> Result<(), PlatformError> {
+        self.note(format!("FEC of link {link}: downstream {downstream}, upstream {upstream}"))
+    }
+
     fn set_queue_config(&mut self, config: &QueueConfig) -> Result<(), PlatformError> {
         self.note(format!("queues: links {:?}, user ports {:?}", config.links, config.ports))
     }
@@ -164,6 +168,9 @@ impl Platform for Bench {
         self.note(format!("user traffic of link {link} {}", if enabled { "enabled" } else { "disabled" }))
     }
 }
+
+/// Downstream queues of the user port, in the forwarding engine.
+const USER_PORT_QUEUES: usize = 8;
 
 /// The session timeout asked of the driver, in milliseconds. The main loop
 /// shows up every 100 ms or so.
@@ -300,16 +307,52 @@ impl<T: Transport> Platform for Kernel<T> {
         self.done(&format!("encryption of link {link}: {mode:?}"), result)
     }
 
-    // Queues, report thresholds, classification rules and the user port
-    // belong to parts of the kernel driver that do not exist yet.
-
-    fn set_queue_config(&mut self, _config: &QueueConfig) -> Result<(), PlatformError> {
-        Err(PlatformError::Unsupported)
+    fn set_fec(&mut self, link: u8, downstream: bool, upstream: bool) -> Result<(), PlatformError> {
+        self.changing()?;
+        let result = self.client.set_fec(Some(upstream), Some(downstream));
+        self.done(&format!("FEC of link {link}: downstream {downstream}, upstream {upstream}"), result)
     }
 
-    fn set_report_thresholds(&mut self, _link: u8, _thresholds: &ReportThresholds) -> Result<(), PlatformError> {
-        Err(PlatformError::Unsupported)
+    /// The driver gives each link a fixed set of upstream queues, and the
+    /// forwarding engine each user port a fixed set of downstream queues:
+    /// a configuration that fits them is accepted, and its sizes are not
+    /// applied.
+    fn set_queue_config(&mut self, config: &QueueConfig) -> Result<(), PlatformError> {
+        self.changing()?;
+        let queues = usize::from(self.client.status().map_err(|_| PlatformError::Failed)?.up_queues);
+        if queues == 0 {
+            // A driver that does not set the upstream path up.
+            return Err(PlatformError::Unsupported);
+        }
+        let fits = config.links.len() <= 1
+            && config.links.iter().all(|l| l.len() <= queues)
+            && config.ports.len() <= 1
+            && config.ports.iter().all(|p| p.len() <= USER_PORT_QUEUES);
+        if !fits {
+            self.trace.push(format!(
+                "queues: links {:?}, user ports {:?}: more than the {queues} queues of the one link",
+                config.links, config.ports
+            ));
+            return Err(PlatformError::Failed);
+        }
+        self.trace.push(format!(
+            "queues: links {:?}, user ports {:?}: within the fixed queues, sizes not applied",
+            config.links, config.ports
+        ));
+        Ok(())
     }
+
+    /// The hardware has one threshold per queue set, and four sets: the
+    /// values are taken in the order of the container.
+    fn set_report_thresholds(&mut self, link: u8, thresholds: &ReportThresholds) -> Result<(), PlatformError> {
+        self.changing()?;
+        let values: Vec<u16> = thresholds.sets.iter().flatten().copied().take(epon::QUEUE_SETS).collect();
+        let result = self.client.set_report_thresholds(link, &values);
+        self.done(&format!("report thresholds of link {link}: {values:04x?}"), result)
+    }
+
+    // Classification rules and the user port belong to the forwarding
+    // engine, which has no such interface.
 
     fn add_rule(&mut self, _port: Object, _rule: &Rule) -> Result<(), PlatformError> {
         Err(PlatformError::Unsupported)
@@ -389,6 +432,10 @@ impl Platform for Hardware {
         forward!(self, p => p.set_encryption(link, mode))
     }
 
+    fn set_fec(&mut self, link: u8, downstream: bool, upstream: bool) -> Result<(), PlatformError> {
+        forward!(self, p => p.set_fec(link, downstream, upstream))
+    }
+
     fn set_queue_config(&mut self, config: &QueueConfig) -> Result<(), PlatformError> {
         forward!(self, p => p.set_queue_config(config))
     }
@@ -444,5 +491,79 @@ mod tests {
         assert!(p.take_trace().is_empty());
         // Two draws differ.
         assert_ne!(key, p.random_key().unwrap());
+    }
+
+    const MAC: [u8; 6] = [0x00, 0x00, 0x5e, 0x00, 0x53, 0x01];
+
+    fn kernel(state: epon::sim::State) -> (Hardware, std::rc::Rc<std::cell::RefCell<epon::sim::State>>) {
+        let transport = epon::sim::Kernel::new(state);
+        let shared = transport.state.clone();
+        let boxed: Box<dyn Transport> = Box::new(transport);
+        let mut k = Kernel::open(boxed, Permissions::transmit_and_laser(), MAC).unwrap();
+        k.set_laser(Laser::On).unwrap();
+        k.set_mpcp_registration(true).unwrap();
+        shared.borrow_mut().advance(100);
+        assert!(matches!(k.mpcp_status(), Ok(MpcpStatus::Registered { .. })));
+        k.take_trace();
+        (Hardware::Kernel(k), shared)
+    }
+
+    fn tx_state() -> epon::sim::State {
+        epon::sim::State { tx_built: true, tx_allowed: true, ..epon::sim::State::default() }
+    }
+
+    #[test]
+    fn the_kernel_platform_passes_fec_and_report_thresholds_on() {
+        let (mut p, shared) = kernel(tx_state());
+        p.set_fec(0, false, true).unwrap();
+        assert!(shared.borrow().fec_up && !shared.borrow().fec_down);
+        // One threshold per queue set, at most four, in the order given.
+        let one = ReportThresholds { values_per_set: 1, sets: vec![vec![0x1000], vec![0x2000]] };
+        p.set_report_thresholds(0, &one).unwrap();
+        assert_eq!(shared.borrow().thresholds, [0x1000, 0x2000, 0x8000, 0x8000]);
+        let many = ReportThresholds { values_per_set: 3, sets: vec![vec![1, 2, 3], vec![4, 5, 6]] };
+        p.set_report_thresholds(0, &many).unwrap();
+        assert_eq!(shared.borrow().thresholds, [1, 2, 3, 4]);
+        assert_eq!(
+            p.take_trace(),
+            [
+                "FEC of link 0: downstream false, upstream true",
+                "report thresholds of link 0: [1000, 2000]",
+                "report thresholds of link 0: [0001, 0002, 0003, 0004]",
+            ]
+        );
+        // What the driver refuses is a failure, with its reason.
+        assert_eq!(p.set_report_thresholds(1, &one), Err(PlatformError::Failed));
+        assert!(p.take_trace()[0].contains("not in a state"));
+    }
+
+    #[test]
+    fn the_kernel_platform_accepts_the_queues_it_has() {
+        let (mut p, _shared) = kernel(tx_state());
+        let fits = QueueConfig { links: vec![vec![100; 8]], ports: vec![vec![100; 8]] };
+        assert_eq!(p.set_queue_config(&fits), Ok(()));
+        assert!(p.take_trace()[0].ends_with("sizes not applied"));
+        for config in [
+            QueueConfig { links: vec![vec![100; 9]], ports: Vec::new() },
+            QueueConfig { links: vec![vec![100], vec![100]], ports: Vec::new() },
+            QueueConfig { links: vec![vec![100]], ports: vec![vec![1; 9]] },
+        ] {
+            assert_eq!(p.set_queue_config(&config), Err(PlatformError::Failed));
+        }
+        // Rules and the user port are not the business of this driver.
+        assert_eq!(p.set_user_port(0, true), Err(PlatformError::Unsupported));
+        assert_eq!(p.clear_rules(Object::user_port(0)), Err(PlatformError::Unsupported));
+    }
+
+    #[test]
+    fn without_a_session_the_kernel_platform_changes_nothing() {
+        let transport: Box<dyn Transport> = Box::new(epon::sim::Kernel::new(tx_state()));
+        let mut p = Kernel::open(transport, Permissions::LISTEN_ONLY, MAC).unwrap();
+        let config = QueueConfig { links: vec![vec![100]], ports: Vec::new() };
+        let thresholds = ReportThresholds { values_per_set: 1, sets: vec![vec![1]] };
+        assert_eq!(p.set_fec(0, true, true), Err(PlatformError::Unsupported));
+        assert_eq!(p.set_queue_config(&config), Err(PlatformError::Unsupported));
+        assert_eq!(p.set_report_thresholds(0, &thresholds), Err(PlatformError::Unsupported));
+        assert!(p.take_trace().is_empty());
     }
 }

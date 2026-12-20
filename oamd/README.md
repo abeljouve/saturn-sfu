@@ -113,9 +113,14 @@ oamd -c oamd.toml
 ```
 
 The kernel platform implements the registration state, arming, the
-transmitter, the downstream keys, encryption and user traffic. Queues, report
-thresholds, classification rules and the user port's state are answered
-"unsupported": the parts of the driver they belong to do not exist yet.
+transmitter, the downstream keys, encryption, FEC, report thresholds and user
+traffic. The driver gives a link a fixed set of upstream queues: a queue
+configuration that fits them is accepted and its sizes are not applied; one
+that does not fit is a failure. The hardware has one threshold per queue set
+and four sets: the values of `D7/000B` are taken in the order of the
+container. Classification rules and the user port's state are answered
+"unsupported": they belong to the forwarding engine, whose driver has no such
+interface.
 
 `ponctl` shows what the driver reports and runs sessions by hand:
 
@@ -149,6 +154,7 @@ cargo run --release -p oamd --example olt -- <interface>
 | Set `D7/0402`, `D7/0401` | Encryption mode none or 10G downstream; key expiry 0 or at least 10 s. A key is installed, then sent, right after the response, and again at each expiry in the other slot. |
 | Set `D7/010D`, `D7/000B`, `D7/0501` with `D9/0502`, `D9/0501`, `D9/0503` | Parsed, handed to the platform, answered with success only if the platform applied it. |
 | Set `09/0005`, `D9/0601`, `D9/0602` | The user port's administrative state; the data path of the link opened or closed. |
+| Set `D7/0605` | FEC of the link, one byte for the downstream and one for the upstream, 0 or 1 each. Handed to the platform; a platform that has no say in its FEC makes it one of the "other settable variables". |
 | Set `D9/0605` | The transmitter held off, always; back on only with the laser permission. |
 | Set `D9/0001` | Refused by default. |
 | Other settable variables | Acknowledged without effect, or "unsupported", by policy. |
@@ -170,6 +176,8 @@ descriptions of a live line, and are not confirmed by this daemon on a line:
   monitoring);
 - the response code that best ends a pushed file transfer, and what an OLT
   does after a refused reset;
-- the unit of the duration in `D9/0605`.
+- the unit of the duration in `D9/0605`;
+- the value an OLT writes to `D7/0605`, and which of the values of `D7/000B`
+  it means for each queue set when a set has more than one.
 
 Each of them is a setting or a table entry, not code.

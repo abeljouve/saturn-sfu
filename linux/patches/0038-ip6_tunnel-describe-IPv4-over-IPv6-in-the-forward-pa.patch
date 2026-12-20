@@ -1,7 +1,7 @@
 From c7c4e69d855f60ce6d65f338760bd7452404aa17 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 00:16:24 +0100
-Subject: [PATCH 38/47] ip6_tunnel: describe IPv4 over IPv6 in the forward path
+Subject: [PATCH 38/50] ip6_tunnel: describe IPv4 over IPv6 in the forward path
 
 ip6_tnl_fill_forward_path() only resolves the path of an IPv6 packet, and
 names IPv6 as the inner protocol whatever the tunnel carries. A tunnel

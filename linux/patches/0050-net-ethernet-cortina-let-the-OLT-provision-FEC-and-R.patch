@@ -1,0 +1,648 @@
+From d62461e8b53c8dd7073ea08ea3d52cd8f0f2c166 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 01:43:02 +0100
+Subject: [PATCH 50/50] net: ethernet: cortina: let the OLT provision FEC and
+ REPORT thresholds
+
+Once a link is registered, the OLT provisions it through OAM: whether
+each direction uses FEC, and the thresholds of the queue sets of the
+REPORT frames. The daemon that speaks OAM had no way to pass either on.
+
+Add two commands to the saturn-epon family:
+
+ - SET_FEC switches the upstream encoder, the downstream decoder, or
+   both. In 10G down / 1G up mode the encoder is that of the 1G
+   transmitter, and the upstream controller is told to count its
+   overhead in the bursts it builds and in what it reports. The encoder
+   is only switched on for a registered link, on a kernel built to
+   transmit; switching anything off and the decoder only need the
+   session.
+
+ - SET_REPORT_THRESHOLDS writes the thresholds of the first queue sets
+   of a registered LLID index, at most four, and leaves the others.
+
+Both belong to the session like the rest of what it sets up: FEC goes
+back to its state of bring-up, encoder off and decoder on, when the port
+goes dark, and the thresholds go with the reset of the upstream
+controller. Neither is a gate, and a kernel without
+CONFIG_CORTINA_SATURN_EPON_TX refuses what touches the transmit path.
+
+The status reports both FEC states and the number of upstream queues of
+an LLID index, so that the daemon can tell whether the queue
+configuration an OLT asks for fits.
+
+---
+ .../ethernet/cortina/saturn_ne/epon_core.rs   | 170 +++++++++++++++++-
+ .../cortina/saturn_ne/epon_core_test.rs       | 124 ++++++++++++-
+ drivers/net/ethernet/cortina/saturn_ne/pon.rs |  49 ++++-
+ include/uapi/linux/saturn_epon.h              |  28 ++-
+ 4 files changed, 359 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+index 8d540036c..40cc7c9d7 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+@@ -165,6 +165,7 @@ const fn mask(hi: u32, lo: u32) -> u32 {
+ const GLB_XGPCS_FEC_CFG: u32 = 0x0024;
+ const XGPCS_FEC_TX_OFF: u32 = bit(0);
+ const XGPCS_FEC_RX_MODE: u32 = mask(5, 4);
++const XGPCS_FEC_RX_OFF: u32 = 1 << 4;
+ const XGPCS_FEC_RX_ON: u32 = 2 << 4;
+ /// Upstream bursts built by the upstream controller.
+ pub(crate) const GLB_BURST_COUNT: u32 = 0x0058;
+@@ -321,6 +322,14 @@ const fn mask(hi: u32, lo: u32) -> u32 {
+ mod txreg {
+     use super::{bit, mask};
+ 
++    /// The 1G transmitter encodes FEC.
++    pub(super) const MISC_TX_FEC_1G: u32 = bit(19);
++
++    /// FEC of the 1G MAC: decoder and encoder enables.
++    pub(super) const MAC1G_FEC_CTRL: u32 = 0x0810;
++    pub(super) const FEC_1G_DECODE: u32 = bit(0);
++    pub(super) const FEC_1G_ENCODE: u32 = bit(1);
++
+     /// Framing of the 1G transmitter: eight-byte preamble, inter-packet gap (0
+     /// is 12 bytes), order of the preamble CRC, regeneration of the frame
+     /// check sequence switched off, frames limited to the maximum size.
+@@ -409,13 +418,14 @@ mod txreg {
+ 
+     /// What the counters of the downstream controller count.
+     pub(super) const PDC_COUNT_CFG: u32 = 0x9000;
+-
+-    /// Upstream queues of an LLID index.
+-    pub(super) const UPSTREAM_QUEUES: u8 = 8;
+ }
+ #[cfg(CONFIG_CORTINA_SATURN_EPON_TX)]
+ use txreg::*;
+ 
++/// Upstream queues of an LLID index.
++pub(crate) const UPSTREAM_QUEUES: u8 = 8;
++/// Queue sets a REPORT can hold, each with its threshold.
++pub(crate) const REPORT_QUEUE_SET_MAX: usize = 4;
+ // Downstream controller.
+ pub(crate) const PDC_GOOD_PKTS: u32 = 0x9004;
+ pub(crate) const PDC_ERROR_PKTS: u32 = 0x9008;
+@@ -1141,6 +1151,9 @@ pub(crate) struct Status {
+     pub(crate) traffic: u32,
+     pub(crate) module: Module,
+     pub(crate) detector: Detector,
++    /// The upstream encoder and the downstream decoder of FEC are on.
++    pub(crate) fec_up: bool,
++    pub(crate) fec_down: bool,
+ }
+ 
+ /// The three counters that tell a transmission.
+@@ -1181,6 +1194,10 @@ pub(crate) struct Pon {
+     /// the MAC still has to show them unregistered.
+     linger: u32,
+     linger_ticks: u32,
++    /// FEC as a session left it: the upstream encoder, off unless the OLT
++    /// asked for it, and the downstream decoder, on from bring-up.
++    fec_up: bool,
++    fec_down: bool,
+ }
+ 
+ impl Pon {
+@@ -1208,6 +1225,8 @@ pub(crate) const fn new(cfg: Config) -> Self {
+             unsynced: 0,
+             linger: 0,
+             linger_ticks: 0,
++            fec_up: false,
++            fec_down: false,
+         }
+     }
+ 
+@@ -1311,10 +1330,11 @@ fn go_dark(&mut self, hw: &mut impl Hw, reason: Reason, ev: &mut Events) {
+         }
+     }
+ 
+-    /// Forgets registration, keys and queued upstream frames.
++    /// Forgets registration, keys, FEC settings and queued upstream frames.
+     /// `was_armed`: the upstream controller had been set up.
+     fn cleanup(&mut self, hw: &mut impl Hw, was_armed: bool) -> Result<(), Error> {
+         let mut result = Ok(());
++        self.fec_defaults(hw);
+         for index in 0..LLID_INDEXES {
+             if self.encrypted & bit(index as u32) != 0 {
+                 self.encrypted &= !bit(index as u32);
+@@ -1463,6 +1483,8 @@ fn bring_up_steps(&mut self, hw: &mut impl Hw, profile: &[u32]) -> Result<(), Er
+         self.reg_map = 0;
+         self.unsynced = 0;
+         self.link = false;
++        self.fec_up = false;
++        self.fec_down = true;
+         Ok(())
+     }
+ 
+@@ -2040,6 +2062,8 @@ pub(crate) fn status(&self, hw: &mut impl Hw) -> Status {
+             traffic: self.traffic,
+             module: self.module,
+             detector: self.detector,
++            fec_up: self.fec_up,
++            fec_down: self.fec_down,
+         }
+     }
+ 
+@@ -2314,7 +2338,7 @@ fn traffic_open(
+         Err(Error::Denied(Denied::NotBuilt))
+     }
+ 
+-    // ---- Transmit path: framing, upstream queues, REPORT ----
++    // ---- Transmit path: framing, upstream queues, REPORT, FEC ----
+ 
+     /// The framing of the upstream transmitter, as the software in service
+     /// sets it. The delay of its laser control is left alone: in service it
+@@ -2439,6 +2463,142 @@ fn upstream_init(&self, hw: &mut impl Hw, index: u8) -> Result<(), Error> {
+         Ok(())
+     }
+ 
++    /// Switches the upstream FEC encoder. In 10G down / 1G up mode the
++    /// upstream controller is told as well: the room FEC takes in a burst is
++    /// counted in what it builds and in what it reports.
++    #[cfg(CONFIG_CORTINA_SATURN_EPON_TX)]
++    fn fec_upstream(&mut self, hw: &mut impl Hw, on: bool) {
++        match self.cfg.mode {
++            Mode::Down10Up1 => {
++                let set = |bit: u32| if on { bit } else { 0 };
++                rmw(
++                    hw,
++                    Epon(MAC1G_FEC_CTRL),
++                    FEC_1G_ENCODE | FEC_1G_DECODE,
++                    set(FEC_1G_ENCODE),
++                );
++                rmw(hw, Epon(GLB_MISC_CTRL), MISC_TX_FEC_1G, set(MISC_TX_FEC_1G));
++                rmw(hw, Epon(PUC_BURST_CFG), BURST_FEC_1G, set(BURST_FEC_1G));
++                rmw(hw, Epon(PUC_REPORT_CFG), REPORT_FEC_1G, set(REPORT_FEC_1G));
++            }
++            Mode::Sym10 => rmw(
++                hw,
++                Epon(GLB_XGPCS_FEC_CFG),
++                XGPCS_FEC_TX_OFF,
++                if on { 0 } else { XGPCS_FEC_TX_OFF },
++            ),
++        }
++        self.fec_up = on;
++    }
++
++    #[cfg(not(CONFIG_CORTINA_SATURN_EPON_TX))]
++    fn fec_upstream(&mut self, _hw: &mut impl Hw, _on: bool) {}
++
++    fn fec_downstream(&mut self, hw: &mut impl Hw, on: bool) {
++        rmw(
++            hw,
++            Epon(GLB_XGPCS_FEC_CFG),
++            XGPCS_FEC_RX_MODE,
++            if on { XGPCS_FEC_RX_ON } else { XGPCS_FEC_RX_OFF },
++        );
++        self.fec_down = on;
++    }
++
++    /// FEC as bring-up leaves it: no upstream encoder, downstream decoder.
++    fn fec_defaults(&mut self, hw: &mut impl Hw) {
++        if self.fec_up {
++            self.fec_upstream(hw, false);
++        }
++        if !self.fec_down {
++            self.fec_downstream(hw, true);
++        }
++    }
++
++    /// The LLID index whose registration holds, if the kernel can have one.
++    #[cfg(CONFIG_CORTINA_SATURN_EPON_TX)]
++    fn registered_index(&self) -> Result<u8, Error> {
++        match self.armed {
++            Some(i) if self.reg_map & bit(i as u32) != 0 => Ok(i),
++            _ => Err(Error::State),
++        }
++    }
++
++    #[cfg(not(CONFIG_CORTINA_SATURN_EPON_TX))]
++    fn registered_index(&self) -> Result<u8, Error> {
++        Err(Error::Denied(Denied::NotBuilt))
++    }
++
++    /// Sets FEC as the OLT provisions it: the upstream encoder (`up`), the
++    /// downstream decoder (`down`), or both. The encoder is only switched
++    /// on for a registered link; switching anything off, and the decoder,
++    /// only need the session. What a session changed is undone with it.
++    pub(crate) fn set_fec(
++        &mut self,
++        hw: &mut impl Hw,
++        owner: u32,
++        up: Option<bool>,
++        down: Option<bool>,
++        now: u64,
++        ev: &mut Events,
++    ) -> Result<(), Error> {
++        self.session(hw, owner, now, ev)?;
++        if up.is_none() && down.is_none() {
++            return Err(Error::Invalid);
++        }
++        if up == Some(true) {
++            self.registered_index()?;
++        }
++        if let Some(on) = down {
++            self.fec_downstream(hw, on);
++        }
++        if let Some(on) = up {
++            if on || self.fec_up {
++                self.fec_upstream(hw, on);
++            }
++        }
++        Ok(())
++    }
++
++    /// Sets the thresholds of the queue sets of the REPORT frames of a
++    /// registered LLID index, the first `thresholds.len()` of them, in the
++    /// units of the OLT. The hardware has one set of thresholds: they are
++    /// those of the link.
++    pub(crate) fn set_report_thresholds(
++        &mut self,
++        hw: &mut impl Hw,
++        owner: u32,
++        index: u8,
++        thresholds: &[u16],
++        now: u64,
++        ev: &mut Events,
++    ) -> Result<(), Error> {
++        self.session(hw, owner, now, ev)?;
++        if thresholds.is_empty() || thresholds.len() > REPORT_QUEUE_SET_MAX {
++            return Err(Error::Invalid);
++        }
++        if self.registered_index()? != index {
++            return Err(Error::State);
++        }
++        self.report_thresholds(hw, thresholds);
++        Ok(())
++    }
++
++    #[cfg(CONFIG_CORTINA_SATURN_EPON_TX)]
++    fn report_thresholds(&self, hw: &mut impl Hw, thresholds: &[u16]) {
++        for (n, t) in thresholds.iter().enumerate() {
++            let shift = 16 * (n as u32 % 2);
++            rmw(
++                hw,
++                Epon(PUC_REPORT_THRESHOLDS + 4 * (n as u32 / 2)),
++                0xffff << shift,
++                (*t as u32) << shift,
++            );
++        }
++    }
++
++    #[cfg(not(CONFIG_CORTINA_SATURN_EPON_TX))]
++    fn report_thresholds(&self, _hw: &mut impl Hw, _thresholds: &[u16]) {}
++
+     // ---- Downstream decryption ----
+ 
+     /// Loads `key` in slot `slot` (0 or 1) of the association of LLID index
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+index 4a7bdd6a1..dc340f8e7 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+@@ -1719,7 +1719,12 @@ fn random_command(pon: &mut Pon, hw: &mut Sim, rng: &mut Rng, now: u64, ev: &mut
+         1 => Some(MAC),
+         _ => Some(OLT),
+     };
+-    let _ = match rng.next() % 12 {
++    let thresholds = [rng.next() as u16; 4];
++    let fec = |n: u32| match n % 3 {
++        0 => None,
++        n => Some(n == 1),
++    };
++    let _ = match rng.next() % 14 {
+         0 => pon.open(owner, 500 + rng.next() % 2000, unlock.as_ref(), now).map(|_| ()),
+         1 => pon.keepalive(hw, owner, now, ev),
+         2 => pon.close(hw, owner, ev),
+@@ -1733,6 +1738,11 @@ fn random_command(pon: &mut Pon, hw: &mut Sim, rng: &mut Rng, now: u64, ev: &mut
+             pon.owner_gone(hw, owner, ev);
+             Ok(())
+         }
++        12 => pon.set_fec(hw, owner, fec(rng.next()), fec(rng.next()), now, ev),
++        13 => {
++            let n = 1 + rng.next() as usize % 4;
++            pon.set_report_thresholds(hw, owner, index, &thresholds[..n], now, ev)
++        }
+         10 => {
+             if rng.next() % 8 == 0 {
+                 hw.olt_deregisters();
+@@ -1780,8 +1790,23 @@ fn nothing_of_the_transmit_path_is_written() {
+         let mut ev = Events::new();
+         let built = Err(Error::Denied(Denied::NotBuilt));
+         pon.open(OWNER, 1000, None, 0).unwrap();
+-        assert_eq!(pon.arm(&mut hw, OWNER, 0, 1, &mut ev), built);
++        // The upstream encoder and the thresholds of the REPORT frames
++        // belong to a kernel that can transmit.
++        assert_eq!(pon.set_fec(&mut hw, OWNER, Some(true), None, 1, &mut ev), built);
++        assert_eq!(
++            pon.set_report_thresholds(&mut hw, OWNER, 0, &[100], 2, &mut ev),
++            built
++        );
++        // Switching the encoder off is always possible, and does nothing.
++        assert_eq!(pon.set_fec(&mut hw, OWNER, Some(false), None, 3, &mut ev), Ok(()));
++        // The downstream decoder is a matter of reception: a session may
++        // switch it, and it comes back with the end of the session.
++        assert_eq!(pon.set_fec(&mut hw, OWNER, None, Some(false), 4, &mut ev), Ok(()));
++        assert_eq!(hw.e(GLB_XGPCS_FEC_CFG), 1 << 4 | 1);
++        assert!(!pon.status(&mut hw).fec_down);
+         pon.close(&mut hw, OWNER, &mut ev).unwrap();
++        assert_eq!(hw.e(GLB_XGPCS_FEC_CFG), 2 << 4 | 1);
++        assert!(pon.status(&mut hw).fec_down);
+         // No register of the upstream controller, of the framing or of the
+         // FEC of the 1G transmitter was written since the port came up, and
+         // the controller was never reset.
+@@ -2152,6 +2177,99 @@ fn a_controller_that_never_gets_ready_leaves_the_port_dark() {
+         assert_eq!(pon.arm(&mut hw, OWNER, 0, 200, &mut ev), Ok(()));
+     }
+ 
++    #[test]
++    fn fec_follows_the_olt_and_ends_with_the_registration() {
++        let (mut pon, mut hw) = listening(true);
++        let mut ev = Events::new();
++        pon.open(OWNER, 1000, Some(&MAC), 0).unwrap();
++        // The encoder needs a registered link, even armed.
++        assert_eq!(
++            pon.set_fec(&mut hw, OWNER, Some(true), None, 0, &mut ev),
++            Err(Error::State)
++        );
++        pon.arm(&mut hw, OWNER, 0, 0, &mut ev).unwrap();
++        assert_eq!(
++            pon.set_fec(&mut hw, OWNER, Some(true), Some(false), 0, &mut ev),
++            Err(Error::State)
++        );
++        // A refusal changes nothing, the decoder included.
++        assert_eq!(hw.e(GLB_XGPCS_FEC_CFG), 2 << 4 | 1);
++        assert_eq!(pon.set_fec(&mut hw, OWNER, None, None, 0, &mut ev), Err(Error::Invalid));
++        assert_eq!(
++            pon.set_fec(&mut hw, 7, None, Some(false), 0, &mut ev),
++            Err(Error::Denied(Denied::NotOwner))
++        );
++        hw.run_mpcp();
++        pon.tick(&mut hw, 100, &mut ev);
++
++        // The encoder of the 1G transmitter, and its overhead in the
++        // bursts and in the REPORT frames; the 1G decoder stays off.
++        pon.set_fec(&mut hw, OWNER, Some(true), None, 200, &mut ev).unwrap();
++        assert_eq!(hw.e(0x0810), 1 << 1);
++        assert_eq!(hw.e(0x0180) & 1 << 19, 1 << 19);
++        assert_eq!(hw.e(0x8050), 0x0110_0114);
++        assert_eq!(hw.e(0x8054), 0x0110_c081);
++        assert!(pon.status(&mut hw).fec_up);
++        // The gates of the same register did not move.
++        assert_eq!(pon.audit(&mut hw), 0);
++        assert!(hw.light());
++        // The decoder of the 10G receiver, on its own.
++        pon.set_fec(&mut hw, OWNER, None, Some(false), 300, &mut ev).unwrap();
++        assert_eq!(hw.e(GLB_XGPCS_FEC_CFG), 1 << 4 | 1);
++        assert_eq!(hw.e(0x0810), 1 << 1);
++        // Off again.
++        pon.set_fec(&mut hw, OWNER, Some(false), Some(true), 400, &mut ev).unwrap();
++        assert_eq!(hw.e(0x0810), 0);
++        assert_eq!(hw.e(0x0180) & 1 << 19, 0);
++        assert_eq!(hw.e(0x8050), 0x0100_0114);
++        assert_eq!(hw.e(0x8054), 0x0100_c081);
++        assert_eq!(hw.e(GLB_XGPCS_FEC_CFG), 2 << 4 | 1);
++
++        // Left on, both are back to the state of bring-up when the port
++        // goes dark, before the controller is reset.
++        pon.set_fec(&mut hw, OWNER, Some(true), Some(false), 500, &mut ev).unwrap();
++        let mut ev = Events::new();
++        pon.tick(&mut hw, 600, &mut ev);
++        assert_eq!(events(&ev), []);
++        hw.olt_deregisters();
++        pon.tick(&mut hw, 700, &mut ev);
++        assert!(hw.dark());
++        assert_eq!(hw.e(0x0810), 0);
++        assert_eq!(hw.e(0x0180) & 1 << 19, 0);
++        assert_eq!(hw.e(GLB_XGPCS_FEC_CFG), 2 << 4 | 1);
++        let st = pon.status(&mut hw);
++        assert!(!st.fec_up && st.fec_down);
++        assert_eq!(pon.audit(&mut hw), 0);
++    }
++
++    #[test]
++    fn report_thresholds_are_those_of_a_registered_link() {
++        let (mut pon, mut hw) = listening(true);
++        let mut ev = Events::new();
++        pon.open(OWNER, 1000, Some(&MAC), 0).unwrap();
++        assert_eq!(
++            pon.set_report_thresholds(&mut hw, OWNER, 0, &[1], 0, &mut ev),
++            Err(Error::State)
++        );
++        pon.arm(&mut hw, OWNER, 0, 0, &mut ev).unwrap();
++        hw.run_mpcp();
++        pon.tick(&mut hw, 100, &mut ev);
++        let mut set = |pon: &mut Pon, hw: &mut Sim, index, t: &[u16]| {
++            pon.set_report_thresholds(hw, OWNER, index, t, 200, &mut ev)
++        };
++        assert_eq!(set(&mut pon, &mut hw, 0, &[]), Err(Error::Invalid));
++        assert_eq!(set(&mut pon, &mut hw, 0, &[1, 2, 3, 4, 5]), Err(Error::Invalid));
++        assert_eq!(set(&mut pon, &mut hw, 1, &[1]), Err(Error::State));
++        assert_eq!([hw.e(0x8078), hw.e(0x807c)], [0x8000_8000; 2]);
++        // Those given are written, the others stay.
++        assert_eq!(set(&mut pon, &mut hw, 0, &[0x1111, 0x2222, 0x3333]), Ok(()));
++        assert_eq!([hw.e(0x8078), hw.e(0x807c)], [0x2222_1111, 0x8000_3333]);
++        assert_eq!(set(&mut pon, &mut hw, 0, &[0x0abc]), Ok(()));
++        assert_eq!([hw.e(0x8078), hw.e(0x807c)], [0x2222_0abc, 0x8000_3333]);
++        assert_eq!(set(&mut pon, &mut hw, 0, &[1, 2, 3, 4]), Ok(()));
++        assert_eq!([hw.e(0x8078), hw.e(0x807c)], [0x0002_0001, 0x0004_0003]);
++    }
++
+     #[test]
+     fn a_registered_port_gets_keys_and_traffic() {
+         let (mut pon, mut hw) = registered();
+@@ -2320,6 +2438,8 @@ fn a_failure_at_any_point_of_a_session_still_ends_dark() {
+             assert!(armed.is_ok() || (hw.dark() && !hw.light()), "hang {hang:?}");
+             hw.run_mpcp();
+             pon.tick(&mut hw, 100, &mut ev);
++            let _ = pon.set_fec(&mut hw, OWNER, Some(true), Some(false), 150, &mut ev);
++            let _ = pon.set_report_thresholds(&mut hw, OWNER, 0, &[1, 2, 3, 4], 150, &mut ev);
+             let _ = pon.set_key(&mut hw, OWNER, 0, 0, &[9; 16], 200, &mut ev);
+             let _ = pon.set_key(&mut hw, OWNER, 0, 1, &[8; 16], 200, &mut ev);
+             let _ = pon.set_encryption(&mut hw, OWNER, 0, true, 200, &mut ev);
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/pon.rs b/drivers/net/ethernet/cortina/saturn_ne/pon.rs
+index 0b6313872..43c271331 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/pon.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/pon.rs
+@@ -14,7 +14,10 @@
+ //!   timeout it chose; when it does not, or when its socket is released, the
+ //!   port goes dark and what the session had set up is undone;
+ //! - every command and its outcome is logged, with the netlink port of the
+-//!   sender. Key material is never logged.
++//!   sender. Key material is never logged;
++//! - what the OLT provisions on a registered link is passed on by its own
++//!   commands: decryption keys, FEC, the thresholds of the REPORT frames,
++//!   user traffic.
+ //!
+ //! One PON MAC exists per SoC, and its control state is created once: after
+ //! the transmitter was found open without cause, transmission stays locked
+@@ -56,6 +59,8 @@
+ pub(crate) const CMD_SET_ENCRYPTION: u8 = 9;
+ pub(crate) const CMD_SET_TRAFFIC: u8 = 10;
+ pub(crate) const CMD_EVENT: u8 = 11;
++pub(crate) const CMD_SET_FEC: u8 = 12;
++pub(crate) const CMD_SET_REPORT_THRESHOLDS: u8 = 13;
+ 
+ const A_UP: usize = 1;
+ const A_LINK: usize = 2;
+@@ -86,8 +91,12 @@
+ const A_BOARD_GATES: usize = 27;
+ const A_MODULE: usize = 28;
+ const A_DETECTOR: usize = 29;
++const A_FEC_UP: usize = 30;
++const A_FEC_DOWN: usize = 31;
++const A_THRESHOLDS: usize = 32;
++const A_UP_QUEUES: usize = 33;
+ 
+-static POLICY: [Policy; 30] = [
++static POLICY: [Policy; 34] = [
+     Policy::unused(),
+     Policy::u8(),
+     Policy::u8(),
+@@ -118,9 +127,13 @@
+     Policy::u32(),
+     Policy::u8(),
+     Policy::u8(),
++    Policy::u8(),
++    Policy::u8(),
++    Policy::binary(2 * core_::REPORT_QUEUE_SET_MAX as u16),
++    Policy::u8(),
+ ];
+ 
+-static COMMANDS: [Command; 10] = [
++static COMMANDS: [Command; 12] = [
+     Command::new::<Ctl>(CMD_GET_STATUS, false),
+     Command::new::<Ctl>(CMD_GET_STATS, false),
+     Command::new::<Ctl>(CMD_SESSION_OPEN, true),
+@@ -131,6 +144,8 @@
+     Command::new::<Ctl>(CMD_SET_KEY, true),
+     Command::new::<Ctl>(CMD_SET_ENCRYPTION, true),
+     Command::new::<Ctl>(CMD_SET_TRAFFIC, true),
++    Command::new::<Ctl>(CMD_SET_FEC, true),
++    Command::new::<Ctl>(CMD_SET_REPORT_THRESHOLDS, true),
+ ];
+ 
+ static GROUPS: [MulticastGroup; 1] = [MulticastGroup::const_new(c"events")];
+@@ -548,6 +563,8 @@ fn command(&self, req: &Request<'_>) -> Result {
+         let cmd = req.cmd();
+         let index = req.u8(A_INDEX).unwrap_or(0);
+         let enable = req.u8(A_ENABLE).unwrap_or(0) != 0;
++        let fec_up = req.u8(A_FEC_UP).map(|v| v != 0);
++        let fec_down = req.u8(A_FEC_DOWN).map(|v| v != 0);
+         let mut ev = Events::new();
+ 
+         let mut g = self.inner.lock();
+@@ -587,11 +604,31 @@ fn command(&self, req: &Request<'_>) -> Result {
+             }
+             CMD_SET_ENCRYPTION => pon.set_encryption(hw, owner, index, enable, now, &mut ev),
+             CMD_SET_TRAFFIC => pon.set_traffic(hw, owner, index, enable, now, &mut ev),
++            CMD_SET_FEC => pon.set_fec(hw, owner, fec_up, fec_down, now, &mut ev),
++            CMD_SET_REPORT_THRESHOLDS => {
++                // One 16-bit word per queue set, native byte order.
++                let bytes = req.bytes(A_THRESHOLDS).ok_or(EINVAL)?;
++                if bytes.len() % 2 != 0 || bytes.len() > 2 * core_::REPORT_QUEUE_SET_MAX {
++                    return Err(EINVAL);
++                }
++                let mut words = [0u16; core_::REPORT_QUEUE_SET_MAX];
++                for (w, b) in words.iter_mut().zip(bytes.chunks_exact(2)) {
++                    *w = u16::from_ne_bytes([b[0], b[1]]);
++                }
++                let thresholds = &words[..bytes.len() / 2];
++                pon.set_report_thresholds(hw, owner, index, thresholds, now, &mut ev)
++            }
+             _ => return Err(EOPNOTSUPP),
+         };
+         self.refresh(pon);
+         drop(g);
+ 
++        // For the journal, the encoder of a FEC command stands for its flag.
++        let enable = if cmd == CMD_SET_FEC {
++            fec_up == Some(true)
++        } else {
++            enable
++        };
+         self.journal(cmd, owner, index, enable, req.flag(A_UNLOCK_MAC), &result);
+         self.publish(&ev);
+         result.map_err(errno)
+@@ -621,6 +658,9 @@ fn journal(
+             CMD_SET_ENCRYPTION => "disable decryption",
+             CMD_SET_TRAFFIC if enable => "open user traffic",
+             CMD_SET_TRAFFIC => "close user traffic",
++            CMD_SET_FEC if enable => "set FEC, upstream encoder on",
++            CMD_SET_FEC => "set FEC, upstream encoder off or unchanged",
++            CMD_SET_REPORT_THRESHOLDS => "set the thresholds of the REPORT frames",
+             _ => "?",
+         };
+         // Whatever can lead to a transmission is logged loudly, granted or
+@@ -694,6 +734,9 @@ fn send_status(&self, req: &Request<'_>, st: &Status) -> Result {
+                 Detector::Watching => 2,
+             },
+         )?;
++        msg.put_u8(A_FEC_UP as _, st.fec_up.into())?;
++        msg.put_u8(A_FEC_DOWN as _, st.fec_down.into())?;
++        msg.put_u8(A_UP_QUEUES as _, core_::UPSTREAM_QUEUES)?;
+         msg.reply(req)
+     }
+ }
+diff --git a/include/uapi/linux/saturn_epon.h b/include/uapi/linux/saturn_epon.h
+index 3285773c7..f422055d7 100644
+--- a/include/uapi/linux/saturn_epon.h
++++ b/include/uapi/linux/saturn_epon.h
+@@ -9,7 +9,7 @@
+  * keep-alive when it has nothing else to say) within the timeout it chose.
+  * When it does not, or when its socket is released, the transmitter is
+  * gated again and what the session had set up is undone: registration,
+- * keys, user traffic.
++ * keys, FEC, user traffic.
+  *
+  * Commands that can lead to a transmission (arming registration, releasing
+  * the transmitter, opening user traffic) are refused unless the kernel was
+@@ -27,7 +27,10 @@
+ 
+ enum {
+ 	SATURN_EPON_CMD_UNSPEC,
+-	/* Reply: UP to TX_ALLOWED, BOARD_GATES, MODULE, DETECTOR. */
++	/*
++	 * Reply: UP to TX_ALLOWED, BOARD_GATES, MODULE, DETECTOR, FEC_UP,
++	 * FEC_DOWN, UP_QUEUES.
++	 */
+ 	SATURN_EPON_CMD_GET_STATUS,
+ 	/* Reply: STATS. */
+ 	SATURN_EPON_CMD_GET_STATS,
+@@ -47,6 +50,19 @@ enum {
+ 	SATURN_EPON_CMD_SET_TRAFFIC,
+ 	/* Notification on the "events" group: EVENT, INDEX, LLID, REASON. */
+ 	SATURN_EPON_CMD_EVENT,
++	/*
++	 * FEC_UP, FEC_DOWN, each optional: the upstream FEC encoder and the
++	 * downstream FEC decoder. The encoder is only switched on for a
++	 * registered link. Both go back to their state of bring-up (encoder
++	 * off, decoder on) when the transmitter is gated again.
++	 */
++	SATURN_EPON_CMD_SET_FEC,
++	/*
++	 * INDEX, THRESHOLDS: the thresholds of the queue sets of the REPORT
++	 * frames of a registered LLID index, from the first set. Sets that
++	 * are not given keep their threshold.
++	 */
++	SATURN_EPON_CMD_SET_REPORT_THRESHOLDS,
+ };
+ 
+ enum {
+@@ -80,8 +96,16 @@ enum {
+ 	SATURN_EPON_A_BOARD_GATES,	/* u32: gates that are not counted */
+ 	SATURN_EPON_A_MODULE,		/* u8: SATURN_EPON_MODULE_* */
+ 	SATURN_EPON_A_DETECTOR,		/* u8: SATURN_EPON_DETECTOR_* */
++	SATURN_EPON_A_FEC_UP,		/* u8: upstream FEC encoder */
++	SATURN_EPON_A_FEC_DOWN,		/* u8: downstream FEC decoder */
++	/* 1 to SATURN_EPON_QUEUE_SETS u16 words, native byte order. */
++	SATURN_EPON_A_THRESHOLDS,
++	SATURN_EPON_A_UP_QUEUES,	/* u8: upstream queues per LLID index */
+ };
+ 
++/* Queue sets a REPORT frame can hold. */
++#define SATURN_EPON_QUEUE_SETS	4
++
+ /*
+  * Bits of AUDIT and TRIPPED: one per transmit gate, in the order the driver
+  * closes them, then, from bit 24, what the hardware did while gated.

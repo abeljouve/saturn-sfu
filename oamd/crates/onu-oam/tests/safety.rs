@@ -289,14 +289,40 @@ fn nothing_happens_before_start() {
 }
 
 #[test]
+fn the_fec_mode_is_applied_and_read_back() {
+    let fec = Variable::attribute(0x0605);
+    let mut b = Bench::new(gateway_config(), ARMED, gateway_olt());
+    assert!(b.run_until(10_000, Bench::in_service));
+    // Downstream, then upstream.
+    let answers = b.inject(&set_request(fec, &[1, 0]));
+    assert_eq!(statuses(&answers[0]), [(fec, status::OK)]);
+    assert_eq!(b.hw.calls.last(), Some(&Call::Fec { link: 0, downstream: true, upstream: false }));
+    let answers = b.inject(&set_request(fec, &[1, 1]));
+    assert_eq!(statuses(&answers[0]), [(fec, status::OK)]);
+    assert_eq!(b.hw.fec[&0], (true, true));
+    // Anything else is not a mode.
+    let calls = b.hw.calls.len();
+    for bad in [&[1u8][..], &[2, 0], &[0, 7], &[]] {
+        let answers = b.inject(&set_request(fec, bad));
+        assert_eq!(statuses(&answers[0]), [(fec, status::BAD_PARAMETERS)], "{bad:?}");
+    }
+    assert_eq!(b.hw.calls.len(), calls);
+    // A hardware that fails to apply it says so.
+    b.hw.failing.push("set_fec");
+    let answers = b.inject(&set_request(fec, &[0, 0]));
+    assert_eq!(statuses(&answers[0]), [(fec, status::HARDWARE_FAILURE)]);
+    assert_eq!(b.hw.fec[&0], (true, true));
+}
+
+#[test]
 fn unknown_and_unhandled_variables() {
     use onu_oam::UnhandledSet;
     let mut b = Bench::new(gateway_config(), ARMED, gateway_olt());
     assert!(b.run_until(10_000, Bench::in_service));
     let calls = b.hw.calls.len();
     // Settable in the dictionary, not acted upon: acknowledged without effect.
-    let answers = b.inject(&set_request(Variable::attribute(0x0605), &[1]));
-    assert_eq!(statuses(&answers[0]), [(Variable::attribute(0x0605), status::OK)]);
+    let answers = b.inject(&set_request(Variable::attribute(0x000D), &[1]));
+    assert_eq!(statuses(&answers[0]), [(Variable::attribute(0x000D), status::OK)]);
     // Read-only and unknown variables cannot be set.
     let answers = b.inject(&set_request(Variable::attribute(0x0006), &[1]));
     assert_eq!(statuses(&answers[0]), [(Variable::attribute(0x0006), status::UNSUPPORTED)]);
@@ -308,6 +334,6 @@ fn unknown_and_unhandled_variables() {
     cfg.policy.unhandled_set = UnhandledSet::Unsupported;
     let mut b = Bench::new(cfg, ARMED, gateway_olt());
     assert!(b.run_until(10_000, Bench::in_service));
-    let answers = b.inject(&set_request(Variable::attribute(0x0605), &[1]));
-    assert_eq!(statuses(&answers[0]), [(Variable::attribute(0x0605), status::UNSUPPORTED)]);
+    let answers = b.inject(&set_request(Variable::attribute(0x000D), &[1]));
+    assert_eq!(statuses(&answers[0]), [(Variable::attribute(0x000D), status::UNSUPPORTED)]);
 }

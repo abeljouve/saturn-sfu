@@ -1,7 +1,7 @@
 From b7e651aabeb6e68e1cf8280f5dd3a3f32dcef975 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Tue, 8 Dec 2026 02:10:24 +0100
-Subject: [PATCH 06/47] pinctrl: add Cortina Access CA8271x pin multiplexing
+Subject: [PATCH 06/50] pinctrl: add Cortina Access CA8271x pin multiplexing
  driver
 
 The SoC control block of the CA8271x holds one word per bank of 32

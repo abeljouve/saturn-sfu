@@ -14,7 +14,8 @@
 //!
 //! Steps of `run`: `open[=<timeout ms>]`, `unlock=<MAC>[/<timeout ms>]` (open
 //! with the transmit unlock), `keepalive`, `arm`, `disarm`, `laser=on|off`,
-//! `key=<0|1>`, `encrypt=on|off`, `traffic=on|off`, `close`, `status`,
+//! `key=<0|1>`, `encrypt=on|off`, `traffic=on|off`, `fec-up=on|off`,
+//! `fec-down=on|off`, `thresholds=<t>[,<t>...]`, `close`, `status`,
 //! `sleep=<ms>` (keeping the session alive), `hang=<ms>` (without),
 //! `abort` (die without closing). A refused step is reported and the run
 //! goes on, so that what the driver refuses can be shown; the exit status
@@ -70,6 +71,7 @@ fn print_status(st: &Status) {
         println!("LLID {:#06x}", st.llid);
     }
     println!("decryption {:#x}, user traffic {:#x}", st.encrypted, st.traffic);
+    println!("FEC: upstream {}, downstream {}; upstream queues: {}", st.fec_up, st.fec_down, st.up_queues);
     println!("dark: {}", st.dark());
 }
 
@@ -98,6 +100,12 @@ fn step(client: &mut Client<Netlink>, text: &str) -> Result<(), String> {
         "key" => client.set_key(0, value.parse().map_err(|_| bad())?, &[0x5a; 16]),
         "encrypt" => client.set_encryption(0, on(value).ok_or_else(bad)?),
         "traffic" => client.set_traffic(0, on(value).ok_or_else(bad)?),
+        "fec-up" => client.set_fec(Some(on(value).ok_or_else(bad)?), None),
+        "fec-down" => client.set_fec(None, Some(on(value).ok_or_else(bad)?)),
+        "thresholds" => {
+            let values: Result<Vec<u16>, _> = value.split(',').map(str::parse).collect();
+            client.set_report_thresholds(0, &values.map_err(|_| bad())?)
+        }
         "close" => client.close(),
         "status" => client.status().map(|st| print_status(&st)),
         "sleep" => {

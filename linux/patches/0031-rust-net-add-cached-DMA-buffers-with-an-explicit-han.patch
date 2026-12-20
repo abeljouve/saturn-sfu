@@ -1,7 +1,7 @@
 From 1933c63f71b9e999460088e82fbedad0125d5f87 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sat, 19 Dec 2026 20:57:01 +0100
-Subject: [PATCH 31/47] rust: net: add cached DMA buffers with an explicit
+Subject: [PATCH 31/50] rust: net: add cached DMA buffers with an explicit
  hand-over
 
 Coherent memory is reached without the cache on the architectures whose
