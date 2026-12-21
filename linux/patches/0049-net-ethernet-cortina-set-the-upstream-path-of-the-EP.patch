@@ -1,7 +1,7 @@
 From f97b04766bfde4d0d74560c8a321e5063b483342 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 01:42:46 +0100
-Subject: [PATCH 49/78] net: ethernet: cortina: set the upstream path of the
+Subject: [PATCH 49/79] net: ethernet: cortina: set the upstream path of the
  EPON port up when arming
 
 A registration only holds if the unit answers its grants with well-formed

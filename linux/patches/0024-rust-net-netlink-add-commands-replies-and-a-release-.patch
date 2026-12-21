@@ -1,7 +1,7 @@
 From 4013c9c2203af9955712b51f653d65ed36e37151 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Wed, 16 Dec 2026 02:40:11 +0100
-Subject: [PATCH 24/78] rust: net: netlink: add commands, replies and a release
+Subject: [PATCH 24/79] rust: net: netlink: add commands, replies and a release
  notifier
 
 The generic netlink support only lets a family send multicast messages. Let

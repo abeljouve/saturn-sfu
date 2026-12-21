@@ -1,7 +1,7 @@
 From 498efb4e45914c639d6de4d095cf19826852de06 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 13:48:41 +0100
-Subject: [PATCH 70/78] net: ethernet: cortina: watch the light of the PON
+Subject: [PATCH 70/79] net: ethernet: cortina: watch the light of the PON
  optical module
 
 The optical module tells the SoC that it transmits on a line of its own,

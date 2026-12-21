@@ -1,7 +1,7 @@
 From 36afc4e6cb8ae49c50ed5ce5d5ae6bda97c242a2 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 09:17:30 +0100
-Subject: [PATCH 51/78] net: ethernet: cortina: recover a PON signal by cycling
+Subject: [PATCH 51/79] net: ethernet: cortina: recover a PON signal by cycling
  the receiver enable
 
 The receiver of the PON serdes looks for the data when its enable rises,

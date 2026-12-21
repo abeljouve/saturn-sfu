@@ -1,7 +1,7 @@
 From bb25fd498c01abf914b6446484754b6afbe11cc4 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Wed, 16 Dec 2026 02:40:11 +0100
-Subject: [PATCH 28/78] MIPS: dts: cortina: describe the EPON MAC and add a
+Subject: [PATCH 28/79] MIPS: dts: cortina: describe the EPON MAC and add a
  listening PON port
 
 Give the network engine node the register range of the EPON MAC and the

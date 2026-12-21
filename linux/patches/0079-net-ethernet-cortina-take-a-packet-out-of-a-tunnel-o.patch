@@ -1,0 +1,223 @@
+From 71a240022df829b82edcece8007cea9c17a559e7 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Mon, 21 Dec 2026 14:17:55 +0000
+Subject: [PATCH 79/79] net: ethernet: cortina: take a packet out of a tunnel
+ only from its far end
+
+The classifier rule of a tunnel compared the destination of the outer
+packet with the local end of the tunnel, and its next header. A packet to
+the local end was therefore taken out of its outer header whoever sent
+it, and looked up as a packet of the tunnel, where the stack drops a
+packet that does not come from the far end.
+
+The short IPv6 key of the classifier holds one address, and a bit that
+says whether it is compared with the source or with the destination: it
+cannot check both. The rule now has a full key, which takes two entries
+of the table and holds both addresses: the packets from the far end to
+the local end lose their outer header, any other goes to the stack still
+in its tunnel.
+
+On a board, with a TCP connection through the tunnel offloaded: a packet
+of that connection sent from another outer source reaches the host with
+the destination alone compared, and no longer does; one sent from the
+far end to another address of the unit reaches it with the source alone
+compared, and does not with both; throughput out of the tunnel is as it
+was, 6.4 Gbit/s.
+
+---
+ .../net/ethernet/cortina/saturn_ne/l3fe.rs    | 21 ++++---
+ .../ethernet/cortina/saturn_ne/l3fe_core.rs   | 62 ++++++++++++-------
+ .../cortina/saturn_ne/l3fe_core_test.rs       | 17 ++++-
+ .../net/ethernet/cortina/saturn_ne/regs.rs    | 11 ++--
+ 4 files changed, 76 insertions(+), 35 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+index 9393f821a..5debf4d4e 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+@@ -25,10 +25,12 @@
+ //! given at any time; it carries frames only while the PON allows it.
+ //!
+ //! The classifier has one rule per tunnel, among the rules of the profile
+-//! of the port the tunnel is set over: a frame to the local end of a tunnel
+-//! loses its outer header there, and is looked up in the same table by its
+-//! inner packet, with a profile of its own. When no entry matches, it goes
+-//! to the CPU as it came, still in its tunnel.
++//! of the port the tunnel is set over: a frame from the far end of a tunnel
++//! to its local end loses its outer header there, and is looked up in the
++//! same table by its inner packet, with a profile of its own. When no entry
++//! matches, it goes to the CPU as it came, still in its tunnel. A frame to
++//! the local end from anyone else keeps its header and goes to the stack,
++//! which drops it.
+ //!
+ //! [`Engine::l3_init`] programs the engine from its reset state. Nothing
+ //! reaches it until the layer-2 engine sends it the frames of the front
+@@ -713,12 +715,15 @@ fn l3_tunnel_write(&self, st: &mut State, n: u32, tunnel: Option<Tunnel>) -> Res
+         self.l3_alive()?;
+         // The rule that takes the frames of the tunnel out of it is among
+         // those of the profile that the frames of the port of the tunnel
+-        // get. A rule goes away key first, and comes results first.
+-        let rule_of = |t: &Tunnel| profile_of(t.port).0 * L3FE_CLS_RULES_PER_PROFILE + n;
++        // get: two entries each, which the sixteen tunnels fill. A rule
++        // goes away key first, and comes results first; of its key, the
++        // entry that makes it valid goes first and comes last.
++        let rule_of = |t: &Tunnel| profile_of(t.port).0 * L3FE_CLS_RULES_PER_PROFILE + 2 * n;
+         if let Some(old) = &st.tunnels[n as usize] {
+             let rule = rule_of(old);
+             let fib = l3fe_cls_rule_fib(rule);
+             self.tbl_write(L3FE_CLS_KEY, rule, &[0; CLS_KEY_WORDS])?;
++            self.tbl_write(L3FE_CLS_KEY, rule + 1, &[0; CLS_KEY_WORDS])?;
+             self.tbl_write(L3FE_CLS_FIB, fib, &[0; CLS_WORDS])?;
+             self.tbl_write(L3FE_CLS_FIB, fib + 1, &[0; CLS_WORDS])?;
+         }
+@@ -738,7 +743,9 @@ fn l3_tunnel_write(&self, st: &mut State, n: u32, tunnel: Option<Tunnel>) -> Res
+                 &classifier_removal(profile_of(t.port).1, HASH_PROFILE_TUNNEL as u32, EGRESS_IFS + n),
+             )?;
+             self.tbl_write(L3FE_CLS_FIB, fib + 1, &[0; CLS_WORDS])?;
+-            self.tbl_write(L3FE_CLS_KEY, rule, &classifier_key_v6(&t.local, IPPROTO_IPIP))?;
++            let key = classifier_key_tunnel(&t.local, &t.remote, IPPROTO_IPIP);
++            self.tbl_write(L3FE_CLS_KEY, rule + 1, &key[1])?;
++            self.tbl_write(L3FE_CLS_KEY, rule, &key[0])?;
+         }
+         Ok(())
+     }
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe_core.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe_core.rs
+index 0900e9f7b..59f1f3164 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe_core.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe_core.rs
+@@ -793,33 +793,53 @@ pub(crate) fn hash(mask_index: u32, t: &Tuple, wide: bool) -> Hash {
+ /// Words of a classifier key.
+ pub(crate) const CLS_KEY_WORDS: usize = 11;
+ 
+-/// Key of a classifier rule for IPv6 frames to the whole address `dst`
+-/// whose next header is `next_header`. The key is of the short IPv6 type,
+-/// one key per entry; a field that is not compared has its mask bit and its
+-/// value bits set.
+-pub(crate) const fn classifier_key_v6(dst: &[u8; 16], next_header: u8) -> [u32; CLS_KEY_WORDS] {
++/// Key of the classifier rule of a tunnel: IPv6 frames from the whole
++/// address `src` to the whole address `dst` whose next header is
++/// `next_header`. The key is of the full type, which takes two entries of
++/// the table: the addresses in the first, with what says how the pair is
++/// read, the other fields in the second. A field that is not compared has
++/// its mask bit and its value bits set.
++///
++/// The short IPv6 key takes one entry and holds one address, with a bit
++/// that says which address of the frame it is compared with. It does not
++/// do: on the destination alone a packet is taken out of the tunnel
++/// whoever sent it, on the source alone whoever it is for.
++pub(crate) const fn classifier_key_tunnel(
++    dst: &[u8; 16],
++    src: &[u8; 16],
++    next_header: u8,
++) -> [[u32; CLS_KEY_WORDS]; 2] {
++    let mut a = Bits::<CLS_KEY_WORDS>::new();
++    // Nothing compared: the 332 bits of the entry at one.
++    let mut i = 0;
++    while i < 328 {
++        a.set(i, 8, 0xff);
++        i += 8;
++    }
++    a.set(328, 4, 0xf);
++    // Each address with the number of its bits that are compared.
++    a.set(58, 9, 128);
++    a.set_be(67, dst);
++    a.set(195, 9, 128);
++    a.set_be(204, src);
++    // Priority 8, first kind of result, key type 6, one valid key.
++    a.set(333, 4, 8);
++    a.set(337, 1, 0);
++    a.set(338, 3, 6);
++    a.set(341, 4, 1);
++
+     let mut b = Bits::<CLS_KEY_WORDS>::new();
+-    // Nothing compared: the 264 bits of the key at one.
++    // The second entry holds 283 bits of key and nothing else.
+     let mut i = 0;
+-    while i < 264 {
++    while i < 280 {
+         b.set(i, 8, 0xff);
+         i += 8;
+     }
+-    // The address is the destination, compared over 128 bits: a length of
+-    // nine bits, low seven then high two.
+-    b.set(61, 1, 0);
+-    b.set(62, 7, 0);
+-    b.set(69, 2, 1);
+-    b.set_be(71, dst);
++    b.set(280, 3, 7);
+     // Next header.
+-    b.set(203, 1, 0);
+-    b.set(204, 8, next_header as u32);
+-    // Priority 8, first kind of result, key type 3, one valid key.
+-    b.set(333, 4, 8);
+-    b.set(337, 1, 0);
+-    b.set(338, 3, 3);
+-    b.set(341, 4, 1);
+-    b.0
++    b.set(0, 1, 0);
++    b.set(1, 8, next_header as u32);
++    [a.0, b.0]
+ }
+ 
+ // ---- Egress interfaces and tunnels ----
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe_core_test.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe_core_test.rs
+index 9d0abe6e0..8aa9df6a6 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe_core_test.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe_core_test.rs
+@@ -64,7 +64,16 @@
+ const IF_101: [u32; 3] = [0x00010000, 0x00201940, 0x00000000];
+ const TUNNEL_REF: [u32; 10] = [0x20400001, 0x00000100, 0x00000000, 0xff000000, 0x010db8ff, 0x00000220, 0x00000000, 0x36000000, 0x010db808, 0x00000020];
+ const CLS_REMOVAL: [u32; 7] = [0x00000000, 0x60000000, 0x00001800, 0x00000000, 0x18500000, 0x2ffc2800, 0x000003ff];
+-const CLS_KEY_REMOVAL: [u32; 11] = [0xffffffff, 0x1fffffff, 0x00000120, 0x00000000, 0x1b000000, 0x0086dc04, 0xfff04790, 0xffffffff, 0x000000ff, 0x00000000, 0x002d0000];
++const CLS_KEY_REMOVAL: [[u32; 11]; 2] = [
++    [
++        0xffffffff, 0x03ffffff, 0x00000012, 0x00000000, 0x41b00000, 0x00086dc0, 0x00001401,
++        0x00000000, 0xf0000000, 0x10db8fff, 0x00390200,
++    ],
++    [
++        0xfffffe08, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
++        0xffffffff, 0x07ffffff, 0x00000000, 0x00000000,
++    ],
++];
+ 
+ const MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x02];
+ const ROUTER: [u8; 6] = [0x02, 0, 0, 0, 0, 0x01];
+@@ -194,10 +203,12 @@ fn defaults() {
+     assert_eq!(classifier_default(0x18, 0), CLS_LAN);
+     assert_eq!(classifier_default(0x18, 1), CLS_LAN_VENDOR);
+     // The rule that takes a tunnel out of its outer header, as a board
+-    // was seen to apply it: interface 48, lookup profile 2.
++    // was seen to apply it: interface 48, lookup profile 2, and only for
++    // the packets that come from the far end to the local one.
+     assert_eq!(classifier_removal(0x18, 2, 48), CLS_REMOVAL);
+     let local = [0x20, 0x01, 0x0d, 0xb8, 0x08, 0x36, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+-    assert_eq!(classifier_key_v6(&local, 4), CLS_KEY_REMOVAL);
++    let remote = [0x20, 0x01, 0x0d, 0xb8, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
++    assert_eq!(classifier_key_tunnel(&local, &remote, 4), CLS_KEY_REMOVAL);
+ }
+ 
+ #[test]
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/regs.rs b/drivers/net/ethernet/cortina/saturn_ne/regs.rs
+index 135ba40b0..0ba75c8a4 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/regs.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/regs.rs
+@@ -156,12 +156,15 @@ pub(crate) const fn l3fe_reg_0d4(wan: u32) -> u32 {
+ pub(crate) const L3FE_REG_0F4_VALUE: u32 = 0xa;
+ pub(crate) const L3FE_REG_0F8: usize = 0x30f8;
+ pub(crate) const L3FE_REG_0F8_VALUE: u32 = 0x600;
+-/// Keys of the classifier rules: eleven data words, 32 rules per profile.
++/// Keys of the classifier rules: eleven data words, 32 entries per
++/// profile. A rule with a full key takes two entries, the first of which
++/// has an even index.
+ pub(crate) const L3FE_CLS_KEY: usize = 0x3300;
+ pub(crate) const L3FE_CLS_RULES_PER_PROFILE: u32 = 32;
+-/// The four results of rule `rule`, of which a rule of one key uses two.
+-pub(crate) const fn l3fe_cls_rule_fib(rule: u32) -> u32 {
+-    4 * rule
++/// The results of the rule whose full key starts at entry `entry`: two of
++/// the eight its two entries have.
++pub(crate) const fn l3fe_cls_rule_fib(entry: u32) -> u32 {
++    8 * (entry >> 1) + 4
+ }
+ /// Results of the classifier: seven data words. The results of the frames
+ /// no rule matches follow the 256 results of the rules, four per profile.
