@@ -1,7 +1,7 @@
 From 71a240022df829b82edcece8007cea9c17a559e7 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Mon, 21 Dec 2026 14:17:55 +0000
-Subject: [PATCH 79/79] net: ethernet: cortina: take a packet out of a tunnel
+Subject: [PATCH 79/80] net: ethernet: cortina: take a packet out of a tunnel
  only from its far end
 
 The classifier rule of a tunnel compared the destination of the outer

@@ -1,7 +1,7 @@
 From e77ed42b047c0e25c74feded93d39e85d4449a64 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Wed, 16 Dec 2026 02:40:06 +0100
-Subject: [PATCH 01/79] MIPS: add Taroko (Realtek RLX528x) CPU support
+Subject: [PATCH 01/80] MIPS: add Taroko (Realtek RLX528x) CPU support
 
 The Realtek RLX528x "Taroko" core (processor ID 0x0000dc02, found in the
 Cortina Access CA8271x) keeps the R3000 exception model and a 64-entry

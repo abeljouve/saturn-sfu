@@ -1,7 +1,7 @@
 From c07aee523502465fab5fe319aacab3f245e65b80 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 10:01:18 +0100
-Subject: [PATCH 58/79] net: ethernet: cortina: route a registered LLID index
+Subject: [PATCH 58/80] net: ethernet: cortina: route a registered LLID index
  to the PON MAC for its OAM
 
 The forwarding engine only routed the logical port of an LLID index to the

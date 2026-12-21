@@ -1,7 +1,7 @@
 From 57dc86c949a24798a2f4deb393014a952653a57e Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Wed, 16 Dec 2026 02:40:08 +0100
-Subject: [PATCH 16/79] net: phy: add Cortina Access CA8271x built-in gigabit
+Subject: [PATCH 16/80] net: phy: add Cortina Access CA8271x built-in gigabit
  PHY driver
 
 Add a Rust PHY driver for the gigabit PHY built into the Cortina Access

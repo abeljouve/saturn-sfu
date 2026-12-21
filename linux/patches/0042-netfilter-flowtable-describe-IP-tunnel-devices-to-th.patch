@@ -1,7 +1,7 @@
 From 54681480611015dee5b1860a94147b5865fcd1f8 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 00:41:39 +0100
-Subject: [PATCH 42/79] netfilter: flowtable: describe IP tunnel devices to the
+Subject: [PATCH 42/80] netfilter: flowtable: describe IP tunnel devices to the
  hardware
 
 A flow that goes through an IP tunnel device (IPIP, IP6IP6, IPv4 over

@@ -1,0 +1,71 @@
+From 8799d7640aabd1ce3f9bdc30367348c16fd0d6f3 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Mon, 21 Dec 2026 15:03:05 +0000
+Subject: [PATCH 80/80] net: ethernet: cortina: tell a flow of the PON by its
+ port
+
+The key of a flow that comes in through the front port holds that port,
+so that a frame of the PON with the same signature is not taken for it.
+A flow that comes in through the PON was left without, as the number the
+engine gives the PON in the key was not known: a frame of the front port
+with the signature of such a flow was taken for it.
+
+The engine sees a frame of the PON come in through the logical port of
+its LLID index, 0x20 for index 0, which is the port the driver already
+names the PON device by. Every flow of a flow table now has the mask
+that compares the port.
+
+On a registered line, with the port of the key of the flows of the PON
+set by hand: downloads through the unit, IPv6 and IPv4 out of the
+tunnel, run at 2.8 to 3.0 Gbit/s with 0x20, as without the comparison,
+and at 0.3 Gbit/s, through the CPU, with 0, 7, 0x1f, 0x21 and 0x30.
+
+---
+ .../net/ethernet/cortina/saturn_ne/offload.rs | 20 +++++++++----------
+ 1 file changed, 9 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/offload.rs b/drivers/net/ethernet/cortina/saturn_ne/offload.rs
+index 4bed1fd7b..d995a9fa3 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/offload.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/offload.rs
+@@ -40,12 +40,10 @@
+ //! What a rule asks and the engine does not do:
+ //!
+ //! - the VLAN a frame comes with is not part of the key. The port it comes
+-//!   in through is, for a flow that comes in through the front port: a
+-//!   frame of the PON does not match it. For a flow that comes in through
+-//!   the PON the port is not compared, as the number the engine gives that
+-//!   port in the key is not known; a flow from the PON back to the PON is
+-//!   refused. A packet taken out of a tunnel is recognised whatever the
+-//!   far end it came from;
++//!   in through is: a frame of the PON does not match a flow of the front
++//!   port, nor a frame of the front port a flow of the PON, whose frames
++//!   the engine sees come in through the logical port of their LLID index.
++//!   A flow from the PON back to the PON is refused;
+ //! - a tunnel device gives its outer packets a hop limit the rule does not
+ //!   tell: the engine writes [`HOP_LIMIT`].
+ 
+@@ -55,7 +53,7 @@
+ 
+ use crate::engine::Engine;
+ use crate::l3fe::{is_pon, FlowSpec, Out, Tunnel, Via};
+-use crate::l3fe_core::{v4, Exit, Rewrite, Tuple, MASK_FLOW, MASK_FLOW_PORT};
++use crate::l3fe_core::{v4, Exit, Rewrite, Tuple, MASK_FLOW_PORT};
+ use crate::regs::HL_AGE_START;
+ 
+ /// Hop limit of the outer packets of a tunnel, when the rule gives none:
+@@ -292,10 +290,10 @@ pub(crate) fn spec(
+     let snat_port = Some(ports.field::<2>(0)?.map(u16::from_be_bytes).unwrap_or(sport));
+     let dnat_port = Some(ports.field::<2>(2)?.map(u16::from_be_bytes).unwrap_or(dport));
+     let spec = FlowSpec {
+-        // A flow that comes in through the front port is told from a frame
+-        // of the PON by the port. The port a frame of the PON is seen to
+-        // come in through is not known: its flows are told by the rest.
+-        mask: if is_pon(front) { MASK_FLOW } else { MASK_FLOW_PORT },
++        // A flow is told from a frame that comes in through another port
++        // by the port: the front port, or the logical port of the LLID
++        // index for the PON.
++        mask: MASK_FLOW_PORT,
+         tuple,
+         rewrite: Rewrite {
+             mac_da: Some(mac_da),
