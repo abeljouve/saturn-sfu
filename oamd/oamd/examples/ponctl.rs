@@ -29,6 +29,18 @@ use oamd::epon::{Client, Error, GATE_NAMES, Module, STAT_NAMES, Status};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+/// Prints a line. When the reader has gone away (`ponctl status | head`) the
+/// tool ends with the status of a broken pipe, never 0, which `dark` keeps for
+/// a port whose gates are all closed; `println!` would panic there.
+macro_rules! out {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        if writeln!(std::io::stdout(), $($arg)*).is_err() {
+            std::process::exit(141);
+        }
+    }};
+}
+
 fn mac(text: &str) -> Option<[u8; 6]> {
     let mut out = [0u8; 6];
     let mut parts = text.split(':');
@@ -59,26 +71,26 @@ fn print_status(st: &Status) {
         (true, Module::HeldOff | Module::Cut) => "up, optical module without supply: nothing is received",
         (true, _) => "up, receiving",
     };
-    println!("port: {port}");
-    println!("signal: {}, link: {}, serdes status {:#06x}", st.signal, st.link, st.serdes);
-    println!("transmit gates open: {} ({:#x})", gates(st.audit), st.audit);
-    println!("gates found open without cause: {} ({:#x})", gates(st.tripped), st.tripped);
+    out!("port: {port}");
+    out!("signal: {}, link: {}, serdes status {:#06x}", st.signal, st.link, st.serdes);
+    out!("transmit gates open: {} ({:#x})", gates(st.audit), st.audit);
+    out!("gates found open without cause: {} ({:#x})", gates(st.tripped), st.tripped);
     print_board(st);
-    println!("transmit support: kernel {}, device tree {}", st.tx_built, st.tx_allowed);
-    println!("session: {}, unlocked: {}", st.session, st.unlocked);
-    println!("armed: {}, transmitter released: {}, registered: {}", st.armed, st.laser, st.registered);
+    out!("transmit support: kernel {}, device tree {}", st.tx_built, st.tx_allowed);
+    out!("session: {}, unlocked: {}", st.session, st.unlocked);
+    out!("armed: {}, transmitter released: {}, registered: {}", st.armed, st.laser, st.registered);
     if st.registered {
-        println!("LLID {:#06x}", st.llid);
+        out!("LLID {:#06x}", st.llid);
     }
-    println!("decryption {:#x}, user traffic {:#x}", st.encrypted, st.traffic);
-    println!("FEC: upstream {}, downstream {}; upstream queues: {}", st.fec_up, st.fec_down, st.up_queues);
-    println!("dark: {}", st.dark());
+    out!("decryption {:#x}, user traffic {:#x}", st.encrypted, st.traffic);
+    out!("FEC: upstream {}, downstream {}; upstream queues: {}", st.fec_up, st.fec_down, st.up_queues);
+    out!("dark: {}", st.dark());
 }
 
 /// What the gates of the SoC cannot vouch for.
 fn print_board(st: &Status) {
-    println!("gates that depend on the board, not counted: {} ({:#x})", gates(st.board_gates), st.board_gates);
-    println!("module supply: {}, laser detector: {}", st.module, st.detector);
+    out!("gates that depend on the board, not counted: {} ({:#x})", gates(st.board_gates), st.board_gates);
+    out!("module supply: {}, laser detector: {}", st.module, st.detector);
 }
 
 fn step(client: &mut Client<Netlink>, text: &str) -> Result<(), String> {
@@ -146,11 +158,11 @@ fn main() -> ExitCode {
         },
         Some("dark") => match client.status() {
             Ok(st) if st.dark() => {
-                println!("dark");
+                out!("dark");
                 print_board(&st);
             }
             Ok(st) => {
-                println!("NOT DARK: gates open: {}", gates(st.audit));
+                out!("NOT DARK: gates open: {}", gates(st.audit));
                 return ExitCode::FAILURE;
             }
             Err(e) => {
@@ -161,7 +173,7 @@ fn main() -> ExitCode {
         Some("stats") => match client.stats() {
             Ok(words) => {
                 for (name, word) in STAT_NAMES.iter().zip(words) {
-                    println!("{name}: {word} ({word:#x})");
+                    out!("{name}: {word} ({word:#x})");
                 }
             }
             Err(e) => {
@@ -173,9 +185,9 @@ fn main() -> ExitCode {
             let mut refused = 0u8;
             for text in &args[1..] {
                 match step(&mut client, text) {
-                    Ok(()) => println!("{text}: ok"),
+                    Ok(()) => out!("{text}: ok"),
                     Err(e) => {
-                        println!("{text}: REFUSED: {e}");
+                        out!("{text}: REFUSED: {e}");
                         refused += 1;
                     }
                 }
