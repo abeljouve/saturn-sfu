@@ -1,0 +1,26 @@
+[package]
+name = "saturn-bl2"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+description = "Second boot stage for the Free F-MDONU05A (Cortina Access CA8271A): DDR, flash, U-Boot"
+
+[[bin]]
+name = "bl2"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+
+[profile.dev]
+panic = "abort"
+
+[features]
+# Skips the DDR initialisation, for emulators that model the DDR as plain RAM.
+assume-ddr = []
