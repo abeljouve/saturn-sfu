@@ -1,4 +1,4 @@
-From fafd2a1b992a3f58d91bdbb2b273809007a8b845 Mon Sep 17 00:00:00 2001
+From b34221ed5fd02fe5a52052035fcd6743a0394cb8 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 01:29:26 +0100
 Subject: [PATCH 48/75] net: ethernet: cortina: freeze the receiver offsets of

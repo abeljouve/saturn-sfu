@@ -1,4 +1,4 @@
-From ae3991cd3be6f2ce5283f8049fe3742265e2b3e6 Mon Sep 17 00:00:00 2001
+From 24a5eb7542a9f10a627bc15eab57267ffd69456e Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sat, 19 Dec 2026 23:44:20 +0100
 Subject: [PATCH 34/75] net: ethernet: cortina: add the table formats of the

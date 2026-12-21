@@ -1,6 +1,6 @@
-From 029575bacdf7b57d66d93e50931dcdfbbadf1f48 Mon Sep 17 00:00:00 2001
+From 4013c9c2203af9955712b51f653d65ed36e37151 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Tue, 8 Dec 2026 02:10:27 +0100
+Date: Wed, 16 Dec 2026 02:40:11 +0100
 Subject: [PATCH 24/75] rust: net: netlink: add commands, replies and a release
  notifier
 

@@ -1,4 +1,4 @@
-From d62461e8b53c8dd7073ea08ea3d52cd8f0f2c166 Mon Sep 17 00:00:00 2001
+From 6fd8b1f3a4d5000a04828c1abaa988b74014d49f Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 01:43:02 +0100
 Subject: [PATCH 50/75] net: ethernet: cortina: let the OLT provision FEC and

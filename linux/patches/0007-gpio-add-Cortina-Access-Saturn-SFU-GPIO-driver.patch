@@ -1,6 +1,6 @@
-From a08176c3de70f11ed0f8d06e7d5fbdc3585f0e46 Mon Sep 17 00:00:00 2001
+From 2906942078ba8c5c041a49f0d008af4beb3a391c Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Tue, 8 Dec 2026 02:10:24 +0100
+Date: Wed, 16 Dec 2026 02:40:07 +0100
 Subject: [PATCH 07/75] gpio: add Cortina Access Saturn SFU GPIO driver
 
 Add a GPIO driver for the Cortina Access Saturn SFU (CA8271x): four banks of

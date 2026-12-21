@@ -2,7 +2,7 @@
 
 An OpenWrt target, `saturn`, for boards built on the Cortina Access CA8271x "Saturn SFU" system-on-chip, with one board: the Free F-MDONU05A. Everything is built from source by the OpenWrt build system, toolchain included; no vendor binary is used.
 
-The kernel is the one of the [kernel series](../linux) of this repository: Linux 7.4 at the mainline commit the series is written against, with the series applied unchanged and Rust enabled in the kernel, so that the network drivers written in Rust (the network engine with the 10G user port, the built-in PHY, the management port) are part of the image. OpenWrt itself only carries Linux 6.18: the target brings what a 7.4 build needs (see [Kernel](#kernel)).
+The kernel is the one of the [kernel series](../linux) of this repository: Linux 7.4, the release the series is written against, with the series applied unchanged and Rust enabled in the kernel, so that the network drivers written in Rust (the network engine with the 10G user port, the built-in PHY, the management port) are part of the image. OpenWrt itself only carries Linux 6.18: the target brings what a 7.4 build needs (see [Kernel](#kernel)).
 
 ## Layout
 
@@ -12,7 +12,7 @@ The kernel is the one of the [kernel series](../linux) of this repository: Linux
 | `target/linux/generic/` | Linux 7.4 for OpenWrt: `kernel-7.4` (version and source), `pending-7.4/` and `hack-7.4/` (the generic OpenWrt patches the target uses) |
 | `toolchain/gcc/patches-15.x/` | GCC: `-mlexra` and `-mlexra-tls` |
 | `toolchain/musl/patches/` | musl: thread pointer read from the Lexra TLPTR register |
-| `patches/` | Changes to existing OpenWrt files: the `taroko` CPU type, a release candidate kernel taken at a later commit, Rust in the kernel for `taroko` |
+| `patches/` | Changes to existing OpenWrt files: the `taroko` CPU type, Rust in the kernel for `taroko` |
 | `install.sh` | Copies the above into an OpenWrt tree, puts the kernel series of `../linux/patches` in `target/linux/saturn/patches-7.4/` and applies `patches/` |
 | `Dockerfile` | Build environment |
 
@@ -99,7 +99,7 @@ The user space holds MIPS I instructions, `ll`/`sc`, `sync` and `mflxc0 $8`, and
 
 | Part | Content |
 | --- | --- |
-| Source | The snapshot of mainline commit `c3500c5ef648` (after 7.4-rc5) on git.kernel.org, pinned by its hash in `target/linux/generic/kernel-7.4`. The kernel release is `7.4-rc5` |
+| Source | The release archive `linux-7.4.tar.xz` from kernel.org, checked against its SHA-256 in `target/linux/generic/kernel-7.4` |
 | Generic patches | `pending-7.4/`: initramfs file names (240), root file system on UBI (490 to 494), IPv6 policy routing rejects used by netifd (670, 671), flow table offload (700, 701). `hack-7.4/`: kconfig stops on an unset symbol (205), connection tracking table sized for the memory (661), the uevent helpers of `gpio-button-hotplug` (910, 911) |
 | Target patches | The kernel series of `../linux/patches`, unchanged |
 | Configuration | OpenWrt's generic configuration of 6.18 as the base (copied by `install.sh`) and `config-7.4`, which holds every difference, the symbols that are new in 7.4 included |
@@ -179,7 +179,7 @@ In `/etc/config/firewall`, the default zones, plus `option flow_offloading '1'` 
 
 Measured on the board this way, with a host on each VLAN of the user port: IPv6 routed at 6.6 Gbit/s of TCP each way, IPv4 through the NAT and the tunnel at 6.6 Gbit/s up and 6.5 Gbit/s down, with no frame dropped by the engine; a 1432-byte ping fills the tunnel; the LAN host takes its address from the router advertisements.
 
-The `map` package depends on `kmod-nat46`, which only its MAP-T mode uses, and that out-of-tree module cannot be packaged while the kernel is a release candidate: its package version is not one the package manager accepts. Until the series is on a released kernel, `map` is built with that dependency removed.
+The `map` package also brings `kmod-nat46`, an out-of-tree module that only its MAP-T mode uses; both are built from the stock OpenWrt package definitions.
 
 ## What is missing
 

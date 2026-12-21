@@ -1,6 +1,6 @@
-From 314e4baeb0a7c1950d38e341c1d01036198507f9 Mon Sep 17 00:00:00 2001
+From 52d979e6242d02b1132d25a23c39c0d9f9603826 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Tue, 8 Dec 2026 02:10:28 +0100
+Date: Wed, 16 Dec 2026 02:40:11 +0100
 Subject: [PATCH 25/75] rust: add an output GPIO line and a reboot notifier
 
 Two small abstractions for drivers that must keep a piece of hardware in a

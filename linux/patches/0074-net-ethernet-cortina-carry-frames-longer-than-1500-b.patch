@@ -1,4 +1,4 @@
-From b24797368eac62342ba16e9859bc7518da2eeeb2 Mon Sep 17 00:00:00 2001
+From 12ac0d6c7a4540442f48cf5299897f0e0bde77e9 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 14:51:56 +0100
 Subject: [PATCH 74/75] net: ethernet: cortina: carry frames longer than 1500

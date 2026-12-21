@@ -7,7 +7,7 @@
 #       -v <this directory>:/saturn saturn-sfu/kernel-build \
 #       /saturn/build-images.sh /linux /out [initramfs.cpio.gz]
 #
-# The kernel tree must be mainline with patches/*.patch applied. When an
+# The kernel tree must be Linux 7.4 with patches/*.patch applied. When an
 # initramfs archive is given it is built into the kernel. BUILTIN_DTB names
 # the device tree built into the kernel (default f-mdonu05a; for instance
 # -e BUILTIN_DTB=f-mdonu05a-uni-10g): it is the one used when the kernel is

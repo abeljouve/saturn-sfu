@@ -1,4 +1,4 @@
-From 21b1a7545e9c0fb084bc9c56b752501b4b118fba Mon Sep 17 00:00:00 2001
+From a300e99d4d96bce9d549c9fb91768e523df5b785 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 14:51:41 +0100
 Subject: [PATCH 73/75] rust: net: read and change the MTU of a network device

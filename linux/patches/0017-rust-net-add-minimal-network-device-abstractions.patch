@@ -1,6 +1,6 @@
-From af966ed9bd6ff4ee204e8ce77a731669c7202d34 Mon Sep 17 00:00:00 2001
+From 6509a0c3ad443cbb95e906bb5495a154efc92d1e Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Tue, 8 Dec 2026 02:10:26 +0100
+Date: Wed, 16 Dec 2026 02:40:09 +0100
 Subject: [PATCH 17/75] rust: net: add minimal network device abstractions
 
 Add the abstractions a simple management-class MAC driver needs, on top of the

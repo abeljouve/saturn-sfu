@@ -10,7 +10,7 @@ The Taroko core (processor ID `0x0000dc02`) keeps the R3000 exception model and 
 
 | Path | Content |
 | --- | --- |
-| `patches/` | The series, as `git format-patch` against mainline |
+| `patches/` | The series, as `git format-patch` against Linux 7.4 |
 | `dts/` | Device tree sources (also in the patches) |
 | `configs/` | `cortina_saturn_defconfig` (also in the patches) |
 | `initramfs/` | Recipe for a static busybox test initramfs |
@@ -20,7 +20,7 @@ The Taroko core (processor ID `0x0000dc02`) keeps the R3000 exception model and 
 
 ## The series
 
-Apply `patches/*.patch` in order onto mainline (`git am patches/*.patch`).
+Apply `patches/*.patch` in order onto Linux 7.4, the `v7.4` tag of mainline (`git am patches/*.patch`); they also apply with `patch -p1` to the `linux-7.4.tar.xz` release archive.
 
 | Patch | Content |
 | --- | --- |

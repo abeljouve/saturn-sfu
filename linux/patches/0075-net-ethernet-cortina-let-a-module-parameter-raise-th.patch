@@ -1,4 +1,4 @@
-From f51dceed6053c9d73164280977136f96948dd4dc Mon Sep 17 00:00:00 2001
+From 00920087c2a834e1c059c3ce3329dc586b865f63 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 15:07:34 +0100
 Subject: [PATCH 75/75] net: ethernet: cortina: let a module parameter raise

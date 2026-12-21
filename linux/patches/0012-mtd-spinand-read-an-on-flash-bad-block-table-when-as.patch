@@ -1,6 +1,6 @@
-From b5543fb4d14327ff8077f89f5bf87d3044938362 Mon Sep 17 00:00:00 2001
+From 82f73f1f4ae6beca7d5234524c3d0bd43b007ca9 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Tue, 8 Dec 2026 02:10:25 +0100
+Date: Wed, 16 Dec 2026 02:40:08 +0100
 Subject: [PATCH 12/75] mtd: spinand: read an on-flash bad block table when
  asked to
 
@@ -18,10 +18,10 @@ flash copy and reserve the last four blocks. The table is never written.
  1 file changed, 98 insertions(+)
 
 diff --git a/drivers/mtd/nand/spi/core.c b/drivers/mtd/nand/spi/core.c
-index 22756832e..88bd5faa2 100644
+index e88374529..1a8bf5503 100644
 --- a/drivers/mtd/nand/spi/core.c
 +++ b/drivers/mtd/nand/spi/core.c
-@@ -2051,6 +2051,100 @@ static void spinand_cleanup(struct spinand_device *spinand)
+@@ -2056,6 +2056,100 @@ static void spinand_cleanup(struct spinand_device *spinand)
  	kfree(spinand->scratchbuf);
  }
  
@@ -122,7 +122,7 @@ index 22756832e..88bd5faa2 100644
  static int spinand_probe(struct spi_mem *mem)
  {
  	struct spinand_device *spinand;
-@@ -2072,6 +2166,10 @@ static int spinand_probe(struct spi_mem *mem)
+@@ -2077,6 +2171,10 @@ static int spinand_probe(struct spi_mem *mem)
  	if (ret)
  		return ret;
  

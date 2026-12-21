@@ -1,6 +1,6 @@
-From 847efaeb8a93b4e54dcfc4b6d726b5438675c75f Mon Sep 17 00:00:00 2001
+From d9a4864de187a2673a4dc94051f836c1fa9a3e8c Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
-Date: Tue, 8 Dec 2026 02:10:26 +0100
+Date: Wed, 16 Dec 2026 02:40:09 +0100
 Subject: [PATCH 19/75] rust: net: add interrupts, coherent buffers and port
  naming
 
