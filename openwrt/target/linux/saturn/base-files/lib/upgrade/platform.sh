@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
-# The "kernel" partition holds an image bank of the vendor format, the
-# "ubi" partition the root filesystem and its overlay.
+# The "kernel" partition holds the kernel the boot loader starts, the "ubi"
+# partition the root file system ("rootfs" volume) and its overlay
+# ("rootfs_data" volume). The "recovery" partition is left alone.
 REQUIRE_IMAGE_METADATA=1
 
 platform_check_image() {

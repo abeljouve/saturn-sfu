@@ -8,7 +8,7 @@ The kernel is the one of the [kernel series](../linux) of this repository: Linux
 
 | Path | Content |
 | --- | --- |
-| `target/linux/saturn/` | The target: `Makefile`, `config-7.4`, `image/`, `base-files/` |
+| `target/linux/saturn/` | The target: `Makefile`, `config-7.4`, `dts/`, `image/`, `base-files/` |
 | `target/linux/generic/` | Linux 7.4 for OpenWrt: `kernel-7.4` (version and source), `pending-7.4/` and `hack-7.4/` (the generic OpenWrt patches the target uses) |
 | `toolchain/gcc/patches-15.x/` | GCC: `-mlexra` and `-mlexra-tls` |
 | `toolchain/musl/patches/` | musl: thread pointer read from the Lexra TLPTR register |
@@ -16,7 +16,7 @@ The kernel is the one of the [kernel series](../linux) of this repository: Linux
 | `install.sh` | Copies the above into an OpenWrt tree, puts the kernel series of `../linux/patches` in `target/linux/saturn/patches-7.4/` and applies `patches/` |
 | `Dockerfile` | Build environment |
 
-`target/linux/saturn/config-6.18`, `patches-6.18/`, `dts/`, `image/saturn-bank.py` and `base-files/lib/upgrade/platform.sh` belong to a Linux 6.18 build of the target and are not used by the 7.4 build.
+`target/linux/saturn/config-6.18`, `patches-6.18/`, `dts/ca8271a.dtsi`, `dts/ca8271a_freebox_f-mdonu05a.dts` and `image/saturn-bank.py` belong to a Linux 6.18 build of the target and are not used by the 7.4 build.
 
 ## Build
 
@@ -36,15 +36,31 @@ CONFIG_TARGET_saturn_generic=y
 CONFIG_TARGET_saturn_generic_DEVICE_freebox_f-mdonu05a=y
 CONFIG_TARGET_ROOTFS_INITRAMFS=y
 CONFIG_TARGET_INITRAMFS_COMPRESSION_XZ=y
+CONFIG_TARGET_ROOTFS_SQUASHFS=y
 CONFIG_KERNEL_PREEMPT_VOLUNTARY=y
 CONFIG_DEVEL=y
 CONFIG_BPF_TOOLCHAIN_HOST=y
+CONFIG_KERNEL_DEVMEM=y
+CONFIG_BUSYBOX_CUSTOM=y
+CONFIG_BUSYBOX_CONFIG_DEVMEM=y
+CONFIG_PACKAGE_luci=y
 EOF
+./scripts/feeds update packages luci
+./scripts/feeds install luci
 make defconfig
 make -j"$(nproc)"
 ```
 
-The image is `bin/targets/saturn/generic/openwrt-saturn-generic-freebox_f-mdonu05a-initramfs-fit.itb`. The revision checked out is the one the patches of `patches/` are made against.
+The revision checked out is the one the patches of `patches/` are made against. The images are in `bin/targets/saturn/generic/`:
+
+| Image | Use |
+| --- | --- |
+| `openwrt-saturn-generic-freebox_f-mdonu05a-initramfs-fit.itb` | The system in RAM, started from the boot loader prompt; also the content of the `recovery` partition |
+| `openwrt-saturn-generic-freebox_f-mdonu05a-squashfs-sysupgrade.bin` | `sysupgrade` image: the kernel for the `kernel` partition and the root file system for the `ubi` partition |
+| `openwrt-saturn-generic-freebox_f-mdonu05a-kernel-fit.itb` | The kernel of the `sysupgrade` image on its own, as the boot loader reads it from the `kernel` partition |
+
+- `CONFIG_KERNEL_DEVMEM` and `CONFIG_BUSYBOX_CONFIG_DEVMEM`: the system confirms its start to the boot loader through `/dev/mem` (see [Starts counted by the boot loader](#starts-counted-by-the-boot-loader)).
+- `CONFIG_PACKAGE_luci` and the `packages` and `luci` feeds: the web interface, as in the release images of OpenWrt (`luci-base` needs `cgi-io` from the `packages` feed). Pin the feeds in `feeds.conf` (`src-git luci https://git.openwrt.org/project/luci.git^<commit>`) to rebuild the same image.
 
 - `CONFIG_KERNEL_PREEMPT_VOLUNTARY`: Linux 7.4 no longer offers "no forced preemption" on MIPS, so the OpenWrt default ends as full preemption; the kernel series runs with voluntary preemption.
 - `CONFIG_DEVEL` and `CONFIG_BPF_TOOLCHAIN_HOST`: bindgen, which Rust in the kernel needs, takes its libclang from the LLVM of the build host (`clang`, `libclang-dev` and `llvm` in the `Dockerfile`). Without them OpenWrt builds LLVM from source for it.
@@ -59,6 +75,13 @@ files/lib/firmware/cortina/ca8271a-xfi0-1000base-x.bin
 ```
 
 Without them the driver says so and leaves the serdes as it finds it.
+
+That is enough for the initramfs image only. The network engine driver is built into the kernel and reads its settings when it probes, before the root file system of the flash is mounted: started from the flash, the kernel does not find files that are only in the root file system. Build them into the kernel as well, with the kernel's own mechanism for built-in drivers, by adding to `target/linux/saturn/config-7.4` of the OpenWrt tree, after `install.sh`:
+
+```
+CONFIG_EXTRA_FIRMWARE="cortina/ca8271a-xfi0-10gbase-r.bin cortina/ca8271a-xfi0-1000base-x.bin"
+CONFIG_EXTRA_FIRMWARE_DIR="<OpenWrt tree>/files/lib/firmware"
+```
 
 ## Toolchain
 
@@ -100,42 +123,108 @@ The user space holds MIPS I instructions, `ll`/`sc`, `sync` and `mflxc0 $8`, and
 | Part | Content |
 | --- | --- |
 | Source | The release archive `linux-7.4.tar.xz` from kernel.org, checked against its SHA-256 in `target/linux/generic/kernel-7.4` |
-| Generic patches | `pending-7.4/`: initramfs file names (240), root file system on UBI (490 to 494), IPv6 policy routing rejects used by netifd (670, 671), flow table offload (700, 701). `hack-7.4/`: kconfig stops on an unset symbol (205), connection tracking table sized for the memory (661), the uevent helpers of `gpio-button-hotplug` (910, 911) |
+| Generic patches | `pending-7.4/`: MTD partition splitting (400, which also brings the `MTD_ROOTFS_ROOT_DEV` option the UBI patches depend on), initramfs file names (240), root file system on UBI (490 to 494), IPv6 policy routing rejects used by netifd (670, 671), flow table offload (700, 701). `hack-7.4/`: kconfig stops on an unset symbol (205), connection tracking table sized for the memory (661), the uevent helpers of `gpio-button-hotplug` (910, 911) |
 | Target patches | The kernel series of `../linux/patches`, unchanged |
 | Configuration | OpenWrt's generic configuration of 6.18 as the base (copied by `install.sh`) and `config-7.4`, which holds every difference, the symbols that are new in 7.4 included |
 
 The other generic OpenWrt patches are not applied: most are backports already in 7.4 or support hardware this board does not have. The UBI auto-attach patch takes the extra argument of `ubi_attach_mtd_dev()` in 7.4.
 
-The device trees are those of the series, built from the kernel tree: `f-mdonu05a`, `f-mdonu05a-uni`, `f-mdonu05a-uni-10g`, `f-mdonu05a-pon`. The flash partitions are therefore the vendor ones, all read-only.
+The device trees are the board files of the series, `f-mdonu05a`, `f-mdonu05a-uni`, `f-mdonu05a-uni-10g`, `f-mdonu05a-pon`, each included by a file of the same name in `target/linux/saturn/dts/` that adds `f-mdonu05a-openwrt.dtsi`: the flash layout below and the push button.
 
 ## Board support
 
 | Item | State |
 | --- | --- |
 | Console | UART0, 115200 8N1 |
-| Network | `lan` bridge on `uni`, the 10G user port, static 192.168.1.1, with the network engine device trees; on `eth0` with `f-mdonu05a`. The PON ports (`pon`, `pon-bc`) are not configured. The station address of `uni` is random |
-| Watchdog | External watchdog on GPIO3, kicked by `gpio_wdt` from early boot; procd keeps `/dev/watchdog` open |
+| Network | `lan` bridge on `uni`, the 10G user port, static 192.168.1.1, with the network engine device trees; on `eth0` with `f-mdonu05a`. The PON ports (`pon`, `pon-bc`) are not configured |
+| Station address | The board has none of its own. At the first boot `02_network` draws a random, locally administered one (`macaddr_random`, as the `realtek` target does for switches without a factory address) and the first `config_generate` writes it to `/etc/config/network`, for the `uni` device and the `lan` bridge: it then stays, across reboots and `sysupgrade` |
+| Flash | OpenWrt layout, see [Flash](#flash) |
+| Button | `SW800` on GPIO 7, polled: `KEY_RESTART`, the OpenWrt reset button (a press reboots, a press of five seconds and more resets the configuration, a press during the start enters the failsafe mode). Held at power-on it also makes the boot loader start the recovery image |
+| Watchdog | External watchdog on GPIO3, kicked by `gpio_wdt` from early boot; procd keeps `/dev/watchdog` open. The watchdog of the SoC, armed by the boot loader, is stopped at the end of the start (see [Starts counted by the boot loader](#starts-counted-by-the-boot-loader)) |
+| Web interface | LuCI, served by `uhttpd` over HTTP on port 80; the image has no certificate generator, so no HTTPS. `uhttpd` and the SSH server listen on every address, and the default firewall zones keep them out of reach from the WAN side |
 | PON | Listening only with `f-mdonu05a-pon`; the kernel is not built to transmit |
 | LEDs | None: the LED controller has no driver |
 
 ## Image
 
-`*-initramfs-fit.itb` is a FIT image with the same layout as `build-fit.sh` of the kernel series: the kernel with its initramfs, gzip-compressed, and the four device trees, each with a CRC32 and a SHA-256, one configuration per device tree, named after it; the default one is `f-mdonu05a-uni`. It is padded to a flash page.
+`*-initramfs-fit.itb` and `*-kernel-fit.itb` are FIT images with the same layout as `build-fit.sh` of the kernel series: the kernel, gzip-compressed, with its initramfs in the first one and without in the second, and the four device trees, each with a CRC32 and a SHA-256, one configuration per device tree, named after it; the default one is `f-mdonu05a-uni`. They are padded to a flash page.
 
-The kernel is uncompressed at `0x80010000`, below the image: the image build fails if the raw kernel does not end below `0x81000000`.
+The kernel is uncompressed at `0x80010000`, below the image: the image build fails if the raw kernel does not end below `0x81000000`, if the kernel image does not fit the `kernel` partition, or if the initramfs image does not fit the `recovery` partition.
+
+`*-squashfs-sysupgrade.bin` is the standard OpenWrt NAND image: a tar archive with the kernel image as `kernel` and the SquashFS root file system as `root`, with the metadata that `sysupgrade` checks (board `freebox,f-mdonu05a`).
+
+## Flash
+
+The layout is the one of OpenWrt NAND boards with a raw kernel partition, a raw recovery partition and UBI, as the `meraki_z1` of the `ath79/nand` target. The boot loader, which reads raw partitions only, stays in `ssb` and keeps its places: the kernel at `0x3400000`, the recovery image at `0x4c00000`.
+
+| Partition | Offset | Size | Content |
+| --- | --- | --- | --- |
+| `ssb` | 0x0000000 | 4 MiB | Boot chain and the boot loader of this repository, read-only |
+| `u-boot-env` | 0x0400000 | 1 MiB | Where the boot loader looks for a saved environment; blank, read-only |
+| `ubi` | 0x0500000 | 47 MiB | UBI: `rootfs` (SquashFS, mounted through `ubiblock`) and `rootfs_data` (UBIFS overlay) |
+| `kernel` | 0x3400000 | 24 MiB | `*-kernel-fit.itb`, written by `sysupgrade` |
+| `recovery` | 0x4c00000 | 23 MiB | `*-initramfs-fit.itb`, written by hand |
+| `userdata` | 0x6300000 | 28.5 MiB | Free, unused |
+
+The last four blocks of the device hold the bad block table and stay outside every partition. The partitions take the place of those of the board file, whose node order they keep: `recovery` is the last MTD device, after `userdata`.
+
+`ubi` is attached when the flash is probed (`compatible = "linux,ubi"`). UBI refuses a partition that holds other data and formats one that is blank; it writes nothing to the first.
+
+`sysupgrade` is `nand_do_upgrade`: it clears the head of `kernel`, replaces the `rootfs` volume, creates `rootfs_data` again with the saved configuration, writes `kernel`, and restarts. The configuration files kept are the OpenWrt ones (`/etc/config`, the `conffiles` of the packages, `/etc/sysupgrade.conf`). It never touches `recovery`.
+
+## Starts counted by the boot loader
+
+The boot loader starts the `kernel` partition under the watchdog of the SoC (60 seconds) and counts the starts in a word of the RAM; after three starts in a row that nobody confirms, it starts the `recovery` partition ([the boot loader](../u-boot/README.md#starts-that-nobody-confirms)). `/etc/init.d/bootcount`, the OpenWrt place for this (`START=99`, run once the other start scripts have run, as in the `ath79` or `mediatek` targets), confirms: it stops the watchdog of the SoC and clears the count, the latter only when the memory described to the kernel ends at `0x0fff0000`, which is the sign of a boot loader that keeps the count. The recovery image runs the same script.
+
+The kernel has no driver for the watchdog of the SoC and no interface to the count: both are written through `/dev/mem` with `devmem`, hence `CONFIG_KERNEL_DEVMEM` and the `devmem` applet of BusyBox. Without them the start is never confirmed: each power-on then costs three watchdog periods before the recovery image runs.
 
 ## Boot
 
-From the prompt of [the U-Boot of this repository](../u-boot/README.md), the image in RAM:
+From the prompt of [the U-Boot of this repository](../u-boot/README.md), the initramfs image in RAM:
 
 ```
 loadx 0x81000000 3000000
 bootm 0x81000000#f-mdonu05a-uni
 ```
 
-Nothing is written to the flash. The initramfs system does not confirm its start to the boot loader: started by hand from the prompt, no watchdog of the SoC runs.
+Nothing is written to the flash, unless `ubi` is blank, which UBI then formats: a `ubi` partition with other data in it is left alone. The confirmation only writes to the RAM.
 
 Started this way on the board, the system reaches the OpenWrt shell with no driver error in the kernel log: the layer-3 engine is ready, `uni` joins `br-lan` and links at 10GBASE-R over a passive cable once the serdes settings are in the image, procd feeds the watchdog, and the DHCP, DNS and SSH services and the firewall run. A host on the user port pings the unit without a loss, 1472-byte packets included, and a 100 MiB HTTP download that ends on the unit arrives intact at 129 Mbit/s.
+
+## First installation to the flash
+
+From the initramfs image started as above, with a host on the user port at 192.168.1.2 that serves the images over HTTP. Everything but `ssb` and `u-boot-env` is rewritten: the content of `image0`, `image1`, `userdata` and `fbxserial` of the vendor layout is lost.
+
+1. Fetch the images and check them:
+
+   ```
+   cd /tmp
+   wget http://192.168.1.2:8000/openwrt-saturn-generic-freebox_f-mdonu05a-initramfs-fit.itb
+   wget http://192.168.1.2:8000/openwrt-saturn-generic-freebox_f-mdonu05a-squashfs-sysupgrade.bin
+   wget http://192.168.1.2:8000/sha256sums
+   sha256sum -c sha256sums 2>/dev/null | grep -E 'initramfs-fit|sysupgrade'
+   ```
+
+2. Write the recovery image first, so that the board can always start something:
+
+   ```
+   mtd -e recovery write openwrt-saturn-generic-freebox_f-mdonu05a-initramfs-fit.itb recovery
+   mtd verify openwrt-saturn-generic-freebox_f-mdonu05a-initramfs-fit.itb recovery
+   ```
+
+3. Format `ubi` (this erases what was `image0`):
+
+   ```
+   U=$(grep '"ubi"' /proc/mtd | cut -d: -f1 | tr -d mtd)
+   ubidetach -p /dev/mtd$U 2>/dev/null
+   ubiformat /dev/mtd$U -y
+   ```
+
+4. Erase `userdata` (this erases what was `userdata` and `fbxserial`): `mtd erase userdata`.
+
+5. Install, without keeping the configuration of the RAM system: `sysupgrade -n /tmp/openwrt-saturn-generic-freebox_f-mdonu05a-squashfs-sysupgrade.bin`. The board restarts on the flash.
+
+Later updates are `sysupgrade <image>` from the running system, or from LuCI. To go back to the recovery image: hold `SW800` at power-on, release it once the boot loader prints `Rescue line held`.
 
 ## Router
 
@@ -175,6 +264,14 @@ config interface 'wan'
 	option encaplimit 'ignore'
 ```
 
+A station address the WAN side expects goes into a device section of the same file; it is kept by `sysupgrade` like the rest of the configuration:
+
+```
+config device
+	option name 'uni.836'
+	option macaddr '00:00:5E:00:53:01'
+```
+
 In `/etc/config/firewall`, the default zones, plus `option flow_offloading '1'` and `option flow_offloading_hw '1'` in the defaults; in `/etc/config/dhcp`, `option ra 'server'` and `option dhcpv6 'server'` for the LAN. The `map` protocol adds the source NAT to the IPv4 address itself.
 
 Measured on the board this way, with a host on each VLAN of the user port: IPv6 routed at 6.6 Gbit/s of TCP each way, IPv4 through the NAT and the tunnel at 6.6 Gbit/s up and 6.5 Gbit/s down, with no frame dropped by the engine; a 1432-byte ping fills the tunnel; the LAN host takes its address from the router advertisements.
@@ -183,8 +280,10 @@ The `map` package also brings `kmod-nat46`, an out-of-tree module that only its 
 
 ## What is missing
 
-- **Flash installation**: partitions for a kernel and an UBI root file system, `sysupgrade`, confirmation of the start without `devmem` (a driver for the watchdog of the SoC), and the second copy of the boot loader.
-- **Router on a line**: the WAN on a VLAN of `pon` with DHCPv6 and prefix delegation in place of the static addresses above, the multicast of the operator handed from `pon-bc` to `pon`, a stable station address for `uni`.
+- **Start confirmation without `/dev/mem`**: a driver for the watchdog of the SoC and an interface to the start count of the boot loader.
+- **Serdes settings from the flash**: the network engine driver built as a module, or the settings read from a flash partition, in place of firmware files built into the kernel.
+- **Second copy of the boot loader**.
+- **Router on a line**: the WAN on a VLAN of `pon` with DHCPv6 and prefix delegation in place of the static addresses above, the multicast of the operator handed from `pon-bc` to `pon`; the station address presented on the PON is still a property of the device tree.
 - **PON**: a kernel built to transmit, the OAM daemon as a package, the laser watch and the switches checked under OpenWrt.
 - **Rust packages**: OpenWrt selects the `mipsel-unknown-linux-musl` Rust target, a MIPS32r2 one; user space Rust needs the Taroko CPU settings first.
 - **LEDs**: the LED controller on channel 2 of the multiplexer has no driver.

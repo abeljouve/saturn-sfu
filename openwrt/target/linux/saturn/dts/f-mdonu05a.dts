@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Free F-MDONU05A under OpenWrt, management path: the board file of the
+ * kernel series with the OpenWrt flash layout.
+ */
+
+#include "cortina/f-mdonu05a.dts"
+#include "f-mdonu05a-openwrt.dtsi"

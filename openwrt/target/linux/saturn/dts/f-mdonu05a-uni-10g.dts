@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Free F-MDONU05A under OpenWrt, user port forced to 10GBASE-R: the board
+ * file of the kernel series with the OpenWrt flash layout.
+ */
+
+#include "cortina/f-mdonu05a-uni-10g.dts"
+#include "f-mdonu05a-openwrt.dtsi"

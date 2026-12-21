@@ -72,12 +72,12 @@ DTC_FLAGS := $(filter-out -Wno-graph_child_address,$(DTC_FLAGS))
 
 define Device/Default
   PROFILES := Default
-  # The device trees of the kernel series, built from the kernel tree.
-  DEVICE_DTS_DIR := $(DTS_DIR)/cortina
+  # The board files of the kernel series, with the OpenWrt flash layout.
+  DEVICE_DTS_DIR := ../dts
   BLOCKSIZE := 128k
   PAGESIZE := 2048
   SUBPAGESIZE := 2048
-  KERNEL_SUFFIX := -fit.itb
+  KERNEL_SUFFIX := -kernel-fit.itb
   KERNEL_INITRAMFS_SUFFIX := -fit.itb
   IMAGES :=
 endef
@@ -91,10 +91,22 @@ define Device/freebox_f-mdonu05a
   # management port, user port following its SFP cage, user port forced
   # to 10GBASE-R, user port and listening PON port.
   DEVICE_DTS := f-mdonu05a f-mdonu05a-uni f-mdonu05a-uni-10g f-mdonu05a-pon
-  # Default configuration: the user port, which carries the LAN.
-  KERNEL := kernel-bin | saturn-fit f-mdonu05a-uni $(KDIR)/vmlinux.elf
+  DEVICE_PACKAGES := kmod-ip6-tunnel kmod-nft-offload map
+  # The boot loader reads the kernel at the start of the "kernel" partition
+  # and, when that one cannot start, the initramfs image at the start of the
+  # "recovery" partition. Default configuration: the user port, which
+  # carries the LAN.
+  KERNEL_SIZE := 24576k
+  KERNEL := kernel-bin | saturn-fit f-mdonu05a-uni $(KDIR)/vmlinux.elf | \
+	check-size $$(KERNEL_SIZE)
+  KERNEL_INSTALL := 1
   KERNEL_INITRAMFS := kernel-bin | \
-	saturn-fit f-mdonu05a-uni $(KDIR)/vmlinux-initramfs.elf
+	saturn-fit f-mdonu05a-uni $(KDIR)/vmlinux-initramfs.elf | \
+	check-size 23552k
+  # The kernel for the "kernel" partition and the root file system for the
+  # "rootfs" volume of the "ubi" partition, written by nand_do_upgrade.
+  IMAGES := sysupgrade.bin
+  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
 endef
 TARGET_DEVICES += freebox_f-mdonu05a
 

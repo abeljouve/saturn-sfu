@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
 . /lib/functions/uci-defaults.sh
+. /lib/functions/system.sh
 
 board_config_update
 
@@ -10,11 +11,19 @@ freebox,f-mdonu05a)
 	# whose 10G user port is "uni", or the management port of the built-in
 	# PHY, "eth0", which has no connector on this board. The PON ports
 	# ("pon", "pon-bc") are not configured.
+	#
+	# The board has no station address of its own: a random one is drawn
+	# at the first boot and kept in the network configuration, for the
+	# port and for the LAN bridge.
+	lan_mac=$(macaddr_random)
 	if [ -e /sys/class/net/uni ]; then
 		ucidef_set_interface_lan "uni"
+		ucidef_set_network_device_mac "uni" "$lan_mac"
 	else
 		ucidef_set_interface_lan "eth0"
+		ucidef_set_network_device_mac "eth0" "$lan_mac"
 	fi
+	ucidef_set_interface_macaddr "lan" "$lan_mac"
 	;;
 esac
 

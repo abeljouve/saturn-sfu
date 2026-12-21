@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Free F-MDONU05A under OpenWrt: the flash layout and the push button, on
+ * top of a board file of the kernel series.
+ *
+ * The boot loader of this repository stays in "ssb" and reads a FIT image at
+ * 0x3400000, with a second copy at 0x4c00000: the "kernel" and "recovery"
+ * partitions start there. "kernel" holds the kernel that sysupgrade writes,
+ * "recovery" the initramfs image, started when the first one fails its
+ * checks, is not confirmed, or when the button is held at power-on. The root
+ * file system and its overlay are volumes of the "ubi" partition, attached
+ * when the flash is probed: UBI looks at a partition only once it exists,
+ * and a partition that does not carry UBI is left as it is, unless it is
+ * blank.
+ *
+ * "u-boot-env" is where the boot loader looks for a saved environment; it is
+ * left blank. "userdata" is free space that nothing uses. The last four
+ * blocks of the device hold the bad block table and are outside every
+ * partition. The partitions replace those of the board file, whose node
+ * order they keep where the names match: "recovery" comes last.
+ */
+
+#include <dt-bindings/input/input.h>
+
+/ {
+	keys {
+		compatible = "gpio-keys-polled";
+		pinctrl-names = "default";
+		pinctrl-0 = <&reset_button_pins>;
+		poll-interval = <100>;
+
+		/* SW800, also read by the boot loader at power-on */
+		reset {
+			label = "reset";
+			gpios = <&gpio 7 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+		};
+	};
+};
+
+&pinctrl {
+	reset_button_pins: reset-button-pins {
+		pins = "gpio7";
+		function = "gpio";
+	};
+};
+
+&{/soc/spi@12223000/flash@0} {
+	/delete-node/ partitions;
+
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		partition@0 {
+			label = "ssb";
+			reg = <0x0000000 0x0400000>;
+			read-only;
+		};
+
+		partition@400000 {
+			label = "u-boot-env";
+			reg = <0x0400000 0x0100000>;
+			read-only;
+		};
+
+		partition@500000 {
+			compatible = "linux,ubi";
+			label = "ubi";
+			reg = <0x0500000 0x2f00000>;
+		};
+
+		partition@3400000 {
+			label = "kernel";
+			reg = <0x3400000 0x1800000>;
+		};
+
+		partition@4c00000 {
+			label = "recovery";
+			reg = <0x4c00000 0x1700000>;
+		};
+
+		partition@6300000 {
+			label = "userdata";
+			reg = <0x6300000 0x1c80000>;
+		};
+	};
+};
