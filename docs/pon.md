@@ -104,6 +104,7 @@ The daemon in [`oamd/`](../oamd/README.md) follows this sequence. Run against a 
 - **09/0005.** A failure status to this Set is followed by a deregistration 0.1 s later, as for the other Sets. Answering it with `0x80` without acting on the user port is accepted.
 - **Thresholds.** D7/000B sets a REPORT threshold of 8000.
 - **Service.** A provisioned link that asks for nothing receives nothing but OAM. On the gateway's VLAN 836 the operator answers with router advertisements, DHCPv6 (one address and a delegated prefix) and its IPv4-in-IPv6 tunnel.
+- **Time.** The OLT distributes no time: over five minutes of a session, no PTP frame, no 802.1AS synchronisation message (organisation-specific slow protocol) and no time field in the OAM, on the link or on the broadcast channel. What the MAC handles by itself (MPCP) does not reach the CPU and is not covered.
 - **Broadcast channel.** About five frames per second: operator OAM of types 1 (a name of the OLT), 4 and 5 (a list of station addresses), broadcasts of VLAN 835, and the multicast of the service VLAN, the unsolicited router advertisements of the operator among them.
 
 What the driver and the daemon do with it, and the rates reached, is in [linux/README.md](../linux/README.md#on-a-line).
