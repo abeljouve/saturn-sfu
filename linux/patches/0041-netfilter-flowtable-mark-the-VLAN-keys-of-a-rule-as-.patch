@@ -1,7 +1,7 @@
 From a881c2a203ede1dffa7186745fef417e9e13ab1d Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 00:39:52 +0100
-Subject: [PATCH 41/72] netfilter: flowtable: mark the VLAN keys of a rule as
+Subject: [PATCH 41/75] netfilter: flowtable: mark the VLAN keys of a rule as
  used
 
 The rule a flow table hands to a driver has the VLAN tags its frames come

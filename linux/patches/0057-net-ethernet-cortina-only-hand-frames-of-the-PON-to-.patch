@@ -1,7 +1,7 @@
 From cde59ee7a7d8539f0381329ff09da8f557530bf3 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 09:51:45 +0100
-Subject: [PATCH 57/72] net: ethernet: cortina: only hand frames of the PON to
+Subject: [PATCH 57/75] net: ethernet: cortina: only hand frames of the PON to
  another port
 
 The CPU port of a PON port also gets frames whose source is another port

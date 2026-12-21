@@ -1,0 +1,173 @@
+From f51dceed6053c9d73164280977136f96948dd4dc Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 15:07:34 +0100
+Subject: [PATCH 75/75] net: ethernet: cortina: let a module parameter raise
+ the largest MTU
+
+By default a port takes an MTU of up to 1946, the largest whose frames
+fit in one 2 KiB buffer of the queue manager and one slot of the transmit
+bounce area. The max_mtu parameter raises that bound, up to 9000: the
+transmit slots grow to fit, and receive already gathers a frame spread
+over several buffers. No path of the engine has yet been seen to carry
+such a frame, so the port says so when the parameter asks for it.
+
+---
+ .../net/ethernet/cortina/saturn_ne/port.rs    | 66 +++++++++++++++----
+ .../ethernet/cortina/saturn_ne/saturn_ne.rs   |  4 ++
+ 2 files changed, 56 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/port.rs b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+index 0a8e4a7d2..d4a87a06d 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/port.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+@@ -63,7 +63,8 @@
+ const TX_RING: u32 = 1 << TX_RING_ORDER;
+ /// Frames in flight at most, each with a slot of the bounce area.
+ const TX_SLOTS: u32 = 64;
+-const TX_SLOT_SIZE: usize = 2048;
++/// Slots are a whole number of this.
++const TX_SLOT_UNIT: usize = 2048;
+ /// Offset of the frame in its slot, after the header block.
+ const TX_DATA: usize = 64;
+ 
+@@ -73,24 +74,44 @@ const fn max_frame(mtu: u32) -> usize {
+     mtu as usize + ETH_HLEN + 2 * VLAN_HLEN
+ }
+ 
+-/// Largest MTU a port takes: that of the longest frame that fits in one
+-/// slot of the transmit bounce area behind the internal header of the PON.
++/// Size of a slot of the transmit bounce area for frames of MTU `mtu`: the
++/// header block, the internal header of the PON and the frame.
++const fn tx_slot_size(mtu: u32) -> usize {
++    (TX_DATA + PON_HEADER + max_frame(mtu)).div_ceil(TX_SLOT_UNIT) * TX_SLOT_UNIT
++}
++
++/// Largest MTU of a port by default: that of the longest frame that fits in
++/// one 2 KiB slot of the transmit bounce area behind the internal header of
++/// the PON.
+ ///
+ /// Every limit of the hardware on the way of a frame is far above (12000
+ /// bytes in the network interface block and the 10G MACs, 12288 in the
+ /// EPON MACs), but the receive buffers and those of the forwarding pool are
+ /// 2 KiB: a frame of this size still fits in one of them with its CPU tag,
+ /// its CPU header, the internal header of the PON and an FCS, so that no
+-/// frame of any port is ever spread over several buffers. Frames that are
+-/// are handled on receive, but no path of the engine has been seen to
+-/// carry one.
+-const MAX_MTU: u32 = (TX_SLOT_SIZE - TX_DATA - PON_HEADER - ETH_HLEN - 2 * VLAN_HLEN) as u32;
+-const _: () = assert!(TX_DATA + PON_HEADER + max_frame(MAX_MTU) <= TX_SLOT_SIZE);
+-const _: () =
+-    assert!(HEAD_ROOM + 8 + 8 + PON_HEADER + max_frame(MAX_MTU) + ETH_FCS_LEN <= BUF_SIZE);
++/// frame of any port is ever spread over several buffers.
++const MAX_MTU_ONE_BUFFER: u32 =
++    (TX_SLOT_UNIT - TX_DATA - PON_HEADER - ETH_HLEN - 2 * VLAN_HLEN) as u32;
++const _: () = assert!(tx_slot_size(MAX_MTU_ONE_BUFFER) == TX_SLOT_UNIT);
++const _: () = assert!(
++    HEAD_ROOM + 8 + 8 + PON_HEADER + max_frame(MAX_MTU_ONE_BUFFER) + ETH_FCS_LEN <= BUF_SIZE
++);
++/// Largest MTU the `max_mtu` parameter may ask for. Beyond the one above,
++/// a frame takes several buffers of the queue manager: the driver gathers
++/// them on receive, as the format of the receive descriptors allows, but no
++/// path of the engine has yet been seen to carry such a frame.
++const MAX_MTU_LIMIT: u32 = 9000;
++const _: () = assert!(max_rx(MAX_MTU_LIMIT) <= NI_MAX_PKT as usize);
+ /// The MTU of a port until it is changed.
+ pub(crate) const DEFAULT_MTU: u32 = 1500;
+ const _: () = assert!(max_rx(DEFAULT_MTU) == 1526);
++const _: () = assert!(tx_slot_size(DEFAULT_MTU) == TX_SLOT_UNIT);
++
++/// The largest MTU of the ports: the `max_mtu` parameter, within bounds.
++fn max_mtu() -> u32 {
++    let asked = crate::module_parameters::max_mtu.value();
++    asked.clamp(DEFAULT_MTU, MAX_MTU_LIMIT)
++}
+ 
+ /// Largest frame accepted on receive for an MTU: room for a trailing FCS,
+ /// should the hardware count it in the length.
+@@ -200,6 +221,10 @@ pub(crate) struct PortData {
+     rx_fifo: DmaBuf,
+     tx_ring: DmaBuf,
+     tx_buf: DmaBuf,
++    /// Size of a slot of `tx_buf`.
++    tx_slot: usize,
++    /// The largest MTU of the port.
++    max_mtu: u32,
+     serdes_10g: KVec<u32>,
+     serdes_1g: KVec<u32>,
+     #[pin]
+@@ -477,7 +502,7 @@ fn tx_in_flight(&self, wr: u32) -> Result<u32> {
+ 
+     fn xmit(&self, dev: &Device, skb: SkBuff) -> Result<TxResult> {
+         let len = skb.as_ref().len() as usize;
+-        if len > max_frame(dev.mtu()) || len > max_frame(MAX_MTU) {
++        if len > max_frame(dev.mtu()) || len > max_frame(self.max_mtu) {
+             self.bump(TX_TOO_LONG);
+             dev.add_tx_dropped(1);
+             return Ok(TxResult::Ok);
+@@ -510,7 +535,7 @@ fn xmit(&self, dev: &Device, skb: SkBuff) -> Result<TxResult> {
+         // length), then the CPU tag. The tag names this port as the egress
+         // port and bypasses the forwarding decision.
+         let flen = core::cmp::max(len, ETH_ZLEN) + head;
+-        let slot = ((wr / 2) % TX_SLOTS) as usize * TX_SLOT_SIZE;
++        let slot = ((wr / 2) % TX_SLOTS) as usize * self.tx_slot;
+         let tag1 = self.port << TAG1_LDPID_SHIFT
+             | (PORT_CPU0 + self.cpu) << TAG1_LSPID_SHIFT
+             | (flen as u32) << TAG1_PKT_SIZE_SHIFT
+@@ -633,13 +658,15 @@ pub(crate) fn register(
+             } else if !ndev.read_fwnode_addr(&fwnode)? {
+                 ndev.set_random_addr();
+             }
+-            ndev.set_mtu_range(ETH_MIN_MTU, MAX_MTU);
++            let max_mtu = max_mtu();
++            ndev.set_mtu_range(ETH_MIN_MTU, max_mtu);
+             // SAFETY: HZ is a positive constant.
+             ndev.set_watchdog_timeo(5 * unsafe { bindings::config_hz() });
+ 
+             let rx_fifo = DmaBuf::alloc(dev, VOQS * FIFO_BYTES)?;
+             let tx_ring = DmaBuf::alloc(dev, 8 * TX_RING as usize)?;
+-            let tx_buf = DmaBuf::alloc_cached(dev, TX_SLOTS as usize * TX_SLOT_SIZE, true)?;
++            let tx_slot = tx_slot_size(max_mtu);
++            let tx_buf = DmaBuf::alloc_cached(dev, TX_SLOTS as usize * tx_slot, true)?;
+ 
+             ne.rx_irq_enable(cpu, false);
+             ne.cpu_enable(cpu, false);
+@@ -678,6 +705,15 @@ pub(crate) fn register(
+                 serdes_10g.len() / 2,
+                 serdes_1g.len() / 2
+             );
++            if max_mtu > MAX_MTU_ONE_BUFFER {
++                dev_warn!(
++                    dev,
++                    "port {}: MTU up to {}: frames above an MTU of {} take several buffers, which no path of the engine has been seen to carry\n",
++                    port,
++                    max_mtu,
++                    MAX_MTU_ONE_BUFFER
++                );
++            }
+ 
+             Ok(try_pin_init!(PortData {
+                 ne,
+@@ -688,6 +724,8 @@ pub(crate) fn register(
+                 rx_fifo,
+                 tx_ring,
+                 tx_buf,
++                tx_slot,
++                max_mtu,
+                 serdes_10g,
+                 serdes_1g,
+                 napi <- Napi::new(),
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+index 44579ea91..3391bfbe3 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+@@ -596,6 +596,10 @@ fn probe<'bound>(
+             default: false,
+             description: "Send the frames of the front port through the layer-3 engine",
+         },
++        max_mtu: u32 {
++            default: 1946,
++            description: "Largest MTU of the ports, from 1500 to 9000; above 1946 a frame takes several buffers of the queue manager, which is not tried on hardware",
++        },
+         laser_watch_ms: u32 {
+             default: 200,
+             description: "Time the transmit-detect line of the PON optical module may stay high before the port trips, at most 2000; 0: no watch, and transmission can never be armed",

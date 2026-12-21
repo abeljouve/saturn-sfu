@@ -1,7 +1,7 @@
 From 9a6992de0f4fb4f172d195fd8fa17b532a570545 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 09:41:52 +0100
-Subject: [PATCH 54/72] net: ethernet: cortina: hand a received frame to the
+Subject: [PATCH 54/75] net: ethernet: cortina: hand a received frame to the
  port of its source
 
 A received frame is not always found in the FIFOs of the CPU port its

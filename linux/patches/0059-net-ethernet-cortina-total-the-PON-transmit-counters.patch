@@ -1,7 +1,7 @@
 From 14adf3589b6b45607ee8880cc4a0a741a67abd4d Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 10:01:18 +0100
-Subject: [PATCH 59/72] net: ethernet: cortina: total the PON transmit counters
+Subject: [PATCH 59/75] net: ethernet: cortina: total the PON transmit counters
  that restart when read
 
 The burst counter of the MAC and its counter of MPCP frames restart from

@@ -1,0 +1,126 @@
+From 21b1a7545e9c0fb084bc9c56b752501b4b118fba Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 14:51:41 +0100
+Subject: [PATCH 73/75] rust: net: read and change the MTU of a network device
+
+A driver whose frames may be longer than 1500 bytes has to know the MTU
+the stack is using, frame by frame, and may have hardware that must
+follow a change before it takes effect.
+
+Add Device::mtu() and RxTarget::mtu(), which read the MTU as the core
+publishes it, and a change_mtu callback of the Driver trait, wired to
+ndo_change_mtu. The core has already checked the new value against the
+range of the device when it calls it, up or down. The default stores the
+value, which is what the core does for a device without the callback, so
+existing drivers behave as before; a driver that overrides it programs
+its hardware first and stores the value with Device::set_mtu() once it is
+in force.
+
+---
+ rust/helpers/net/dev.c | 11 +++++++++++
+ rust/kernel/net/dev.rs | 42 ++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 53 insertions(+)
+
+diff --git a/rust/helpers/net/dev.c b/rust/helpers/net/dev.c
+index c4e321c39..d89dae1c0 100644
+--- a/rust/helpers/net/dev.c
++++ b/rust/helpers/net/dev.c
+@@ -95,6 +95,17 @@ __rust_helper const u8 *rust_helper_netdev_dev_addr(const struct net_device *dev
+ 	return dev->dev_addr;
+ }
+ 
++__rust_helper unsigned int rust_helper_netdev_mtu(const struct net_device *dev)
++{
++	return READ_ONCE(dev->mtu);
++}
++
++__rust_helper void rust_helper_netdev_set_mtu(struct net_device *dev,
++					      unsigned int mtu)
++{
++	WRITE_ONCE(dev->mtu, mtu);
++}
++
+ __rust_helper unsigned int rust_helper_netdev_flags(const struct net_device *dev)
+ {
+ 	return dev->flags;
+diff --git a/rust/kernel/net/dev.rs b/rust/kernel/net/dev.rs
+index 499980012..1ff56f245 100644
+--- a/rust/kernel/net/dev.rs
++++ b/rust/kernel/net/dev.rs
+@@ -84,6 +84,20 @@ pub fn trans_update(&self) {
+         unsafe { bindings::netif_trans_update(self.as_raw()) };
+     }
+ 
++    /// The current MTU. It may change at any time, under the RTNL lock:
++    /// read it where it is used, not once for good.
++    pub fn mtu(&self) -> u32 {
++        // SAFETY: valid device.
++        unsafe { bindings::netdev_mtu(self.as_raw()) }
++    }
++
++    /// Sets the MTU. Only [`Driver::change_mtu`] calls this, once the core
++    /// has checked the value against the range of the device.
++    pub fn set_mtu(&self, mtu: u32) {
++        // SAFETY: valid device.
++        unsafe { bindings::netdev_set_mtu(self.as_raw(), mtu) };
++    }
++
+     /// The device flags (`IFF_*`).
+     pub fn flags(&self) -> u32 {
+         // SAFETY: valid device.
+@@ -309,6 +323,11 @@ pub fn receive(&self, mut skb: SkBuff) {
+         unsafe { bindings::netif_receive_skb(skb.into_raw()) };
+     }
+ 
++    /// The current MTU of this device.
++    pub fn mtu(&self) -> u32 {
++        self.dev().mtu()
++    }
++
+     /// Counts a frame for this device that was received with an error.
+     pub fn rx_error(&self) {
+         self.dev().add_rx_errors(1);
+@@ -563,6 +582,17 @@ pub trait Driver: Sized {
+     /// Handles a transmit timeout.
+     fn tx_timeout(dev: &Device, data: &Self::Data, txqueue: u32);
+ 
++    /// Changes the MTU to `mtu`, which the core has already checked against
++    /// the range of the device, whether the device is up or not. The
++    /// default only stores it, as the core does for a device without this
++    /// callback; a driver that has hardware to follow does that first, and
++    /// stores the value with [`Device::set_mtu`] once it is in force.
++    fn change_mtu(dev: &Device, data: &Self::Data, mtu: u32) -> Result {
++        let _ = data;
++        dev.set_mtu(mtu);
++        Ok(())
++    }
++
+     /// Polls for received frames and completed transmits.
+     fn poll(dev: &Device, data: &Self::Data, napi: &Napi, budget: i32) -> i32;
+ 
+@@ -670,6 +700,17 @@ unsafe fn data<'a>(ndev: *mut bindings::net_device) -> &'a T::Data {
+         })
+     }
+ 
++    unsafe extern "C" fn change_mtu_cb(ndev: *mut bindings::net_device, mtu: c_int) -> c_int {
++        from_result(|| {
++            // SAFETY: as above.
++            let (dev, data) = unsafe { (Device::from_raw(ndev), Self::data(ndev)) };
++            // The core has checked `mtu` against the range of the device,
++            // which starts above zero.
++            T::change_mtu(dev, data, u32::try_from(mtu).map_err(|_| EINVAL)?)?;
++            Ok(0)
++        })
++    }
++
+     unsafe extern "C" fn tx_timeout_cb(ndev: *mut bindings::net_device, txqueue: c_uint) {
+         // SAFETY: as above.
+         let (dev, data) = unsafe { (Device::from_raw(ndev), Self::data(ndev)) };
+@@ -774,6 +815,7 @@ unsafe fn data<'a>(ndev: *mut bindings::net_device) -> &'a T::Data {
+         ndo_set_mac_address: Some(Self::set_mac_address_cb),
+         ndo_validate_addr: Some(bindings::eth_validate_addr),
+         ndo_tx_timeout: Some(Self::tx_timeout_cb),
++        ndo_change_mtu: Some(Self::change_mtu_cb),
+         ndo_eth_ioctl: T::LINK_OPS.eth_ioctl,
+         ndo_setup_tc: T::SETUP_TC,
+         // SAFETY: zero-initialises the remaining optional callbacks to `None`.

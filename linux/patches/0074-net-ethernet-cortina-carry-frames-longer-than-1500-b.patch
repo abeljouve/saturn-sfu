@@ -1,0 +1,371 @@
+From b24797368eac62342ba16e9859bc7518da2eeeb2 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 14:51:56 +0100
+Subject: [PATCH 74/75] net: ethernet: cortina: carry frames longer than 1500
+ bytes
+
+The ports took an MTU of 1500 at most. On a line where IPv4 is carried in
+an IPv4-in-IPv6 tunnel over a VLAN of the PON, that leaves 1460 to the
+tunnel, and the hosts behind the router less than the 1500 they expect;
+the operator's advertisements offer more on that VLAN.
+
+Nothing in the hardware stands in the way: the driver already programs
+the frame length limits of the network interface block and of the 10G MACs
+to 12000 bytes and those of the EPON MACs to 12288. What held the MTU were
+the bounds of the driver itself, a frame of 1522 bytes on transmit and of
+1526 on receive. They now follow the MTU of the device, read frame by
+frame (a PON frame polled by another port by the MTU of its own device),
+with the same values at an MTU of 1500, and the range of the ports goes
+up to 1946: the longest frame that fits, with two VLAN tags, in one slot
+of the transmit bounce area behind the internal header of the PON, and in
+one 2 KiB buffer of the CPU pools and of the forwarding pool with its CPU
+tag, CPU header and FCS. Frames spread over several buffers are handled
+on receive, but no path of the engine has been seen to carry one, so none
+is asked for. Frames dropped for their length on transmit are counted in
+tx_too_long.
+
+The MTU may change while the port is up: no MAC, buffer or ring depends
+on it.
+
+The packet editor of the layer-3 engine has four MTUs, 1500 at reset, and
+drops a routed packet longer than the one it checks it against; no egress
+interface or action of the driver names one, and whether a packet is then
+checked at all is not established. The driver now gives the four the
+largest MTU of the ports, never less than 1500, so that a frame a port
+may carry, a tunnelled one included, is not dropped on the way. With
+every port at 1500 they keep their reset value. The line "editor mtu" of
+debugfs l3fe shows the value and the registers, and the command
+"mtu <bytes>|auto" sets it by hand or lets it follow the ports again, to
+find out on a board whether the editor checks at all.
+
+---
+ .../net/ethernet/cortina/saturn_ne/l3fe.rs    | 89 +++++++++++++++++++
+ .../ethernet/cortina/saturn_ne/l3fe_ctl.rs    |  9 ++
+ .../net/ethernet/cortina/saturn_ne/port.rs    | 61 +++++++++++--
+ .../net/ethernet/cortina/saturn_ne/regs.rs    | 12 +++
+ 4 files changed, 162 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+index ade87f3ce..3ce499cd1 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+@@ -67,6 +67,11 @@
+ //! - nothing tells the sender of a packet too large for a tunnel: the
+ //!   system limits the size of what it routes there, by the MSS of TCP for
+ //!   one;
++//! - the packet editor has four MTUs and no fragmentation. No egress
++//!   interface and no action names one of them; the driver gives all four
++//!   the largest MTU of the ports, so that whichever may apply never drops
++//!   what a port is allowed to carry. A packet too long for its egress
++//!   port is therefore not caught here;
+ //! - a bucket of the table has 16 ways and its overflow is not used: a
+ //!   seventeenth flow of a bucket stays with the CPU;
+ //! - the engine counts neither the frames nor the bytes of an entry: a flow
+@@ -81,6 +86,7 @@
+ 
+ use crate::engine::Engine;
+ use crate::l3fe_core::*;
++use crate::port::DEFAULT_MTU;
+ use crate::regs::*;
+ 
+ /// Profile of the exact match table every frame is looked up with.
+@@ -223,6 +229,10 @@ pub(crate) struct State {
+     tunnels: [Option<Tunnel>; TUNNELS as usize],
+     /// Tunnels that came with a flow and go with the last one.
+     tunnel_brought: [bool; TUNNELS as usize],
++    /// MTU of each port, by logical port, once it has been changed.
++    port_mtus: [u16; PORT_COUNT as usize],
++    /// What the packet editor checks against when set by hand.
++    mtu_pinned: Option<u32>,
+ }
+ 
+ impl State {
+@@ -240,9 +250,22 @@ pub(crate) const fn new() -> Self {
+             if_refs: [0; EGRESS_IFS as usize],
+             tunnels: [None; TUNNELS as usize],
+             tunnel_brought: [false; TUNNELS as usize],
++            port_mtus: [0; PORT_COUNT as usize],
++            mtu_pinned: None,
+         }
+     }
+ 
++    /// What the packet editor checks routed packets against: the value
++    /// set by hand, else the largest MTU of the ports, and never less than
++    /// the 1500 the editor has at reset: with every port at its default,
++    /// the editor keeps its reset value.
++    fn editor_mtu(&self) -> u32 {
++        self.mtu_pinned.unwrap_or_else(|| {
++            let ports = self.port_mtus.iter().map(|&m| m as u32).max().unwrap_or(0);
++            core::cmp::max(DEFAULT_MTU, ports)
++        })
++    }
++
+     fn action_room(&self) -> usize {
+         if self.wide {
+             384
+@@ -371,6 +394,7 @@ pub(crate) fn l3_init(&self) -> Result {
+         self.l3_init_stg0()?;
+         self.l3_init_classifier()?;
+         self.l3_init_hash(st.groups, st.wide)?;
++        self.l3_mtu_write(st.editor_mtu())?;
+         st.ready = true;
+         Ok(())
+     }
+@@ -575,6 +599,58 @@ pub(crate) fn l3_configure(&self, groups: u32, wide: bool) -> Result {
+         Ok(())
+     }
+ 
++    // ---- MTU ----
++
++    fn l3_mtu_write(&self, mtu: u32) -> Result {
++        for reg in L3FE_PE_MTU {
++            self.rmw(reg, L3FE_PE_MTU_FIELDS, l3fe_pe_mtu(mtu))?;
++        }
++        Ok(())
++    }
++
++    /// Port `port` takes MTU `mtu`: the packet editor follows the largest
++    /// MTU of the ports, so that what a port may send is never dropped for
++    /// its length on the way. An engine that is not ready learns it at its
++    /// initialisation. Nothing is recorded when the editor cannot be
++    /// written.
++    pub(crate) fn l3_set_port_mtu(&self, port: u32, mtu: u32) -> Result {
++        let i = port as usize;
++        let mtu16 = u16::try_from(mtu).map_err(|_| EINVAL)?;
++        if i >= PORT_COUNT as usize || mtu > L3FE_PE_MTU_MAX {
++            return Err(EINVAL);
++        }
++        let mut st = self.l3.lock();
++        let old = st.port_mtus[i];
++        st.port_mtus[i] = mtu16;
++        if st.ready && st.mtu_pinned.is_none() && self.l3_alive().is_ok() {
++            if let Err(e) = self.l3_mtu_write(st.editor_mtu()) {
++                st.port_mtus[i] = old;
++                return Err(e);
++            }
++        }
++        Ok(())
++    }
++
++    /// Sets by hand what the packet editor checks routed packets against,
++    /// or with `None` lets it follow the ports again.
++    pub(crate) fn l3_set_editor_mtu(&self, mtu: Option<u32>) -> Result {
++        if mtu.is_some_and(|m| m == 0 || m > L3FE_PE_MTU_MAX) {
++            return Err(EINVAL);
++        }
++        let mut st = self.l3.lock();
++        if !st.ready {
++            return Err(ENODEV);
++        }
++        self.l3_alive()?;
++        let old = st.mtu_pinned;
++        st.mtu_pinned = mtu;
++        if let Err(e) = self.l3_mtu_write(st.editor_mtu()) {
++            st.mtu_pinned = old;
++            return Err(e);
++        }
++        Ok(())
++    }
++
+     /// Sets the period of the ageing of entries, in seconds.
+     pub(crate) fn l3_set_age_period(&self, seconds: u32) -> Result {
+         let st = self.l3.lock();
+@@ -976,6 +1052,19 @@ pub(crate) fn l3_show(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+             if st.wide { 1024 } else { 2048 }
+         )?;
+         writeln!(f, "forwarding pool {} buffers", self.fwd_buffers())?;
++        write!(
++            f,
++            "editor mtu {} ({})",
++            st.editor_mtu(),
++            if st.mtu_pinned.is_some() { "set by hand" } else { "largest of the ports" }
++        )?;
++        if st.ready && self.l3_alive().is_ok() {
++            write!(f, ", registers")?;
++            for reg in L3FE_PE_MTU {
++                write!(f, " {:#010x}", self.rd(reg).unwrap_or(0))?;
++            }
++        }
++        writeln!(f)?;
+         if self.l3_routes(PORT_PON_LLID0) {
+             let (open, queue) = self.pon_forward();
+             write!(f, "pon ")?;
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
+index 595967b44..593d5c7c7 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
+@@ -19,6 +19,7 @@
+ //! del dst <address> [src <address> proto tcp|udp|<n> [sport <n> dport <n>]]
+ //! flush
+ //! pon-queue <n>
++//! mtu <bytes>|auto
+ //! ```
+ //!
+ //! A flow without `src` matches every frame for the destination address; with
+@@ -36,6 +37,10 @@
+ //! frame comes in through: an entry `to pon` also sends back to the PON
+ //! what comes from it for the same key.
+ //!
++//! `mtu` sets what the packet editor checks the length of routed packets
++//! against, in place of the largest MTU of the ports it follows otherwise
++//! (`auto`): a way to find out whether it checks them at all.
++//!
+ //! `layout wide` is the table of 1024 entries with the layout the driver
+ //! starts with, `layout narrow` the table of 2048 entries with a layout
+ //! that routes and translates nothing. `age` gives an entry another age
+@@ -247,6 +252,10 @@ pub(crate) fn command(ne: &Engine, line: &str) -> Result {
+         }
+         "flush" => ne.l3_flush(true),
+         "pon-queue" => ne.set_pon_queue(number(words.next())?),
++        "mtu" => match words.next() {
++            Some("auto") => ne.l3_set_editor_mtu(None),
++            word => ne.l3_set_editor_mtu(Some(number(word)?)),
++        },
+         _ => Err(EINVAL),
+     }
+ }
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/port.rs b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+index 65cfa6f9d..0a8e4a7d2 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/port.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+@@ -53,12 +53,10 @@
+ use crate::xfi::{self, Rate};
+ 
+ const ETH_ZLEN: usize = 60;
++const ETH_HLEN: usize = 14;
++const VLAN_HLEN: usize = 4;
++const ETH_FCS_LEN: usize = 4;
+ const ETH_MIN_MTU: u32 = 68;
+-const ETH_DATA_LEN: u32 = 1500;
+-/// Largest frame handled, without FCS: a full frame with two VLAN tags.
+-const MAX_FRAME: usize = 1522;
+-/// Room for a trailing FCS, should the hardware count it in the length.
+-const MAX_RX: usize = MAX_FRAME + 4;
+ 
+ /// Transmit ring: 1024 descriptors, two per frame.
+ const TX_RING_ORDER: u32 = 10;
+@@ -69,6 +67,37 @@
+ /// Offset of the frame in its slot, after the header block.
+ const TX_DATA: usize = 64;
+ 
++/// Largest frame, without FCS, for an MTU: a full packet with two VLAN tags.
++/// The port sends nothing longer and drops anything longer it receives.
++const fn max_frame(mtu: u32) -> usize {
++    mtu as usize + ETH_HLEN + 2 * VLAN_HLEN
++}
++
++/// Largest MTU a port takes: that of the longest frame that fits in one
++/// slot of the transmit bounce area behind the internal header of the PON.
++///
++/// Every limit of the hardware on the way of a frame is far above (12000
++/// bytes in the network interface block and the 10G MACs, 12288 in the
++/// EPON MACs), but the receive buffers and those of the forwarding pool are
++/// 2 KiB: a frame of this size still fits in one of them with its CPU tag,
++/// its CPU header, the internal header of the PON and an FCS, so that no
++/// frame of any port is ever spread over several buffers. Frames that are
++/// are handled on receive, but no path of the engine has been seen to
++/// carry one.
++const MAX_MTU: u32 = (TX_SLOT_SIZE - TX_DATA - PON_HEADER - ETH_HLEN - 2 * VLAN_HLEN) as u32;
++const _: () = assert!(TX_DATA + PON_HEADER + max_frame(MAX_MTU) <= TX_SLOT_SIZE);
++const _: () =
++    assert!(HEAD_ROOM + 8 + 8 + PON_HEADER + max_frame(MAX_MTU) + ETH_FCS_LEN <= BUF_SIZE);
++/// The MTU of a port until it is changed.
++pub(crate) const DEFAULT_MTU: u32 = 1500;
++const _: () = assert!(max_rx(DEFAULT_MTU) == 1526);
++
++/// Largest frame accepted on receive for an MTU: room for a trailing FCS,
++/// should the hardware count it in the length.
++const fn max_rx(mtu: u32) -> usize {
++    max_frame(mtu) + ETH_FCS_LEN
++}
++
+ /// Period of the timer that polls beside the interrupt, and without it.
+ const POLL_SAFETY_MS: i64 = 100;
+ const POLL_ONLY_MS: i64 = 10;
+@@ -100,7 +129,8 @@
+ const RX_INTERNAL_HEADER: usize = 10;
+ const RX_HANDED_OVER: usize = 11;
+ const TX_USER_CLOSED: usize = 12;
+-const SW_STATS: usize = 13;
++const TX_TOO_LONG: usize = 13;
++const SW_STATS: usize = 14;
+ 
+ /// Internal header the PON controllers put in front of control frames:
+ /// two addresses with a fixed prefix, an internal EtherType, two spare bytes.
+@@ -315,7 +345,7 @@ fn rx_one(&self, dev: &Device, napi: &Napi, v: usize, deliver: bool) -> Result<b
+                                 if deliver {
+                                     skb = napi.alloc_skb(want);
+                                 }
+-                            } else if want > MAX_RX {
++                            } else if want > max_rx(other.as_ref().map_or(dev.mtu(), |o| o.mtu())) {
+                                 bad = bad.or(Some(RX_TOO_LONG));
+                             } else if deliver {
+                                 skb = napi.alloc_skb(want);
+@@ -447,7 +477,8 @@ fn tx_in_flight(&self, wr: u32) -> Result<u32> {
+ 
+     fn xmit(&self, dev: &Device, skb: SkBuff) -> Result<TxResult> {
+         let len = skb.as_ref().len() as usize;
+-        if len > MAX_FRAME {
++        if len > max_frame(dev.mtu()) || len > max_frame(MAX_MTU) {
++            self.bump(TX_TOO_LONG);
+             dev.add_tx_dropped(1);
+             return Ok(TxResult::Ok);
+         }
+@@ -602,7 +633,7 @@ pub(crate) fn register(
+             } else if !ndev.read_fwnode_addr(&fwnode)? {
+                 ndev.set_random_addr();
+             }
+-            ndev.set_mtu_range(ETH_MIN_MTU, ETH_DATA_LEN);
++            ndev.set_mtu_range(ETH_MIN_MTU, MAX_MTU);
+             // SAFETY: HZ is a positive constant.
+             ndev.set_watchdog_timeo(5 * unsafe { bindings::config_hz() });
+ 
+@@ -698,6 +729,7 @@ impl dev::Driver for Port {
+         c"rx_internal_header",
+         c"rx_handed_to_other_port",
+         c"tx_dropped_user_traffic_closed",
++        c"tx_too_long",
+         c"engine_rx_frames",
+         c"engine_to_tm_frames",
+         c"cpu_queue_rx_frames",
+@@ -806,6 +838,17 @@ fn tx_timeout(dev: &Device, data: &Self::Data, _txqueue: u32) {
+         dev.wake_queue();
+     }
+ 
++    /// Nothing of the port depends on its MTU but the two bounds of this
++    /// driver, which read it frame by frame: the MACs and the network
++    /// interface block take frames far longer, and the buffers do not
++    /// change. It may therefore change while the port is up. The layer-3
++    /// engine learns it first, as it checks the length of what it routes.
++    fn change_mtu(dev: &Device, data: &Self::Data, mtu: u32) -> Result {
++        data.ne.l3_set_port_mtu(data.port, mtu)?;
++        dev.set_mtu(mtu);
++        Ok(())
++    }
++
+     fn irq(_dev: &Device, data: &Self::Data) -> bool {
+         // The source stays masked until the poll has emptied the FIFOs.
+         data.ne.rx_irq_enable(data.cpu, false);
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/regs.rs b/drivers/net/ethernet/cortina/saturn_ne/regs.rs
+index 7f445c858..135ba40b0 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/regs.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/regs.rs
+@@ -178,6 +178,18 @@ pub(crate) const fn l3fe_stg0_profile(p: usize) -> usize {
+     0x3388 + 0xc * p
+ }
+ pub(crate) const L3FE_STG0_PROFILE_IDX: usize = 0x33b8;
++/// The four MTUs of the packet editor, two per register (bits 13:0 and
++/// 29:16), 1500 each at reset (read on the board). An egress interface or
++/// an action may name one of them; a routed packet longer than the one it
++/// is checked against is dropped (cause 47, "PE: MTU check fail"), and
++/// nothing fragments it. Whether a packet whose egress interface and
++/// action name none is checked, and against which, is not established.
++pub(crate) const L3FE_PE_MTU: [usize; 2] = [0x3558, 0x355c];
++pub(crate) const L3FE_PE_MTU_FIELDS: u32 = mask(29, 16) | mask(13, 0);
++pub(crate) const L3FE_PE_MTU_MAX: u32 = mask(13, 0);
++pub(crate) const fn l3fe_pe_mtu(mtu: u32) -> u32 {
++    mtu << 16 | mtu
++}
+ /// IPv4-in-IPv6 tunnels: ten data words.
+ pub(crate) const L3FE_TUNNEL: usize = 0x3594;
+ /// Frames dropped, by cause: the access register takes the cause, the

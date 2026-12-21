@@ -1,7 +1,7 @@
 From 20ab5eaedad83bb681da627c2ac5fe4641f328c0 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 14:01:22 +0100
-Subject: [PATCH 64/72] net: ethernet: cortina: close the switches towards the
+Subject: [PATCH 64/75] net: ethernet: cortina: close the switches towards the
  PON in full and read them back
 
 The route of a logical PON port (0x1650) and the switch of the frames the
