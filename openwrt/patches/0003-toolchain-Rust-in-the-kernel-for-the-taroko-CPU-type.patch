@@ -1,0 +1,34 @@
+From: Abel JOUVE <abel.jouve@live.fr>
+Subject: toolchain: Rust in the kernel for the taroko CPU type
+
+The Saturn SFU kernel series adds Rust support for 32-bit little-endian
+MIPS, and the network drivers of the target are written in Rust. Offer
+KERNEL_RUST for mipsel with the taroko CPU type, and turn it on there by
+default.
+
+diff --git a/toolchain/Config.in b/toolchain/Config.in
+index cd91325..4943767 100644
+--- a/toolchain/Config.in
++++ b/toolchain/Config.in
+@@ -422,8 +422,10 @@ config KERNEL_RUST
+ 	prompt "Enable Rust in the kernel" if RUST_TOOLCHAINOPTS
+ 	depends on USE_RUST_TOOLCHAIN
+ 	depends on aarch64 || (arm && arm_v7 && !BIG_ENDIAN && !KERNEL_KASAN) \
+-		|| (loongarch64 && !KERNEL_KASAN) || x86_64
++		|| (loongarch64 && !KERNEL_KASAN) || x86_64 \
++		|| (mipsel && CPU_TYPE = "taroko")
+ 	select BUILD_BINDGEN
++	default y if CPU_TYPE = "taroko"
+ 	default y if EXPERIMENTAL && (USE_LLVM_HOST || USE_LLVM_PREBUILT || BUILDBOT)
+ 	help
+ 	  Builds bindgen and passes RUSTC/BINDGEN/RUST_LIB_SRC to the kernel
+@@ -431,6 +433,9 @@ config KERNEL_RUST
+ 	  riscv64 is excluded: kernel Rust on riscv64 requires CC_IS_CLANG.
+ 	  On by default with EXPERIMENTAL, given a host or prebuilt LLVM
+ 	  toolchain or a buildbot build, as bindgen needs libclang.
++	  Always on for the Taroko CPU type, whose network drivers are
++	  written in Rust; the kernel of such a target provides the Rust
++	  support for 32-bit little-endian MIPS.
+ 
+ config BUILD_BINDGEN
+ 	bool

@@ -5,6 +5,8 @@ include $(INCLUDE_DIR)/image.mk
 
 KERNEL_LOADADDR := 0x80010000
 
+ifeq ($(KERNEL_PATCHVER),6.18)
+
 # Image bank for the vendor bootloader: signed-image tag (CRC only, blank
 # signature), device tree at 0x1000, legacy uImage at 0x4000.
 define Build/saturn-bank
@@ -50,5 +52,52 @@ define Device/freebox_f-mdonu05a
 	driver yet.
 endef
 TARGET_DEVICES += freebox_f-mdonu05a
+
+else
+
+# FIT image for the boot loader of the board: the raw kernel, compressed,
+# and every device tree of the board, one configuration per device tree.
+# Arguments: the default configuration, and the ELF of the kernel, for its
+# entry point.
+define Build/saturn-fit
+	PATH=$(LINUX_DIR)/scripts/dtc:$(PATH) CROSS=$(TARGET_CROSS) \
+	./saturn-fit.sh $@ $(word 2,$(1)) $@.new $(KERNEL_LOADADDR) \
+		$(LINUX_VERSION) $(word 1,$(1)) \
+		$(foreach dts,$(DEVICE_DTS),$(dts):$(KDIR)/image-$(dts).dtb)
+	mv $@.new $@
+endef
+
+# The dtc of Linux 7.4 no longer has the graph_child_address check.
+DTC_FLAGS := $(filter-out -Wno-graph_child_address,$(DTC_FLAGS))
+
+define Device/Default
+  PROFILES := Default
+  # The device trees of the kernel series, built from the kernel tree.
+  DEVICE_DTS_DIR := $(DTS_DIR)/cortina
+  BLOCKSIZE := 128k
+  PAGESIZE := 2048
+  SUBPAGESIZE := 2048
+  KERNEL_SUFFIX := -fit.itb
+  KERNEL_INITRAMFS_SUFFIX := -fit.itb
+  IMAGES :=
+endef
+
+define Device/freebox_f-mdonu05a
+  DEVICE_VENDOR := Free
+  DEVICE_MODEL := F-MDONU05A
+  DEVICE_DESCRIPTION := External 10G-EPON ONU. Serial console; LAN on the \
+	10G user port.
+  # Configuration names as the boot loader of the board knows them:
+  # management port, user port following its SFP cage, user port forced
+  # to 10GBASE-R, user port and listening PON port.
+  DEVICE_DTS := f-mdonu05a f-mdonu05a-uni f-mdonu05a-uni-10g f-mdonu05a-pon
+  # Default configuration: the user port, which carries the LAN.
+  KERNEL := kernel-bin | saturn-fit f-mdonu05a-uni $(KDIR)/vmlinux.elf
+  KERNEL_INITRAMFS := kernel-bin | \
+	saturn-fit f-mdonu05a-uni $(KDIR)/vmlinux-initramfs.elf
+endef
+TARGET_DEVICES += freebox_f-mdonu05a
+
+endif
 
 $(eval $(call BuildImage))

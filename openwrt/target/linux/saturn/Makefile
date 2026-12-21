@@ -8,7 +8,7 @@ BOARDNAME:=Cortina Access Saturn SFU (CA8271x)
 CPU_TYPE:=taroko
 FEATURES:=dt nand ramdisk squashfs source-only
 
-KERNEL_PATCHVER:=6.18
+KERNEL_PATCHVER:=7.4
 
 define Target/Description
 	Build firmware images for boards based on the Cortina Access CA8271x

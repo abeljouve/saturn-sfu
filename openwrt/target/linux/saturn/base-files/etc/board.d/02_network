@@ -6,8 +6,15 @@ board_config_update
 
 case "$(board_name)" in
 freebox,f-mdonu05a)
-	# Management port only: the 10G user and PON ports have no driver.
-	ucidef_set_interface_lan "eth0"
+	# The device trees of the board enable either the network engine,
+	# whose 10G user port is "uni", or the management port of the built-in
+	# PHY, "eth0", which has no connector on this board. The PON ports
+	# ("pon", "pon-bc") are not configured.
+	if [ -e /sys/class/net/uni ]; then
+		ucidef_set_interface_lan "uni"
+	else
+		ucidef_set_interface_lan "eth0"
+	fi
 	;;
 esac
 

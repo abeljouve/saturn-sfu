@@ -5,19 +5,33 @@
 #
 # usage: install.sh <openwrt-tree>
 #
-# Copies target/linux/saturn and the toolchain patches into the tree, then
-# applies the patches of patches/ (changes to OpenWrt files) with git apply.
-# Running it twice is harmless: already applied patches are skipped.
+# Copies target/linux/saturn, the generic kernel files for Linux 7.4 and the
+# toolchain patches into the tree, puts the kernel series of ../linux/patches
+# in target/linux/saturn/patches-7.4, then applies the patches of patches/
+# (changes to OpenWrt files) with git apply. Running it twice is harmless:
+# already applied patches are skipped.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
+series=$here/../linux/patches
 tree=${1:?usage: install.sh <openwrt-tree>}
 [ -f "$tree/include/target.mk" ] || { echo "not an OpenWrt tree: $tree" >&2; exit 1; }
+[ -d "$series" ] || { echo "no kernel series in $series" >&2; exit 1; }
 
 mkdir -p "$tree/target/linux/saturn"
 cp -R "$here/target/linux/saturn/." "$tree/target/linux/saturn/"
+cp -R "$here/target/linux/generic/." "$tree/target/linux/generic/"
 cp "$here"/toolchain/gcc/patches-15.x/*.patch "$tree/toolchain/gcc/patches-15.x/"
 cp "$here"/toolchain/musl/patches/*.patch "$tree/toolchain/musl/patches/"
+
+# The generic kernel configuration of 7.4 is the one OpenWrt keeps for 6.18;
+# config-7.4 of the target holds every difference, new 7.4 symbols included.
+cp "$tree/target/linux/generic/config-6.18" "$tree/target/linux/generic/config-7.4"
+
+# The kernel series, unchanged: it applies after the generic patches.
+rm -rf "$tree/target/linux/saturn/patches-7.4"
+mkdir -p "$tree/target/linux/saturn/patches-7.4"
+cp "$series"/*.patch "$tree/target/linux/saturn/patches-7.4/"
 
 for p in "$here"/patches/*.patch; do
 	if git -C "$tree" apply --check "$p" 2>/dev/null; then
