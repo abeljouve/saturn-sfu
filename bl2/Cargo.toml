@@ -24,3 +24,5 @@ panic = "abort"
 [features]
 # Skips the DDR initialisation, for emulators that model the DDR as plain RAM.
 assume-ddr = []
+# Links the image at 0x98000000, to be sent to a serial loader in the SRAM.
+sram-load = []

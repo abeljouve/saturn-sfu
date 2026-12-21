@@ -46,7 +46,9 @@ A nightly Rust toolchain with `rust-src`, and `llvm-objcopy` or `rust-objcopy`:
 ```
 
 `out/bl2.bin` is the board image; `out/bl2-emu.bin` skips the DDR
-initialisation, for emulators that model the DDR as plain memory. The script
+initialisation, for emulators that model the DDR as plain memory;
+`out/bl2-sram.bin` is linked at `0x98000000`, to be sent to a serial loader
+that runs from the SRAM at the usual address. The script
 fails if an image exceeds `0x20000` bytes.
 
 ## Flash access

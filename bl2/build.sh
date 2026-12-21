@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Builds out/bl2.bin (board) and out/bl2-emu.bin (DDR assumed present, for
-# emulators). Needs a nightly Rust toolchain with rust-src, and llvm-objcopy
+# Builds out/bl2.bin (board), out/bl2-emu.bin (DDR assumed present, for
+# emulators) and out/bl2-sram.bin (linked at 0x98000000, for a serial loader). Needs a nightly Rust toolchain with rust-src, and llvm-objcopy
 # or rust-objcopy.
 set -e
 cd "$(dirname "$0")"
@@ -14,7 +14,8 @@ build() {
 }
 build bl2
 build bl2-emu "--features assume-ddr"
-for f in out/bl2.bin out/bl2-emu.bin; do
+build bl2-sram "--features sram-load"
+for f in out/bl2.bin out/bl2-emu.bin out/bl2-sram.bin; do
     size=$(wc -c < "$f")
     # The boot ROM loads at most 0x20000 bytes at 0x98055000.
     [ "$size" -le 131072 ] || { echo "$f: $size bytes, too large" >&2; exit 1; }
