@@ -150,6 +150,20 @@ echo stop > /sys/class/remoteproc/remoteproc0/state
 | Start again | The program runs again from its first instruction |
 | Warm reboot with the core running | The system restarts once and boots; the core is held after the restart. The shutdown hook of the driver ran before the restart code here: the restart code alone, as after a panic, is not exercised |
 
+### Clock of the second core
+
+`burn/` is a load for the second core, in assembly like `heartbeat`: it invalidates both caches, runs cached, fills 16 KiB with a xorshift sequence, then forever computes a checksum of it with a multiply-accumulate and counts the passes whose checksum differs from the first (report at offset `0x200` of its memory). Its clock is changed with `CPU1_FREQ_CONF` ([`regs/ca8271a/global.json`](../../../regs/ca8271a/global.json)): 4000 MHz divided by an integer.
+
+Measured with the first core busy in a shell loop, two minutes a step, the Count rate of the second core against the time of the first every 4 s:
+
+| Divider | Clock | Passes a second | Passes that differ | SoC temperature |
+| --- | --- | --- | --- | --- |
+| 6 (as found) | 666.7 MHz | 14 790 | 0 | 56.5 to 57.0 °C |
+| 5 | 799.8 MHz | 17 750 | 0 | 56.9 to 57.2 °C |
+| 4 | 1000 MHz (set) | about 22 000 | every pass, from the first 4 s | 57.3 °C |
+
+Back at 666 MHz the checksums are right again. The current at the 19 V input does not move between 666 and 800 MHz (median 211 mA over each step) and the temperature of the SoC stays within a degree: the load of one core does not heat the board measurably. The first core is not changed: Linux keeps time with its Count, which would follow the new clock.
+
 ## Not tried
 - The release of a hardware semaphore. The vendor driver of the semaphore block of this family writes a mask of Taroko bus identifiers at `+0xc4` (it reads `0x1f` here) before using it.
 - The coprocessor 0 registers with a select field, and the Lexra registers not listed in [cpu.md](../../../docs/cpu.md).
