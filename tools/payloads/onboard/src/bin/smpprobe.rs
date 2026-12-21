@@ -790,7 +790,7 @@ const VIEW_REGS: [(u32, &str); 11] = [
     (GLOBAL + 0x48, "GLOBAL GLOBAL_CONFIG"),
     (GLOBAL + 0x58, "GLOBAL GPIO_MUX_0"),
     (0xbc10_9008, "CLKGEN CPLL"),
-    (0xbc10_9028, "CLKGEN CPU_PLL"),
+    (0xbc10_9028, "CLKGEN CPU0_FREQ_CONF"),
     (0xb222_4148, "PER UART0 CFG"),
     (PER_ICTL0 + 4, "PER interrupt mask 0"),
     (0xb800_0040, "SRAM +0x40"),

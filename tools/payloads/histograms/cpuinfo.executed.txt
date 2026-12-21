@@ -1,40 +1,40 @@
 cpuinfo, run in the simulator (Taroko model)
-executed instructions: 8522196
-  MIPS I     addiu          431361
-  MIPS I     addu           1171954
+executed instructions: 8557596
+  MIPS I     addiu          436038
+  MIPS I     addu           1172089
   MIPS I     and            32988
-  MIPS I     andi           238350
+  MIPS I     andi           242709
   MIPS I     b              137
-  MIPS I     beq            36733
+  MIPS I     beq            36778
   MIPS I     bltz           6
-  MIPS I     bne            1769101
+  MIPS I     bne            1777690
   MIPS I     break          1
   MIPS I     divu           224
   MIPS I     j              612
-  MIPS I     jal            2765
+  MIPS I     jal            2789
   MIPS I     jalr           56
-  MIPS I     jr             2898
-  MIPS I     lbu            9873
-  MIPS I     lui            4805
-  MIPS I     lw             1402843
+  MIPS I     jr             2922
+  MIPS I     lbu            10083
+  MIPS I     lui            4859
+  MIPS I     lw             1407184
   MIPS I     mfhi           299
   MIPS I     mflo           241
   MIPS I     mult           15
   MIPS I     multu          89
-  MIPS I     nop            1669041
+  MIPS I     nop            1673358
   MIPS I     nor            2
-  MIPS I     or             229551
-  MIPS I     ori            5124
-  MIPS I     sb             2600
+  MIPS I     or             233685
+  MIPS I     ori            5184
+  MIPS I     sb             2648
   MIPS I     sll            1214
   MIPS I     sllv           269
   MIPS I     slt            20
   MIPS I     sltiu          33626
-  MIPS I     sltu           1388475
+  MIPS I     sltu           1392585
   MIPS I     srl            32964
-  MIPS I     srlv           2407
+  MIPS I     srlv           2455
   MIPS I     subu           585
-  MIPS I     sw             49443
+  MIPS I     sw             49668
   MIPS I     xor            2
   MIPS I     xori           3
   MIPS IV/32 movn           2

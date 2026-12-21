@@ -307,24 +307,64 @@
           "confidence": "confirmed", "sources": ["vendor-kernel", "boot-firmware"]
         },
         {
-          "offset": "0x28", "name": "CPU_PLL", "width": 32, "access": "RW",
-          "description": "CPU clock override. With CPU_PLL_EN set, F_cpu = F_base / (2 x CPU_PLL_DIV) x CPU_PLL_MULT, F_base being 2000 MHz or 1000 MHz depending on STRAP.CPU_CLK_SEL. With CPU_PLL_EN clear, F_cpu comes from STRAP.CPU_CLK_SEL alone.",
-          "confidence": "confirmed", "sources": ["vendor-kernel", "boot-firmware"],
+          "offset": "0x28", "name": "CPU0_FREQ_CONF", "width": 32, "access": "RW",
+          "description": "Clock of the first core (the core that runs Linux), changed while it runs. Same layout as CPU1_FREQ_CONF, where the rule is measured: with SPEED_CHANGE_EN set, a pulse of CPU0_FREQ_START moves the core to 4000 MHz / NEW_DIVSEL. The vendor kernel reads the low fields as a divider and a multiplier of the CPLL; the measurement on the second core does not support that reading. Not tried on this core.",
+          "confidence": "inferred", "sources": ["published-vendor-header", "vendor-kernel"],
           "fields": [
-            {"name": "CPU_PLL_DIV", "hi": 6, "lo": 0, "confidence": "observed", "sources": ["vendor-kernel"]},
-            {"name": "CPU_PLL_MULT", "hi": 14, "lo": 8, "confidence": "observed", "sources": ["vendor-kernel"]},
-            {"name": "CPU_PLL_EN", "hi": 30, "lo": 30, "confidence": "observed", "sources": ["vendor-kernel"]}
+            {"name": "NEW_DIVSEL", "hi": 6, "lo": 0},
+            {"name": "DIVSEL", "hi": 14, "lo": 8},
+            {"name": "TIMEOUT", "hi": 23, "lo": 16},
+            {"name": "BYPASS_SLEEP_CHECK", "hi": 24, "lo": 24},
+            {"name": "SPEED_CHANGE_EN", "hi": 30, "lo": 30},
+            {"name": "DIV_OVERRIDE", "hi": 31, "lo": 31}
           ]
         },
         {
-          "offset": "0x2c", "name": "REG_02C", "width": 32, "access": "UNK",
-          "description": "Accessed by the boot firmware. Role not known.",
-          "confidence": "observed", "sources": ["boot-firmware"]
+          "offset": "0x2c", "name": "CPU0_FREQ_START", "width": 32, "access": "RW",
+          "description": "Bit 0: starts the change set in CPU0_FREQ_CONF.",
+          "confidence": "observed", "sources": ["published-vendor-header", "boot-firmware"],
+          "fields": [{"name": "START", "hi": 0, "lo": 0}]
         },
         {
-          "offset": "0x30", "name": "REG_030", "width": 32, "access": "UNK",
-          "description": "Accessed by the boot firmware. Role not known.",
-          "confidence": "observed", "sources": ["boot-firmware"]
+          "offset": "0x30", "name": "CPU0_FREQ_STATUS", "width": 32, "access": "R",
+          "description": "Divider in use and state of a change. Reads 0x46 on this board while no change was made.",
+          "confidence": "observed", "sources": ["published-vendor-header", "boot-firmware"],
+          "fields": [
+            {"name": "CUR_DIVSEL", "hi": 6, "lo": 0},
+            {"name": "STATE", "hi": 10, "lo": 8},
+            {"name": "SLEEP", "hi": 16, "lo": 16},
+            {"name": "BUSY", "hi": 31, "lo": 31}
+          ]
+        },
+        {
+          "offset": "0x34", "name": "CPU1_FREQ_CONF", "width": 32, "access": "RW",
+          "description": "Clock of the second core, changed while it runs. Measured with the second core running: CPU1_FREQ_CONF set to 0x41ff0200 | n (SPEED_CHANGE_EN, BYPASS_SLEEP_CHECK, TIMEOUT 0xff, NEW_DIVSEL n), then a pulse of CPU1_FREQ_START, gives CUR_DIVSEL n in CPU1_FREQ_STATUS at the next read and a Count rate of 4000 MHz / n: 666.8 MHz for 6, 800.2 MHz for 5, 333.4 MHz for 12, 199.5 MHz for 20, measured against the time of the first core. Writing the reset value back sets the status to 0x46 again. Reset value 0x00ff0205.",
+          "confidence": "confirmed", "sources": ["published-vendor-header"],
+          "fields": [
+            {"name": "NEW_DIVSEL", "hi": 6, "lo": 0},
+            {"name": "DIVSEL", "hi": 14, "lo": 8},
+            {"name": "TIMEOUT", "hi": 23, "lo": 16},
+            {"name": "BYPASS_SLEEP_CHECK", "hi": 24, "lo": 24},
+            {"name": "SPEED_CHANGE_EN", "hi": 30, "lo": 30},
+            {"name": "DIV_OVERRIDE", "hi": 31, "lo": 31}
+          ]
+        },
+        {
+          "offset": "0x38", "name": "CPU1_FREQ_START", "width": 32, "access": "RW",
+          "description": "Bit 0: starts the change set in CPU1_FREQ_CONF. Reads 0 again right after it is written.",
+          "confidence": "confirmed", "sources": ["published-vendor-header"],
+          "fields": [{"name": "START", "hi": 0, "lo": 0}]
+        },
+        {
+          "offset": "0x3c", "name": "CPU1_FREQ_STATUS", "width": 32, "access": "R",
+          "description": "Divider in use and state of a change. Reads 0x46 while no change was made.",
+          "confidence": "confirmed", "sources": ["published-vendor-header"],
+          "fields": [
+            {"name": "CUR_DIVSEL", "hi": 6, "lo": 0},
+            {"name": "STATE", "hi": 10, "lo": 8},
+            {"name": "SLEEP", "hi": 16, "lo": 16},
+            {"name": "BUSY", "hi": 31, "lo": 31}
+          ]
         }
       ],
       "notes": [

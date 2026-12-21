@@ -29,7 +29,7 @@ The kernel first identifies the machine as `Sheipa Platform`, then as `Cortina A
 | I/O | 100 MHz |
 | OTP | 62 MHz |
 
-The CPU clock comes from the straps unless the CPU PLL override is set; see `STRAP` and `CPU_PLL` in [`regs/ca8271a/global.json`](../regs/ca8271a/global.json). The UART base baud rate is 7812500, which is the peripheral clock divided by 16.
+The CPU clock comes from the straps (`STRAP` in [`regs/ca8271a/global.json`](../regs/ca8271a/global.json)). Each core can also be moved, while it runs, to 4000 MHz divided by a number written to its `FREQ_CONF` register: measured on the second core at 200, 333, 667 and 800 MHz, not tried on the first. The UART base baud rate is 7812500, which is the peripheral clock divided by 16.
 
 ## Address map
 
