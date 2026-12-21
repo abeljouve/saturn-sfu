@@ -1,7 +1,7 @@
 From 7c48c2d30fdaa79bc17980ebd574447a939bd63c Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 00:44:40 +0100
-Subject: [PATCH 44/80] net: ethernet: cortina: take the flows of a tunnel
+Subject: [PATCH 44/81] net: ethernet: cortina: take the flows of a tunnel
  device in hardware
 
 A flow table gives the IPv4 flows that leave through an IPv4-in-IPv6

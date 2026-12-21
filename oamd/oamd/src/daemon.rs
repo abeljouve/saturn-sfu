@@ -10,6 +10,13 @@
 //!    permit file, named by the configuration, that holds the MAC address of
 //!    the unit. The file is meant to live on a volatile file system, so
 //!    that a restart of the unit always comes back dark.
+//!
+//! A third one belongs to the OLT. When it turns the transmitter off for
+//! good, the daemon writes a hold file, named by the configuration and
+//! meant to live on storage that outlasts a restart and a loss of power.
+//! While that file exists `--arm-laser` is refused: the unit stays dark
+//! until the OLT turns the transmitter back on, in a session that still
+//! stands, or until someone removes the file.
 
 use crate::config::{PlatformKind, Settings};
 use crate::epon::Transport;
@@ -18,9 +25,10 @@ use crate::log::{Logger, dump};
 use crate::packet::FrameIo;
 use crate::platform::{Bench, Detached, Hardware, Kernel};
 use dpoe_oam::MacAddr;
-use onu_oam::{Onu, Output, Permissions};
+use onu_oam::{Event, Laser, Onu, Output, Permissions};
 use std::io;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 /// What the command line allows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -37,6 +45,34 @@ pub fn check_laser_permit(path: &Path, mac: MacAddr) -> Result<(), String> {
         Some(permitted) if permitted == mac => Ok(()),
         Some(_) => Err(format!("laser permit {} names another unit", path.display())),
         None => Err(format!("laser permit {} does not hold a MAC address", path.display())),
+    }
+}
+
+/// Whether a hold file is there. A file that cannot be told absent counts
+/// as there: a doubt keeps the unit dark.
+pub fn laser_held(path: &Path) -> bool {
+    !matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+}
+
+/// Write the hold file, and wait until it is on its storage.
+pub fn hold_laser(path: &Path) -> io::Result<()> {
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(b"The OLT turned the transmitter of this unit off for good.\n")?;
+    file.sync_all()?;
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Remove the hold file. One that is not there is no error.
+pub fn release_laser(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -62,6 +98,12 @@ pub fn permissions(settings: &Settings, options: Options) -> Result<Permissions,
         return Err("--arm-laser needs [safety] laser_permit in the configuration".into());
     };
     check_laser_permit(permit, settings.onu.mac)?;
+    if let Some(hold) = settings.laser_hold.as_deref().filter(|hold| laser_held(hold)) {
+        return Err(format!(
+            "--arm-laser: the OLT turned the transmitter off for good; it stays off while {} exists",
+            hold.display()
+        ));
+    }
     if settings.platform == PlatformKind::Bench {
         return Err("--arm-laser: the bench platform has no transmitter to arm".into());
     }
@@ -111,6 +153,9 @@ pub struct Daemon<IO> {
     pub io: IO,
     gate: TxGate,
     log: Logger,
+    /// Where an order of the OLT to turn the transmitter off for good is
+    /// kept.
+    hold: Option<PathBuf>,
     /// Frames handed to the socket.
     pub sent: u64,
     /// Frames the gate refused. Not zero means a defect in the state
@@ -120,7 +165,42 @@ pub struct Daemon<IO> {
 
 impl<IO: FrameIo> Daemon<IO> {
     pub fn new(onu: Onu, hardware: Hardware, io: IO, gate: TxGate, log: Logger) -> Self {
-        Self { onu, hardware, io, gate, log, sent: 0, withheld: 0 }
+        Self { onu, hardware, io, gate, log, hold: None, sent: 0, withheld: 0 }
+    }
+
+    /// Keep the orders of the OLT on the transmitter in the file `hold`.
+    pub fn with_hold(mut self, hold: Option<PathBuf>) -> Self {
+        self.hold = hold;
+        self
+    }
+
+    /// An order of the OLT that outlasts the session: off for good is
+    /// written down whether the hardware obeyed or not, and forgotten only
+    /// when the OLT turns the transmitter back on and the hardware did. An
+    /// order for a duration ends with the session.
+    fn keep(&self, event: &Event) {
+        let Some(hold) = &self.hold else { return };
+        match event {
+            Event::LaserRequest { laser: Laser::Off, .. } => match hold_laser(hold) {
+                Ok(()) => self.log.warning(&format!(
+                    "transmitter off for good by order of the OLT: kept in {}, no session is armed while it exists",
+                    hold.display()
+                )),
+                Err(e) => self.log.warning(&format!(
+                    "transmitter off for good by order of the OLT, NOT kept in {}: {e}",
+                    hold.display()
+                )),
+            },
+            Event::LaserRequest { laser: Laser::On, applied: true } if laser_held(hold) => match release_laser(hold) {
+                Ok(()) => {
+                    self.log.warning(&format!("transmitter back on by order of the OLT: {} removed", hold.display()))
+                }
+                Err(e) => self
+                    .log
+                    .warning(&format!("transmitter back on by order of the OLT, {} not removed: {e}", hold.display())),
+            },
+            _ => {}
+        }
     }
 
     fn emit(&mut self, out: Output) {
@@ -129,6 +209,7 @@ impl<IO: FrameIo> Daemon<IO> {
         }
         for event in &out.events {
             self.log.log(event.level(), &event.to_string());
+            self.keep(event);
         }
         for frame in &out.frames {
             match self.gate.send(&mut self.io, frame) {
@@ -193,7 +274,8 @@ pub fn run(settings: &Settings, options: Options) -> Result<(), String> {
     signals::install();
     let hardware = hardware(settings, permissions)?;
     let onu = Onu::new(settings.onu.clone(), permissions);
-    let mut daemon = Daemon::new(onu, hardware, socket, TxGate::new(options), log);
+    let mut daemon =
+        Daemon::new(onu, hardware, socket, TxGate::new(options), log).with_hold(settings.laser_hold.clone());
     let clock = move || log.now_ms();
     daemon.start(clock());
     let mut outcome = Ok(());
@@ -370,6 +452,58 @@ kind = \"bench\"
         assert!(permissions(&settings, laser).unwrap_err().contains("no transmitter"));
         std::fs::write(&path, "00:00:5e:00:53:02\n").unwrap();
         assert!(permissions(&settings, laser).unwrap_err().contains("another unit"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_order_of_the_olt_to_stay_dark_outlasts_the_daemon() {
+        let dir = std::env::temp_dir().join(format!("oamd-hold-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let permit = dir.join("laser-permit");
+        // In a directory that does not exist yet.
+        let hold = dir.join("state").join("laser-hold");
+        std::fs::write(&permit, "00:00:5E:00:53:01\n").unwrap();
+        let text =
+            format!("{CONFIG}[safety]\nlaser_permit = \"{}\"\nlaser_hold = \"{}\"\n", permit.display(), hold.display());
+        let settings = Settings::from_text(&text).unwrap();
+        let transmit = Options { transmit: true, arm_laser: false };
+        let laser = Options { transmit: true, arm_laser: true };
+        // Nothing held: the refusal is the one of the bench platform.
+        assert!(permissions(&settings, laser).unwrap_err().contains("no transmitter"));
+
+        let (d, _) = daemon(&text, transmit, Permissions::transmit());
+        let mut d = d.with_hold(settings.laser_hold.clone());
+        let order =
+            |laser, applied| Output { events: vec![Event::LaserRequest { laser, applied }], ..Output::default() };
+        // Off for a duration ends with the session.
+        d.emit(order(Laser::OffFor(30), true));
+        assert!(!laser_held(&hold));
+        // Off for good is kept, even when the hardware did not obey.
+        d.emit(order(Laser::Off, false));
+        assert!(laser_held(&hold));
+        assert!(permissions(&settings, laser).unwrap_err().contains("off for good"));
+        // Listening and answering need no transmitter of their own will.
+        assert_eq!(permissions(&settings, transmit), Ok(Permissions::transmit()));
+        assert_eq!(permissions(&settings, Options::default()), Ok(Permissions::LISTEN_ONLY));
+        // Another daemon, later: the order still stands.
+        drop(d);
+        let (d, _) = daemon(&text, transmit, Permissions::transmit());
+        let mut d = d.with_hold(settings.laser_hold.clone());
+        assert!(permissions(&settings, laser).unwrap_err().contains("off for good"));
+        // Back on only once the hardware did it.
+        d.emit(order(Laser::On, false));
+        assert!(laser_held(&hold));
+        d.emit(order(Laser::On, true));
+        assert!(!laser_held(&hold));
+        assert!(permissions(&settings, laser).unwrap_err().contains("no transmitter"));
+
+        // A daemon that was given no file keeps nothing.
+        let (mut d, _) = daemon(&text, transmit, Permissions::transmit());
+        d.emit(order(Laser::Off, true));
+        assert!(!laser_held(&hold));
+        // A hold that cannot be read as absent holds.
+        assert!(laser_held(&permit.join("below-a-file")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -7,6 +7,8 @@
 #   pon-line status    state of the service, of the port and of the laser
 #                      watch
 #   pon-line config    the configuration of the OAM daemon, as generated
+#   pon-line release   forget an order of the OLT to keep the transmitter
+#                      off for good
 #
 # A session: the OAM daemon is started with transmission allowed, the MAC
 # registers, the OLT provisions the link and opens its user traffic, then
@@ -17,6 +19,12 @@
 # every failure (with some random spread), and goes back to its minimum
 # after a session that held. A port that tripped stays dark: the driver
 # locks transmission until the next boot, and the service only says so.
+#
+# An OLT can turn the transmitter of a unit off for good. The OAM daemon
+# then writes a hold file, in /etc/pon, which outlasts a restart and a loss
+# of power: while it exists no session is run and the daemon refuses to arm.
+# Only "pon-line release", or a return of the unit to its factory state,
+# removes it.
 #
 # The service never lights the laser by itself. The kernel refuses to arm
 # the port unless its laser watch is sampling the transmit-detect line of
@@ -39,6 +47,7 @@
 RUN=/var/run/pon
 CONF=$RUN/oamd.toml
 PERMIT=$RUN/laser-permit
+HOLD=/etc/pon/laser-hold
 STATE=$RUN/state
 OAMD_OUT=$RUN/oamd.out
 LASER_WATCH=/sys/kernel/debug/saturn_ne/pon_laser
@@ -166,6 +175,7 @@ generate() {
 	t_str zero_width policy zero_width 128
 	echo "[safety]"
 	echo "laser_permit = \"$PERMIT\""
+	echo "laser_hold = \"$HOLD\""
 	echo "[platform]"
 	t_str kind line platform kernel
 	echo "[log]"
@@ -208,6 +218,11 @@ port_traffic() { ! port_has "user traffic 0x0"; }
 
 laser_watched() {
 	grep -q '^watch: sampling' "$LASER_WATCH" 2>/dev/null
+}
+
+# The OLT turned the transmitter off for good, in this boot or before.
+held() {
+	[ -e "$HOLD" ] || [ -L "$HOLD" ]
 }
 
 # --- What the line needs ---------------------------------------------------
@@ -521,6 +536,16 @@ service() {
 		if port_tripped; then
 			locked
 		fi
+		if held; then
+			state held "transmitter off for good by order of the OLT"
+			say "HELD: the OLT turned the transmitter off for good; no session while $HOLD exists (pon-line release)"
+			while held; do
+				pause 10
+			done
+			say "hold released"
+			backoff=$BACKOFF_MIN
+			continue
+		fi
 		if ! port_link; then
 			state waiting "no link"
 			say "waiting for a synchronised downstream signal"
@@ -546,6 +571,7 @@ service() {
 		# The session may have ended on a trip it did not see itself.
 		[ "$REASON" = tripped ] && locked
 		read_port && port_tripped && locked
+		held && continue
 		if [ -n "$SERVICE_SINCE" ] && [ $(($(now) - SERVICE_SINCE)) -ge "$STABLE" ]; then
 			backoff=$BACKOFF_MIN
 		fi
@@ -575,6 +601,19 @@ status)
 	ponctl status 2>&1 | grep -E '^(port|signal|gates found|armed|decryption|dark|transmit support)'
 	echo "--- laser watch"
 	cat "$LASER_WATCH" 2>&1
+	if held; then
+		echo "--- hold"
+		echo "the OLT turned the transmitter off for good: $HOLD ($(date -r "$HOLD" 2> /dev/null))"
+	fi
+	;;
+release)
+	if held; then
+		rm -f "$HOLD" || exit 1
+		say "hold released by hand: $HOLD removed"
+		echo "pon-line: $HOLD removed"
+	else
+		echo "pon-line: nothing held"
+	fi
 	;;
 config)
 	load
@@ -586,7 +625,7 @@ config)
 	fi
 	;;
 *)
-	echo "usage: pon-line run|status|config" >&2
+	echo "usage: pon-line run|status|config|release" >&2
 	exit 2
 	;;
 esac

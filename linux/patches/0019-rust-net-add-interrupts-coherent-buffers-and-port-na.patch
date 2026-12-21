@@ -1,7 +1,7 @@
 From d9a4864de187a2673a4dc94051f836c1fa9a3e8c Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Wed, 16 Dec 2026 02:40:09 +0100
-Subject: [PATCH 19/80] rust: net: add interrupts, coherent buffers and port
+Subject: [PATCH 19/81] rust: net: add interrupts, coherent buffers and port
  naming
 
 Extend the network device abstractions with what a driver for a port of a

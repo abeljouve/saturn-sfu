@@ -1,7 +1,7 @@
 From 00920087c2a834e1c059c3ce3329dc586b865f63 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 15:07:34 +0100
-Subject: [PATCH 75/80] net: ethernet: cortina: let a module parameter raise
+Subject: [PATCH 75/81] net: ethernet: cortina: let a module parameter raise
  the largest MTU
 
 By default a port takes an MTU of up to 1946, the largest whose frames

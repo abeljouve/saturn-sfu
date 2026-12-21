@@ -1,7 +1,7 @@
 From 16ae1bde5bf36c080ccd342a3f4a42ddad41f6e2 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 09:41:52 +0100
-Subject: [PATCH 53/80] rust: net: add a device that frames of another device
+Subject: [PATCH 53/81] rust: net: add a device that frames of another device
  are handed to
 
 Some hardware delivers the frames of several network devices through one

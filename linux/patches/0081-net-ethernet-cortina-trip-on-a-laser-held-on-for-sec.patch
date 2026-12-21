@@ -1,0 +1,146 @@
+From 31ee08afaa76833d9c7eae2457c03ed27e5b5656 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Mon, 21 Dec 2026 16:48:38 +0000
+Subject: [PATCH 81/81] net: ethernet: cortina: trip on a laser held on for
+ seconds, not on a busy link
+
+The laser watch trips the port when every sample of the transmit-detect
+line of the optical module is high for 200 ms. The line does not come
+down between two grants that follow one another, and a sample every
+millisecond misses the short gaps of a busy link: a registered unit that
+sends all its line takes, 840 Mbit/s, shows the line high in runs of up
+to 133 samples. A longer run of a unit in order is a matter of time, and
+it would take the port down until the next boot.
+
+What the watch is there for, a laser that stays on, shows a line that
+never comes down. The default limit is now 3 s, more than twenty times
+the longest run seen on a busy link, and the greatest one 10 s.
+
+---
+ .../ethernet/cortina/saturn_ne/epon_core.rs   | 13 +++++++----
+ .../cortina/saturn_ne/epon_core_test.rs       | 23 +++++++++++--------
+ .../net/ethernet/cortina/saturn_ne/laser.rs   | 16 +++++++++----
+ .../ethernet/cortina/saturn_ne/saturn_ne.rs   |  4 ++--
+ 4 files changed, 36 insertions(+), 20 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+index 9d8161283..41d0bed6b 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+@@ -875,10 +875,15 @@ pub(crate) struct LaserWatch {
+ /// are at most 1.5 ms apart; the margin is for the latency of interrupts.
+ pub(crate) const LASER_WATCH_STALE_MS: u32 = 50;
+ /// Default and greatest time the line may stay high, in milliseconds. A
+-/// burst lasts at most the longest grant of EPON, about 1 ms; a few grants
+-/// may follow one another. The default is two hundred times that.
+-pub(crate) const LASER_LIMIT_DEFAULT_MS: u32 = 200;
+-pub(crate) const LASER_LIMIT_MAX_MS: u32 = 2_000;
++/// burst lasts at most the longest grant of EPON, about 1 ms, but the line
++/// does not come down between two grants that follow one another, and a
++/// sample every millisecond misses the short gaps of a busy link: a unit
++/// that sends all a line of 840 Mbit/s takes shows runs of up to 133
++/// samples all high. A laser held on shows nothing else. The default is
++/// more than twenty times the longest run seen, and still short for a
++/// fault that lasts until someone comes.
++pub(crate) const LASER_LIMIT_DEFAULT_MS: u32 = 3_000;
++pub(crate) const LASER_LIMIT_MAX_MS: u32 = 10_000;
+ 
+ /// The current run of samples of the transmit-detect line found high.
+ ///
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+index 8ecb8b6c0..24fd41620 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+@@ -1409,19 +1409,24 @@ fn a_busy_link_never_looks_like_a_laser_held_on() {
+     // A cycle of 2 ms, two grants in a row of 1.9 ms, a gap of 100 us.
+     let two = |t: u64| t % 2000 >= 100;
+     // A link of a shared PON at 600 Mbit/s upstream: lit 65 % of a 1 ms
+-    // cycle. The default limit holds it with a wide margin: a run of 101
+-    // samples that all miss a gap of 350 us has a chance of about 1e-17.
++    // cycle.
+     let typical = |t: u64| t % 1000 < 650;
+-    // Two minutes each.
+-    assert_eq!(sample_line(&mut rng, 120_000, LASER_LIMIT_DEFAULT_MS, typical), None);
+-    // A unit alone on its OLT, all of the upstream to itself, with gaps of
+-    // 20 us or 100 us only: the default limit could be reached by chance
+-    // there, a limit of a second holds.
+-    assert_eq!(sample_line(&mut rng, 120_000, 1000, two), None);
+-    assert_eq!(sample_line(&mut rng, 120_000, 1000, busy), None);
++    // Two minutes each. The default limit holds them all, and so does a
++    // limit of a second; a limit of 200 ms can be reached by chance on a
++    // unit that has all of the upstream to itself, with gaps of 20 us or
++    // 100 us only.
++    for limit in [LASER_LIMIT_DEFAULT_MS, 1000] {
++        assert_eq!(sample_line(&mut rng, 120_000, limit, typical), None);
++        assert_eq!(sample_line(&mut rng, 120_000, limit, two), None);
++        assert_eq!(sample_line(&mut rng, 120_000, limit, busy), None);
++    }
+     // A laser held on is reported a little after the limit.
+     let t = sample_line(&mut rng, 2_000, 200, |t| t >= 300_000).unwrap();
+     assert!((500..=505).contains(&t), "{t}");
++    let held = |t: u64| t >= 300_000;
++    let t = sample_line(&mut rng, 10_000, LASER_LIMIT_DEFAULT_MS, held).unwrap();
++    assert!((3300..=3305).contains(&t), "{t}");
++    assert!(LASER_LIMIT_DEFAULT_MS <= LASER_LIMIT_MAX_MS);
+ }
+ 
+ #[test]
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/laser.rs b/drivers/net/ethernet/cortina/saturn_ne/laser.rs
+index dba4f66d1..d80f9221e 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/laser.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/laser.rs
+@@ -4,20 +4,26 @@
+ //!
+ //! The optical module tells the SoC that it transmits on a line of its own
+ //! (bit 1 of the status of the optical module lines). A unit in service
+-//! lights its laser in bursts no longer than a grant, about a millisecond
+-//! at most; a laser that stays on jams the PON for every other subscriber,
+-//! whatever the registers of the MAC say. The line is the only witness of
++//! lights its laser in bursts, inside its grants; a laser that stays on
++//! jams the PON for every other subscriber, whatever the registers of the
++//! MAC say. The line is the only witness of
+ //! the light itself: the diagnostics of a module report the power of its
+ //! bursts and keep the last value once it is dark.
+ //!
+ //! A high resolution timer reads the line about a thousand times a second,
+ //! at irregular intervals between 0.5 and 1.5 ms so that it cannot run in
+ //! step with the cycle of an OLT. A run of samples all found high that
+-//! lasts longer than a limit (`laser_watch_ms`, 200 ms by default) is
++//! lasts longer than a limit (`laser_watch_ms`, 3 s by default) is
+ //! reported to the state machine at once, from a work item, and at its
+ //! next tick in any case: the port trips, armed or not, with the module
+ //! supply cut and transmission locked until the next boot.
+ //!
++//! The limit is long on purpose. The line stays high across grants that
++//! follow one another, and the samples miss the short gaps of a busy
++//! link, so that a unit under full upstream load shows runs of more than
++//! a hundred samples all high; only a line that never comes down for
++//! seconds tells a laser held on from one that is busy.
++//!
+ //! The sampler is also a condition of transmission. The state machine asks
+ //! it whether it sampled the line in the last 50 ms: nothing is armed
+ //! otherwise, and an armed port whose sampler stops goes dark. With
+@@ -30,7 +36,7 @@
+ //! - `inject high`: the line is taken as high in every sample, as with a
+ //!   laser that stays on; `inject stall`: the sampler stops sampling;
+ //!   `inject off`: back to the line;
+-//! - `limit <ms>`: the time the line may stay high, 0 to 2000 ms; 0 trips
++//! - `limit <ms>`: the time the line may stay high, 0 to 10000 ms; 0 trips
+ //!   on the first sample found high, which on a registered link proves the
+ //!   path from the line to the trip with a real burst.
+ 
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+index 3391bfbe3..19c591cdf 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+@@ -601,8 +601,8 @@ fn probe<'bound>(
+             description: "Largest MTU of the ports, from 1500 to 9000; above 1946 a frame takes several buffers of the queue manager, which is not tried on hardware",
+         },
+         laser_watch_ms: u32 {
+-            default: 200,
+-            description: "Time the transmit-detect line of the PON optical module may stay high before the port trips, at most 2000; 0: no watch, and transmission can never be armed",
++            default: 3000,
++            description: "Time the transmit-detect line of the PON optical module may stay high before the port trips, at most 10000; 0: no watch, and transmission can never be armed",
+         },
+     },
+ }

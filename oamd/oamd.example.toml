@@ -85,6 +85,10 @@ zero_width = "128"
 # address of [identity]. Keep it on a volatile file system: a restart of
 # the unit then always comes back with the transmitter off.
 laser_permit = "/run/oamd/laser-permit"
+# Written when the OLT turns the transmitter off for good; --arm-laser is
+# refused while it exists. Keep it on storage that outlasts a restart and a
+# loss of power. Without this setting such an order ends with the daemon.
+laser_hold = "/etc/oamd/laser-hold"
 
 [platform]
 # "none": no hardware binding, the daemon can only listen.

@@ -203,6 +203,9 @@ pub struct Settings {
     /// The file whose presence, with the unit's MAC address as content,
     /// lets `--arm-laser` take effect.
     pub laser_permit: Option<PathBuf>,
+    /// The file the daemon writes when the OLT turns the transmitter off
+    /// for good, and whose presence keeps `--arm-laser` from taking effect.
+    pub laser_hold: Option<PathBuf>,
     pub platform: PlatformKind,
     pub log_level: Level,
     /// Log a hexadecimal dump of every frame received and sent.
@@ -281,6 +284,7 @@ impl Settings {
         let mut file_code = dpoe_oam::dpoe::file::response::NO_ACCESS;
         let mut zero_width = ZeroWidth::Bytes128;
         let mut laser_permit = None;
+        let mut laser_hold = None;
         let mut platform = PlatformKind::None;
         let mut log_level = Level::Info;
         let mut log_frames = false;
@@ -356,6 +360,7 @@ impl Settings {
                     zero_width = one_of(e, &[("128", ZeroWidth::Bytes128), ("empty", ZeroWidth::Empty)])?;
                 }
                 ("safety", "laser_permit") => laser_permit = Some(PathBuf::from(string(e)?)),
+                ("safety", "laser_hold") => laser_hold = Some(PathBuf::from(string(e)?)),
                 ("platform", "kind") => {
                     platform = one_of(
                         e,
@@ -428,7 +433,7 @@ impl Settings {
                     .to_string(),
             );
         }
-        Ok(Self { interface, onu, laser_permit, platform, log_level, log_frames, warnings })
+        Ok(Self { interface, onu, laser_permit, laser_hold, platform, log_level, log_frames, warnings })
     }
 }
 
@@ -497,7 +502,7 @@ info_oui = \"00-00-5E\"
         assert_eq!(s.onu.operator_answers, AnswerTable::silent());
         assert_eq!(s.onu.policy, onu_oam::Policy::default());
         assert_eq!(s.platform, PlatformKind::None);
-        assert_eq!(s.laser_permit, None);
+        assert_eq!((&s.laser_permit, &s.laser_hold), (&None, &None));
         assert_eq!((s.log_level, s.log_frames), (Level::Info, false));
         // The three capabilities an OLT reads have no value yet.
         assert_eq!(s.warnings.len(), 3);
@@ -534,6 +539,7 @@ zero_missing_counters = false
 zero_width = \"empty\"
 [safety]
 laser_permit = \"/run/oamd/laser-permit\"
+laser_hold = \"/etc/oamd/laser-hold\"
 [platform]
 kind = \"bench\"
 [log]
@@ -561,6 +567,7 @@ frames = true
         assert!(s.onu.policy.accept_unenforced_rules);
         assert_eq!(s.onu.dialect.zero_width, ZeroWidth::Empty);
         assert_eq!(s.laser_permit, Some(PathBuf::from("/run/oamd/laser-permit")));
+        assert_eq!(s.laser_hold, Some(PathBuf::from("/etc/oamd/laser-hold")));
         assert_eq!(s.platform, PlatformKind::Bench);
         assert_eq!((s.log_level, s.log_frames), (Level::Debug, true));
         assert_eq!(s.warnings.len(), 1, "{:?}", s.warnings);

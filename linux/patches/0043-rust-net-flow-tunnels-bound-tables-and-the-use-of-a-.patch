@@ -1,7 +1,7 @@
 From 7cc738e45a8d3bf59e03be632f1ae0da8a3acf63 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 00:43:47 +0100
-Subject: [PATCH 43/80] rust: net: flow: tunnels, bound tables and the use of a
+Subject: [PATCH 43/81] rust: net: flow: tunnels, bound tables and the use of a
  flow
 
 Give a driver that takes the flows of a flow table what it lacks to carry

@@ -23,12 +23,15 @@ whole dialogue on a bench.
 
 A PON is shared: an ONU that transmits outside its grants disturbs every
 subscriber on the splitter. The daemon therefore starts **listen-only** and
-needs two independent decisions to go further.
+needs two independent decisions to go further; the OLT can take the second
+one back.
 
 | Guard | Without it |
 | --- | --- |
 | `--transmit` on the command line | No OAMPDU is sent and the hardware is not configured. The state machine is built without the right to transmit, and the socket refuses frames on its own: either check alone keeps the daemon silent. |
 | `--arm-laser` on the command line **and** a permit file holding the MAC address of the unit (`[safety] laser_permit`) | MPCP registration is never armed and the transmitter is forced off at start. Kept on a volatile file system, the permit does not survive a restart: the unit comes back dark. |
+
+| No hold file (`[safety] laser_hold`) | The OLT turned the transmitter off for good (`D9/0605`, `0xFFFF`): the daemon wrote the file, and `--arm-laser` is refused while it exists. Kept on storage that outlasts a restart and a loss of power, it keeps the unit dark until the OLT turns the transmitter back on in a session that still stands, or until someone removes the file. |
 
 A missing condition is an error at start, never a silent downgrade. On exit
 the daemon disarms registration, turns the transmitter off and closes the data
@@ -174,7 +177,7 @@ cargo run --release -p oamd --example olt -- <interface>
 | Set `D7/0501` with `D9/0502`, `D9/0501`, `D9/0503` | Assembled, checked against itself and the queue configuration, translated, handed to the platform; answered with success only if the platform applied it, or by policy if it cannot enforce a valid rule. A Get of `D7/0501` on a port answers its rules, each as the containers it came as; a port without rules answers one terminator. |
 | Set `09/0005`, `D9/0601`, `D9/0602` | The user port's administrative state (1 disabled, 2 enabled; read back as `07/0025`); the data path of the link opened or closed. |
 | Set `D7/0605` | FEC of the link, one byte for the downstream and one for the upstream, 0 or 1 each. Handed to the platform; a platform that has no say in its FEC makes it one of the "other settable variables". |
-| Set `D9/0605` | The transmitter held off, always; back on only with the laser permission. |
+| Set `D9/0605` | The transmitter held off, always; back on only with the laser permission. Off for good (`0xFFFF`) is written to the hold file, off for a duration is not. |
 | Set `D9/0001` | Refused by default. |
 | Other settable variables | Acknowledged without effect, or "unsupported", by policy. |
 | Key Exchange from the OLT | Ignored: the ONU supplies the keys. |
