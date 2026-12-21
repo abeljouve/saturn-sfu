@@ -72,7 +72,7 @@ The user space holds MIPS I instructions, `ll`/`sc`, `sync` and `mflxc0 $8`, and
 - the CPU, platform, interrupt, UART, GPIO, reset, serial flash, bad block table, I2C, MDIO and Ethernet patches apply to 6.18 unchanged, apart from the context of a few `Makefile` and `Kconfig` lines;
 - the device tree lives in `dts/` and is appended to the kernel image (`CONFIG_MIPS_RAW_APPENDED_DTB`), as in other OpenWrt MIPS targets; the defconfig is replaced by `config-6.18`;
 - Rust is left out: OpenWrt does not enable Rust in the kernel on MIPS, and the Rust support of the series targets the later kernel. The built-in PHY driver, written in Rust in the series, is replaced by a C driver with the same bring-up sequence; the SoC identification driver uses its C version;
-- one fix: the C SoC identification driver no longer claims the whole control block, which kept the reset controllers, and with them the Ethernet port, from probing.
+- two fixes: the C SoC identification driver no longer claims the whole control block, which kept the reset controllers, and with them the Ethernet port, from probing; and the TLB patch of the series, `0016-MIPS-Taroko-flush-every-TLB-entry-the-refill-handler.patch`, which flushes every entry from the Wired register on, entries 0 to 7 included, so that a process never goes through a translation left by another.
 
 The patches are refreshed against the OpenWrt kernel tree (generic OpenWrt patches applied first).
 

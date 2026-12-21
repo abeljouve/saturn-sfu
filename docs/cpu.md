@@ -12,7 +12,7 @@ Evidence levels: **static** means read in the vendor binaries; **emulated** mean
 | Processor ID | `0x0000dc02`: legacy company field, implementation `0xdc`, revision 2. The same value is printed by another Realtek SoC with a "Taroko" core | console, public boot log |
 | Byte order | Little-endian | static |
 | Exception model | R3000: return from exception by `jr k0; rfe`, KU/IE stack in the low six bits of `Status`, no `EXL`/`ERL`, no `eret` | static, measured |
-| TLB | R3000 style, 64 entries; the size is hard-coded by the vendor kernel, not read from the hardware | static, measured |
+| TLB | R3000 style, 64 entries; the size is hard-coded by the vendor kernel, not read from the hardware. Unlike an R3000 it has a Wired register (CP0 register 6), which reads 0 when the kernel starts: the Random register then covers every entry, 0 to 7 included | static, measured |
 | Caches | 64 kB instruction, 32 kB data, 32-byte lines, no L2; not described by `Config1` | console, static, measured |
 | FPU | None used: the vendor kernel removes FPU support and the userspace is soft-float | static |
 | SMP | One core for Linux. A second core of the same family exists as a packet engine, see [network.md](network.md#packet-engine); started with a program of one's own, it reports PRId `0x0001dc02`, and has its own TLB, timer and interrupt masks. The data caches of the two cores are not coherent and `ll`/`sc` is not atomic across them: no symmetric multiprocessing as they are. See [tools/payloads/second-core](../tools/payloads/second-core/README.md#what-smpprobe-measures) | measured |
@@ -143,6 +143,7 @@ Every C and Rust test program of the image passes `isacheck` and runs under the 
 - Mainline Linux does not recognise processor ID `0xdc02`: the probe ends in `BUG_ON` on an unknown CPU type.
 - Mainline keeps the R3000 support (`rfe`, `tlb-r3k.c`, `cpu-r3k-probe.c`), which is the natural base. Its cache code (`c-r3k.c`) is not usable: it isolates caches through `Status`, while this core uses CCTL and `cache`.
 - The R3000 TLB keeps the ASID in bits 11:6 of EntryHi; a kernel that leaves the generic ASID field breaks copy-on-write at the first `fork`.
+- The R3000 TLB code flushes from entry 8 on, the first one an R3000 Random register can point to. On this core the refill handler also writes entries 0 to 7, which then survive the flush done when the 64 ASIDs wrap, and a process given a recycled ASID can read or write a page of another process. The kernel has to flush from the Wired register on.
 - The kernel has to write TLPTR at each context switch and in `set_thread_area`, as the vendor kernel does, or every binary that reads its thread pointer there loses it.
 
 The series in [`linux/`](../linux/README.md) adds the Taroko CPU on the R3000 base, CCTL cache maintenance, the Lexra vectored interrupt controller, TLPTR handling plus `rdhwr` emulation in the page fault path, the CP0 timer on line 7 at the CPU clock, and builds without `sync` (barriers drain the write buffer with an uncached read, as the vendor kernel does). An unmerged mainline RFC for the Lexra LX5280 has the same shape. Under emulation the kernel boots to a shell; nothing has run on the board.
