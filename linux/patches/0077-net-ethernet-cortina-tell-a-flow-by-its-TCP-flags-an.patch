@@ -1,0 +1,430 @@
+From a86f23645a0db5ccfbeb278e956a8d6fbb641de9 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Mon, 21 Dec 2026 12:24:45 +0000
+Subject: [PATCH 77/77] net: ethernet: cortina: tell a flow by its TCP flags
+ and its port
+
+The key masks of flows compared the addresses, the protocol and the ports
+of a frame, and nothing else. Two things followed.
+
+The engine routed every segment of a TCP connection in the table, FIN and
+RST included, so the stack never saw a connection end: its entry stayed
+established in the connection tracking table and its flow stayed in the
+flow table until the engine let it die. A rule of a flow table only wants
+the segments without these flags. The masks now compare the FIN, SYN and
+RST flags of the key, which an entry wants clear: a segment that opens or
+ends a connection matches no entry and goes to the stack, which removes
+the flow at once.
+
+A frame of the PON with the addresses and ports of a flow that comes in
+through the front port, or with their signature, was taken for that flow
+and sent back to the PON. A second mask of flows compares the logical
+port the frame came in through as well, and the flows that come in
+through the front port use it. The number the engine gives the port of
+the PON in the key is not known, so the flows that come in through the
+PON keep the first mask. A packet taken out of a tunnel is looked up with
+both.
+
+On a board: with the three flag bits compared, a frame built to meet the
+signature of a flow reaches the host with ACK or PSH and no longer with
+FIN, SYN or RST; the flows of four closed connections leave the table
+within seconds; the port compared as 5 leaves the routed throughput as it
+was in both directions, tunnel included, and compared as 6 sends every
+flow back to the stack.
+
+---
+ .../net/ethernet/cortina/saturn_ne/l3fe.rs    | 20 ++++---
+ .../ethernet/cortina/saturn_ne/l3fe_core.rs   | 55 ++++++++++++++++---
+ .../cortina/saturn_ne/l3fe_core_test.rs       | 22 ++++++--
+ .../ethernet/cortina/saturn_ne/l3fe_ctl.rs    | 24 ++++++--
+ .../net/ethernet/cortina/saturn_ne/offload.rs | 32 ++++++-----
+ 5 files changed, 113 insertions(+), 40 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+index 8a2611696..7c5813af0 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+@@ -125,7 +125,7 @@ pub(crate) enum Out {
+ /// A flow to route in hardware.
+ #[derive(Clone, Copy, PartialEq, Eq)]
+ pub(crate) struct FlowSpec {
+-    /// [`MASK_ROUTE`] or [`MASK_FLOW`].
++    /// [`MASK_ROUTE`], [`MASK_FLOW`] or [`MASK_FLOW_PORT`].
+     pub(crate) mask: u32,
+     pub(crate) tuple: Tuple,
+     /// The egress interface is chosen here, from `out`.
+@@ -141,7 +141,7 @@ impl FlowSpec {
+     /// Whether this is a flow, which a packet taken out of a tunnel may
+     /// match, sent to a CPU port.
+     fn to_cpu_flow(&self) -> bool {
+-        self.mask == MASK_FLOW && matches!(self.rewrite.exit, Exit::Cpu(_))
++        is_flow(self.mask) && matches!(self.rewrite.exit, Exit::Cpu(_))
+     }
+ }
+ 
+@@ -471,8 +471,9 @@ fn l3_init_hash(&self, groups: u32, wide: bool) -> Result {
+ 
+         self.wr(l3fe_hl_profile_groups(HASH_PROFILE), groups)?;
+         self.wr(l3fe_hl_profile_groups_type1(HASH_PROFILE), GROUPS_TYPE1)?;
+-        self.wr(l3fe_hl_profile_masks_lo(HASH_PROFILE), u32::from_le_bytes(MASK_ORDER))?;
+-        self.wr(l3fe_hl_profile_masks_hi(HASH_PROFILE), 0)?;
++        let [a, b, c, d, e, f, g, h] = MASK_ORDER;
++        self.wr(l3fe_hl_profile_masks_lo(HASH_PROFILE), u32::from_le_bytes([a, b, c, d]))?;
++        self.wr(l3fe_hl_profile_masks_hi(HASH_PROFILE), u32::from_le_bytes([e, f, g, h]))?;
+         self.wr(
+             l3fe_hl_profile_ctrl(HASH_PROFILE),
+             l3fe_hl_profile_ctrl_value(KEY_MASKS as u32, [0, 0, 1, 1]),
+@@ -481,14 +482,15 @@ fn l3_init_hash(&self, groups: u32, wide: bool) -> Result {
+         self.wr(L3FE_HL_REG_E84, L3FE_HL_REG_E84_VALUE)?;
+         self.wr(L3FE_HL_REG_E88, L3FE_HL_REG_E88_VALUE)?;
+ 
+-        // Packets taken out of a tunnel: the same actions, one key mask.
++        // Packets taken out of a tunnel: the same actions, the masks of
++        // flows.
+         self.wr(l3fe_hl_profile_groups(HASH_PROFILE_TUNNEL), groups)?;
+         self.wr(l3fe_hl_profile_groups_type1(HASH_PROFILE_TUNNEL), GROUPS_TYPE1)?;
+-        self.wr(l3fe_hl_profile_masks_lo(HASH_PROFILE_TUNNEL), MASK_FLOW)?;
++        self.wr(l3fe_hl_profile_masks_lo(HASH_PROFILE_TUNNEL), u32::from_le_bytes(MASK_ORDER_TUNNEL))?;
+         self.wr(l3fe_hl_profile_masks_hi(HASH_PROFILE_TUNNEL), 0)?;
+         self.wr(
+             l3fe_hl_profile_ctrl(HASH_PROFILE_TUNNEL),
+-            l3fe_hl_profile_ctrl_value(1, [0, 0, 1, 1]),
++            l3fe_hl_profile_ctrl_value(2, [0, 0, 1, 1]),
+         )
+     }
+ 
+@@ -845,7 +847,7 @@ fn l3_flow_insert(
+         if !st.ready {
+             return Err(ENODEV);
+         }
+-        if spec.mask != MASK_ROUTE && spec.mask != MASK_FLOW {
++        if spec.mask != MASK_ROUTE && !is_flow(spec.mask) {
+             return Err(EOPNOTSUPP);
+         }
+         if spec.age == 0 || spec.age > HL_AGE_STATIC {
+@@ -1122,7 +1124,7 @@ pub(crate) fn l3_show(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+             let t = &flow.spec.tuple;
+             let r = &flow.spec.rewrite;
+             write!(f, "flow {} dst {}", flow.hash.bucket * WAYS + flow.way, Addr(&t.dst, t.v6))?;
+-            if flow.spec.mask == MASK_FLOW {
++            if is_flow(flow.spec.mask) {
+                 write!(
+                     f,
+                     " src {} proto {} sport {} dport {}",
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe_core.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe_core.rs
+index ecf66681b..0900e9f7b 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe_core.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe_core.rs
+@@ -589,6 +589,8 @@ pub(crate) fn route_action(
+ const KEY_IP_VER: usize = 398;
+ const KEY_IP_VLD: usize = 399;
+ /// Index of the key mask the lookup is made with.
++/// Logical port the frame came in through.
++const KEY_LSPID: usize = 712;
+ const KEY_HKEY_ID: usize = 718;
+ 
+ /// Words of a key mask: 224 bits.
+@@ -596,6 +598,8 @@ pub(crate) fn route_action(
+ 
+ // Fields of a key mask. A set bit leaves the field out, except where told.
+ /// Bitwise, 16 bits and a 17th without effect.
++/// Bitwise, the flags of a TCP header from FIN up: FIN, SYN, RST.
++const MASK_TCP_FLAGS: usize = 1;
+ const MASK_L4_DP: usize = 10;
+ const MASK_L4_SP: usize = 27;
+ /// Two bits, 2 to compare the time to live: cleared, it is left out.
+@@ -609,6 +613,7 @@ pub(crate) fn route_action(
+ const MASK_IP_VLD: usize = 87;
+ /// Bitwise, 64 bits of metadata.
+ const MASK_MDATA: usize = 135;
++const MASK_LSPID: usize = 216;
+ const MASK_HKEY_ID: usize = 217;
+ 
+ /// What a key mask compares, besides the IP version, the presence of an IP
+@@ -625,6 +630,11 @@ pub(crate) struct KeyMask {
+     /// The low twelve bits of the metadata, as the masks of the software in
+     /// service do.
+     pub(crate) mdata: bool,
++    /// The FIN, SYN and RST flags of a TCP header, which an entry wants
++    /// clear: a segment that opens or ends a connection matches none.
++    pub(crate) tcp_end: bool,
++    /// The logical port the frame came in through.
++    pub(crate) port: bool,
+ }
+ 
+ impl KeyMask {
+@@ -644,28 +654,48 @@ impl KeyMask {
+         if self.mdata {
+             b.set(MASK_MDATA, 12, 0);
+         }
++        if self.tcp_end {
++            b.set(MASK_TCP_FLAGS, 3, 0);
++        }
++        if self.port {
++            b.set(MASK_LSPID, 1, 0);
++        }
+         b.0
+     }
+ }
+ 
+ /// Number of key masks the driver programs.
+-pub(crate) const KEY_MASKS: usize = 4;
++pub(crate) const KEY_MASKS: usize = 5;
+ /// Index of the mask of routes: destination address only.
+ pub(crate) const MASK_ROUTE: u32 = 2;
+-/// Index of the mask of flows: both addresses, protocol and ports.
++/// Index of the mask of flows whatever port they come in through: both
++/// addresses, protocol and ports, and no flag that opens or ends a TCP
++/// connection.
+ pub(crate) const MASK_FLOW: u32 = 3;
++/// Index of the mask of flows that come in through one port: the same, and
++/// the port.
++pub(crate) const MASK_FLOW_PORT: u32 = 4;
++
++/// Whether `mask` is one of the masks of flows.
++pub(crate) const fn is_flow(mask: u32) -> bool {
++    mask == MASK_FLOW || mask == MASK_FLOW_PORT
++}
+ 
+ /// The key masks. The first two are those of the software in service
+ /// (gateway and neighbour); they compare metadata nothing sets here and no
+ /// entry of the driver uses them.
+ pub(crate) const MASKS: [KeyMask; KEY_MASKS] = [
+-    KeyMask { da: false, sa: false, l4: false, mdata: true },
+-    KeyMask { da: true, sa: false, l4: false, mdata: true },
+-    KeyMask { da: true, sa: false, l4: false, mdata: false },
+-    KeyMask { da: true, sa: true, l4: true, mdata: false },
++    KeyMask { da: false, sa: false, l4: false, mdata: true, tcp_end: false, port: false },
++    KeyMask { da: true, sa: false, l4: false, mdata: true, tcp_end: false, port: false },
++    KeyMask { da: true, sa: false, l4: false, mdata: false, tcp_end: false, port: false },
++    KeyMask { da: true, sa: true, l4: true, mdata: false, tcp_end: true, port: false },
++    KeyMask { da: true, sa: true, l4: true, mdata: false, tcp_end: true, port: true },
+ ];
+-/// Order in which a lookup tries the masks, one byte each.
+-pub(crate) const MASK_ORDER: [u8; KEY_MASKS] = [1, 2, 0, 3];
++/// Order in which a lookup tries the masks, one byte each: the first four,
++/// then the next four.
++pub(crate) const MASK_ORDER: [u8; 8] = [1, 2, 0, 3, 4, 0, 0, 0];
++/// The masks a packet taken out of a tunnel is looked up with, likewise.
++pub(crate) const MASK_ORDER_TUNNEL: [u8; 4] = [4, 3, 0, 0];
+ 
+ /// What identifies the frames of an entry. Addresses are 16 bytes; an IPv4
+ /// address is the last four, the others being zero.
+@@ -673,11 +703,14 @@ impl KeyMask {
+ pub(crate) struct Tuple {
+     pub(crate) v6: bool,
+     pub(crate) dst: [u8; 16],
+-    /// With the fields below, only compared by [`MASK_FLOW`].
++    /// With the three fields below, only compared by the masks of flows.
+     pub(crate) src: [u8; 16],
+     pub(crate) proto: u8,
+     pub(crate) sport: u16,
+     pub(crate) dport: u16,
++    /// Logical port the frames come in through, only compared by
++    /// [`MASK_FLOW_PORT`].
++    pub(crate) port: u32,
+ }
+ 
+ /// An IPv4 address as the 16 bytes of a [`Tuple`].
+@@ -709,6 +742,10 @@ fn masked_key(mask_index: u32, t: &Tuple) -> Bits<KEY_WORDS> {
+         k.set(KEY_L4_DP, 16, t.dport as u32);
+         k.set(KEY_L4_SP, 16, t.sport as u32);
+     }
++    // The flags a mask compares are zero in the key.
++    if m.port {
++        k.set(KEY_LSPID, 6, t.port);
++    }
+     k
+ }
+ 
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe_core_test.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe_core_test.rs
+index 4b3787187..9d0abe6e0 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe_core_test.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe_core_test.rs
+@@ -15,11 +15,14 @@
+ 
+ use super::*;
+ 
+-const MASK_WORDS_REF: [[u32; 7]; 4] = [
++const MASK_WORDS_REF: [[u32; 7]; 5] = [
+     [0xffffffff, 0x027fffff, 0xff3ff000, 0xffffffff, 0xfff8007f, 0xffffffff, 0xfdffffff],
+     [0xffffffff, 0x027fffff, 0xff3ff002, 0xffffffff, 0xfff8007f, 0xffffffff, 0xfdffffff],
+     [0xffffffff, 0x027fffff, 0xff3ff002, 0xffffffff, 0xffffffff, 0xffffffff, 0xfdffffff],
+-    [0x000003ff, 0x027ff000, 0xff3fd402, 0xffffffff, 0xffffffff, 0xffffffff, 0xfdffffff],
++    // As the engine was seen to take it: with the three flag bits clear,
++    // a frame with FIN, SYN or RST set leaves the entry alone.
++    [0x000003f1, 0x027ff000, 0xff3fd402, 0xffffffff, 0xffffffff, 0xffffffff, 0xfdffffff],
++    [0x000003f1, 0x027ff000, 0xff3fd402, 0xffffffff, 0xffffffff, 0xffffffff, 0xfcffffff],
+ ];
+ // (mask, v6, dst, src, proto, sport, dport, signature, bucket, bucket of the wide table)
+ const HASHES: &[(u32, bool, [u8; 16], [u8; 16], u8, u16, u16, u32, u32, u32)] = &[
+@@ -76,7 +79,7 @@ fn key_masks() {
+ #[test]
+ fn hashes() {
+     for &(mask, v6, dst, src, proto, sport, dport, signature, bucket, wide) in HASHES {
+-        let t = Tuple { v6, dst, src, proto, sport, dport };
++        let t = Tuple { v6, dst, src, proto, sport, dport, port: 5 };
+         assert_eq!(hash(mask, &t, false), Hash { signature, bucket }, "{t:?}");
+         assert_eq!(hash(mask, &t, true), Hash { signature, bucket: wide }, "{t:?}");
+     }
+@@ -84,7 +87,7 @@ fn hashes() {
+ 
+ #[test]
+ fn route_mask_ignores_the_flow_fields() {
+-    let a = Tuple { v6: true, dst: HASHES[0].2, src: [0; 16], proto: 0, sport: 0, dport: 0 };
++    let a = Tuple { v6: true, dst: HASHES[0].2, src: [0; 16], proto: 0, sport: 0, dport: 0, port: 5 };
+     let b = Tuple { src: [9; 16], proto: 6, sport: 1, dport: 2, ..a };
+     assert_eq!(hash(MASK_ROUTE, &a, false), hash(MASK_ROUTE, &b, false));
+     assert_ne!(hash(MASK_FLOW, &a, false), hash(MASK_FLOW, &b, false));
+@@ -303,3 +306,14 @@ fn flow_written_back() {
+         assert_eq!(bit(&wide, at + 1 + i), (byte >> (i % 8) & 1) as u32, "address bit {i}");
+     }
+ }
++
++#[test]
++fn port_of_a_flow() {
++    let a = Tuple { v6: true, dst: HASHES[0].2, src: [9; 16], proto: 6, sport: 1, dport: 2, port: 5 };
++    let b = Tuple { port: 0x20, ..a };
++    // Only the mask of flows of one port tells the port.
++    assert_eq!(hash(MASK_FLOW, &a, true), hash(MASK_FLOW, &b, true));
++    assert_ne!(hash(MASK_FLOW_PORT, &a, true), hash(MASK_FLOW_PORT, &b, true));
++    assert_ne!(hash(MASK_FLOW_PORT, &a, true), hash(MASK_FLOW, &a, true));
++    assert!(is_flow(MASK_FLOW) && is_flow(MASK_FLOW_PORT) && !is_flow(MASK_ROUTE));
++}
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
+index 00f81065b..e3c8ae77c 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
+@@ -15,7 +15,7 @@
+ //! add dst <address> [src <address> proto tcp|udp|<n> [sport <n> dport <n>]]
+ //!     [nh <mac>] [sa <mac>] [vlan <vid> | tunnel <n>]
+ //!     [snat <address>] [snat-port <n>] [dnat <address>] [dnat-port <n>]
+-//!     [to port|pon|cpu] [age <n>]
++//!     [from port|pon] [to port|pon|cpu] [age <n>]
+ //! del dst <address> [src <address> proto tcp|udp|<n> [sport <n> dport <n>]]
+ //! flush
+ //! pon-queue <n>
+@@ -23,7 +23,9 @@
+ //! ```
+ //!
+ //! A flow without `src` matches every frame for the destination address; with
+-//! it, the frames of one connection. `nh` is the station the frames are
++//! it, the frames of one connection that come in through the front port, or
++//! through any port with `from pon`, and not the segments that open or end
++//! a TCP connection. `nh` is the station the frames are
+ //! sent to and `sa` the address they are sent from. They leave through the
+ //! front port unless `to cpu` sends them, rewritten, to the CPU port, which
+ //! shows what the hardware did to them and takes a layout with a
+@@ -59,7 +61,8 @@
+ use crate::engine::Engine;
+ use crate::l3fe::{FlowSpec, Out, Tunnel};
+ use crate::l3fe_core::{
+-    v4, Exit, Rewrite, Tuple, GROUPS_ROUTE, GROUPS_ROUTE_NARROW, MASK_FLOW, MASK_ROUTE,
++    v4, Exit, Rewrite, Tuple, GROUPS_ROUTE, GROUPS_ROUTE_NARROW, MASK_FLOW, MASK_FLOW_PORT,
++    MASK_ROUTE,
+ };
+ use crate::regs::{HL_AGE_STATIC, PORT_CPU0, PORT_PON_LLID0};
+ 
+@@ -116,7 +119,9 @@ fn flow(ne: &Engine, mut words: Words<'_>) -> Result<FlowSpec> {
+         proto: 0,
+         sport: 0,
+         dport: 0,
++        port: front,
+     };
++    let mut from_pon = false;
+     let mut rewrite = Rewrite::to(Exit::Port(front));
+     let mut out = Out::Unchanged;
+     let mut age = HL_AGE_STATIC;
+@@ -161,6 +166,13 @@ fn flow(ne: &Engine, mut words: Words<'_>) -> Result<FlowSpec> {
+                 }
+             },
+             "dnat-port" => rewrite.dnat_port = Some(port(value)?),
++            "from" => {
++                from_pon = match value {
++                    Some("port") => false,
++                    Some("pon") => true,
++                    _ => return Err(EINVAL),
++                }
++            }
+             "to" => {
+                 rewrite.exit = match value {
+                     Some("port") => Exit::Port(front),
+@@ -179,7 +191,11 @@ fn flow(ne: &Engine, mut words: Words<'_>) -> Result<FlowSpec> {
+         None => MASK_ROUTE,
+         Some((src, src_v6)) if src_v6 == v6 => {
+             tuple.src = src;
+-            MASK_FLOW
++            if from_pon {
++                MASK_FLOW
++            } else {
++                MASK_FLOW_PORT
++            }
+         }
+         Some(_) => return Err(EINVAL),
+     };
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/offload.rs b/drivers/net/ethernet/cortina/saturn_ne/offload.rs
+index 115386f52..4bed1fd7b 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/offload.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/offload.rs
+@@ -32,20 +32,20 @@
+ //! its two ends and its VLAN ([`Via`]), and the engine keeps one tunnel for
+ //! all the flows that name it.
+ //!
++//! A rule for TCP only wants the segments without the FIN and RST flags,
++//! so that the stack sees a connection end: the key masks of flows compare
++//! the FIN, SYN and RST flags, which an entry wants clear, and such a
++//! segment goes to the stack as a frame no entry matches.
++//!
+ //! What a rule asks and the engine does not do:
+ //!
+-//! - a rule for TCP only wants the frames without the FIN and RST flags, so
+-//!   that the stack sees a connection end. The key of the engine is not
+-//!   known to tell them apart: every frame of the connection is routed in
+-//!   hardware, and the stack only learns the end of a connection whose flow
+-//!   went back to it;
+-//! - the VLAN a frame comes with is not part of the key either, nor the
+-//!   port it comes in through: a flow is recognised by its addresses,
+-//!   protocol and ports alone, and so is a packet taken out of a tunnel,
+-//!   whatever the far end it came from. A flow from the PON back to the
+-//!   PON is therefore refused; a flow from the front port to the PON still
+-//!   catches a frame of the PON that carries the same addresses and
+-//!   ports;
++//! - the VLAN a frame comes with is not part of the key. The port it comes
++//!   in through is, for a flow that comes in through the front port: a
++//!   frame of the PON does not match it. For a flow that comes in through
++//!   the PON the port is not compared, as the number the engine gives that
++//!   port in the key is not known; a flow from the PON back to the PON is
++//!   refused. A packet taken out of a tunnel is recognised whatever the
++//!   far end it came from;
+ //! - a tunnel device gives its outer packets a hop limit the rule does not
+ //!   tell: the engine writes [`HOP_LIMIT`].
+ 
+@@ -55,7 +55,7 @@
+ 
+ use crate::engine::Engine;
+ use crate::l3fe::{is_pon, FlowSpec, Out, Tunnel, Via};
+-use crate::l3fe_core::{v4, Exit, Rewrite, Tuple, MASK_FLOW};
++use crate::l3fe_core::{v4, Exit, Rewrite, Tuple, MASK_FLOW, MASK_FLOW_PORT};
+ use crate::regs::HL_AGE_START;
+ 
+ /// Hop limit of the outer packets of a tunnel, when the rule gives none:
+@@ -273,6 +273,7 @@ pub(crate) fn spec(
+         proto,
+         sport,
+         dport,
++        port: front,
+     };
+     // The engine recognises an entry by a signature of its key, not by the
+     // key: a frame with other addresses or ports and the same signature is
+@@ -291,7 +292,10 @@ pub(crate) fn spec(
+     let snat_port = Some(ports.field::<2>(0)?.map(u16::from_be_bytes).unwrap_or(sport));
+     let dnat_port = Some(ports.field::<2>(2)?.map(u16::from_be_bytes).unwrap_or(dport));
+     let spec = FlowSpec {
+-        mask: MASK_FLOW,
++        // A flow that comes in through the front port is told from a frame
++        // of the PON by the port. The port a frame of the PON is seen to
++        // come in through is not known: its flows are told by the rest.
++        mask: if is_pon(front) { MASK_FLOW } else { MASK_FLOW_PORT },
+         tuple,
+         rewrite: Rewrite {
+             mac_da: Some(mac_da),
