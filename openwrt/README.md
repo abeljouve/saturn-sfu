@@ -13,6 +13,7 @@ The kernel is the one of the [kernel series](../linux) of this repository: Linux
 | `toolchain/gcc/patches-15.x/` | GCC: `-mlexra` and `-mlexra-tls` |
 | `toolchain/musl/patches/` | musl: thread pointer read from the Lexra TLPTR register |
 | `package/oamd/` | The OAM daemon of [`../oamd`](../oamd/README.md) as a package, with the service that keeps the unit on its PON line |
+| `package/luci-app-pon/` | The pages of that service in the web interface: state of the line, history, settings |
 | `patches/` | Changes to existing OpenWrt files: the `taroko` CPU type, Rust in the kernel and in user space for `taroko` |
 | `install.sh` | Copies the above into an OpenWrt tree, puts the kernel series of `../linux/patches` in `target/linux/saturn/patches-7.4/` and the sources of `../oamd` in `package/oamd/src/`, and applies `patches/` |
 | `Dockerfile` | Build environment |
@@ -45,6 +46,8 @@ CONFIG_KERNEL_DEVMEM=y
 CONFIG_BUSYBOX_CUSTOM=y
 CONFIG_BUSYBOX_CONFIG_DEVMEM=y
 CONFIG_PACKAGE_luci=y
+CONFIG_PACKAGE_oamd=y
+CONFIG_PACKAGE_luci-app-pon=y
 EOF
 ./scripts/feeds update packages luci
 ./scripts/feeds install luci
@@ -318,6 +321,18 @@ An OLT can turn the transmitter of a unit off for good. The daemon then writes `
 
 `/etc/init.d/pon line` shows the state of the service, of the port and of the laser watch. The log is the system log (`logread -e pon-line`, `logread -e oamd`).
 
+The service keeps a history of the line in `/etc/pon/history`, which a restart and `sysupgrade` leave in place: one line per event (service started or stopped, signal from the OLT, registered, connection up, connection down and why, trip, hold), with the wall clock, the uptime and the boot it happened in, the last 500 kept. The unit has no clock of its own, so the wall clock of an event may be the one of before the network set it; `pon-line json` dates the events of a boot from the last one of that boot.
+
+### Web interface
+
+The package `luci-app-pon` (`CONFIG_PACKAGE_luci-app-pon`) adds *Network → PON line* to LuCI, in three pages:
+
+- *Status*: the state of the service and how long it has lasted, the WAN interfaces, the optical module (vendor and model, received and transmitted power, temperature, supply, bias current), the port (signal, link, registered, user traffic, FEC, armed, dark, tripped), the traffic of the PON devices through the CPU, the counters of the MAC with their rate, the laser watch and the status of the driver, refreshed every five seconds; buttons start and stop the service and release a hold, the first and the last after a confirmation;
+- *History*: the events above, newest first, how long each connection and each cut lasted, the cuts of the last 24 hours, 7 days and 30 days, and the longest;
+- *Settings*: every option of `/etc/config/pon`. Applying a change restarts the service.
+
+The pages read one JSON document, `pon-line json`, through the `file` object of rpcd; the access list of the package allows that command, the three actions of `/etc/init.d/pon` and the `pon` configuration.
+
 The router of the line is netifd configuration, like [the router of the bench](#router). The WAN is a VLAN of `pon`, DHCPv6 with a delegated prefix; the IPv4 tunnel is the `map` protocol in `lw4o6` mode, whose local end may be an address of the delegated prefix: given as a `/128` rule, `map` finds it in the prefix and puts it on the WAN device. Both interfaces have `auto '0'`: the service brings them up.
 
 ```
@@ -381,5 +396,5 @@ Two things seen there. The firewall takes the device of the WAN from the configu
 - **Start confirmation without `/dev/mem`**: a driver for the watchdog of the SoC and an interface to the start count of the boot loader.
 - **Serdes settings from the flash**: the network engine driver built as a module, or the settings read from a flash partition, in place of firmware files built into the kernel.
 - **Second copy of the boot loader**.
-- **PON line**: a session of several hours on a line under OpenWrt, and sustained upstream load, are not measured. No OLT has sent the order that turns the transmitter off: the hold file is exercised by the tests of the daemon and by hand, and the unit of the duration of a timed order is not known. The station address presented on the PON is still a property of the device tree, beside the one of `/etc/config/pon`, which must match it.
+- **PON line**: a session of several hours on a line under OpenWrt, and sustained upstream load, are not measured. The pages of the web interface are exercised outside LuCI, with a stub of its API, and their data channel on the board; the traffic the hardware routes is not counted on the *Status* page, and the die temperature of the SoC is not read (the sensor has no driver). No OLT has sent the order that turns the transmitter off: the hold file is exercised by the tests of the daemon and by hand, and the unit of the duration of a timed order is not known. The station address presented on the PON is still a property of the device tree, beside the one of `/etc/config/pon`, which must match it.
 - **LEDs**: the LED controller on channel 2 of the multiplexer has no driver.

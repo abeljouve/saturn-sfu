@@ -6,7 +6,8 @@
 # usage: install.sh <openwrt-tree>
 #
 # Copies target/linux/saturn, the generic kernel files for Linux 7.4, the
-# toolchain patches and package/oamd into the tree, puts the sources of
+# toolchain patches, package/oamd and package/luci-app-pon into the tree,
+# puts the sources of
 # ../oamd in package/oamd/src and the kernel series of
 # ../linux/patches in target/linux/saturn/patches-7.4, then applies the
 # patches of patches/
@@ -38,6 +39,10 @@ mkdir -p "$tree/package/oamd/src"
 for f in "$here"/../oamd/*; do
 	[ "$(basename "$f")" = target ] || cp -R "$f" "$tree/package/oamd/src/"
 done
+
+# The LuCI pages of the PON line service.
+rm -rf "$tree/package/luci-app-pon"
+cp -R "$here/package/luci-app-pon" "$tree/package/luci-app-pon"
 
 # The kernel series, unchanged: it applies after the generic patches.
 rm -rf "$tree/target/linux/saturn/patches-7.4"

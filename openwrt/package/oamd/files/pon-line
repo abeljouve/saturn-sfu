@@ -9,6 +9,8 @@
 #   pon-line config    the configuration of the OAM daemon, as generated
 #   pon-line release   forget an order of the OLT to keep the transmitter
 #                      off for good
+#   pon-line json      state, port, optical module, counters, laser watch
+#                      and history, as one JSON document
 #
 # A session: the OAM daemon is started with transmission allowed, the MAC
 # registers, the OLT provisions the link and opens its user traffic, then
@@ -39,6 +41,13 @@
 # the daemon lives there too, on a volatile file system, written at every
 # session and removed after it.
 #
+# The service keeps a history of the line in /etc/pon/history, which
+# outlasts a restart: one line per event (service started, link, registered,
+# connection up, connection down and why, trip, hold), with the wall clock,
+# the uptime and the boot it happened in. The unit has no clock of its own:
+# "pon-line json" dates the events of a boot from the last one of that boot,
+# when the clock was most likely set.
+#
 # Log: the system log (logread -e pon-line, logread -e oamd).
 
 . /lib/functions.sh
@@ -48,6 +57,8 @@ RUN=/var/run/pon
 CONF=$RUN/oamd.toml
 PERMIT=$RUN/laser-permit
 HOLD=/etc/pon/laser-hold
+HISTORY=/etc/pon/history
+HISTORY_MAX=500
 STATE=$RUN/state
 OAMD_OUT=$RUN/oamd.out
 LASER_WATCH=/sys/kernel/debug/saturn_ne/pon_laser
@@ -69,6 +80,15 @@ say() {
 
 state() {
 	echo "$1 $(now) $2" > "$STATE"
+}
+
+# An event of the line, for the history.
+note() {
+	mkdir -p "${HISTORY%/*}"
+	echo "$(date +%s) $(now) $(cut -c 1-8 /proc/sys/kernel/random/boot_id) $1 $2" >> "$HISTORY"
+	if [ "$(wc -l < "$HISTORY")" -gt $((HISTORY_MAX + 100)) ]; then
+		tail -n "$HISTORY_MAX" "$HISTORY" > "$HISTORY.new" && mv "$HISTORY.new" "$HISTORY"
+	fi
 }
 
 # Sleeps, and lets a signal end the sleep at once.
@@ -428,6 +448,7 @@ session() {
 		registering)
 			if port_registered; then
 				say "registered after $((t - since)) s"
+				note registered
 				phase=provisioning
 				state provisioning
 				since=$t
@@ -477,6 +498,7 @@ session() {
 				if wan_up; then
 					WAN_UP=1
 					say "WAN up"
+					note up
 				else
 					wan_down
 				fi
@@ -488,6 +510,7 @@ session() {
 
 locked() {
 	say "TRIPPED: the port is locked dark until the next boot; nothing more is tried"
+	note tripped
 	state tripped "transmission locked until the next boot"
 	while :; do
 		pause 3600
@@ -497,6 +520,7 @@ locked() {
 on_signal() {
 	say "stop asked"
 	teardown
+	note stop
 	say "stopped, port dark"
 	state stopped
 	exit 0
@@ -529,6 +553,7 @@ service() {
 		listen
 	fi
 	say "service started"
+	note start
 	backoff=$BACKOFF_MIN
 	n=0
 	while :; do
@@ -539,21 +564,25 @@ service() {
 		if held; then
 			state held "transmitter off for good by order of the OLT"
 			say "HELD: the OLT turned the transmitter off for good; no session while $HOLD exists (pon-line release)"
+			note held
 			while held; do
 				pause 10
 			done
 			say "hold released"
+			note released
 			backoff=$BACKOFF_MIN
 			continue
 		fi
 		if ! port_link; then
 			state waiting "no link"
 			say "waiting for a synchronised downstream signal"
+			note link-down
 			until read_port && port_link; do
 				port_tripped && locked
 				pause 2
 			done
 			say "link up"
+			note link-up
 		fi
 		if ! laser_watched; then
 			# Nothing could be armed: wait for the watch, never around it.
@@ -567,6 +596,7 @@ service() {
 		say "session $n"
 		session
 		say "session $n ended: $REASON"
+		note down "$REASON"
 		teardown
 		# The session may have ended on a trip it did not see itself.
 		[ "$REASON" = tripped ] && locked
@@ -584,7 +614,145 @@ service() {
 	done
 }
 
+# --- The line as one JSON document, for the web interface -------------------
+# Two bytes of the diagnostics of the optical module, as an unsigned number.
+ddm() {
+	dd if="$DDM" bs=1 skip="$1" count=2 2> /dev/null | hexdump -e '2/1 "%u "' |
+		{ read -r hi lo; echo $(((${hi:-0} << 8) | ${lo:-0})); }
+}
+
+# A power in tenths of a microwatt, as dBm with two decimals; none at the
+# floor of the scale, which is what a module reads without light.
+dbm() {
+	[ "$1" -gt 1 ] || return 0
+	awk -v p="$1" 'BEGIN { printf "%.2f", 10 * log(p / 10000) / log(10) }'
+}
+
+# The value of a line "<name>: ..., <key>: <value>, ..." of ponctl status.
+port_value() {
+	echo "$ST" | sed -n "s/^\(.*[ ,]\)\{0,1\}$1: \([^,;]*\).*\$/\2/p" | head -n 1
+}
+
+json_bool() {
+	if [ "$2" = true ] || [ "$2" = 1 ]; then json_add_boolean "$1" 1; else json_add_boolean "$1" 0; fi
+}
+
+# The history, each event dated from the last event of its boot, and those
+# of this boot from the clock as it is now.
+history_json() {
+	[ -r "$HISTORY" ] || { echo "[]"; return; }
+	tail -n "${1:-200}" "$HISTORY" | awk -v now="$(date +%s)" -v up="$(now)" \
+		-v boot="$(cut -c 1-8 /proc/sys/kernel/random/boot_id)" '
+		{ n++; t[n] = $1; u[n] = $2; b[n] = $3; e[n] = $4
+		  d = ""; for (i = 5; i <= NF; i++) d = d (i > 5 ? " " : "") $i
+		  gsub(/[\\"]/, "", d); gsub(/[^ -~]/, "?", d); w[n] = d
+		  off[$3] = $1 - $2 }
+		END { off[boot] = now - up
+		  printf "["
+		  for (i = 1; i <= n; i++)
+			printf "%s{\"time\":%d,\"uptime\":%d,\"boot\":\"%s\",\"event\":\"%s\",\"detail\":\"%s\"}", \
+				(i > 1 ? "," : ""), off[b[i]] + u[i], u[i], b[i], e[i], w[i]
+		  printf "]" }'
+}
+
+DDM=/sys/bus/i2c/devices/1-0051/eeprom
+MODULE_ID=/sys/bus/i2c/devices/1-0050/eeprom
+
+json() {
+	local st since why i name value rest tx rx
+
+	. /usr/share/libubox/jshn.sh
+	load
+	json_init
+	json_add_int time "$(date +%s)"
+	json_add_int uptime "$(now)"
+	json_add_string boot "$(cut -c 1-8 /proc/sys/kernel/random/boot_id)"
+	st="not started"; since=$(now); why=
+	[ -r "$STATE" ] && read -r st since why < "$STATE"
+	json_add_object service
+	json_add_string state "$st"
+	json_add_int for "$(($(now) - since))"
+	json_add_string why "$why"
+	json_bool enabled "$(uci -q get pon.line.enabled)"
+	json_bool transmit "$TRANSMIT"
+	if held; then json_add_boolean held 1; else json_add_boolean held 0; fi
+	json_close_object
+
+	json_add_object port
+	if read_port; then
+		json_bool signal "$(port_value signal)"
+		json_bool link "$(port_value link)"
+		json_bool armed "$(port_value armed)"
+		json_bool registered "$(port_value registered)"
+		json_bool dark "$(port_value dark)"
+		if port_tripped; then json_add_boolean tripped 1; else json_add_boolean tripped 0; fi
+		if port_traffic; then json_add_boolean traffic 1; else json_add_boolean traffic 0; fi
+		json_add_string fec "$(echo "$ST" | sed -n 's/^FEC: \([^;]*\).*$/\1/p')"
+		json_add_string module_supply "$(port_value 'module supply')"
+		json_add_string text "$ST"
+	else
+		json_add_string error "$ST"
+	fi
+	json_close_object
+
+	json_add_object module
+	if [ -r "$MODULE_ID" ]; then
+		json_add_string vendor "$(dd if="$MODULE_ID" bs=1 skip=20 count=16 2> /dev/null | tr -cd ' -~' | sed 's/ *$//')"
+		json_add_string model "$(dd if="$MODULE_ID" bs=1 skip=40 count=16 2> /dev/null | tr -cd ' -~' | sed 's/ *$//')"
+	fi
+	if [ -r "$DDM" ]; then
+		# Internally calibrated diagnostics: 1/256 degree, 100 uV, 2 uA,
+		# 0.1 uW. A module that has no supply answers nothing.
+		value=$(ddm 96)
+		[ "$value" -ge 32768 ] && value=$((value - 65536))
+		json_add_string temperature "$(awk -v v="$value" 'BEGIN { printf "%.1f", v / 256 }')"
+		json_add_string supply "$(awk -v v="$(ddm 98)" 'BEGIN { printf "%.2f", v / 10000 }')"
+		json_add_string bias "$(awk -v v="$(ddm 100)" 'BEGIN { printf "%.2f", v / 500 }')"
+		tx=$(ddm 102); rx=$(ddm 104)
+		json_add_string tx_dbm "$(dbm "$tx")"
+		json_add_string rx_dbm "$(dbm "$rx")"
+	fi
+	json_close_object
+
+	json_add_object counters
+	ponctl stats 2> /dev/null | while read -r name value rest; do
+		echo "${name%:} $value"
+	done > "$RUN/stats.txt"
+	while read -r name value; do
+		case "$value" in
+		'' | *[!0-9]*) ;;
+		*) json_add_string "$name" "$value" ;;
+		esac
+	done < "$RUN/stats.txt"
+	rm -f "$RUN/stats.txt"
+	json_close_object
+
+	json_add_object devices
+	for i in $PON_DEVS; do
+		[ -d "/sys/class/net/$i" ] || continue
+		json_add_object "$i"
+		json_add_string rx_bytes "$(cat "/sys/class/net/$i/statistics/rx_bytes")"
+		json_add_string tx_bytes "$(cat "/sys/class/net/$i/statistics/tx_bytes")"
+		json_add_string rx_packets "$(cat "/sys/class/net/$i/statistics/rx_packets")"
+		json_add_string tx_packets "$(cat "/sys/class/net/$i/statistics/tx_packets")"
+		json_close_object
+	done
+	json_close_object
+
+	json_add_object wan
+	for i in $WAN_IFACES; do
+		if iface_up "$i"; then json_add_boolean "$i" 1; else json_add_boolean "$i" 0; fi
+	done
+	json_close_object
+
+	json_add_string laser_watch "$(cat "$LASER_WATCH" 2>&1)"
+	echo "{\"line\":$(json_dump),\"history\":$(history_json 200)}"
+}
+
 case "$1" in
+json)
+	json
+	;;
 run)
 	load
 	check
@@ -625,7 +793,7 @@ config)
 	fi
 	;;
 *)
-	echo "usage: pon-line run|status|config|release" >&2
+	echo "usage: pon-line run|status|config|release|json" >&2
 	exit 2
 	;;
 esac
