@@ -24,6 +24,11 @@ return view.extend({
 			_('Off: the OAM daemon only listens and nothing is armed. On: the unit registers and transmits in the grants of the OLT. No other equipment may answer on this line with the same identity at the same time.'));
 		o.rmempty = false;
 
+		o = s.option(form.Flag, 'led', _('LED of the line'),
+			_('On: the LED of the PON cage shows the state of the line, green in service, amber while the unit registers or sees a signal, red when the line is locked. Off: it stays off. The LED of the user port is set in System, LED Configuration.'));
+		o.default = '1';
+		o.rmempty = false;
+
 		o = s.option(form.Value, 'interface', _('Device of the OAM channel'));
 		o.placeholder = 'pon';
 

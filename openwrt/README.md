@@ -157,10 +157,10 @@ The device trees are the board files of the series, `f-mdonu05a`, `f-mdonu05a-un
 | Station address | The board has none of its own. At the first boot `02_network` draws a locally administered one from the identifier of the chip, read in the fuses of the nvmem device `ca8271-efuse` and hashed, as other targets draw one from the identifier of their SD card (`macaddr_generate_from_mmc_cid`): a reset to the factory state gives the same address again. When the fuses cannot be read, it draws a random one (`macaddr_random`). The first `config_generate` writes it to `/etc/config/network`, for the `uni` device and the `lan` bridge: it then stays, across reboots and `sysupgrade` |
 | Flash | OpenWrt layout, see [Flash](#flash) |
 | Button | `SW800` on GPIO 7, polled: `KEY_RESTART`, the OpenWrt reset button (a press reboots, a press of five seconds and more resets the configuration, a press during the start enters the failsafe mode). Held at power-on it also makes the boot loader start the recovery image |
-| Watchdog | External watchdog on GPIO3, kicked by `gpio_wdt` from early boot; procd keeps `/dev/watchdog` open. The watchdog of the SoC, armed by the boot loader, is stopped at the end of the start (see [Starts counted by the boot loader](#starts-counted-by-the-boot-loader)) |
+| Watchdog | The watchdog of the SoC, `/dev/watchdog`: armed by the boot loader, kept running by its driver and fed by procd (30 seconds), it restarts the board when the system stops feeding it. The external watchdog on GPIO3, `/dev/watchdog1`, is kicked by `gpio_wdt` from early boot (see [Starts counted by the boot loader](#starts-counted-by-the-boot-loader)) |
 | Web interface | LuCI, served by `uhttpd` over HTTP on port 80; the image has no certificate generator, so no HTTPS. `uhttpd` and the SSH server listen on every address, and the default firewall zones keep them out of reach from the WAN side |
 | PON | Listening only with `f-mdonu05a-pon`; the kernel is not built to transmit. See [PON line](#pon-line) |
-| LEDs | None: the LED controller has no driver |
+| LEDs | ST LED1202, upstream `leds-st1202`. The green LED of the cage of the user port follows the link of `uni`, an LED of `/etc/config/system` (LuCI: *System*, *LED Configuration*). The LEDs of the PON cage show the state of the line, driven by the PON service: see [PON line](#pon-line) |
 
 ## Image
 
@@ -191,9 +191,9 @@ The last four blocks of the device hold the bad block table and stay outside eve
 
 ## Starts counted by the boot loader
 
-The boot loader starts the `kernel` partition under the watchdog of the SoC (60 seconds) and counts the starts in a word of the RAM; after three starts in a row that nobody confirms, it starts the `recovery` partition ([the boot loader](../u-boot/README.md#starts-that-nobody-confirms)). `/etc/init.d/bootcount`, the OpenWrt place for this (`START=99`, run once the other start scripts have run, as in the `ath79` or `mediatek` targets), confirms: it stops the watchdog of the SoC and clears the count, the latter only when the memory described to the kernel ends at `0x0fff0000`, which is the sign of a boot loader that keeps the count. The recovery image runs the same script.
+The boot loader starts the `kernel` partition under the watchdog of the SoC (60 seconds) and counts the starts in a word of the RAM; after three starts in a row that nobody confirms, it starts the `recovery` partition ([the boot loader](../u-boot/README.md#starts-that-nobody-confirms)). `/etc/init.d/bootcount`, the OpenWrt place for this (`START=99`, run once the other start scripts have run, as in the `ath79` or `mediatek` targets), confirms: it clears the count, only when the memory described to the kernel ends at `0x0fff0000`, which is the sign of a boot loader that keeps the count. The recovery image runs the same script.
 
-The kernel has no driver for the watchdog of the SoC and no interface to the count: both are written through `/dev/mem` with `devmem`, hence `CONFIG_KERNEL_DEVMEM` and the `devmem` applet of BusyBox. Without them the start is never confirmed: each power-on then costs three watchdog periods before the recovery image runs.
+The watchdog keeps running: its driver hands it to procd, which feeds it as `/dev/watchdog` for as long as the system runs. A kernel without that driver has the script stop it. The count has no kernel interface: it is written through `/dev/mem` with `devmem`, hence `CONFIG_KERNEL_DEVMEM` and the `devmem` applet of BusyBox. Without them the start is never confirmed: each power-on then costs three watchdog periods before the recovery image runs.
 
 ## Boot
 
@@ -303,7 +303,7 @@ Everything it needs is in `/etc/config/pon`, kept by `sysupgrade`. The shipped f
 
 | Section | Content |
 | --- | --- |
-| `line` | `enabled`; `transmit` (0: the daemon only listens); `interface`, the device of the OAM channel; `platform`; `wan`, the interfaces of `/etc/config/network` to bring up once the OLT has opened the user traffic; `broadcast_vlan`; `log_level`, `log_frames`; the timeouts of a session |
+| `line` | `enabled`; `transmit` (0: the daemon only listens); `interface`, the device of the OAM channel; `platform`; `wan`, the interfaces of `/etc/config/network` to bring up once the OLT has opened the user traffic; `broadcast_vlan`; `log_level`, `log_frames`; `led`, the LED of the PON cage (0: off); the timeouts of a session |
 | `identity` | The MAC address the unit registers with, the OUI and vendor word of its Local Information TLV |
 | `discovery`, `information`, `operator`, `attributes`, `policy` | The sections of the same names of [the daemon configuration](../oamd/oamd.example.toml); its tables are lists of `key=value` entries |
 
@@ -318,6 +318,8 @@ With `transmit '1'` the service runs sessions:
 5. a port that tripped stays dark until the next boot: the service says so and tries nothing more.
 
 An OLT can turn the transmitter of a unit off for good. The daemon then writes `/etc/pon/laser-hold`, on the overlay, which a restart, a loss of power and `sysupgrade` leave in place: the service runs no session while the file exists (state `held`), and the daemon refuses to arm. `/etc/init.d/pon release` removes it, and so does a return to the factory state. An order to stay off for a duration is not kept: it ends with the session, and the next one follows after the usual delay.
+
+The service drives the LEDs of the PON cage (`led '1'`, the default): green while the line carries the user traffic, red and green together (amber) while a session registers and is provisioned, or while the daemon listens or waits for its next session with a downstream signal, red when the port is locked, the transmitter held or the configuration refused, off otherwise and when the service is stopped. The colours are steady: the LED controller blinks through patterns shared by all its channels, and one LED blinking would stop the others. With `led '0'` they stay off.
 
 `/etc/init.d/pon line` shows the state of the service, of the port and of the laser watch. The log is the system log (`logread -e pon-line`, `logread -e oamd`).
 
@@ -393,8 +395,7 @@ Two things seen there. The firewall takes the device of the WAN from the configu
 
 ## What is missing
 
-- **Start confirmation without `/dev/mem`**: a driver for the watchdog of the SoC and an interface to the start count of the boot loader.
+- **Start confirmation without `/dev/mem`**: an interface to the start count of the boot loader.
 - **Serdes settings from the flash**: the network engine driver built as a module, or the settings read from a flash partition, in place of firmware files built into the kernel.
 - **Second copy of the boot loader**.
 - **PON line**: a session of several hours on a line under OpenWrt, and sustained upstream load, are not measured. The pages of the web interface are exercised outside LuCI, with a stub of its API, and their data channel on the board; the traffic the hardware routes is not counted on the *Status* page. No OLT has sent the order that turns the transmitter off: the hold file is exercised by the tests of the daemon and by hand, and the unit of the duration of a timed order is not known. The station address presented on the PON is still a property of the device tree, beside the one of `/etc/config/pon`, which must match it.
-- **LEDs**: the LED controller on channel 2 of the multiplexer has no driver.

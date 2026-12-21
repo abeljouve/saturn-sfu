@@ -1,7 +1,7 @@
 From 8799d7640aabd1ce3f9bdc30367348c16fd0d6f3 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Mon, 21 Dec 2026 15:03:05 +0000
-Subject: [PATCH 80/85] net: ethernet: cortina: tell a flow of the PON by its
+Subject: [PATCH 80/89] net: ethernet: cortina: tell a flow of the PON by its
  port
 
 The key of a flow that comes in through the front port holds that port,

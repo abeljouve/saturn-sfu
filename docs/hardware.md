@@ -31,7 +31,7 @@ Behind the U700 multiplexer. The LED controller is **measured**: address `0x59` 
 | --- | --- | --- |
 | 0 | `0x50`, `0x51` | PON module EEPROM, identification and diagnostics |
 | 1 | `0x50`, `0x51` | User port module EEPROM |
-| 2 | `0x59` | LED controller: user port red and green, PON red and green, an RJ45 green channel. A second address, `0x5c`, answers on the same channel |
+| 2 | `0x59` | LED controller, ST LED1202: user port red and green, PON red and green, an RJ45 green channel. A second address, `0x5c`, answers on the same channel |
 | 3 | | Nothing answers |
 
 The machine-readable list is [`regs/boards/f-mdonu05a.json`](../regs/boards/f-mdonu05a.json).
@@ -99,6 +99,7 @@ Physical order: `TP74`, `TP71`, `TP72`, `TP69`, `TP70`, `TP73`. The two outer pa
 - Pin 1 of U500 is the manual reset input (`/MR`), the pin next to the silkscreen triangle. Tying it to ground keeps the SoC in reset for as long as the link stays in place; the neighbouring pin 2 is the 3.3 V supply. **Measured**
 - The vendor device tree connects GPIO3 to the watchdog input as a toggled GPIO watchdog with a 100 ms margin, driven by Linux from early boot and impossible to stop.
 - Nothing toggles GPIO3 before Linux: BL2 selects the GPIO function for the pin and leaves it an input (output latch high), U-Boot never touches it (**static**). The unmodified board boots through BL1, BL2 and U-Boot to the login prompt without any reset. **Inferred:** the watchdog is inactive while its input floats, as the SGM706 family allows. **Measured:** a kernel that toggles GPIO3 as the vendor one does, then freezes with the pin still an output, is not reset within four minutes; whether the watchdog output of U500 reaches its reset input, and whether GPIO3 reaches its watchdog input, is not determined. Until it is, a kernel that drives GPIO3 must keep toggling it.
+- The peripheral watchdog of the SoC (`0x1222401c`) resets the whole chip when it expires, with the scope set in the configuration word of the SoC control block (`0x1c100048`, bits 4, 6, 7 and 8), and the board boots again. **Measured**
 
 ## Reading the flash
 

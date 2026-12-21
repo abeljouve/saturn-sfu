@@ -1,0 +1,100 @@
+From 69b454951ae5438efa399fddce83a7850e788379 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Mon, 21 Dec 2026 18:49:34 +0000
+Subject: [PATCH 89/89] MIPS: dts: cortina: add the LEDs of the F-MDONU05A
+
+The two cages of the F-MDONU05A each have a red and a green LED, driven
+by an ST LED1202 behind the I2C multiplexer. Describe the controller and
+its four LEDs, with a limit on each that gives the average current of
+the vendor settings, and enable its driver, the LED class and the timer
+and netdev triggers in the defconfig.
+---
+ arch/mips/boot/dts/cortina/f-mdonu05a.dtsi | 46 +++++++++++++++++++++-
+ arch/mips/configs/cortina_saturn_defconfig |  6 +++
+ 2 files changed, 51 insertions(+), 1 deletion(-)
+
+diff --git a/arch/mips/boot/dts/cortina/f-mdonu05a.dtsi b/arch/mips/boot/dts/cortina/f-mdonu05a.dtsi
+index ec8fc1cef..b6abfded3 100644
+--- a/arch/mips/boot/dts/cortina/f-mdonu05a.dtsi
++++ b/arch/mips/boot/dts/cortina/f-mdonu05a.dtsi
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/leds/common.h>
+ #include "ca8271a.dtsi"
+ 
+ / {
+@@ -185,11 +186,54 @@ i2c_uni: i2c@1 {
+ 			#size-cells = <0>;
+ 		};
+ 
+-		/* LED controller at 0x59, no driver */
++		/*
++		 * LED controller: an ST LED1202 at 0x59, which also answers at
++		 * 0x5c, its global address. Two red and green LEDs, one for
++		 * each cage; channel 4 drives a green LED of a variant of the
++		 * board with an RJ45 connector, absent here. The brightness is
++		 * the current of the channel, about 78 uA a step, at full duty
++		 * cycle: the limits give the average current of the vendor
++		 * settings, about 3 mA in red and 5 mA in green.
++		 */
+ 		i2c@2 {
+ 			reg = <2>;
+ 			#address-cells = <1>;
+ 			#size-cells = <0>;
++
++			led-controller@59 {
++				compatible = "st,led1202";
++				reg = <0x59>;
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				led@0 {
++					reg = <0>;
++					color = <LED_COLOR_ID_RED>;
++					max-brightness = <40>;
++					function = LED_FUNCTION_LAN;
++				};
++
++				led@1 {
++					reg = <1>;
++					color = <LED_COLOR_ID_GREEN>;
++					max-brightness = <67>;
++					function = LED_FUNCTION_LAN;
++				};
++
++				led@2 {
++					reg = <2>;
++					color = <LED_COLOR_ID_RED>;
++					max-brightness = <40>;
++					function = LED_FUNCTION_WAN;
++				};
++
++				led@3 {
++					reg = <3>;
++					color = <LED_COLOR_ID_GREEN>;
++					max-brightness = <67>;
++					function = LED_FUNCTION_WAN;
++				};
++			};
+ 		};
+ 	};
+ };
+diff --git a/arch/mips/configs/cortina_saturn_defconfig b/arch/mips/configs/cortina_saturn_defconfig
+index 3712c4c96..2307c7cc4 100644
+--- a/arch/mips/configs/cortina_saturn_defconfig
++++ b/arch/mips/configs/cortina_saturn_defconfig
+@@ -56,6 +56,12 @@ CONFIG_WATCHDOG_NOWAYOUT=y
+ CONFIG_GPIO_WATCHDOG=y
+ CONFIG_GPIO_WATCHDOG_ARCH_INITCALL=y
+ CONFIG_SATURN_WATCHDOG=y
++CONFIG_NEW_LEDS=y
++CONFIG_LEDS_CLASS=y
++CONFIG_LEDS_ST1202=y
++CONFIG_LEDS_TRIGGERS=y
++CONFIG_LEDS_TRIGGER_TIMER=y
++CONFIG_LEDS_TRIGGER_NETDEV=y
+ # CONFIG_USB_SUPPORT is not set
+ # CONFIG_VGA_CONSOLE is not set
+ CONFIG_TMPFS=y

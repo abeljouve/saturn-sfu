@@ -1,7 +1,7 @@
 From 05626a3f73c37001d9415095963acd595349ac68 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Mon, 21 Dec 2026 17:28:28 +0000
-Subject: [PATCH 82/85] rust: add a hardware monitoring device with one
+Subject: [PATCH 82/89] rust: add a hardware monitoring device with one
  temperature
 
 A driver for a chip that measures one temperature gives a sensor, whose

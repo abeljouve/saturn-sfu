@@ -7,18 +7,21 @@ START=99
 # watchdog of the SoC and counts the starts in a word of the last 64 KiB of
 # the RAM; past three starts in a row that nobody confirms it starts the
 # recovery image instead. Reaching the end of the boot is the confirmation:
-# stop the watchdog, then clear the count. The boot loader keeps those 64 KiB
-# out of the memory it describes to the kernel: without that sign the word
-# belongs to the kernel and is left alone.
+# clear the count. The boot loader keeps those 64 KiB out of the memory it
+# describes to the kernel: without that sign the word belongs to the kernel
+# and is left alone.
 #
-# The kernel has no driver for the watchdog of the SoC and no interface to
-# the count, so both are written through /dev/mem.
+# The watchdog itself is the one procd feeds, through the driver of the SoC
+# watchdog. Only a kernel without that driver has to stop it by hand. The
+# count has no kernel interface: it is written through /dev/mem.
 saturn_confirm_boot() {
 	local reg
 
-	if ! devmem 0x1222401c 32 0; then
-		echo "bootcount: cannot stop the watchdog of the SoC" > /dev/kmsg
-		return 1
+	if [ ! -e /sys/bus/platform/drivers/saturn_wdt/1222401c.watchdog ]; then
+		if ! devmem 0x1222401c 32 0; then
+			echo "bootcount: cannot stop the watchdog of the SoC" > /dev/kmsg
+			return 1
+		fi
 	fi
 
 	reg=$(hexdump -v -e '1/1 "%02x"' /proc/device-tree/memory@0/reg 2>/dev/null)

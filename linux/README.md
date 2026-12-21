@@ -96,6 +96,9 @@ Apply `patches/*.patch` in order onto Linux 7.4, the `v7.4` tag of mainline (`gi
 | Die temperature of the SoC | The Rust driver of the SoC control block starts its temperature sensor and registers the monitoring device |
 | Rust: read-only nvmem | A read-only nvmem device, readable by root only, for a driver that gives words of four bytes |
 | Fuses of the SoC | The Rust driver of the SoC control block shows the fuse bank of the block as the nvmem device `ca8271-efuse`, and only ever writes a read command to its controller |
+| Rust: watchdog | A watchdog device registered with the watchdog core, which can take over a watchdog that already runs |
+| Watchdog of the SoC | `saturn_wdt`, in Rust: the peripheral watchdog of the SoC, with the scope of its reset; it keeps a watchdog that the boot loader started running, under its own timeout |
+| LEDs of the board | The ST LED1202 behind the multiplexer and its four LEDs, for the upstream `leds-st1202` driver, each limited to the average current of the vendor settings; the LED class and the timer and netdev triggers in the defconfig |
 
 ## Build
 
@@ -159,9 +162,11 @@ The flash controller driver sends single, dual and quad accesses. Data lines 2 a
 
 **PON port.** The 10G-EPON MAC is brought up as a receiver. Its transmitter is gated at several independent levels and the driver contains no code that opens a gate unless it is built for it. Built to transmit and driven by the OAM daemon, the port registers with an OLT, is provisioned by it and carries user traffic, through the CPU or routed in hardware by the layer-3 engine between the user port and the PON. See [PON port](#pon-port) below.
 
-**I2C.** One bus with a PCA9544 multiplexer: channel 0 carries the EEPROM of the PON optical module, channel 1 the SFP+ cage of the user port, channel 2 an LED controller without driver.
+**I2C.** One bus with a PCA9544 multiplexer: channel 0 carries the EEPROM of the PON optical module, channel 1 the SFP+ cage of the user port, channel 2 the LED controller, an ST LED1202, driven by the upstream `leds-st1202`: `red:lan` and `green:lan` on the cage of the user port, `red:wan` and `green:wan` on the PON cage. Its brightness is the current of the channel at full duty cycle; `max-brightness` in the device tree caps each LED at the average current the vendor settings give (a third of the duty cycle at 120 and 200 steps).
 
 **Watchdog.** The external watchdog is kicked through GPIO 3 by `gpio_wdt`, from an early initcall and without waiting for user space. The pin controller and the GPIO controller are registered before the devices of the device tree are created, so the line is handed to the GPIO controller and toggled as soon as the watchdog device exists.
+
+The watchdog of the SoC is the one that resets the board, and `/dev/watchdog` (alias `watchdog0`; the external one is `watchdog1`). The boot loader may start the kernel with it running: `saturn_wdt` then keeps it running, at 30 seconds, and the watchdog core feeds it until user space opens the device. Measured on the board: with user space feeding it and then told to stop, the board restarts by itself 34 seconds later and comes back with the watchdog running again.
 
 **MDIO.** The built-in PHY is reached through a register window; other addresses go through the MDIO master, whose clock prescaler the driver sets as a field (MDC at 1.5 MHz from the 125 MHz peripheral clock).
 

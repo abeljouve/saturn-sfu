@@ -52,7 +52,7 @@ Done in [`linux/`](../linux/README.md), on the R3000 code path of mainline: a `C
 | UART | Written | Two Cortina UART drivers under review, none merged | `serial_cortina` (same 12-register layout) | Listed |
 | GPIO | Written | None; `gpio-mmio` covers direction and data | `cortina_gpio` | |
 | I2C | Written | None | `i2c-cortina` | Listed |
-| Watchdog | `gpio_wdt` for the external one | `gpio_wdt` | `cortina_wdt` | Listed |
+| Watchdog | Written, in Rust, for the one of the SoC; `gpio_wdt` for the external one | `gpio_wdt` | `cortina_wdt` | Listed |
 | Serial NAND controller | Written (spi-mem) | None | `ca_sflash` | Listed, as an spi-mem driver |
 | Interrupt aggregators | Written | None; a generic chip fits (status, mask) | | Listed |
 | Lexra vectored interrupts | Written | None | | Listed |

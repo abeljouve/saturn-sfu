@@ -1,7 +1,7 @@
 From 52d979e6242d02b1132d25a23c39c0d9f9603826 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Wed, 16 Dec 2026 02:40:11 +0100
-Subject: [PATCH 25/85] rust: add an output GPIO line and a reboot notifier
+Subject: [PATCH 25/89] rust: add an output GPIO line and a reboot notifier
 
 Two small abstractions for drivers that must keep a piece of hardware in a
 known state.

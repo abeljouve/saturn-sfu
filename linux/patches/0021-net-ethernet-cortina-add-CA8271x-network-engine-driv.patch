@@ -1,7 +1,7 @@
 From 0d31acd5b328de167f3135908ce6f28a2579e615 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Wed, 16 Dec 2026 02:40:10 +0100
-Subject: [PATCH 21/85] net: ethernet: cortina: add CA8271x network engine
+Subject: [PATCH 21/89] net: ethernet: cortina: add CA8271x network engine
  driver
 
 The 10G ports of the Cortina Access CA8271x only exchange frames with the CPU

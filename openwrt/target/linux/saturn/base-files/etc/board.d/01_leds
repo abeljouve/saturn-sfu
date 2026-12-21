@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+. /lib/functions/leds.sh
+. /lib/functions/uci-defaults.sh
+
+board_config_update
+
+case "$(board_name)" in
+freebox,f-mdonu05a)
+	# The green LED of the cage of the user port follows its link. The
+	# LEDs of the PON cage show the state of the line: the PON service
+	# drives them (pon.line.led).
+	ucidef_set_led_netdev "uni" "User port" "green:lan" "uni" "link"
+	;;
+esac
+
+board_config_flush
+
+exit 0

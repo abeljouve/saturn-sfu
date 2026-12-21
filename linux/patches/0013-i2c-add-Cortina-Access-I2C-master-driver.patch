@@ -1,7 +1,7 @@
 From 3fd2a3a997246098435ddeb86072d79ae0a1dbbe Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Wed, 16 Dec 2026 02:40:08 +0100
-Subject: [PATCH 13/85] i2c: add Cortina Access I2C master driver
+Subject: [PATCH 13/89] i2c: add Cortina Access I2C master driver
 
 Add a driver for the I2C master of the Cortina Access CA8271x, a byte-at-a-time
 controller polled for completion. Zero-length transfers are not supported.

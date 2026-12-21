@@ -80,6 +80,47 @@ say() {
 
 state() {
 	echo "$1 $(now) $2" > "$STATE"
+	led "$1"
+}
+
+# --- The LED of the PON cage -----------------------------------------------
+# A red and a green LED: green when the line carries the user traffic, both
+# (amber) while a session registers, or while the daemon listens or waits
+# with a signal, red when the line is locked, held or refused, off otherwise.
+# Steady colours only: the controller blinks through patterns that are
+# global to the chip, and one LED blinking would stop the others.
+LED_RED=/sys/class/leds/red:wan
+LED_GREEN=/sys/class/leds/green:wan
+
+led_one() {
+	[ -d "$1" ] || return 0
+	echo none > "$1/trigger" 2> /dev/null
+	if [ "$2" = 1 ]; then
+		cat "$1/max_brightness" > "$1/brightness" 2> /dev/null
+	else
+		echo 0 > "$1/brightness" 2> /dev/null
+	fi
+}
+
+led_set() {
+	led_one "$LED_RED" "$1"
+	led_one "$LED_GREEN" "$2"
+}
+
+led() {
+	if [ "$LED" != 1 ]; then
+		led_set 0 0
+		return 0
+	fi
+	case "$1" in
+	service) led_set 0 1 ;;
+	registering | provisioning) led_set 1 1 ;;
+	tripped | held | refused) led_set 1 0 ;;
+	listening | backoff)
+		if port_link; then led_set 1 1; else led_set 0 0; fi
+		;;
+	*) led_set 0 0 ;;
+	esac
 }
 
 # An event of the line, for the history.
@@ -101,6 +142,7 @@ pause() {
 load() {
 	config_load pon
 	config_get_bool TRANSMIT line transmit 0
+	config_get_bool LED line led 1
 	config_get IFACE line interface pon
 	config_get WAN_IFACES line wan
 	config_get BC_VLAN line broadcast_vlan
@@ -536,6 +578,7 @@ listen() {
 	while :; do
 		links_up
 		start_oamd ""
+		read_port
 		state listening
 		while kill -0 "$OAMD_PID" 2> /dev/null; do
 			pause 5

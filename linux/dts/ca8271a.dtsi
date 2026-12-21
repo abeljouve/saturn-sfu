@@ -225,6 +225,16 @@
 			};
 		};
 
+		/*
+		 * Peripheral watchdog. The second range is the word of the SoC
+		 * control block that gives a watchdog reset its scope.
+		 */
+		wdt: watchdog@1222401c {
+			compatible = "cortina,ca8271a-wdt";
+			reg = <0x1222401c 0x24>, <0x1c100048 0x4>;
+			clocks = <&peri_clk>;
+		};
+
 		gpio: gpio@12224280 {
 			compatible = "cortina,ca8271a-gpio";
 			reg = <0x12224280 0x90>;

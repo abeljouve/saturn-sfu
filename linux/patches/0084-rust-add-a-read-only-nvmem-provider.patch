@@ -1,7 +1,7 @@
 From 54fa5f4275c61b65ccceffc5e0a1025ce6ee067f Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Mon, 21 Dec 2026 18:04:51 +0000
-Subject: [PATCH 84/85] rust: add a read-only nvmem provider
+Subject: [PATCH 84/89] rust: add a read-only nvmem provider
 
 Add the smallest abstraction a driver needs to show a read-only memory
 through the nvmem core: a trait that reads words of four bytes, and a

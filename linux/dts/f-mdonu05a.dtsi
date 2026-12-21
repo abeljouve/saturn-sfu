@@ -18,6 +18,7 @@
  */
 
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/leds/common.h>
 #include "ca8271a.dtsi"
 
 / {
@@ -26,6 +27,9 @@
 
 	aliases {
 		serial0 = &uart0;
+		/* The watchdog of the SoC is the one user space feeds. */
+		watchdog0 = &wdt;
+		watchdog1 = &ext_wdt;
 	};
 
 	chosen {
@@ -38,7 +42,7 @@
 		reg = <0x00000000 0x10000000>;	/* 256 MiB */
 	};
 
-	watchdog {
+	ext_wdt: watchdog {
 		compatible = "linux,wdt-gpio";
 		pinctrl-names = "default";
 		pinctrl-0 = <&wdt_pins>;
@@ -182,11 +186,54 @@
 			#size-cells = <0>;
 		};
 
-		/* LED controller at 0x59, no driver */
+		/*
+		 * LED controller: an ST LED1202 at 0x59, which also answers at
+		 * 0x5c, its global address. Two red and green LEDs, one for
+		 * each cage; channel 4 drives a green LED of a variant of the
+		 * board with an RJ45 connector, absent here. The brightness is
+		 * the current of the channel, about 78 uA a step, at full duty
+		 * cycle: the limits give the average current of the vendor
+		 * settings, about 3 mA in red and 5 mA in green.
+		 */
 		i2c@2 {
 			reg = <2>;
 			#address-cells = <1>;
 			#size-cells = <0>;
+
+			led-controller@59 {
+				compatible = "st,led1202";
+				reg = <0x59>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@0 {
+					reg = <0>;
+					color = <LED_COLOR_ID_RED>;
+					max-brightness = <40>;
+					function = LED_FUNCTION_LAN;
+				};
+
+				led@1 {
+					reg = <1>;
+					color = <LED_COLOR_ID_GREEN>;
+					max-brightness = <67>;
+					function = LED_FUNCTION_LAN;
+				};
+
+				led@2 {
+					reg = <2>;
+					color = <LED_COLOR_ID_RED>;
+					max-brightness = <40>;
+					function = LED_FUNCTION_WAN;
+				};
+
+				led@3 {
+					reg = <3>;
+					color = <LED_COLOR_ID_GREEN>;
+					max-brightness = <67>;
+					function = LED_FUNCTION_WAN;
+				};
+			};
 		};
 	};
 };

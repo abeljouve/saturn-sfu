@@ -1,0 +1,58 @@
+From a3ba89b227609c4657852459ce424d1d8615095c Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Mon, 21 Dec 2026 18:38:54 +0000
+Subject: [PATCH 88/89] MIPS: dts: cortina: add the watchdog of the Saturn SoC
+
+Describe the peripheral watchdog of the CA8271A, with the word of the
+SoC control block that gives its reset a scope. On the F-MDONU05A, make
+it watchdog0, so that /dev/watchdog is the watchdog that resets the chip,
+and keep the external watchdog, fed by the kernel, as watchdog1.
+---
+ arch/mips/boot/dts/cortina/ca8271a.dtsi    | 10 ++++++++++
+ arch/mips/boot/dts/cortina/f-mdonu05a.dtsi |  5 ++++-
+ 2 files changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/arch/mips/boot/dts/cortina/ca8271a.dtsi b/arch/mips/boot/dts/cortina/ca8271a.dtsi
+index 3af989bed..1ceb8c5a0 100644
+--- a/arch/mips/boot/dts/cortina/ca8271a.dtsi
++++ b/arch/mips/boot/dts/cortina/ca8271a.dtsi
+@@ -225,6 +225,16 @@ ethernet-ports {
+ 			};
+ 		};
+ 
++		/*
++		 * Peripheral watchdog. The second range is the word of the SoC
++		 * control block that gives a watchdog reset its scope.
++		 */
++		wdt: watchdog@1222401c {
++			compatible = "cortina,ca8271a-wdt";
++			reg = <0x1222401c 0x24>, <0x1c100048 0x4>;
++			clocks = <&peri_clk>;
++		};
++
+ 		gpio: gpio@12224280 {
+ 			compatible = "cortina,ca8271a-gpio";
+ 			reg = <0x12224280 0x90>;
+diff --git a/arch/mips/boot/dts/cortina/f-mdonu05a.dtsi b/arch/mips/boot/dts/cortina/f-mdonu05a.dtsi
+index b7634fda8..ec8fc1cef 100644
+--- a/arch/mips/boot/dts/cortina/f-mdonu05a.dtsi
++++ b/arch/mips/boot/dts/cortina/f-mdonu05a.dtsi
+@@ -26,6 +26,9 @@ / {
+ 
+ 	aliases {
+ 		serial0 = &uart0;
++		/* The watchdog of the SoC is the one user space feeds. */
++		watchdog0 = &wdt;
++		watchdog1 = &ext_wdt;
+ 	};
+ 
+ 	chosen {
+@@ -38,7 +41,7 @@ memory@0 {
+ 		reg = <0x00000000 0x10000000>;	/* 256 MiB */
+ 	};
+ 
+-	watchdog {
++	ext_wdt: watchdog {
+ 		compatible = "linux,wdt-gpio";
+ 		pinctrl-names = "default";
+ 		pinctrl-0 = <&wdt_pins>;
