@@ -137,10 +137,54 @@ Nothing is written to the flash. The initramfs system does not confirm its start
 
 Started this way on the board, the system reaches the OpenWrt shell with no driver error in the kernel log: the layer-3 engine is ready, `uni` joins `br-lan` and links at 10GBASE-R over a passive cable once the serdes settings are in the image, procd feeds the watchdog, and the DHCP, DNS and SSH services and the firewall run. A host on the user port pings the unit without a loss, 1472-byte packets included, and a 100 MiB HTTP download that ends on the unit arrives intact at 129 Mbit/s.
 
+## Router
+
+The unit routes with the stock OpenWrt configuration files alone: netifd for the VLANs, the prefix and the tunnel, firewall4 for the filter, the NAT and the flow table. With `flow_offloading_hw` firewall4 builds its flow table with `flags offload` on `uni`, and the network engine driver takes the flows in the layer-3 engine.
+
+An IPv4 address of one's own carried through an IPv4-in-IPv6 tunnel, with the NAT done by the unit, is the `map` protocol in its `lw4o6` mode. The `dslite` protocol does not fit: it creates the same tunnel but adds a firewall rule that exempts it from NAT. The image needs the packages `map`, `kmod-ip6-tunnel` and `kmod-nft-offload`.
+
+`/etc/config/network`, here with a WAN on VLAN 836 and a LAN on VLAN 101 of the user port, documentation addresses, and the prefix a DHCPv6 client would be delegated written as a static one:
+
+```
+config interface 'wan6'
+	option device 'uni.836'
+	option proto 'static'
+	option ip6addr '2001:db8:836::2/64'
+	option ip6gw '2001:db8:836::1'
+	option ip6prefix '2001:db8:1000::/56'
+
+config interface 'lan'
+	option device 'uni.101'
+	option proto 'static'
+	option ipaddr '192.168.101.1/24'
+	option ip6assign '64'
+	option ip6hint '1'
+
+config interface 'wan'
+	option proto 'map'
+	option maptype 'lw4o6'
+	option tunlink 'wan6'
+	option peeraddr '2001:db8:ffff::1'
+	option ip6prefix '2001:db8:836::2'
+	option ip6prefixlen '128'
+	option ipaddr '203.0.113.10'
+	option ip4prefixlen '32'
+	option psidlen '0'
+	option offset '0'
+	option mtu '1460'
+	option encaplimit 'ignore'
+```
+
+In `/etc/config/firewall`, the default zones, plus `option flow_offloading '1'` and `option flow_offloading_hw '1'` in the defaults; in `/etc/config/dhcp`, `option ra 'server'` and `option dhcpv6 'server'` for the LAN. The `map` protocol adds the source NAT to the IPv4 address itself.
+
+Measured on the board this way, with a host on each VLAN of the user port: IPv6 routed at 6.6 Gbit/s of TCP each way, IPv4 through the NAT and the tunnel at 6.6 Gbit/s up and 6.5 Gbit/s down, with no frame dropped by the engine; a 1432-byte ping fills the tunnel; the LAN host takes its address from the router advertisements.
+
+The `map` package depends on `kmod-nat46`, which only its MAP-T mode uses, and that out-of-tree module cannot be packaged while the kernel is a release candidate: its package version is not one the package manager accepts. Until the series is on a released kernel, `map` is built with that dependency removed.
+
 ## What is missing
 
 - **Flash installation**: partitions for a kernel and an UBI root file system, `sysupgrade`, confirmation of the start without `devmem` (a driver for the watchdog of the SoC), and the second copy of the boot loader.
-- **Router**: WAN on a VLAN of `pon`, DHCPv6 with prefix delegation, the IPv4-in-IPv6 tunnel, flow table offload to the layer-3 engine, a stable station address for `uni`.
+- **Router on a line**: the WAN on a VLAN of `pon` with DHCPv6 and prefix delegation in place of the static addresses above, the multicast of the operator handed from `pon-bc` to `pon`, a stable station address for `uni`.
 - **PON**: a kernel built to transmit, the OAM daemon as a package, the laser watch and the switches checked under OpenWrt.
 - **Rust packages**: OpenWrt selects the `mipsel-unknown-linux-musl` Rust target, a MIPS32r2 one; user space Rust needs the Taroko CPU settings first.
 - **LEDs**: the LED controller on channel 2 of the multiplexer has no driver.
