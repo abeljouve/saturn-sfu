@@ -50,6 +50,8 @@ The roles of the GPIO lines of bank 0 come from the vendor device tree and init 
 | 10, 12, 13 | PON module power, presence, loss of signal | Output, input, input |
 | 11 | Named `watchDog_enable` by the vendor software; effect on this board not determined | Output |
 
+GPIO 1 reads high while the supply holds and goes low when it fails. **Measured** with the 19 V input switched off at the bench supply, the input register of bank 0 read in a loop about every 14 ms and printed on the console: the line was low in the last sample the board printed, and the board printed nothing after it. The time left between the fall of the line and the loss of the console is therefore of the order of 15 ms or less on this bench: enough for an interrupt handler to queue a frame, not for user space to react.
+
 No pull resistor is configured by software on GPIO6 and GPIO7. GPIO7 is the push button `SW800`, pulled up on the board (10 kΩ to 3.3 V) and grounded while the button is held: the line reads 0 at the boot loader prompt with the button held and 1 with it released. The pin of GPIO6 on the board is not determined.
 
 No GPIO drives the TX_DISABLE pin of the PON module, and the loss of signal and transmit fault pins of the user port module are not wired to GPIOs either (**static**: vendor device tree and scripts). How the laser of the PON module is held off is described in [pon.md](pon.md#laser-and-safety-on-a-shared-pon).
