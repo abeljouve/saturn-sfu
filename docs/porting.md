@@ -88,4 +88,5 @@ The second core is not needed: the vendor firmware does not start it on this boa
 - The list of assumptions of the kernel of [`linux/`](../linux/README.md#status) that the board has not answered yet.
 - An optical module in the cage of the user port.
 - The optical silence measurement; the classification rules of the OLT applied in hardware.
+- A CPU path without copies. The network engine driver copies each frame once each way; handing the receive buffers to the stack and transmitting from the buffer of the stack would bring large frames close to the per-packet ceiling of the path (not measured). The checksum and segmentation offload of the transmit DMA are not used.
 - OpenWrt with the network engine and the OAM daemon, then a boot chain without the vendor bootloaders where the OTP allows it.
