@@ -232,11 +232,45 @@
       "parent": "global",
       "compatible": ["cortina,cortina-efuse"],
       "phys": "0x1c100190", "kseg1": "0xbc100190", "bus": "0x44100190", "size": "0x14",
-      "confidence": "observed", "sources": ["vendor-device-tree"],
-      "registers": [],
+      "confidence": "confirmed", "sources": ["vendor-device-tree", "vendor-kernel", "published-vendor-header"],
+      "registers": [
+        {
+          "offset": "0x0", "name": "FUSE_CONTROL", "width": 32, "access": "RW",
+          "description": "Command of the controller. 0 at reset and when idle.",
+          "fields": [
+            {"name": "FUSE_GROUP_NUMBER", "hi": 4, "lo": 0, "description": "Group of 32 fuses to read or program, 0 to 31."},
+            {"name": "FUSE_NUMBER", "hi": 9, "lo": 5, "description": "Fuse of the group to program."},
+            {"name": "FUSE_MR", "hi": 10, "lo": 10, "description": "Role not known; the vendor kernel leaves it at 0."},
+            {"name": "FUSE_DO_PROGRAM", "hi": 11, "lo": 11, "description": "Programs fuse FUSE_NUMBER of the group, for good. Nothing else guards it: no lock register, and the programming timings hold usable values from reset."},
+            {"name": "FUSE_DO_READ", "hi": 12, "lo": 12, "description": "Reads the group into FUSE_VALUE."}
+          ]
+        },
+        {
+          "offset": "0x4", "name": "FUSE_RESULT", "width": 32, "access": "R",
+          "fields": [{"name": "FUSE_DONE", "hi": 0, "lo": 0, "description": "The command has completed."}]
+        },
+        {
+          "offset": "0x8", "name": "FUSE_VALUE", "width": 32, "access": "R",
+          "description": "The group read by the last command. Before any read it holds no defined value: it differs from one power-on to the next on the reference board."
+        },
+        {
+          "offset": "0xc", "name": "FUSE_PGM_TIMING", "width": 32, "access": "RW",
+          "description": "Timings of a programming pulse, in controller clocks. 0x0aa65889 at reset, so programming needs no setup.",
+          "fields": [
+            {"name": "THP_CS", "hi": 2, "lo": 0}, {"name": "THP_PD_PS", "hi": 5, "lo": 3}, {"name": "THP_PS", "hi": 8, "lo": 6},
+            {"name": "TPGM", "hi": 17, "lo": 9}, {"name": "TSUP_CS", "hi": 20, "lo": 18}, {"name": "TSUP_PD_PS", "hi": 25, "lo": 21},
+            {"name": "TSUP_PS_CS", "hi": 28, "lo": 26}
+          ]
+        },
+        {
+          "offset": "0x10", "name": "FUSE_READ_TIMING", "width": 32, "access": "RW",
+          "description": "Timings of a read, in controller clocks. 0x002a4cd1 at reset."
+        }
+      ],
       "notes": [
-        "Register layout not described yet.",
-        "The vendor device tree declares 32 groups with redundancy, and these logical cells (byte offset, size): uuid 0x0 (4), hvsid 0x4 (4), param 0xc (4), patch 0x10 (16), calib 0x20 (32). The network engine driver consumes param and calib.",
+        "A read of group g: write FUSE_DO_READ | g to FUSE_CONTROL (0x1000 to 0x101f), wait for FUSE_DONE, read FUSE_VALUE, write 0 to FUSE_CONTROL. The vendor kernel reads this way at every boot and has no programming path. Any value with bit 11 set burns a fuse.",
+        "The vendor device tree declares 32 groups with redundancy: group i + 16 duplicates group i, and a word is the OR of the two. Logical cells (byte offset, size): uuid 0x0 (4), hvsid 0x4 (4), param 0xc (4), patch 0x10 (16), calib 0x20 (32). The vendor headers give param, patch and calib as settings and calibration of the integrated gigabit PHY; uuid is a unique identifier of the chip. The network engine driver consumes param and calib.",
+        "On the reference board, under the kernel of this repository, nothing accesses the block: FUSE_CONTROL and FUSE_RESULT read 0 and both timing registers hold their reset values. Its content has not been read.",
         "The boot firmware reads a boot image index from the OTP; the access path is not described.",
         "The boot ROM reports an OTP clock of 62 MHz."
       ]
