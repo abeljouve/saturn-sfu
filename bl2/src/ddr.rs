@@ -66,6 +66,7 @@ const PAD_BUS_0: u32 = PHY + 0x2fc;
 const PAD_BUS_1: u32 = PHY + 0x300;
 const DPI_CTRL_0: u32 = PHY + 0x318;
 const DPI_CTRL_1: u32 = PHY + 0x31c;
+const DPI_CTRL_2: u32 = PHY + 0x46c;
 const PAD_RZCTRL_STATUS: u32 = PHY + 0x388;
 const VALID_WIN_PH: u32 = PHY + 0x390;
 const VALID_WIN_DET: u32 = PHY + 0x39c;
@@ -153,7 +154,30 @@ fn poll(a: u32, mask: u32, want: u32, step_us: u32, limit_us: u32) -> Result<u32
 }
 
 fn wait(a: u32, mask: u32, want: u32, what: &'static str) -> Result<u32, &'static str> {
-    poll(a, mask, want, 0, 100_000).map_err(|_| what)
+    poll(a, mask, want, 0, 100_000).map_err(|_| {
+        println!(
+            "DDR: {} timeout, register {:#010x} = {:#010x} (mask {:#x}, waiting for {:#x})",
+            what,
+            a & 0x1fff_ffff,
+            read32(a),
+            mask,
+            want
+        );
+        what
+    })
+}
+
+/// Controller registers that tell where the DDR setup stands.
+fn dump_controller() {
+    println!(
+        "DDR: CCR {:#010x} CSR {:#010x} BCR {:#010x} BST {:#010x} DRR {:#010x} PHY_STAT {:#010x}",
+        read32(PCTL_CCR),
+        read32(PCTL_CSR),
+        read32(PCTL_BCR),
+        read32(PCTL_BST),
+        read32(PCTL_DRR),
+        read32(PHY_STAT)
+    );
 }
 
 /// GPIO3 high, as the vendor stage does under "Reduce Power for SFU".
@@ -200,18 +224,21 @@ fn pll_crt() -> Result<(), &'static str> {
     write32(PLL_PI1, PI1_TRAINED);
     udelay(1);
     write32(PLL_CTL4, 0x1010_015f);
-    rmw(DCC_CMD, 0x1000_0000, 0);
-    write32(DCC_CS, 0);
-    write32(DCC_CMD, 0);
+    // Duty cycle correction: every DCC register takes the reset value of
+    // DCC_CMD with bit 28 cleared (0x03052800 on this board), not zero.
+    let dcc = read32(DCC_CMD) & !0x1000_0000;
+    write32(DCC_CMD, dcc);
+    write32(DCC_CS, dcc);
+    write32(DCC_CMD, dcc);
     let mut a = DCC_FIRST;
     while a <= DCC_LAST {
-        write32(a, 0);
+        write32(a, dcc);
         a += 4;
     }
     write32(CRT_CTL, 0x41c0_0021);
     write32(AFIFO_STR_0, 0x2222_2222);
     rmw(TX_FIFO_RST, 0, 0x6);
-    write32(TX_FIFO_RST, 0xf);
+    rmw(TX_FIFO_RST, 0, 0xf);
     rmw(SSC3, 0, 1 << 26);
     write32(SSC3, 0x0028_1d1c);
     udelay(1);
@@ -348,9 +375,17 @@ fn bist_setup() -> Result<(), &'static str> {
     for (i, w) in [0xffff_ff0b, 0x1f, 0xffff_ff0a, 0x1f].iter().enumerate() {
         bist_mem_write(4 * i as u32, *w)?;
     }
+    bist_pattern(&PATTERN_A)?;
     write32(READ_CTRL_0_0, READ_CTRL_0_TRAINED);
     write32(READ_CTRL_0_1, READ_CTRL_0_TRAINED);
     write32(READ_CTRL_1, 2);
+    // A first run, as the vendor stage does before it sets these bits; its
+    // result only tells whether the BIST engine answers.
+    if !bist()? {
+        println!("DDR: first BIST failed, BST {:#010x}", read32(PCTL_BST));
+        dump_controller();
+        after_failure();
+    }
     rmw(PCTL_BCR, 0, 0x7000);
     Ok(())
 }
@@ -363,6 +398,102 @@ fn bist() -> Result<bool, &'static str> {
     Ok(read32(PCTL_BST) & 0xffff_0000 == 0)
 }
 
+/// Resets the read FIFOs of the PHY, as the vendor stage does after a
+/// failed BIST, and clears the error status of the BIST (bit 5 of BCR,
+/// which reads back as zero).
+fn after_failure() {
+    let d = read32(DPI_CTRL_0);
+    write32(DPI_CTRL_0, d | 0x8);
+    write32(DPI_CTRL_0, d & !0x8);
+    write32(DPI_CTRL_2, 0x0100_0000);
+    write32(DPI_CTRL_2, 0x8100_0000);
+    write32(DPI_CTRL_2, 0);
+    rmw(PCTL_BCR, 0, 0x20);
+}
+
+fn set_read_delay(v: u32) {
+    let w = v * 0x0101_0101;
+    for o in DQS_IN_DLY {
+        write32(PHY + o, w);
+    }
+    for o in DQS_IN_DLY_DBI {
+        write32(PHY + o, v);
+    }
+}
+
+/// The first test of the vendor training: one common read DQS delay for
+/// every bit, swept from 0 to 31 with one BIST per step. Returns the map of
+/// passing steps (bit n = step n).
+fn sweep_read_delay() -> Result<u32, &'static str> {
+    let mut map = 0u32;
+    for v in 0..32 {
+        set_read_delay(v);
+        if bist()? {
+            map |= 1 << v;
+        } else {
+            after_failure();
+        }
+    }
+    Ok(map)
+}
+
+/// Moves a PI field (5 bits at `shift` of `reg`) one step at a time to
+/// `to`, as the training of the vendor stage moves it.
+fn step_pi(reg: u32, shift: u32, to: u32) {
+    loop {
+        let v = read32(reg);
+        let cur = (v >> shift) & 0x1f;
+        if cur == to {
+            return;
+        }
+        let next = if cur < to { cur + 1 } else { cur - 1 };
+        write32(reg, (v & !(0x1f << shift)) | (next << shift));
+        udelay(1);
+    }
+}
+
+/// Write data phase (both bytes) swept 0 to 15, read delay 15.
+fn sweep_dq() -> Result<u32, &'static str> {
+    set_read_delay(15);
+    let mut map = 0;
+    for dq in 0..16 {
+        step_pi(PLL_PI1, 0, dq);
+        step_pi(PLL_PI1, 8, dq);
+        if bist()? {
+            map |= 1 << dq;
+        } else {
+            after_failure();
+        }
+    }
+    Ok(map)
+}
+
+/// DQS output phase (both bytes) swept 0 to 7, write data phase at DQS + 8.
+fn sweep_dqs() -> Result<u32, &'static str> {
+    set_read_delay(15);
+    let mut map = 0;
+    for dqs in 0..8 {
+        step_pi(PLL_PI0, 16, dqs);
+        step_pi(PLL_PI0, 24, dqs);
+        step_pi(PLL_PI1, 0, dqs + 8);
+        step_pi(PLL_PI1, 8, dqs + 8);
+        if bist()? {
+            map |= 1 << dqs;
+        } else {
+            after_failure();
+        }
+    }
+    Ok(map)
+}
+
+fn print_map(name: &str, map: u32) {
+    crate::console::print!("DDR: {} ", name);
+    for v in 0..32 {
+        crate::console::print!("{}", if map & (1 << v) != 0 { '+' } else { '.' });
+    }
+    println!("");
+}
+
 fn trained_settings() {
     for o in DQS_IN_DLY {
         write32(PHY + o, DQS_IN_DLY_TRAINED);
@@ -370,7 +501,9 @@ fn trained_settings() {
     for o in DQS_IN_DLY_DBI {
         write32(PHY + o, DQS_IN_DLY_TRAINED & 0x1f);
     }
-    write32(DPI_CTRL_0, 0x8046);
+    // Bit 2 on top of what phy setup left: the reset value has other bits
+    // set (0x62000 on this board) that must stay.
+    rmw(DPI_CTRL_0, 0, 0x4);
     // As the write levelling of the vendor stage leaves them.
     write32(VALID_WIN_PH, 0);
     write32(VALID_WIN_DET, 0xffff);
@@ -418,14 +551,27 @@ pub fn init() -> Result<(), &'static str> {
     pads();
     controller();
     dram_init(true)?;
-    bist_setup()?;
+    bist_setup().inspect_err(|_| dump_controller())?;
     trained_settings();
+    let mut ok = true;
     for (name, p) in [("A", &PATTERN_A), ("B", &PATTERN_B)] {
         bist_pattern(p)?;
-        if !bist()? {
+        if !bist().inspect_err(|_| dump_controller())? {
             println!("DDR: BIST pattern {} failed, status {:#010x}", name, read32(PCTL_BST));
-            return Err("BIST failed with the trained settings");
+            after_failure();
+            ok = false;
         }
+    }
+    if !ok {
+        // Measure what the vendor training measures first, to see where the
+        // window of the read delay is with the other settings fixed.
+        bist_pattern(&PATTERN_A)?;
+        print_map("read delay 0-31", sweep_read_delay()?);
+        print_map("DQ phase 0-15  ", sweep_dq()?);
+        print_map("DQS phase 0-7  ", sweep_dqs()?);
+        println!("DDR: PI0 {:#010x} PI1 {:#010x} CTL1 {:#010x}", read32(PLL_PI0), read32(PLL_PI1), read32(PLL_CTL1));
+        dump_controller();
+        return Err("BIST failed with the trained settings");
     }
     // Refresh on, DRAM initialised again, controller to normal operation.
     rmw(PCTL_DRR, 1 << 28, 0);

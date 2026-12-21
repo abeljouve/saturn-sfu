@@ -89,8 +89,24 @@ This stage writes those settings directly:
 | `DDR_SCH_CTRL` `0x1c108864` | `0x01b34010` | 14 row bits: 256 MiB |
 
 and checks them with two BIST patterns before any use of the DDR. A failed
-check stops the stage at the console. The size is not detected: this board
-has 256 MiB.
+check prints the controller state and a sweep of the read delay, the DQ output
+phase and the DQS output phase (one BIST per step), then stops the stage at the
+console. The size is not detected: this board has 256 MiB.
+
+Several PHY registers have reset values that must be kept:
+
+| Register | Write | Read back on this board |
+| --- | --- | --- |
+| `DCC_CMD` `0x1c108030` | its reset value with bit 28 cleared, also written to `DCC_CS` `0x1c1080a4` and to the ten duty cycle registers `0x1c108034` to `0x1c108058` | `0x03052800` in all twelve |
+| `DPI_CTRL_0` `0x1c108318` | read-modify-write only | bits 13, 17 and 18 set from reset |
+| `TX_FIFO_RST` `0x1c10808c` | read-modify-write only | |
+
+Writing zero to the duty cycle registers leaves the PHY without a working
+data path: every BIST fails, whatever the delays and phases.
+
+With these settings the stage starts this board from cold and Linux runs on
+the 256 MiB; the calibration codes still vary from one start to the next (RZQ
+`0x11` or `0x12`), as with the vendor stage.
 
 The words that the vendor stage leaves at physical `0x01111000` for its own
 U-Boot and kernel driver (read delay, bus width, generation, size, clock) are
