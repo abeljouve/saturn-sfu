@@ -1,7 +1,7 @@
 From a3ba89b227609c4657852459ce424d1d8615095c Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Mon, 21 Dec 2026 18:38:54 +0000
-Subject: [PATCH 88/89] MIPS: dts: cortina: add the watchdog of the Saturn SoC
+Subject: [PATCH 88/93] MIPS: dts: cortina: add the watchdog of the Saturn SoC
 
 Describe the peripheral watchdog of the CA8271A, with the word of the
 SoC control block that gives its reset a scope. On the F-MDONU05A, make

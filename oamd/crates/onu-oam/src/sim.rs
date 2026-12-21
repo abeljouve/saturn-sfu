@@ -9,11 +9,13 @@ use dpoe_oam::dpoe::object::Object;
 use dpoe_oam::dpoe::queue::{QueueConfig, ReportThresholds};
 use dpoe_oam::dpoe::rule::Rule;
 
-/// One call that changes the hardware.
+/// One call that changes the hardware. A dying gasp frame is told by its
+/// length, `None` when it is dropped.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Call {
     MpcpRegistration(bool),
     Laser(Laser),
+    DyingGasp { link: u8, len: Option<usize> },
     InstallKey { link: u8, key_number: u8 },
     Encryption { link: u8, mode: EncryptionMode },
     Fec { link: u8, downstream: bool, upstream: bool },
@@ -50,6 +52,11 @@ pub struct SimPlatform {
     pub module_memory: Option<[u8; 256]>,
     pub registration_armed: bool,
     pub laser: Laser,
+    /// The hardware can hold a dying gasp frame. Without it, the operation
+    /// is unsupported, as on a driver that predates it.
+    pub dying_gasp_support: bool,
+    /// Per link, the dying gasp frame the hardware holds.
+    pub dying_gasp: BTreeMap<u8, Vec<u8>>,
     pub keys: BTreeMap<(u8, u8), Key>,
     pub encryption: BTreeMap<u8, EncryptionMode>,
     /// Per link, the downstream decoder and the upstream encoder of FEC.
@@ -77,6 +84,8 @@ impl SimPlatform {
             module_memory: None,
             registration_armed: false,
             laser: Laser::Off,
+            dying_gasp_support: true,
+            dying_gasp: BTreeMap::new(),
             keys: BTreeMap::new(),
             encryption: BTreeMap::new(),
             fec: BTreeMap::new(),
@@ -149,6 +158,16 @@ impl Platform for SimPlatform {
     fn set_laser(&mut self, laser: Laser) -> Result<(), PlatformError> {
         self.step("set_laser", Call::Laser(laser))?;
         self.laser = laser;
+        Ok(())
+    }
+
+    fn set_dying_gasp(&mut self, link: u8, frame: Option<&[u8]>) -> Result<(), PlatformError> {
+        self.dying_gasp_support.then_some(()).ok_or(PlatformError::Unsupported)?;
+        self.step("set_dying_gasp", Call::DyingGasp { link, len: frame.map(<[u8]>::len) })?;
+        match frame {
+            Some(frame) => self.dying_gasp.insert(link, frame.to_vec()),
+            None => self.dying_gasp.remove(&link),
+        };
         Ok(())
     }
 

@@ -105,6 +105,15 @@ pub trait Platform {
     /// Gate the transmitter.
     fn set_laser(&mut self, laser: Laser) -> Result<(), PlatformError>;
 
+    /// Hold `frame`, a whole OAMPDU without FCS, for the hardware to send
+    /// on `link` when the supply of the unit fails; `None` drops it. The
+    /// hardware sends it only while `link` may transmit: holding it fires
+    /// nothing. A platform without such a function says so, and the unit
+    /// then goes dark without a word when it loses power.
+    fn set_dying_gasp(&mut self, _link: u8, _frame: Option<&[u8]>) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
+
     // Downstream encryption.
 
     /// 16 bytes from a cryptographic random source.

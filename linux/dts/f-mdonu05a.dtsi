@@ -77,6 +77,12 @@
 	};
 
 	/* Supply of the optical module of the PON */
+	/* Falls when the supply of the board fails. */
+	dying_gasp_pins: dying-gasp-pins {
+		pins = "gpio1";
+		function = "gpio";
+	};
+
 	pon_power_pins: pon-power-pins {
 		pins = "gpio10";
 		function = "gpio";

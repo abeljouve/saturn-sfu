@@ -1,0 +1,45 @@
+From 79590ddf86016a1700e5149809bf4816f37cddc5 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Mon, 21 Dec 2026 19:12:18 +0000
+Subject: [PATCH 91/93] rust: net: tell the interrupt handler which line fired
+
+A network device may request more than one interrupt line for the same
+handler. Add Driver::irq_line, which receives the line, and calls
+Driver::irq by default.
+---
+ rust/kernel/net/dev.rs | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/rust/kernel/net/dev.rs b/rust/kernel/net/dev.rs
+index 1ff56f245..1e3012263 100644
+--- a/rust/kernel/net/dev.rs
++++ b/rust/kernel/net/dev.rs
+@@ -609,6 +609,13 @@ fn irq(dev: &Device, data: &Self::Data) -> bool {
+         false
+     }
+ 
++    /// The handler of interrupt line `irq`, for a device that requested
++    /// several with [`Device::request_irq`]. By default [`Driver::irq`].
++    fn irq_line(dev: &Device, data: &Self::Data, irq: u32) -> bool {
++        let _ = irq;
++        Self::irq(dev, data)
++    }
++
+     /// Reads the private statistic at `index`.
+     fn stat(data: &Self::Data, index: usize) -> u64 {
+         let _ = (data, index);
+@@ -731,12 +738,12 @@ unsafe fn data<'a>(ndev: *mut bindings::net_device) -> &'a T::Data {
+         T::poll(dev, data, napi, budget)
+     }
+ 
+-    unsafe extern "C" fn irq_cb(_irq: c_int, cookie: *mut c_void) -> bindings::irqreturn_t {
++    unsafe extern "C" fn irq_cb(irq: c_int, cookie: *mut c_void) -> bindings::irqreturn_t {
+         let ndev = cookie.cast::<bindings::net_device>();
+         // SAFETY: the cookie is the device the line was requested for, which
+         // is registered with live private data until the line is released.
+         let (dev, data) = unsafe { (Device::from_raw(ndev), Self::data(ndev)) };
+-        if T::irq(dev, data) {
++        if T::irq_line(dev, data, irq as u32) {
+             bindings::irqreturn_t(bindings::irqreturn::IRQ_HANDLED.0)
+         } else {
+             bindings::irqreturn_t(bindings::irqreturn::IRQ_NONE.0)

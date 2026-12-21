@@ -32,6 +32,7 @@ pub mod cmd {
     pub const SET_TRAFFIC: u8 = 10;
     pub const SET_FEC: u8 = 12;
     pub const SET_REPORT_THRESHOLDS: u8 = 13;
+    pub const SET_DYING_GASP: u8 = 14;
 }
 
 pub mod attr {
@@ -66,10 +67,15 @@ pub mod attr {
     pub const FEC_DOWN: u16 = 31;
     pub const THRESHOLDS: u16 = 32;
     pub const UP_QUEUES: u16 = 33;
+    pub const DYING_GASP: u16 = 34;
 }
 
 /// Queue sets a REPORT frame can hold, each with its threshold.
 pub const QUEUE_SETS: usize = 4;
+
+/// The lengths of a dying gasp frame the driver accepts, without FCS: an
+/// OAMPDU header at least, one minimum frame and its tag at most.
+pub const DYING_GASP_LEN: std::ops::RangeInclusive<usize> = 18..=64;
 
 /// Names of the words of the statistics, in order.
 pub const STAT_NAMES: [&str; 26] = [
@@ -572,6 +578,20 @@ impl<T: Transport> Client<T> {
         self.command(request)
     }
 
+    /// Hands the driver the frame it sends on the LLID index when the
+    /// supply of the unit fails: an OAMPDU of [`DYING_GASP_LEN`] bytes,
+    /// without FCS, to the slow-protocols address. `None` clears it. The
+    /// driver sends it only while the index may transmit, and forgets it
+    /// when the session ends. A driver without the command answers
+    /// [`Refusal::NotBuilt`].
+    pub fn set_dying_gasp(&mut self, index: u8, frame: Option<&[u8]>) -> Result<(), Error> {
+        let mut request = self.request(cmd::SET_DYING_GASP).u8(attr::INDEX, index);
+        if let Some(frame) = frame {
+            request = request.bytes(attr::DYING_GASP, frame);
+        }
+        self.command(request)
+    }
+
     pub fn transport(&mut self) -> &mut T {
         &mut self.transport
     }
@@ -715,6 +735,10 @@ pub mod sim {
         pub lit: bool,
         /// The session of another process holds the port.
         pub foreign_session: bool,
+        /// The driver knows the dying gasp command; an older one does not.
+        pub dying_gasp_command: bool,
+        /// The dying gasp frame held for LLID index 0.
+        pub dying_gasp: Option<Vec<u8>>,
     }
 
     impl Default for State {
@@ -741,6 +765,8 @@ pub mod sim {
                 journal: Vec::new(),
                 lit: false,
                 foreign_session: false,
+                dying_gasp_command: true,
+                dying_gasp: None,
             }
         }
     }
@@ -763,14 +789,20 @@ pub mod sim {
             self.thresholds = [0x8000; super::QUEUE_SETS];
         }
 
+        /// The session ends, whatever ended it.
+        fn end_session(&mut self) {
+            self.session = None;
+            self.go_dark();
+            self.dying_gasp = None;
+        }
+
         /// Time passes: the dead man's switch, the OLT.
         pub fn advance(&mut self, ms: u64) {
             self.now += ms;
             if let Some((_, last, timeout, _)) = self.session
                 && self.now - last > timeout
             {
-                self.session = None;
-                self.go_dark();
+                self.end_session();
             }
             if self.armed && self.laser && self.link && self.olt {
                 self.registered = true;
@@ -782,8 +814,8 @@ pub mod sim {
 
         /// The process that owns the session dies: its socket is released.
         pub fn release(&mut self) {
-            if self.session.take().is_some() {
-                self.go_dark();
+            if self.session.is_some() {
+                self.end_session();
             }
         }
 
@@ -848,8 +880,7 @@ pub mod sim {
                 cmd::KEEPALIVE => self.session().map(|_| ()),
                 cmd::SESSION_CLOSE => {
                     self.session()?;
-                    self.session = None;
-                    self.go_dark();
+                    self.end_session();
                     Ok(())
                 }
                 cmd::SET_REGISTRATION if enable => {
@@ -960,6 +991,23 @@ pub mod sim {
                     for (t, w) in self.thresholds.iter_mut().zip(words) {
                         *t = u16::from_ne_bytes(*w);
                     }
+                    Ok(())
+                }
+                cmd::SET_DYING_GASP if self.dying_gasp_command => {
+                    self.session()?;
+                    if index != 0 {
+                        return Err(Refusal::Invalid);
+                    }
+                    let Some(frame) = m.attr(attr::DYING_GASP) else {
+                        self.dying_gasp = None;
+                        return Ok(());
+                    };
+                    let oampdu = frame.get(..6) == Some(&[0x01, 0x80, 0xc2, 0x00, 0x00, 0x02][..])
+                        && frame.get(12..15) == Some(&[0x88, 0x09, 0x03][..]);
+                    if !super::DYING_GASP_LEN.contains(&frame.len()) || !oampdu {
+                        return Err(Refusal::Invalid);
+                    }
+                    self.dying_gasp = Some(frame.to_vec());
                     Ok(())
                 }
                 _ => Err(Refusal::NotBuilt),
@@ -1169,6 +1217,59 @@ mod tests {
         let st = c.status().unwrap();
         assert!(!st.fec_up && st.fec_down);
         assert_eq!(shared.borrow().thresholds, [0x8000; 4]);
+    }
+
+    /// A minimal Event Notification OAMPDU with the Dying Gasp flag.
+    fn gasp(len: usize) -> Vec<u8> {
+        let mut f = vec![0u8; len.max(18)];
+        f[..6].copy_from_slice(&[0x01, 0x80, 0xc2, 0x00, 0x00, 0x02]);
+        f[6..12].copy_from_slice(&MAC);
+        f[12..18].copy_from_slice(&[0x88, 0x09, 0x03, 0x00, 0x06, 0x01]);
+        f.truncate(len);
+        f
+    }
+
+    #[test]
+    fn the_dying_gasp_frame_is_checked_and_held_for_the_session() {
+        let (mut c, shared) = client(State::default());
+        assert_eq!(refused(c.set_dying_gasp(0, Some(&gasp(60)))), Refusal::NoSession);
+        // A configuring session is enough: the frame is only held.
+        c.open(Some(1000), None).unwrap();
+        assert_eq!(refused(c.set_dying_gasp(0, Some(&gasp(17)))), Refusal::Invalid);
+        assert_eq!(refused(c.set_dying_gasp(0, Some(&gasp(65)))), Refusal::Invalid);
+        assert_eq!(refused(c.set_dying_gasp(1, Some(&gasp(60)))), Refusal::Invalid);
+        let mut other = gasp(60);
+        other[0] = 0x00;
+        assert_eq!(refused(c.set_dying_gasp(0, Some(&other))), Refusal::Invalid);
+        let mut other = gasp(60);
+        other[14] = 0x01;
+        assert_eq!(refused(c.set_dying_gasp(0, Some(&other))), Refusal::Invalid);
+        assert_eq!(shared.borrow().dying_gasp, None);
+        // The shortest and the longest frames are taken whole.
+        c.set_dying_gasp(0, Some(&gasp(18))).unwrap();
+        c.set_dying_gasp(0, Some(&gasp(64))).unwrap();
+        assert_eq!(shared.borrow().dying_gasp, Some(gasp(64)));
+        c.set_dying_gasp(0, None).unwrap();
+        assert_eq!(shared.borrow().dying_gasp, None);
+        // The end of the session forgets it, as the death of its owner does.
+        c.set_dying_gasp(0, Some(&gasp(60))).unwrap();
+        c.close().unwrap();
+        assert_eq!(shared.borrow().dying_gasp, None);
+        c.open(Some(1000), None).unwrap();
+        c.set_dying_gasp(0, Some(&gasp(60))).unwrap();
+        drop(c);
+        assert_eq!(shared.borrow().dying_gasp, None);
+    }
+
+    #[test]
+    fn an_older_driver_does_not_know_the_dying_gasp() {
+        let (mut c, shared) = client(State { dying_gasp_command: false, ..State::default() });
+        c.open(Some(1000), None).unwrap();
+        assert_eq!(refused(c.set_dying_gasp(0, Some(&gasp(60)))), Refusal::NotBuilt);
+        assert_eq!(refused(c.set_dying_gasp(0, None)), Refusal::NotBuilt);
+        assert_eq!(shared.borrow().dying_gasp, None);
+        // The session goes on.
+        c.keepalive().unwrap();
     }
 
     #[test]

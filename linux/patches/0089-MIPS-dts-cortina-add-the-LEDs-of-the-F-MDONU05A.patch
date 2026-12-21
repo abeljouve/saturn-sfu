@@ -1,7 +1,7 @@
 From 69b454951ae5438efa399fddce83a7850e788379 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Mon, 21 Dec 2026 18:49:34 +0000
-Subject: [PATCH 89/89] MIPS: dts: cortina: add the LEDs of the F-MDONU05A
+Subject: [PATCH 89/93] MIPS: dts: cortina: add the LEDs of the F-MDONU05A
 
 The two cages of the F-MDONU05A each have a red and a green LED, driven
 by an ST LED1202 behind the I2C multiplexer. Describe the controller and

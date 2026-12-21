@@ -29,6 +29,7 @@
  */
 /dts-v1/;
 
+#include <dt-bindings/interrupt-controller/irq.h>
 #include "f-mdonu05a-uni.dtsi"
 
 / {
@@ -48,7 +49,15 @@
 
 &ne {
 	pinctrl-names = "default";
-	pinctrl-0 = <&pon_power_pins>;
+	pinctrl-0 = <&pon_power_pins>, <&dying_gasp_pins>;
+	/*
+	 * The CPU ports, as in the SoC, then GPIO 1, which falls when the
+	 * supply fails: the dying gasp of the PON link.
+	 */
+	interrupts-extended = <&qm_ictl 8>, <&qm_ictl 9>,
+			      <&qm_ictl 10>, <&qm_ictl 11>,
+			      <&gpio 1 IRQ_TYPE_EDGE_FALLING>;
+	interrupt-names = "cpu0", "cpu1", "cpu2", "cpu3", "dying-gasp";
 
 	ethernet-ports {
 		/*

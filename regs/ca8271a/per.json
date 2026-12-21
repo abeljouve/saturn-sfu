@@ -316,13 +316,13 @@
         },
         {
           "offset": "0xc", "name": "LVL", "width": 32, "access": "RMW",
-          "description": "Interrupt trigger type, level or edge. Which bit value selects which is not determined.",
-          "confidence": "observed", "sources": ["vendor-kernel"]
+          "description": "Interrupt polarity, bit n for line n: 1 = high level or rising edge, 0 = low level or falling edge.",
+          "confidence": "confirmed", "sources": ["vendor-kernel", "related-soc-linux"]
         },
         {
           "offset": "0x10", "name": "EDGE", "width": 32, "access": "RMW",
-          "description": "Interrupt polarity: set for rising edge and for high level.",
-          "confidence": "observed", "sources": ["vendor-kernel"]
+          "description": "Interrupt trigger, bit n for line n: 1 = edge, 0 = level. Reads all ones after reset.",
+          "confidence": "confirmed", "sources": ["vendor-kernel", "related-soc-linux", "published-vendor-header"]
         },
         {
           "offset": "0x14", "name": "BOTHEDGE", "width": 32, "access": "RMW",
@@ -348,7 +348,9 @@
       "notes": [
         "Bank n starts at 0x12224280 + 0x24 x n. Line number = 32 x bank + bit.",
         "A line must be given to the GPIO controller in pinctrl GPIO_MUX_n before use.",
-        "Register names follow the related SoC U-Boot driver."
+        "Register names follow the related SoC U-Boot driver.",
+        "Triggers: low level LVL 0, EDGE 0; high level LVL 1, EDGE 0; falling edge LVL 0, EDGE 1; rising edge LVL 1, EDGE 1; both edges LVL 0, EDGE 1, BOTHEDGE 1.",
+        "Measured on the board, on GPIO 1 held high and then falling at a loss of supply, interrupts disabled: the status bit of a line (INT) latches whether or not its interrupt is enabled, and reads all ones after reset. Cleared under a high level it latches again at once; under the other settings it stays clear while the line is high; under a falling edge it latches when the line falls."
       ]
     }
   ]

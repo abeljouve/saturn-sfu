@@ -1,0 +1,483 @@
+From 35a3e70ec10266df73866e06298462c21f20322a Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Mon, 21 Dec 2026 19:12:18 +0000
+Subject: [PATCH 92/93] net: ethernet: cortina: send a dying gasp when the
+ supply fails
+
+An ONU tells the OLT that it loses its supply with a dying gasp: an
+OAMPDU sent in the few milliseconds the board keeps running once its
+supply fails. The OAM daemon knows what the frame holds; the kernel
+has to send it, from the interrupt of the line that signals the loss.
+
+Add a command to the netlink family of the PON port that stores, for
+the session that sends it, the frame and its LLID index. Only an OAMPDU
+of at most 64 bytes is accepted, and the frame is forgotten when the
+session ends. The PON link port requests the interrupt line named
+"dying-gasp" of the engine when the device tree gives one; its handler
+queues a few copies of the frame on the port, only while the LLID index
+may transmit, and counts the interrupts and the frames queued.
+---
+ .../ethernet/cortina/saturn_ne/epon_core.rs   |   5 +
+ drivers/net/ethernet/cortina/saturn_ne/pon.rs |  82 ++++++++++++-
+ .../net/ethernet/cortina/saturn_ne/port.rs    | 108 +++++++++++++++---
+ .../ethernet/cortina/saturn_ne/saturn_ne.rs   |   7 ++
+ include/uapi/linux/saturn_epon.h              |   8 ++
+ 5 files changed, 193 insertions(+), 17 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+index 41d0bed6b..4ad8066a9 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+@@ -2624,6 +2624,11 @@ pub(crate) fn tx_index(&self) -> Option<u8> {
+         }
+     }
+ 
++    /// The owner of the control session, if there is one.
++    pub(crate) fn session_owner(&self) -> Option<u32> {
++        self.session.map(|s| s.owner)
++    }
++
+     /// Whether the user traffic of LLID index `index` is open. Without it
+     /// only the OAM of the link may be handed to the MAC.
+     pub(crate) fn user_traffic(&self, index: u8) -> bool {
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/pon.rs b/drivers/net/ethernet/cortina/saturn_ne/pon.rs
+index 986e0e5fc..a6c54f47e 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/pon.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/pon.rs
+@@ -35,7 +35,7 @@
+ use kernel::reboot;
+ use kernel::sync::aref::ARef;
+ use kernel::sync::atomic::{Atomic, Relaxed};
+-use kernel::sync::{new_mutex, Arc, Mutex, SetOnce};
++use kernel::sync::{new_mutex, new_spinlock_irq, Arc, Mutex, SetOnce, SpinLockIrq};
+ use kernel::time::{delay::fsleep, msecs_to_jiffies, Delta, Instant, Monotonic};
+ use kernel::workqueue::{self, impl_has_delayed_work, new_delayed_work, DelayedWork, WorkItem};
+ use kernel::ModuleMetadata;
+@@ -63,6 +63,7 @@
+ pub(crate) const CMD_EVENT: u8 = 11;
+ pub(crate) const CMD_SET_FEC: u8 = 12;
+ pub(crate) const CMD_SET_REPORT_THRESHOLDS: u8 = 13;
++pub(crate) const CMD_SET_DYING_GASP: u8 = 14;
+ 
+ const A_UP: usize = 1;
+ const A_LINK: usize = 2;
+@@ -97,8 +98,12 @@
+ const A_FEC_DOWN: usize = 31;
+ const A_THRESHOLDS: usize = 32;
+ const A_UP_QUEUES: usize = 33;
++const A_DYING_GASP: usize = 34;
+ 
+-static POLICY: [Policy; 34] = [
++/// The longest dying gasp frame, without its FCS.
++pub(crate) const GASP_MAX: usize = 64;
++
++static POLICY: [Policy; 35] = [
+     Policy::unused(),
+     Policy::u8(),
+     Policy::u8(),
+@@ -133,9 +138,10 @@
+     Policy::u8(),
+     Policy::binary(2 * core_::REPORT_QUEUE_SET_MAX as u16),
+     Policy::u8(),
++    Policy::binary(GASP_MAX as u16),
+ ];
+ 
+-static COMMANDS: [Command; 12] = [
++static COMMANDS: [Command; 13] = [
+     Command::new::<Ctl>(CMD_GET_STATUS, false),
+     Command::new::<Ctl>(CMD_GET_STATS, false),
+     Command::new::<Ctl>(CMD_SESSION_OPEN, true),
+@@ -148,6 +154,7 @@
+     Command::new::<Ctl>(CMD_SET_TRAFFIC, true),
+     Command::new::<Ctl>(CMD_SET_FEC, true),
+     Command::new::<Ctl>(CMD_SET_REPORT_THRESHOLDS, true),
++    Command::new::<Ctl>(CMD_SET_DYING_GASP, true),
+ ];
+ 
+ static GROUPS: [MulticastGroup; 1] = [MulticastGroup::const_new(c"events")];
+@@ -381,6 +388,30 @@ pub(crate) struct Ctl {
+     stopped: Atomic<u32>,
+     #[pin]
+     work: DelayedWork<Ctl>,
++    /// The frame to send when the supply fails, taken in interrupt context.
++    #[pin]
++    gasp: SpinLockIrq<Gasp>,
++}
++
++/// A dying gasp frame and the session it belongs to; `len` 0: none.
++struct Gasp {
++    owner: u32,
++    index: u8,
++    len: usize,
++    frame: [u8; GASP_MAX],
++}
++
++/// Destination of the slow protocols, EtherType and OAM subtype.
++const SLOW_PROTOCOLS: [u8; 6] = [0x01, 0x80, 0xc2, 0x00, 0x00, 0x02];
++const OAM_ETHERTYPE_SUBTYPE: [u8; 3] = [0x88, 0x09, 0x03];
++/// Ethernet header, subtype, flags and code of an OAMPDU.
++const OAMPDU_MIN: usize = 18;
++
++/// Whether `frame` is an OAMPDU that a dying gasp may be.
++fn gasp_valid(frame: &[u8]) -> bool {
++    (OAMPDU_MIN..=GASP_MAX).contains(&frame.len())
++        && frame[..6] == SLOW_PROTOCOLS
++        && frame[12..15] == OAM_ETHERTYPE_SUBTYPE
+ }
+ 
+ impl_has_delayed_work! {
+@@ -514,6 +545,12 @@ pub(crate) fn start(
+                 link: Atomic::new(0),
+                 stopped: Atomic::new(0),
+                 work <- new_delayed_work!("saturn_ne::pon"),
++                gasp <- new_spinlock_irq!(Gasp {
++                    owner: 0,
++                    index: 0,
++                    len: 0,
++                    frame: [0; GASP_MAX],
++                }),
+             }),
+             GFP_KERNEL,
+         )?;
+@@ -598,6 +635,22 @@ fn refresh(&self, pon: &Pon) {
+         if user {
+             self.tx_user.store(1, Relaxed);
+         }
++        // The dying gasp of a session lives as long as the session.
++        let mut g = self.gasp.lock();
++        if g.len != 0 && pon.session_owner() != Some(g.owner) {
++            g.len = 0;
++        }
++    }
++
++    /// Copies the dying gasp frame of LLID index `index` into `out`, and
++    /// returns its length, 0 when there is none. Interrupt context.
++    pub(crate) fn dying_gasp(&self, index: u32, out: &mut [u8; GASP_MAX]) -> usize {
++        let g = self.gasp.lock();
++        if g.len == 0 || u32::from(g.index) != index {
++            return 0;
++        }
++        out[..g.len].copy_from_slice(&g.frame[..g.len]);
++        g.len
+     }
+ 
+     /// The LLID index whose frames may be transmitted, if any.
+@@ -744,6 +797,22 @@ fn command(&self, req: &Request<'_>) -> Result {
+             CMD_SET_ENCRYPTION => pon.set_encryption(hw, owner, index, enable, now, &mut ev),
+             CMD_SET_TRAFFIC => pon.set_traffic(hw, owner, index, enable, now, &mut ev),
+             CMD_SET_FEC => pon.set_fec(hw, owner, fec_up, fec_down, now, &mut ev),
++            CMD_SET_DYING_GASP => {
++                let frame = req.bytes(A_DYING_GASP);
++                if frame.is_some_and(|f| !gasp_valid(f)) {
++                    return Err(EINVAL);
++                }
++                pon.keepalive(hw, owner, now, &mut ev).map(|()| {
++                    let mut g = self.gasp.lock();
++                    g.len = 0;
++                    if let Some(f) = frame {
++                        g.frame[..f.len()].copy_from_slice(f);
++                        g.owner = owner;
++                        g.index = index;
++                        g.len = f.len();
++                    }
++                })
++            }
+             CMD_SET_REPORT_THRESHOLDS => {
+                 // One 16-bit word per queue set, native byte order.
+                 let bytes = req.bytes(A_THRESHOLDS).ok_or(EINVAL)?;
+@@ -768,6 +837,11 @@ fn command(&self, req: &Request<'_>) -> Result {
+         } else {
+             enable
+         };
++        let enable = if cmd == CMD_SET_DYING_GASP {
++            req.flag(A_DYING_GASP)
++        } else {
++            enable
++        };
+         self.journal(cmd, owner, index, enable, req.flag(A_UNLOCK_MAC), &result);
+         self.publish(&ev);
+         result.map_err(errno)
+@@ -800,6 +874,8 @@ fn journal(
+             CMD_SET_FEC if enable => "set FEC, upstream encoder on",
+             CMD_SET_FEC => "set FEC, upstream encoder off or unchanged",
+             CMD_SET_REPORT_THRESHOLDS => "set the thresholds of the REPORT frames",
++            CMD_SET_DYING_GASP if enable => "set the dying gasp frame",
++            CMD_SET_DYING_GASP => "clear the dying gasp frame",
+             _ => "?",
+         };
+         // Whatever can lead to a transmission is logged loudly, granted or
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/port.rs b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+index cc78a485d..9b14fb806 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/port.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+@@ -152,7 +152,12 @@ const fn max_rx(mtu: u32) -> usize {
+ const RX_HANDED_OVER: usize = 11;
+ const TX_USER_CLOSED: usize = 12;
+ const TX_TOO_LONG: usize = 13;
+-const SW_STATS: usize = 14;
++const GASP_IRQS: usize = 14;
++const GASP_SENT: usize = 15;
++const SW_STATS: usize = 16;
++
++/// Copies of the dying gasp frame queued when the supply fails.
++const GASP_COPIES: usize = 3;
+ 
+ /// Internal header the PON controllers put in front of control frames:
+ /// two addresses with a fixed prefix, an internal EtherType, two spare bytes.
+@@ -195,6 +200,7 @@ pub(crate) enum Kind {
+ struct State {
+     stats: [u64; SW_STATS],
+     irq: Option<NapiIrq>,
++    gasp: Option<NapiIrq>,
+     poll: Option<PollTimer>,
+     /// Next free descriptor of the transmit ring.
+     tx_wr: u32,
+@@ -219,6 +225,8 @@ pub(crate) struct PortData {
+     /// CPU port (and transmit queue) serving this port.
+     cpu: u32,
+     irq: Option<u32>,
++    /// Interrupt line of the loss of the supply, on the PON link port.
++    gasp_irq: Option<u32>,
+     rx_fifo: DmaBuf,
+     tx_ring: DmaBuf,
+     tx_buf: DmaBuf,
+@@ -246,6 +254,7 @@ pub(crate) struct PortConfig {
+     pub(crate) port: u32,
+     pub(crate) cpu: u32,
+     pub(crate) irq: Option<u32>,
++    pub(crate) gasp_irq: Option<u32>,
+     pub(crate) serdes_10g: KVec<u32>,
+     pub(crate) serdes_1g: KVec<u32>,
+ }
+@@ -520,6 +529,31 @@ fn xmit(&self, dev: &Device, skb: SkBuff) -> Result<TxResult> {
+             dev.add_tx_dropped(1);
+             return Ok(TxResult::Ok);
+         }
++        let queued = self.tx_queue(llid, len, |buf, at| {
++            buf.copy_from_skb(at, skb.as_ref(), 0, len)
++        })?;
++        if !queued {
++            dev.stop_queue();
++            return Ok(TxResult::Busy(skb));
++        }
++
++        dev.add_tx_packets(1);
++        dev.add_tx_bytes(len as u64);
++        dev.trans_update();
++        skb.consume();
++        Ok(TxResult::Ok)
++    }
++
++    /// Queues one frame of `len` bytes, which `copy` writes into the
++    /// transmit buffer at the offset it is given, towards LLID index `llid`
++    /// on a PON port. Returns false, and queues nothing, when the ring is
++    /// full. Callable in interrupt context.
++    fn tx_queue(
++        &self,
++        llid: Option<u32>,
++        len: usize,
++        copy: impl FnOnce(&DmaBuf, usize) -> Result,
++    ) -> Result<bool> {
+         let head = if llid.is_some() { PON_HEADER } else { 0 };
+ 
+         let mut st = self.state.lock();
+@@ -527,9 +561,7 @@ fn xmit(&self, dev: &Device, skb: SkBuff) -> Result<TxResult> {
+         if self.tx_in_flight(wr)? >= TX_SLOTS - 1 {
+             st.stats[TX_RING_FULL] += 1;
+             st.tx_stopped = true;
+-            drop(st);
+-            dev.stop_queue();
+-            return Ok(TxResult::Busy(skb));
++            return Ok(false);
+         }
+ 
+         // Header block: two segmentation words (none asked for, frame
+@@ -561,8 +593,7 @@ fn xmit(&self, dev: &Device, skb: SkBuff) -> Result<TxResult> {
+             ];
+             self.tx_buf.copy_from(slot + TX_DATA, &h)?;
+         }
+-        self.tx_buf
+-            .copy_from_skb(slot + TX_DATA + head, skb.as_ref(), 0, len)?;
++        copy(&self.tx_buf, slot + TX_DATA + head)?;
+         if flen > len + head {
+             self.tx_buf
+                 .zero(slot + TX_DATA + head + len, flen - len - head)?;
+@@ -581,13 +612,43 @@ fn xmit(&self, dev: &Device, skb: SkBuff) -> Result<TxResult> {
+         // Moving the write pointer starts the transmission.
+         st.tx_wr = (wr + 2) % TX_RING;
+         self.ne.wr(self.txq() + LSO_VP_TXQ_WRPTR, st.tx_wr)?;
+-        drop(st);
++        Ok(true)
++    }
+ 
+-        dev.add_tx_packets(1);
+-        dev.add_tx_bytes(len as u64);
+-        dev.trans_update();
+-        skb.consume();
+-        Ok(TxResult::Ok)
++    /// The supply of the unit fails: queue the dying gasp frame the OAM
++    /// daemon left, a few copies, if this port may transmit. Hard interrupt
++    /// context; the time left is a few milliseconds.
++    fn dying_gasp(&self) {
++        let sent = self.gasp_queue();
++        {
++            let mut st = self.state.lock();
++            st.stats[GASP_IRQS] += 1;
++            st.stats[GASP_SENT] += sent;
++        }
++        pr_emerg!("pon: supply lost, {} dying gasp frames queued\n", sent);
++    }
++
++    /// Queues the copies of the dying gasp frame; returns how many.
++    fn gasp_queue(&self) -> u64 {
++        let Kind::Pon { ctl, .. } = &self.kind else {
++            return 0;
++        };
++        let Some(Some(index)) = self.tx_gate() else {
++            return 0;
++        };
++        let mut frame = [0u8; crate::pon::GASP_MAX];
++        let len = ctl.dying_gasp(index, &mut frame);
++        if len == 0 {
++            return 0;
++        }
++        let mut sent = 0;
++        for _ in 0..GASP_COPIES {
++            match self.tx_queue(Some(index), len, |buf, at| buf.copy_from(at, &frame[..len])) {
++                Ok(true) => sent += 1,
++                _ => break,
++            }
++        }
++        sent
+     }
+ 
+     /// Restarts a queue stopped on a full ring once half of it is free.
+@@ -643,6 +704,7 @@ pub(crate) fn register(
+                 port,
+                 cpu,
+                 irq,
++                gasp_irq,
+                 serdes_10g,
+                 serdes_1g,
+             } = cfg;
+@@ -722,6 +784,7 @@ pub(crate) fn register(
+                 kind,
+                 cpu,
+                 irq,
++                gasp_irq,
+                 rx_fifo,
+                 tx_ring,
+                 tx_buf,
+@@ -734,6 +797,7 @@ pub(crate) fn register(
+                 state <- new_spinlock_irq!(State {
+                     stats: [0; SW_STATS],
+                     irq: None,
++                    gasp: None,
+                     poll: None,
+                     tx_wr: 0,
+                     tx_stopped: false,
+@@ -769,6 +833,8 @@ impl dev::Driver for Port {
+         c"rx_handed_to_other_port",
+         c"tx_dropped_user_traffic_closed",
+         c"tx_too_long",
++        c"dying_gasp_interrupts",
++        c"dying_gasp_frames_queued",
+         c"engine_rx_frames",
+         c"engine_to_tm_frames",
+         c"cpu_queue_rx_frames",
+@@ -816,10 +882,15 @@ fn open(dev: &Device, data: &Self::Data) -> Result {
+                 return Err(e);
+             }
+         };
++        // The loss of the supply, on the port that carries the link.
++        let gasp = data
++            .gasp_irq
++            .and_then(|n| dev.request_irq::<Port>(n, c"saturn-ne-gasp").ok());
+         data.napi.enable();
+         {
+             let mut st = data.state.lock();
+             st.irq = irq;
++            st.gasp = gasp;
+             st.poll = Some(timer);
+         }
+         data.ne.rx_claim(data.port, dev);
+@@ -838,10 +909,11 @@ fn stop(dev: &Device, data: &Self::Data) -> Result {
+         data.ne.rx_irq_enable(data.cpu, false);
+         data.ne.cpu_enable(data.cpu, false);
+         // Release the interrupt and the timer outside the lock: both wait.
+-        let (irq, timer) = {
++        let (irq, timer, gasp) = {
+             let mut st = data.state.lock();
+-            (st.irq.take(), st.poll.take())
++            (st.irq.take(), st.poll.take(), st.gasp.take())
+         };
++        drop(gasp);
+         drop(irq);
+         drop(timer);
+         data.napi.disable();
+@@ -888,6 +960,14 @@ fn change_mtu(dev: &Device, data: &Self::Data, mtu: u32) -> Result {
+         Ok(())
+     }
+ 
++    fn irq_line(dev: &Device, data: &Self::Data, irq: u32) -> bool {
++        if data.gasp_irq == Some(irq) {
++            data.dying_gasp();
++            return true;
++        }
++        Self::irq(dev, data)
++    }
++
+     fn irq(_dev: &Device, data: &Self::Data) -> bool {
+         // The source stays masked until the poll has emptied the FIFOs.
+         data.ne.rx_irq_enable(data.cpu, false);
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+index 19c591cdf..d69a24a01 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+@@ -448,6 +448,12 @@ fn pon_probe(
+             serdes_10g: KVec::new(),
+             serdes_1g: KVec::new(),
+             irq: pdev.optional_irq_by_index(cpu).ok().map(|r| r.irq()),
++            // The dying gasp goes out on the link, not the broadcast channel.
++            gasp_irq: if index == 0 {
++                pdev.optional_irq_by_name(c"dying-gasp").ok().map(|r| r.irq())
++            } else {
++                None
++            },
+             fwnode: node.clone(),
+             kind: Kind::Pon {
+                 index,
+@@ -545,6 +551,7 @@ fn probe(pdev: &platform::Device<device::Core<'_>>) -> Result<SaturnNe> {
+             serdes_10g: serdes_table(dev, &node, c"cortina,serdes-10gbase-r", x, "10gbase-r")?,
+             serdes_1g: serdes_table(dev, &node, c"cortina,serdes-1000base-x", x, "1000base-x")?,
+             irq: pdev.optional_irq_by_index(cpu).ok().map(|r| r.irq()),
++            gasp_irq: None,
+             fwnode: node,
+             kind: Kind::Xfi(x),
+             name: None,
+diff --git a/include/uapi/linux/saturn_epon.h b/include/uapi/linux/saturn_epon.h
+index f422055d7..37eba98f4 100644
+--- a/include/uapi/linux/saturn_epon.h
++++ b/include/uapi/linux/saturn_epon.h
+@@ -63,6 +63,13 @@ enum {
+ 	 * are not given keep their threshold.
+ 	 */
+ 	SATURN_EPON_CMD_SET_REPORT_THRESHOLDS,
++	/*
++	 * INDEX, DYING_GASP: the frame the port sends when the supply of the
++	 * unit fails, an OAMPDU of at most 64 bytes without its FCS; without
++	 * DYING_GASP, none. It is sent only while the index may transmit, and
++	 * forgotten when the session ends.
++	 */
++	SATURN_EPON_CMD_SET_DYING_GASP,
+ };
+ 
+ enum {
+@@ -101,6 +108,7 @@ enum {
+ 	/* 1 to SATURN_EPON_QUEUE_SETS u16 words, native byte order. */
+ 	SATURN_EPON_A_THRESHOLDS,
+ 	SATURN_EPON_A_UP_QUEUES,	/* u8: upstream queues per LLID index */
++	SATURN_EPON_A_DYING_GASP,	/* binary: an OAMPDU, at most 64 bytes */
+ };
+ 
+ /* Queue sets a REPORT frame can hold. */

@@ -1,7 +1,7 @@
 From 1081a7a032e7a45baf6f864e73000bfc2cd5e9fe Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Mon, 21 Dec 2026 18:04:51 +0000
-Subject: [PATCH 85/89] soc: cortina: show the fuses of the Saturn SoC
+Subject: [PATCH 85/93] soc: cortina: show the fuses of the Saturn SoC
 
 The control block of the CA8271A holds a bank of 32 fuse groups, read
 one group at a time through a small controller. Groups 16 to 31

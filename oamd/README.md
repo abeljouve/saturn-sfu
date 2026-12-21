@@ -184,6 +184,7 @@ cargo run --release -p oamd --example olt -- <interface>
 | File Transfer | Refused with an error acknowledgment, or ignored, by policy. |
 | Operator OAM | Answered from the table of the configuration, for requests addressed to the link only. Broadcasts are never answered. |
 | Optical module read (OUI `00-0D-B6`) | The bytes the platform reads from the module's first page, or a failed read. |
+| Loss of supply | A dying gasp: an Event Notification OAMPDU with the Dying Gasp and Critical Event flags and the DPoE dying gasp event (`00-10-00`, code `0x41`), built with the current discovery flags and handed to the platform once the link is registered and the discovery complete; the kernel driver sends it when the supply fails ([pon.md](../docs/pon.md#dying-gasp)). A platform that cannot hold it is noted once. |
 
 ## Not established
 

@@ -49,6 +49,8 @@ const KEY_RETRY_MS: u64 = 1_000;
 const KEY_EXPIRY_MIN_S: u16 = 10;
 /// Most file-transfer refusals sent per second.
 const FILE_REFUSALS_PER_SECOND: u32 = 10;
+/// The longest dying gasp frame the hardware holds, without FCS.
+const DYING_GASP_MAX_LEN: usize = 64;
 
 /// What a call into the state machine produced.
 #[derive(Debug, Default)]
@@ -123,6 +125,20 @@ struct Encryption {
     exchanges: u32,
 }
 
+/// The dying gasp frame the hardware holds, to send when the supply fails.
+#[derive(Debug, Default)]
+struct DyingGasp {
+    /// The last frame offered to the platform, taken or not: a frame is
+    /// offered again only when it changes.
+    offered: Option<Vec<u8>>,
+    /// The platform holds a frame.
+    held: bool,
+    /// The platform cannot hold one: not asked again.
+    unsupported: bool,
+    /// The frame is longer than the hardware holds: said once.
+    too_long: bool,
+}
+
 /// The OAM agent of an ONU.
 #[derive(Debug)]
 pub struct Onu {
@@ -135,6 +151,7 @@ pub struct Onu {
     discovery: Discovery,
     provisioning: Provisioning,
     encryption: Encryption,
+    dying_gasp: DyingGasp,
     /// The second being counted and the refusals sent in it.
     file_window: (u64, u32),
 }
@@ -166,6 +183,7 @@ impl Onu {
             discovery,
             provisioning: Provisioning::default(),
             encryption: Encryption::default(),
+            dying_gasp: DyingGasp::default(),
             file_window: (0, 0),
         }
     }
@@ -354,6 +372,79 @@ impl Onu {
         if self.registered() && self.encryption.due_at.is_some_and(|t| now >= t) {
             self.exchange_key(now, p, out);
         }
+        self.refresh_dying_gasp(p, out);
+    }
+
+    /// The frame the hardware sends when the supply of the unit fails: the
+    /// DPoE dying gasp event, an Event Notification OAMPDU of 60 bytes.
+    ///
+    /// ```text
+    ///   00..12  slow-protocols address, unit address
+    ///   12..15  88 09 03
+    ///   15..17  flags: those of the discovery, Critical Event, Dying Gasp
+    ///   17      code 01, Event Notification
+    ///   18..20  sequence number 00 00
+    ///   20      FE, organization-specific event; 21: its length, 0E
+    ///   22..25  00 10 00, the DPoE OUI
+    ///   25      41, dying gasp; 26: 01, raised; 27..34: zero
+    ///   34..60  zero: end of the TLVs, padding
+    /// ```
+    ///
+    /// `None` when it cannot be built.
+    fn dying_gasp_frame(&self) -> Option<Vec<u8>> {
+        const SEQUENCE: [u8; 2] = [0x00, 0x00];
+        const ORGANIZATION_EVENT: u8 = 0xFE;
+        const EVENT_LEN: u8 = 14;
+        const DYING_GASP_EVENT: u8 = 0x41;
+        const RAISED: u8 = 0x01;
+        let flags = Flags(self.discovery.flags().0 | Flags::CRITICAL_EVENT | Flags::DYING_GASP);
+        let header = Header::new(self.cfg.mac, flags, Code::EventNotification);
+        let mut data = Vec::with_capacity(2 + usize::from(EVENT_LEN));
+        data.extend_from_slice(&SEQUENCE);
+        data.extend_from_slice(&[ORGANIZATION_EVENT, EVENT_LEN]);
+        data.extend_from_slice(&dpoe::OUI.0);
+        data.extend_from_slice(&[DYING_GASP_EVENT, RAISED]);
+        data.resize(2 + usize::from(EVENT_LEN), 0);
+        pdu::build(&header, &data).ok()
+    }
+
+    /// Hand the hardware the dying gasp frame of the link in service, once
+    /// the MAC is registered, the agent may transmit and the discovery is
+    /// complete; again whenever its bytes change.
+    fn refresh_dying_gasp(&mut self, p: &mut impl Platform, out: &mut Output) {
+        let ready = self.registered() && self.permissions.may_transmit() && self.discovery.is_complete();
+        if !ready || self.dying_gasp.unsupported {
+            return;
+        }
+        let frame = match self.dying_gasp_frame() {
+            Some(frame) if frame.len() <= DYING_GASP_MAX_LEN => frame,
+            other => {
+                if !self.dying_gasp.too_long {
+                    self.dying_gasp.too_long = true;
+                    let len =
+                        other.map_or_else(|| String::from("more than an OAMPDU"), |f| format!("{} bytes", f.len()));
+                    out.events.push(Event::Note(format!(
+                        "dying gasp frame of {len}, longer than the {DYING_GASP_MAX_LEN} the hardware holds: not handed over"
+                    )));
+                }
+                return;
+            }
+        };
+        if self.dying_gasp.offered.as_ref() == Some(&frame) {
+            return;
+        }
+        let result = p.set_dying_gasp(0, Some(&frame));
+        self.dying_gasp.offered = Some(frame);
+        match result {
+            Ok(()) => self.dying_gasp.held = true,
+            Err(PlatformError::Unsupported) => {
+                self.dying_gasp.unsupported = true;
+                out.events.push(Event::Note(
+                    "the platform cannot hold a dying gasp frame: none is sent at a power failure".into(),
+                ));
+            }
+            Err(error) => out.events.push(Event::Platform { operation: "set_dying_gasp", error }),
+        }
     }
 
     fn refresh_status(&mut self, now: u64, p: &mut impl Platform, out: &mut Output) {
@@ -407,6 +498,11 @@ impl Onu {
             Self::check(out, "set_encryption", p.set_encryption(self.encryption.link, EncryptionMode::None));
         }
         self.encryption = Encryption::default();
+        if self.dying_gasp.held {
+            Self::check(out, "set_dying_gasp", p.set_dying_gasp(0, None));
+        }
+        self.dying_gasp.held = false;
+        self.dying_gasp.offered = None;
     }
 
     /// Draw a key, install it in the slot the OLT is not using, send it.

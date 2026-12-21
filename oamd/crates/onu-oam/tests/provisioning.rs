@@ -53,6 +53,7 @@ fn a_gateway_identity_is_provisioned_into_service() {
         [
             Call::Laser(Laser::On),
             Call::MpcpRegistration(true),
+            Call::DyingGasp { link: 0, len: Some(60) },
             Call::Encryption { link: 0, mode: EncryptionMode::Downstream10G },
             Call::InstallKey { link: 0, key_number: 0 },
             Call::QueueConfig,
@@ -313,9 +314,11 @@ fn a_deregistration_closes_the_data_path_and_a_new_registration_starts_clean() {
             Call::ClearRules { port: Object::user_port(0) },
             Call::ClearRules { port: Object::network_port(0) },
             Call::Encryption { link: 0, mode: EncryptionMode::None },
+            Call::DyingGasp { link: 0, len: None },
         ]
     );
     assert!(!b.onu.in_service() && b.onu.rules().is_empty() && b.hw.keys.is_empty());
+    assert!(b.hw.dying_gasp.is_empty());
     // Registration stays armed: the MAC registers again, with a fresh OLT
     // dialogue and a fresh key.
     b.now += 100;

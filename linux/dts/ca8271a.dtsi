@@ -242,6 +242,11 @@
 			#gpio-cells = <2>;
 			ngpios = <128>;
 			gpio-ranges = <&pinctrl 0 0 128>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			interrupt-parent = <&per_ictl>;
+			/* One line per bank of 32. */
+			interrupts = <6>, <7>, <8>, <9>;
 		};
 
 		uart0: serial@12224148 {

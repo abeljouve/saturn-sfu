@@ -9,7 +9,7 @@
     {
       "gpio": 1, "bank": 0, "bit": 1, "name": "DYING_GASP",
       "direction": "in", "active": "low",
-      "description": "Power loss warning, consumed by the PON driver.",
+      "description": "Power loss warning, consumed by the PON driver. Measured: high while the supply holds, falls when it fails, a few milliseconds before the board stops (of the order of 15 ms or less with the 19 V input switched off at a bench supply).",
       "confidence": "confirmed", "sources": ["vendor-device-tree", "console"]
     },
     {

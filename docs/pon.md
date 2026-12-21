@@ -209,7 +209,7 @@ The last restraint is the module supply, GPIO 10. Low, nothing is transmitted an
 
 At the end of its initialisation the vendor driver opens the transmitter level and drives the outputs. **Only the MPCP block holds transmission back** until the OAM library arms the registration, and the kernel re-arms it after every deregistration.
 
-Other sources of light: the dying gasp frame, sent on the power-fail interrupt of GPIO 1 (presumably held in the upstream queues without registration); the continuous modes of the MAC and of the SerDes; the pattern generator of the SerDes; mode 7, Ethernet on the PON SerDes. A free driver should refuse all of them.
+Other sources of light: the dying gasp frame, sent on the power-fail interrupt of GPIO 1 (see [Dying gasp](#dying-gasp)); the continuous modes of the MAC and of the SerDes; the pattern generator of the SerDes; mode 7, Ethernet on the PON SerDes. A free driver should refuse all of them.
 
 A stuck-laser detector exists in the global block (enable at GLOBAL+0x010, thresholds at +0x014, events at +0x018). What it samples is not established, so it can serve as an observer but not as a guarantee. **unit:** armed as an observer, it does not fire while the unit is registered and transmits in its grants.
 
@@ -228,6 +228,14 @@ The synchronisation, the MPCP time, the broadcast GATE counters and the broadcas
 The driver in [`linux/`](../linux/README.md) follows this sequence. Its published device tree keeps the module unpowered until a property stating the measurement is added.
 
 A replacement firmware should also refuse the DPoE file transfer and the reset requests of the OLT while it is under development. The daemon in [`oamd/`](../oamd/README.md) starts listen-only, needs a command-line flag to transmit OAM, and two more conditions (a flag and a permit file naming the unit) to arm the registration and the laser.
+
+### Dying gasp
+
+When its supply fails, an ONU tells the OLT with a dying gasp: an Event Notification OAMPDU whose flags carry Dying Gasp and Critical Event, with a DPoE organization-specific event (OUI 00-10-00, event code 0x41, raised). GPIO 1 falls when the supply fails and the board runs a few milliseconds more (measured: of the order of 15 ms or less at a bench supply, [hardware.md](hardware.md#gpio)).
+
+The vendor firmware builds the frame once, at the end of the first OAM discovery after its driver loads, and never refreshes it; its kernel sends one copy, from the interrupt, whatever the state of the link, through a destination port derived from the LLID value rather than from the LLID index. Whether that frame reaches an OLT is not established.
+
+Here the OAM daemon builds the frame with the current flags of the discovery and hands it to the driver once the link is registered, the discovery complete and transmission allowed, again when its bytes change, and clears it when the provisioning is dropped. The driver keeps it for the session that sent it, refuses anything but an OAMPDU of at most 64 bytes, and on the falling edge of GPIO 1 queues three copies on the OAM path of the link, only while that LLID index may transmit; the console then shows `supply lost, N dying gasp frames queued`. The frames still leave only in a grant of the OLT. **Not measured on a line**: whether the OLT receives and records it.
 
 ## Open questions
 

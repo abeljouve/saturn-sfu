@@ -86,6 +86,14 @@ impl Platform for Detached {
     }
 }
 
+/// A line of the trace for a dying gasp frame handed over or dropped.
+fn dying_gasp_text(link: u8, frame: Option<&[u8]>) -> String {
+    match frame {
+        Some(frame) => format!("dying gasp frame of link {link}: {} bytes", frame.len()),
+        None => format!("dying gasp frame of link {link} dropped"),
+    }
+}
+
 /// A bench without hardware.
 #[derive(Clone, Debug, Default)]
 pub struct Bench {
@@ -116,6 +124,10 @@ impl Platform for Bench {
 
     fn set_laser(&mut self, laser: Laser) -> Result<(), PlatformError> {
         self.note(format!("transmitter {laser:?}"))
+    }
+
+    fn set_dying_gasp(&mut self, link: u8, frame: Option<&[u8]>) -> Result<(), PlatformError> {
+        self.note(dying_gasp_text(link, frame))
     }
 
     fn random_key(&mut self) -> Result<Key, PlatformError> {
@@ -313,6 +325,19 @@ impl<T: Transport> Platform for Kernel<T> {
         self.done(if self.laser_wanted { "transmitter released" } else { "transmitter held off" }, result)
     }
 
+    /// The driver holds the frame for as long as the session lasts. One
+    /// that predates the command answers it as unknown: unsupported.
+    fn set_dying_gasp(&mut self, link: u8, frame: Option<&[u8]>) -> Result<(), PlatformError> {
+        self.changing()?;
+        let result = self.client.set_dying_gasp(link, frame);
+        let what = dying_gasp_text(link, frame);
+        if matches!(result, Err(epon::Error::Refused(Refusal::NotBuilt))) {
+            self.trace.push(format!("{what}: the driver has no dying gasp command"));
+            return Err(PlatformError::Unsupported);
+        }
+        self.done(&what, result)
+    }
+
     fn random_key(&mut self) -> Result<Key, PlatformError> {
         kernel_random()
     }
@@ -481,6 +506,10 @@ impl Platform for Hardware {
         forward!(self, p => p.set_laser(laser))
     }
 
+    fn set_dying_gasp(&mut self, link: u8, frame: Option<&[u8]>) -> Result<(), PlatformError> {
+        forward!(self, p => p.set_dying_gasp(link, frame))
+    }
+
     fn random_key(&mut self) -> Result<Key, PlatformError> {
         forward!(self, p => p.random_key())
     }
@@ -537,6 +566,7 @@ mod tests {
         assert_eq!(p.set_laser(Laser::Off), Err(PlatformError::Unsupported));
         assert_eq!(p.set_mpcp_registration(true), Err(PlatformError::Unsupported));
         assert_eq!(p.set_user_traffic(0, true), Err(PlatformError::Unsupported));
+        assert_eq!(p.set_dying_gasp(0, None), Err(PlatformError::Unsupported));
         assert!(p.take_trace().is_empty());
     }
 
@@ -687,6 +717,38 @@ mod tests {
         assert_eq!(opens(&shared), before);
     }
 
+    /// An Event Notification OAMPDU from the unit with the Dying Gasp flag.
+    fn gasp() -> Vec<u8> {
+        let mut f = vec![0u8; 60];
+        f[..6].copy_from_slice(&[0x01, 0x80, 0xc2, 0x00, 0x00, 0x02]);
+        f[6..12].copy_from_slice(&MAC);
+        f[12..18].copy_from_slice(&[0x88, 0x09, 0x03, 0x00, 0x56, 0x01]);
+        f
+    }
+
+    #[test]
+    fn the_kernel_platform_hands_the_dying_gasp_over() {
+        let (mut p, shared) = kernel(tx_state());
+        p.set_dying_gasp(0, Some(&gasp())).unwrap();
+        assert_eq!(shared.borrow().dying_gasp, Some(gasp()));
+        p.set_dying_gasp(0, None).unwrap();
+        assert_eq!(shared.borrow().dying_gasp, None);
+        assert_eq!(p.take_trace(), ["dying gasp frame of link 0: 60 bytes", "dying gasp frame of link 0 dropped"]);
+        // What the driver refuses is a failure.
+        assert_eq!(p.set_dying_gasp(0, Some(&gasp()[..17])), Err(PlatformError::Failed));
+        assert!(p.take_trace()[0].ends_with("invalid argument"));
+    }
+
+    #[test]
+    fn an_older_driver_leaves_the_dying_gasp_unsupported() {
+        let (mut p, shared) = kernel(epon::sim::State { dying_gasp_command: false, ..tx_state() });
+        assert_eq!(p.set_dying_gasp(0, Some(&gasp())), Err(PlatformError::Unsupported));
+        assert!(p.take_trace()[0].ends_with("the driver has no dying gasp command"));
+        // The session is intact: the port stays registered.
+        assert!(matches!(p.mpcp_status(), Ok(MpcpStatus::Registered { .. })));
+        assert!(shared.borrow().session.is_some());
+    }
+
     #[test]
     fn without_a_session_the_kernel_platform_changes_nothing() {
         let transport: Box<dyn Transport> = Box::new(epon::sim::Kernel::new(tx_state()));
@@ -696,6 +758,7 @@ mod tests {
         assert_eq!(p.set_fec(0, true, true), Err(PlatformError::Unsupported));
         assert_eq!(p.set_queue_config(&config), Err(PlatformError::Unsupported));
         assert_eq!(p.set_report_thresholds(0, &thresholds), Err(PlatformError::Unsupported));
+        assert_eq!(p.set_dying_gasp(0, None), Err(PlatformError::Unsupported));
         assert!(p.take_trace().is_empty());
     }
 }

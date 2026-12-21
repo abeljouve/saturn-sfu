@@ -15,9 +15,10 @@
 //! Steps of `run`: `open[=<timeout ms>]`, `unlock=<MAC>[/<timeout ms>]` (open
 //! with the transmit unlock), `keepalive`, `arm`, `disarm`, `laser=on|off`,
 //! `key=<0|1>`, `encrypt=on|off`, `traffic=on|off`, `fec-up=on|off`,
-//! `fec-down=on|off`, `thresholds=<t>[,<t>...]`, `close`, `status`,
-//! `sleep=<ms>` (keeping the session alive), `hang=<ms>` (without),
-//! `abort` (die without closing). A refused step is reported and the run
+//! `fec-down=on|off`, `thresholds=<t>[,<t>...]`, `dying-gasp=<MAC>|off` (the
+//! DPoE dying gasp event of that source address held, or dropped), `close`,
+//! `status`, `sleep=<ms>` (keeping the session alive), `hang=<ms>`
+//! (without), `abort` (die without closing). A refused step is reported and the run
 //! goes on, so that what the driver refuses can be shown; the exit status
 //! is the number of refusals.
 //!
@@ -56,6 +57,17 @@ fn on(text: &str) -> Option<bool> {
         "off" => Some(false),
         _ => None,
     }
+}
+
+/// The DPoE dying gasp event from `source`, on a link whose discovery is
+/// complete: an Event Notification OAMPDU of 60 bytes, without FCS.
+fn dying_gasp(source: [u8; 6]) -> Vec<u8> {
+    let mut f = vec![0x01, 0x80, 0xc2, 0x00, 0x00, 0x02];
+    f.extend_from_slice(&source);
+    f.extend_from_slice(&[0x88, 0x09, 0x03, 0x00, 0x56, 0x01, 0x00, 0x00]);
+    f.extend_from_slice(&[0xfe, 0x0e, 0x00, 0x10, 0x00, 0x41, 0x01]);
+    f.resize(60, 0);
+    f
 }
 
 fn gates(word: u32) -> String {
@@ -118,6 +130,8 @@ fn step(client: &mut Client<Netlink>, text: &str) -> Result<(), String> {
             let values: Result<Vec<u16>, _> = value.split(',').map(str::parse).collect();
             client.set_report_thresholds(0, &values.map_err(|_| bad())?)
         }
+        "dying-gasp" if value == "off" => client.set_dying_gasp(0, None),
+        "dying-gasp" => client.set_dying_gasp(0, Some(&dying_gasp(mac(value).ok_or_else(bad)?))),
         "close" => client.close(),
         "status" => client.status().map(|st| print_status(&st)),
         "sleep" => {

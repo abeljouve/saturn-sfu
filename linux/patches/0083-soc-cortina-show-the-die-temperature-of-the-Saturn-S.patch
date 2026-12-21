@@ -1,7 +1,7 @@
 From 1e18ca1bec52faaeb219f0a295b2d2edd15ca7b3 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Mon, 21 Dec 2026 17:28:28 +0000
-Subject: [PATCH 83/89] soc: cortina: show the die temperature of the Saturn
+Subject: [PATCH 83/93] soc: cortina: show the die temperature of the Saturn
  SoC
 
 The SoC control block holds a temperature sensor: two calibration words,

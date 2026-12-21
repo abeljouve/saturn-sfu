@@ -30,7 +30,7 @@ Apply `patches/*.patch` in order onto Linux 7.4, the `v7.4` tag of mainline (`gi
 | Interrupt aggregator | `cortina,per-ictl`: status and mask words, chained |
 | Lexra vectored interrupts | `lexra,vectored-intc`: IP8 to IP15 through ESTATUS, ECAUSE and INTVEC |
 | Pin multiplexing | `cortina,ca8271a-pinctrl`: the words that hand pins to the GPIO controller and the function enables of the SoC control block (see [Pin multiplexing](#pin-multiplexing)) |
-| GPIO | Four banks of 32 lines, handed over by the pin controller when requested |
+| GPIO | Four banks of 32 lines, handed over by the pin controller when requested; interrupts on a level or an edge, one parent line per bank |
 | Rust for MIPS | `HAVE_RUST` for 32-bit little-endian MIPS, generated target specification, and what a MIPS build of the `kernel` crate needs |
 | SoC identification | Minimal platform driver, in C and in Rust |
 | Die temperature | The temperature sensor of the SoC control block, started by the Rust version of that driver and shown as a hardware monitoring device (`ca8271_soc`, `temp1_input`) |
@@ -98,6 +98,10 @@ Apply `patches/*.patch` in order onto Linux 7.4, the `v7.4` tag of mainline (`gi
 | Fuses of the SoC | The Rust driver of the SoC control block shows the fuse bank of the block as the nvmem device `ca8271-efuse`, and only ever writes a read command to its controller |
 | Rust: watchdog | A watchdog device registered with the watchdog core, which can take over a watchdog that already runs |
 | Watchdog of the SoC | `saturn_wdt`, in Rust: the peripheral watchdog of the SoC, with the scope of its reset; it keeps a watchdog that the boot loader started running, under its own timeout |
+| GPIO interrupts | The interrupt registers of each bank: EDGE selects an edge or a level, LVL the polarity, BOTHEDGE both edges; every line masked at start, its latched status cleared when its trigger is set |
+| Rust: interrupt line of a network device | A network device that requests several lines learns which one fired |
+| PON port: dying gasp | A netlink command stores, for the session, an OAMPDU of at most 64 bytes; on the interrupt named `dying-gasp`, the PON link port queues three copies of it, only while its LLID index may transmit |
+| Dying gasp line of the board | GPIO 1, falling when the supply fails, is the `dying-gasp` interrupt of the engine in `f-mdonu05a-pon.dts` |
 | LEDs of the board | The ST LED1202 behind the multiplexer and its four LEDs, for the upstream `leds-st1202` driver, each limited to the average current of the vendor settings; the LED class and the timer and netdev triggers in the defconfig |
 
 ## Build
