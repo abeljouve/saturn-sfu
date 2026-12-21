@@ -1,7 +1,7 @@
 From 0542a06885ef0f67c1c59697c11a34081e66c632 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sat, 19 Dec 2026 20:38:11 +0100
-Subject: [PATCH 30/75] net: ethernet: cortina: search the rate of the far end
+Subject: [PATCH 30/76] net: ethernet: cortina: search the rate of the far end
  of the user port
 
 Neither 10GBASE-R nor 1000BASE-X negotiates the other rate, and the two

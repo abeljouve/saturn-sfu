@@ -1,7 +1,7 @@
 From 893670f24979c3e1f5819d78cae9402c28da8798 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 09:46:56 +0100
-Subject: [PATCH 55/75] net: ethernet: cortina: let the PON transmit counters
+Subject: [PATCH 55/76] net: ethernet: cortina: let the PON transmit counters
  come to rest after a registration
 
 The counters the watch reads count what the MAC builds, whether the gates

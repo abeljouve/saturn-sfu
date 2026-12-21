@@ -1,7 +1,7 @@
 From db2fdecdfec364574ae42004745c5febb1f59129 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Wed, 16 Dec 2026 02:40:07 +0100
-Subject: [PATCH 05/75] irqchip: add Lexra vectored interrupt controller
+Subject: [PATCH 05/76] irqchip: add Lexra vectored interrupt controller
 
 Lexra cores such as the Realtek RLX528x "Taroko" have eight vectored
 interrupts, IP8 to IP15, next to the eight lines of the CP0 Status and Cause

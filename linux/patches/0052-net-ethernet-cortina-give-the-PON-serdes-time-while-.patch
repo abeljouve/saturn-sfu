@@ -1,7 +1,7 @@
 From 456a8d296df3b1828c12f8f41b6fd5bdc82acad7 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 09:18:20 +0100
-Subject: [PATCH 52/75] net: ethernet: cortina: give the PON serdes time while
+Subject: [PATCH 52/76] net: ethernet: cortina: give the PON serdes time while
  it is powered up
 
 The serdes was powered, its lanes enabled and its receiver enabled by

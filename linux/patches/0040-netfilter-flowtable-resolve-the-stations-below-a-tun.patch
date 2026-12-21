@@ -1,7 +1,7 @@
 From 932a8a1adbeb6fdd56b80b3c703149b11d6508a9 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 00:39:30 +0100
-Subject: [PATCH 40/75] netfilter: flowtable: resolve the stations below a
+Subject: [PATCH 40/76] netfilter: flowtable: resolve the stations below a
  tunnel
 
 A flow table that offloads to hardware gives each direction of a flow the

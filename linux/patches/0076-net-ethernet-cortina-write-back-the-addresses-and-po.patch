@@ -1,0 +1,414 @@
+From 2b13018944f27c074cf62eac1bec67d6e768b059 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Mon, 21 Dec 2026 11:41:07 +0000
+Subject: [PATCH 76/76] net: ethernet: cortina: write back the addresses and
+ ports of a flow
+
+The layer-3 engine recognises an entry of its exact match table by the
+signature and the bucket of the masked key, two CRCs that make 38 bits,
+and holds nothing else of the key. A sender who knows a flow in the table
+can compute another source address and source port with the same 38 bits:
+its frame is taken for the flow and routed past the stack, firewall
+included, to the station of the flow and to whatever port it names.
+
+Seen on a board with an IPv6 TCP flow from a LAN host in the table: a SYN
+from another source to another port of that host, built to collide,
+reached the host, while the same frame with the source port changed by
+one was dropped by the firewall.
+
+The engine cannot be made to compare the key, so the action of every flow
+now writes the addresses and the ports the packets of the flow leave
+with, whether a NAT changes them or not: both ports, both IPv4 addresses,
+the IPv6 source address and the last 32 bits of the IPv6 destination
+address. A frame that meets the signature of a flow leaves as a packet of
+that flow. The layout of the actions takes the group of the upper 96 bits
+of the IPv6 source address, 374 bits of the 384 of a wide action; the
+upper part of the IPv6 destination address does not fit, and the station
+the frame is sent to drops a packet that is not for it.
+
+On the same board the colliding frame now reaches the LAN host with the
+addresses and ports of the flow, checksum right, over IPv6 and over IPv4
+through the IPv4-in-IPv6 tunnel, and the routed throughput is unchanged.
+
+The commands of the debug file take the addresses to write for an IPv6
+flow too.
+
+---
+ .../net/ethernet/cortina/saturn_ne/l3fe.rs    | 13 +++-
+ .../ethernet/cortina/saturn_ne/l3fe_core.rs   | 52 +++++++++++++---
+ .../cortina/saturn_ne/l3fe_core_test.rs       | 62 +++++++++++++++++--
+ .../ethernet/cortina/saturn_ne/l3fe_ctl.rs    | 29 +++++----
+ .../net/ethernet/cortina/saturn_ne/offload.rs | 32 ++++++++--
+ 5 files changed, 157 insertions(+), 31 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+index 3ce499cd1..8a2611696 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+@@ -569,7 +569,7 @@ fn l3_write_tunnel_if(&self, st: &State, n: u32) -> Result {
+     /// while the table is empty: the layout is not a property of an entry.
+     pub(crate) fn l3_configure(&self, groups: u32, wide: bool) -> Result {
+         /// Groups whose fields are known.
+-        const KNOWN: u32 = 0xced2e;
++        const KNOWN: u32 = 0xced7e;
+         let mut st = self.l3.lock();
+         if !st.flows.is_empty() {
+             return Err(EBUSY);
+@@ -825,7 +825,8 @@ fn l3_flow_revive(&self, st: &mut State, pos: usize) -> Result {
+             return Ok(());
+         }
+         let action =
+-            route_action(st.groups, spec.mask, &rewrite(&spec.rewrite)?).map_err(|_| EOPNOTSUPP)?;
++            route_action(st.groups, spec.mask, &rewrite(&spec.rewrite.fit(st.groups))?)
++                .map_err(|_| EOPNOTSUPP)?;
+         self.l3_entry_write(st.wide, &hash, way, &action, spec.age)?;
+         st.flows[pos].seen_age = spec.age;
+         Ok(())
+@@ -901,7 +902,7 @@ fn l3_flow_insert(
+                 }
+             }
+         };
+-        let action = route_action(st.groups, spec.mask, &self::rewrite(&rewrite)?).map_err(|missing| {
++        let action = route_action(st.groups, spec.mask, &self::rewrite(&rewrite.fit(st.groups))?).map_err(|missing| {
+             pr_debug!("flow needs action groups {:#x} beside {:#x}\n", missing, st.groups);
+             EOPNOTSUPP
+         })?;
+@@ -1156,6 +1157,12 @@ pub(crate) fn l3_show(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+             if let Some(ip) = &r.snat_ip {
+                 write!(f, " snat {}", Addr(&v4(*ip), false))?;
+             }
++            if let Some(hi) = &r.sa_hi {
++                write!(f, " sa-hi {:02x?}", hi)?;
++            }
++            if let Some(hi) = &r.da_hi {
++                write!(f, " da-hi {:02x?}", hi)?;
++            }
+             if let Some(port) = r.snat_port {
+                 write!(f, " snat-port {}", port)?;
+             }
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe_core.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe_core.rs
+index 00f28ae24..ecf66681b 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe_core.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe_core.rs
+@@ -178,8 +178,14 @@ pub(crate) mod act {
+     pub(crate) const IP_DA_VLD: Field = field(3, 0, 1);
+     pub(crate) const IP_DA: Field = field(3, 1, 32);
+     // Group 5: new IPv4 source address.
++    /// The 96 bits above them of an IPv6 destination address.
++    pub(crate) const IP_DA_HI_VLD: Field = field(4, 0, 1);
++    pub(crate) const IP_DA_HI: Field = field(4, 1, 96);
+     pub(crate) const IP_SA_VLD: Field = field(5, 0, 1);
+     pub(crate) const IP_SA: Field = field(5, 1, 32);
++    /// The 96 bits above them of an IPv6 source address.
++    pub(crate) const IP_SA_HI_VLD: Field = field(6, 0, 1);
++    pub(crate) const IP_SA_HI: Field = field(6, 1, 96);
+     // Group 8: time to live and what follows the lookup.
+     pub(crate) const IP_TTL_VLD: Field = field(8, 0, 1);
+     pub(crate) const IP_TTL_ZERO_DISCARD_EN: Field = field(8, 1, 1);
+@@ -226,6 +232,9 @@ pub(crate) mod act {
+ /// Group of the destination. A layout without it leaves the destination
+ /// to the egress interface.
+ pub(crate) const GROUP_DESTINATION: u32 = 1 << 18;
++/// The groups of the upper 96 bits of an IPv6 address.
++pub(crate) const GROUP_IP_DA_HI: u32 = 1 << 4;
++pub(crate) const GROUP_IP_SA_HI: u32 = 1 << 6;
+ /// Groups of the action of a routed flow that every layout must hold: time
+ /// to live and control.
+ pub(crate) const GROUPS_REQUIRED: u32 = 1 << 8 | 1 << 19;
+@@ -234,11 +243,13 @@ pub(crate) mod act {
+ pub(crate) const GROUPS_GENERIC: u32 = 0xce900;
+ /// Layout of the second action type of the software in service.
+ pub(crate) const GROUPS_TYPE1: u32 = 0x74200;
+-/// Layout this driver routes with: both ports and both IPv4 addresses of
+-/// a translated flow, time to live, both addresses of the frame, the egress
+-/// interface, control. The egress interface names the port. Its 277 bits
+-/// take the wide actions of the table of 1024 entries.
+-pub(crate) const GROUPS_ROUTE: u32 = 0x82d2e;
++/// Layout this driver routes with: both ports, both addresses of an IPv4
++/// packet or the source address and the last 32 bits of the destination
++/// address of an IPv6 one, time to live, both addresses of the frame, the
++/// egress interface, control. The egress interface names the port. Its 374
++/// bits take the wide actions of the table of 1024 entries, and leave no
++/// room for the upper part of an IPv6 destination address.
++pub(crate) const GROUPS_ROUTE: u32 = 0x82d6e;
+ /// The same without address translation, which fits the 192 bits of an
+ /// action of the table of 2048 entries.
+ pub(crate) const GROUPS_ROUTE_NARROW: u32 = 0x82d00;
+@@ -410,11 +421,15 @@ pub(crate) struct Rewrite {
+     pub(crate) mac_sa: Option<[u8; 6]>,
+     /// Egress interface: a VLAN, or 48 and up for a tunnel.
+     pub(crate) egress_if: Option<u32>,
+-    /// Source NAT of an IPv4 flow.
++    /// Source address the packet leaves with: the whole of an IPv4
++    /// address, the last 32 bits of an IPv6 one.
+     pub(crate) snat_ip: Option<[u8; 4]>,
++    /// The first 96 bits of an IPv6 source address.
++    pub(crate) sa_hi: Option<[u8; 12]>,
+     pub(crate) snat_port: Option<u16>,
+-    /// Destination NAT of an IPv4 flow.
++    /// Destination address the packet leaves with, likewise.
+     pub(crate) dnat_ip: Option<[u8; 4]>,
++    pub(crate) da_hi: Option<[u8; 12]>,
+     pub(crate) dnat_port: Option<u16>,
+     pub(crate) exit: Exit,
+ }
+@@ -426,12 +441,27 @@ pub(crate) const fn to(exit: Exit) -> Self {
+             mac_sa: None,
+             egress_if: None,
+             snat_ip: None,
++            sa_hi: None,
+             snat_port: None,
+             dnat_ip: None,
++            da_hi: None,
+             dnat_port: None,
+             exit,
+         }
+     }
++
++    /// `self` without the upper part of an IPv6 address where a layout
++    /// made of `groups` has no room for it.
++    pub(crate) const fn fit(&self, groups: u32) -> Self {
++        let mut r = *self;
++        if groups & GROUP_IP_SA_HI == 0 {
++            r.sa_hi = None;
++        }
++        if groups & GROUP_IP_DA_HI == 0 {
++            r.da_hi = None;
++        }
++        r
++    }
+ }
+ 
+ // ---- Destinations ----
+@@ -511,6 +541,14 @@ pub(crate) fn route_action(
+         a.set(act::IP_SA_VLD, 1);
+         a.set_be(act::IP_SA, ip);
+     }
++    if let Some(hi) = &r.sa_hi {
++        a.set(act::IP_SA_HI_VLD, 1);
++        a.set_be(act::IP_SA_HI, hi);
++    }
++    if let Some(hi) = &r.da_hi {
++        a.set(act::IP_DA_HI_VLD, 1);
++        a.set_be(act::IP_DA_HI, hi);
++    }
+     if let Some(port) = r.snat_port {
+         a.set(act::L4_SP_VLD, 1);
+         a.set(act::L4_SP, port as u32);
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe_core_test.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe_core_test.rs
+index 61b1fb70f..4b3787187 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe_core_test.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe_core_test.rs
+@@ -95,6 +95,10 @@ fn ipv4_address() {
+     assert_eq!(v4([10, 71, 2, 2]), HASHES[2].2);
+ }
+ 
++/// The layout of the driver without the upper part of an IPv6 source
++/// address: the one the reference actions below were taken with.
++const GROUPS_ROUTE_LOW: u32 = GROUPS_ROUTE & !GROUP_IP_SA_HI;
++
+ fn routed(egress_if: Option<u32>, exit: Exit) -> Rewrite {
+     Rewrite { mac_da: Some(MAC), egress_if, ..Rewrite::to(exit) }
+ }
+@@ -110,19 +114,19 @@ fn actions() {
+     let from_router = |egress_if| Rewrite { mac_sa: Some(ROUTER), ..routed(egress_if, Exit::Port(5)) };
+     assert_eq!(route_action(GROUPS_ROUTE_NARROW, 2, &from_router(Some(1))), Ok(ACT_ROUTE_FINAL));
+     assert_eq!(route_action(GROUPS_ROUTE_NARROW, 3, &from_router(Some(2))), Ok(ACT_FLOW_ROUTE));
+-    assert_eq!(route_action(GROUPS_ROUTE, 3, &from_router(Some(1))), Ok(ACT_FULL_V6));
++    assert_eq!(route_action(GROUPS_ROUTE_LOW, 3, &from_router(Some(1))), Ok(ACT_FULL_V6));
+     let up = Rewrite {
+         snat_ip: Some([203, 0, 113, 10]),
+         snat_port: Some(40000),
+         ..from_router(Some(48))
+     };
+-    assert_eq!(route_action(GROUPS_ROUTE, 3, &up), Ok(ACT_FULL_UP));
++    assert_eq!(route_action(GROUPS_ROUTE_LOW, 3, &up), Ok(ACT_FULL_UP));
+     let down = Rewrite {
+         dnat_ip: Some([192, 168, 101, 2]),
+         dnat_port: Some(51234),
+         ..from_router(Some(2))
+     };
+-    assert_eq!(route_action(GROUPS_ROUTE, 3, &down), Ok(ACT_FULL_DOWN));
++    assert_eq!(route_action(GROUPS_ROUTE_LOW, 3, &down), Ok(ACT_FULL_DOWN));
+     let snat = Rewrite { snat_ip: Some([203, 0, 113, 7]), ..routed(Some(48), Exit::Port(5)) };
+     assert_eq!(route_action(0xc2920, 2, &snat), Ok(ACT_SNAT_TUNNEL));
+     let napt = Rewrite {
+@@ -145,7 +149,8 @@ fn actions() {
+ #[test]
+ fn action_sizes() {
+     assert_eq!(action_bits(GROUPS_GENERIC), 187);
+-    assert_eq!(action_bits(GROUPS_ROUTE), 277);
++    assert_eq!(action_bits(GROUPS_ROUTE_LOW), 277);
++    assert_eq!(action_bits(GROUPS_ROUTE), 374);
+     assert_eq!(action_bits(GROUPS_ROUTE_NARROW), 177);
+     assert_eq!(action_bits(0xc0924), 177);
+     // Source address and port of an IPv4 flow, next hop and egress
+@@ -174,7 +179,7 @@ fn a_field_outside_the_layout_is_refused() {
+     let mac_sa = Rewrite { mac_sa: Some(MAC), ..routed(None, Exit::Port(5)) };
+     assert_eq!(route_action(0xc2920, 3, &mac_sa), Err(1 << 10));
+     // A CPU port is named by the action or not at all.
+-    assert_eq!(route_action(GROUPS_ROUTE, 2, &routed(Some(1), Exit::Cpu(0x10))), Err(1 << 18));
++    assert_eq!(route_action(GROUPS_ROUTE_LOW, 2, &routed(Some(1), Exit::Cpu(0x10))), Err(1 << 18));
+     assert_eq!(route_action(GROUPS_ROUTE_NARROW, 2, &routed(None, Exit::Cpu(0x10))), Err(1 << 18));
+ }
+ 
+@@ -251,3 +256,50 @@ fn nothing_routed_names_the_pon_but_through_the_switch_of_the_layer_2_engine() {
+     assert_eq!(destination(DEST_PON_MAC), None);
+     assert_eq!(destination(DEST_PON_LLID0 + 1), None);
+ }
++
++/// Bit `i` of an action.
++fn bit(words: &[u32; ACTION_WORDS], i: usize) -> u32 {
++    words[i / 32] >> (i % 32) & 1
++}
++
++#[test]
++fn flow_written_back() {
++    // An IPv6 flow whose action writes back its addresses and ports.
++    let src: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0xf0, 0x0d, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
++    let mut hi = [0; 12];
++    hi.copy_from_slice(&src[..12]);
++    let r = Rewrite {
++        mac_sa: Some(ROUTER),
++        snat_ip: Some([src[12], src[13], src[14], src[15]]),
++        sa_hi: Some(hi),
++        snat_port: Some(5201),
++        dnat_ip: Some([0, 0, 0, 2]),
++        da_hi: Some([0x20, 0x01, 0x0d, 0xb8, 0x10, 0, 0, 1, 0, 0, 0, 0]),
++        dnat_port: Some(51234),
++        ..routed(Some(1), Exit::Port(5))
++    };
++    // The layout has no room for the upper part of the destination address.
++    assert_eq!(route_action(GROUPS_ROUTE, 3, &r), Err(GROUP_IP_DA_HI));
++    let fitted = r.fit(GROUPS_ROUTE);
++    assert_eq!(fitted.da_hi, None);
++    assert_eq!(fitted.sa_hi, r.sa_hi);
++    let wide = route_action(GROUPS_ROUTE, 3, &fitted).unwrap();
++    // Without the group of the upper part, the same action in the layout
++    // the reference actions were taken with.
++    let low = route_action(GROUPS_ROUTE_LOW, 3, &r.fit(GROUPS_ROUTE_LOW)).unwrap();
++    // Group 6 comes after groups 1, 2, 3 and 5: what is below it does not
++    // move, what is above it moves up by its 97 bits.
++    let at = action_bits(GROUPS_ROUTE & 0x3f);
++    for i in 0..at {
++        assert_eq!(bit(&wide, i), bit(&low, i), "bit {i}");
++    }
++    for i in at..277 {
++        assert_eq!(bit(&wide, i + 97), bit(&low, i), "bit {i}");
++    }
++    // The group itself: a valid bit, then the 96 bits, first byte on top.
++    assert_eq!(bit(&wide, at), 1);
++    for i in 0..96 {
++        let byte = hi[11 - i / 8];
++        assert_eq!(bit(&wide, at + 1 + i), (byte >> (i % 8) & 1) as u32, "address bit {i}");
++    }
++}
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
+index 593d5c7c7..00f81065b 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
+@@ -140,13 +140,25 @@ fn flow(ne: &Engine, mut words: Words<'_>) -> Result<FlowSpec> {
+             "vlan" => out = Out::Vlan(port(value)?),
+             "tunnel" => out = Out::Tunnel(number(value)?),
+             "snat" => match address(value)? {
+-                (a, false) => rewrite.snat_ip = Some([a[12], a[13], a[14], a[15]]),
+-                _ => return Err(EINVAL),
++                (a, v6) => {
++                    rewrite.snat_ip = Some([a[12], a[13], a[14], a[15]]);
++                    if v6 {
++                        let mut hi = [0; 12];
++                        hi.copy_from_slice(&a[..12]);
++                        rewrite.sa_hi = Some(hi);
++                    }
++                }
+             },
+             "snat-port" => rewrite.snat_port = Some(port(value)?),
+             "dnat" => match address(value)? {
+-                (a, false) => rewrite.dnat_ip = Some([a[12], a[13], a[14], a[15]]),
+-                _ => return Err(EINVAL),
++                (a, v6) => {
++                    rewrite.dnat_ip = Some([a[12], a[13], a[14], a[15]]);
++                    if v6 {
++                        let mut hi = [0; 12];
++                        hi.copy_from_slice(&a[..12]);
++                        rewrite.da_hi = Some(hi);
++                    }
++                }
+             },
+             "dnat-port" => rewrite.dnat_port = Some(port(value)?),
+             "to" => {
+@@ -171,13 +183,8 @@ fn flow(ne: &Engine, mut words: Words<'_>) -> Result<FlowSpec> {
+         }
+         Some(_) => return Err(EINVAL),
+     };
+-    // Address translation is IPv4.
+-    if v6
+-        && (rewrite.snat_ip.is_some()
+-            || rewrite.snat_port.is_some()
+-            || rewrite.dnat_ip.is_some()
+-            || rewrite.dnat_port.is_some())
+-    {
++    // An address is written back in the family of the flow.
++    if (rewrite.sa_hi.is_some() || rewrite.da_hi.is_some()) && !v6 {
+         return Err(EINVAL);
+     }
+     Ok(FlowSpec {
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/offload.rs b/drivers/net/ethernet/cortina/saturn_ne/offload.rs
+index 2e26ea685..115386f52 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/offload.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/offload.rs
+@@ -14,6 +14,15 @@
+ //! and the PON, with both addresses of the frame rewritten and, for IPv4,
+ //! the addresses and ports a NAT changes.
+ //!
++//! The engine recognises an entry by a signature of its key and not by the
++//! key itself, and a signature can be met by a frame of other addresses and
++//! ports, on purpose. The action of every flow therefore writes the
++//! addresses and the ports its packets leave with, changed by a NAT or
++//! not: both ports, both IPv4 addresses, the IPv6 source address and the
++//! last 32 bits of the IPv6 destination address, which is all the layout
++//! holds. A frame that meets the signature of a flow leaves as a packet
++//! of that flow, and reaches nothing the flow does not.
++//!
+ //! An IPv4 flow may go through an IPv4-in-IPv6 tunnel device set over one
+ //! of these ports. The rule of the direction that enters the tunnel carries
+ //! its outer header as an encapsulation, and the tag the rule adds is the
+@@ -265,11 +274,22 @@ pub(crate) fn spec(
+         sport,
+         dport,
+     };
+-    // A rewrite that changes nothing takes no room in the action.
+-    let snat_ip = ip4.field::<4>(12)?.filter(|a| v4(*a) != src);
+-    let dnat_ip = ip4.field::<4>(16)?.filter(|a| v4(*a) != dst);
+-    let snat_port = ports.field::<2>(0)?.map(u16::from_be_bytes).filter(|p| *p != sport);
+-    let dnat_port = ports.field::<2>(2)?.map(u16::from_be_bytes).filter(|p| *p != dport);
++    // The engine recognises an entry by a signature of its key, not by the
++    // key: a frame with other addresses or ports and the same signature is
++    // taken for the flow. The action therefore writes the addresses and
++    // the ports the packets of the flow leave with, changed or not, so that
++    // whatever follows the entry leaves as a packet of the flow.
++    let low = |a: &[u8; 16]| [a[12], a[13], a[14], a[15]];
++    let high = |a: &[u8; 16]| {
++        let mut hi = [0; 12];
++        hi.copy_from_slice(&a[..12]);
++        hi
++    };
++    let snat_ip = Some(ip4.field::<4>(12)?.unwrap_or(low(&src)));
++    let dnat_ip = Some(ip4.field::<4>(16)?.unwrap_or(low(&dst)));
++    let (sa_hi, da_hi) = if v6 { (Some(high(&src)), Some(high(&dst))) } else { (None, None) };
++    let snat_port = Some(ports.field::<2>(0)?.map(u16::from_be_bytes).unwrap_or(sport));
++    let dnat_port = Some(ports.field::<2>(2)?.map(u16::from_be_bytes).unwrap_or(dport));
+     let spec = FlowSpec {
+         mask: MASK_FLOW,
+         tuple,
+@@ -277,8 +297,10 @@ pub(crate) fn spec(
+             mac_da: Some(mac_da),
+             mac_sa: Some(mac_sa),
+             snat_ip,
++            sa_hi,
+             snat_port,
+             dnat_ip,
++            da_hi,
+             dnat_port,
+             ..Rewrite::to(Exit::Port(exit))
+         },

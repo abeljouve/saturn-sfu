@@ -1,7 +1,7 @@
 From 7a036470a8688bf80ba6de578fe1000866433a2d Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 15:41:43 +0100
-Subject: [PATCH 71/75] net: ethernet: cortina: harden the trip of the PON port
+Subject: [PATCH 71/76] net: ethernet: cortina: harden the trip of the PON port
 
 A trip cuts the supply of the optical module right after the gates,
 before the tables of the engine are closed: those are many accesses, each
