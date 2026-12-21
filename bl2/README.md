@@ -6,7 +6,8 @@ The boot ROM loads it at `0x98055000` in the on-chip SRAM and enters it there
 explains how a stage that the vendor did not sign is accepted). It then:
 
 1. prints its banner on UART0, which the ROM leaves at 115200 baud;
-2. brings up the DDR3 (**not written yet**: the board build stops here);
+2. brings up the DDR3 (below), then checks it with the built-in self-test of
+   the controller and a short CPU test;
 3. sets the serial NAND in buffer read mode, reads the firmware image package
    at flash offset `0x20000` and finds the U-Boot entry (UUID of the
    non-trusted firmware, BL33), its offset and size checked against the
@@ -25,7 +26,7 @@ of U-Boot.
 | `src/console.rs` | UART0, polled transmit |
 | `src/spinand.rs` | Serial flash controller at `0x12223000` and the W25N01GV: identification, page read, ECC status |
 | `src/fip.rs` | Firmware image package: the U-Boot entry |
-| `src/ddr.rs` | DDR3 initialisation (to be written) |
+| `src/ddr.rs` | DDR3: clocks, PHY, impedance calibrations, controller, trained settings, self-test |
 | `bl2.ld` | Image at `0x98055000` (at most `0x20000` bytes), data and stack at `0x98075000`–`0x9807e000` |
 
 ## Memory
@@ -59,3 +60,34 @@ column 0, eight dummy clocks). Before reading it sets the buffer-read bit of the
 configuration register (`0xb0`, bit 3) if it is clear, keeping the OTP bits of
 that register (7 and 6) at zero. A page whose ECC status reads uncorrectable
 stops the stage.
+
+## DDR3
+
+The sequence follows the register accesses of the vendor stage on this board:
+I/O clock divider, reset of the controller and PHY, PLL and clock tree, RZQ
+and ZQ impedance calibrations (done by the hardware and checked), pads and
+output drive, controller timings (CL 11, CWL 8, BL8), initialisation of the
+DRAM by the controller.
+
+The vendor stage then trains the interface at every start: write levelling,
+read DQS delay, write data delay, DQS gating, per-bit read delay. Over a large
+number of starts of this board the training ends on the same settings, or one
+step away from them, and the margins measured by the vendor stage are wide.
+This stage writes those settings directly:
+
+| Register | Value | Setting |
+| --- | --- | --- |
+| `PLL_PI0` `0x1c108010` | `0x02020c00` | clock and DQS output phases |
+| `PLL_PI1` `0x1c108014` | `0x00040a0a` | DQ output phases (DQS + 8 steps) |
+| `DQS_IN_DLY_*` `0x1c10828c`... | `0x0f0f0f0f` | read DQS delay of each data bit |
+| `READ_CTRL_0_0`, `_0_1` | `0x08000002` | DQS gating |
+| `PCTL_DRR` `0x1c108610` | `0x010be040` | refresh, tRFC of a 2 Gbit chip |
+| `DDR_SCH_CTRL` `0x1c108864` | `0x01b34010` | 14 row bits: 256 MiB |
+
+and checks them with two BIST patterns before any use of the DDR. A failed
+check stops the stage at the console. The size is not detected: this board
+has 256 MiB.
+
+The words that the vendor stage leaves at physical `0x01111000` for its own
+U-Boot and kernel driver (read delay, bus width, generation, size, clock) are
+written as well.

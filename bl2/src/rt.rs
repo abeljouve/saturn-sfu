@@ -100,3 +100,27 @@ pub unsafe fn jump(entry: u32) -> ! {
         );
     }
 }
+
+/// CP0 Count, which the boot ROM starts. It runs at the CPU clock, which
+/// the ROM sets to 666 MHz before this stage.
+pub fn count() -> u32 {
+    let c: u32;
+    // SAFETY: reads CP0 register 9.
+    unsafe { asm!(".set push", ".set noat", "mfc0 {c}, $9", "nop", ".set pop", c = out(reg) c) };
+    c
+}
+
+/// Count ticks per microsecond, rounded up: delays are never short.
+const TICKS_PER_US: u32 = 667;
+
+/// Busy wait of at least `us` microseconds (at most a few seconds).
+pub fn udelay(us: u32) {
+    let start = count();
+    let n = us.saturating_mul(TICKS_PER_US);
+    while count().wrapping_sub(start) < n {}
+}
+
+/// Microseconds since `start`, a value of [`count`].
+pub fn us_since(start: u32) -> u32 {
+    count().wrapping_sub(start) / TICKS_PER_US
+}
