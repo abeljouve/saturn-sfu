@@ -1,0 +1,237 @@
+From 1081a7a032e7a45baf6f864e73000bfc2cd5e9fe Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Mon, 21 Dec 2026 18:04:51 +0000
+Subject: [PATCH 85/85] soc: cortina: show the fuses of the Saturn SoC
+
+The control block of the CA8271A holds a bank of 32 fuse groups, read
+one group at a time through a small controller. Groups 16 to 31
+duplicate groups 0 to 15. The bank holds an identifier of the chip and
+settings of the integrated gigabit PHY.
+
+With nvmem built in, the Rust driver of the block registers the bank as
+the read-only nvmem device ca8271-efuse, 16 words, each the OR of a
+group and of its duplicate.
+
+The controller programs a fuse when bit 11 of its command is set, and
+nothing else guards it. The driver only writes the read bit with a group
+number, which a constant assertion checks for every group and a check
+repeats before each write, and zero once the read is over.
+---
+ drivers/soc/cortina/Kconfig          |   3 +
+ drivers/soc/cortina/ca_saturn_soc.rs | 159 +++++++++++++++++++++++++--
+ 2 files changed, 150 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/soc/cortina/Kconfig b/drivers/soc/cortina/Kconfig
+index 61bb7384c..43de7b9db 100644
+--- a/drivers/soc/cortina/Kconfig
++++ b/drivers/soc/cortina/Kconfig
+@@ -18,3 +18,6 @@ config SOC_CORTINA_SATURN_RUST
+ 	  With hardware monitoring built into the kernel (HWMON=y), this
+ 	  version also starts the temperature sensor of the die and shows
+ 	  it as a monitoring device.
++
++	  With nvmem built into the kernel (NVMEM=y), it also shows the
++	  fuses of the block, read only, as the nvmem device ca8271-efuse.
+diff --git a/drivers/soc/cortina/ca_saturn_soc.rs b/drivers/soc/cortina/ca_saturn_soc.rs
+index 662b3b08b..0cae0ffa8 100644
+--- a/drivers/soc/cortina/ca_saturn_soc.rs
++++ b/drivers/soc/cortina/ca_saturn_soc.rs
+@@ -14,6 +14,12 @@
+ //! calibration words are not documented; the ones written here are those the
+ //! vendor driver programs, and with the reset values the sensor of a board
+ //! reads about ten degrees higher.
++//!
++//! With nvmem in the kernel it also shows the fuses of the block, read only,
++//! as the nvmem device `ca8271-efuse`: 16 words, each the OR of a group and of
++//! the group that duplicates it. The controller programs a fuse, for good,
++//! when bit 11 of its command is set, and nothing else guards it: the driver
++//! only ever writes a read command or zero.
+ 
+ use kernel::{
+     device::Core,
+@@ -32,8 +38,43 @@
+ const TMS_REG_C: usize = 0x184;
+ /// The temperature: bits 18:0, signed, in 1/1024 degree Celsius.
+ const TMS_TEMP_DATA: usize = 0x188;
++
++/// Command of the fuse controller.
++const FUSE_CONTROL: usize = 0x190;
++/// Bit 0: the command has completed.
++const FUSE_RESULT: usize = 0x194;
++/// The group read by the last command.
++const FUSE_VALUE: usize = 0x198;
+ /// What the driver maps of the block.
+-const SOC_SIZE: usize = 0x190;
++const SOC_SIZE: usize = 0x1a4;
++
++/// Group of 32 fuses, bits 4:0 of the command.
++const FUSE_GROUP: u32 = 0x1f;
++/// Programs a fuse. Never written by this driver.
++const FUSE_DO_PROGRAM: u32 = 1 << 11;
++/// Reads the group into `FUSE_VALUE`.
++const FUSE_DO_READ: u32 = 1 << 12;
++/// Words of the memory; groups 16 to 31 duplicate groups 0 to 15.
++const FUSE_WORDS: u32 = 16;
++/// Polls of `FUSE_RESULT`, 10 µs apart, before a read is given up.
++const FUSE_TRIES: u32 = 100;
++
++/// The command that reads `group`: the read bit and the group, nothing else.
++const fn fuse_read_command(group: u32) -> u32 {
++    FUSE_DO_READ | (group & FUSE_GROUP)
++}
++
++// No group, however large, gives a command with another bit, and the
++// program bit above all.
++const _: () = {
++    let mut group = 0;
++    while group < 256 {
++        let command = fuse_read_command(group);
++        assert!(command & !(FUSE_DO_READ | FUSE_GROUP) == 0);
++        assert!(command & FUSE_DO_PROGRAM == 0);
++        group += 1;
++    }
++};
+ 
+ const TMS_CALIBRATION_A: u32 = 0x07f8_0000;
+ const TMS_CALIBRATION_B: u32 = 0x0037_4000;
+@@ -110,10 +151,90 @@ pub(super) fn start<'bound>(
+     }
+ }
+ 
++#[cfg(CONFIG_NVMEM = "y")]
++mod fuses {
++    use super::*;
++    use kernel::new_mutex;
++    use kernel::nvmem;
++    use kernel::sync::Mutex;
++    use kernel::time::{delay::fsleep, Delta};
++
++    #[pin_data]
++    pub(super) struct Fuses<'bound> {
++        io: IoMem<'bound, SOC_SIZE>,
++        /// One command at a time.
++        #[pin]
++        lock: Mutex<()>,
++    }
++
++    impl Fuses<'_> {
++        /// Reads one group. The caller holds the lock.
++        fn group(&self, group: u32) -> Result<u32> {
++            let io = &self.io;
++            let command = fuse_read_command(group);
++            // Checked again where it is written.
++            if command & !(FUSE_DO_READ | FUSE_GROUP) != 0 {
++                return Err(EINVAL);
++            }
++            if io.read32(FUSE_CONTROL) != 0 {
++                return Err(EBUSY);
++            }
++            io.write32(command, FUSE_CONTROL);
++            let mut done = false;
++            for _ in 0..FUSE_TRIES {
++                if io.read32(FUSE_RESULT) & 1 != 0 {
++                    done = true;
++                    break;
++                }
++                fsleep(Delta::from_micros(10));
++            }
++            let value = io.read32(FUSE_VALUE);
++            io.write32(0, FUSE_CONTROL);
++            if done {
++                Ok(value)
++            } else {
++                Err(ETIMEDOUT)
++            }
++        }
++    }
++
++    impl nvmem::ReadOnly for Fuses<'_> {
++        const SIZE: usize = FUSE_WORDS as usize * 4;
++
++        fn read(&self, offset: usize, buf: &mut [u8]) -> Result {
++            let _guard = self.lock.lock();
++            let first = (offset / 4) as u32;
++            for (word, bytes) in (first..).zip(buf.chunks_exact_mut(4)) {
++                let value = self.group(word)? | self.group(word + FUSE_WORDS)?;
++                bytes.copy_from_slice(&value.to_le_bytes());
++            }
++            Ok(())
++        }
++    }
++
++    pub(super) type Registration<'bound> = nvmem::Registration<Fuses<'bound>>;
++
++    /// Registers the fuses as a read-only nvmem device.
++    pub(super) fn start<'bound>(
++        pdev: &'bound platform::Device<Core<'_>>,
++        io: IoMem<'bound, SOC_SIZE>,
++    ) -> Result<Registration<'bound>> {
++        nvmem::Registration::new(
++            pdev.as_ref(),
++            c"ca8271-efuse",
++            try_pin_init!(Fuses {
++                io,
++                lock <- new_mutex!(()),
++            }),
++        )
++    }
++}
++
+ struct CaSaturnSoc<'bound> {
+     #[cfg(CONFIG_HWMON = "y")]
+     _temperature: Option<sensor::Registration<'bound>>,
+-    #[cfg(not(CONFIG_HWMON = "y"))]
++    #[cfg(CONFIG_NVMEM = "y")]
++    _fuses: Option<fuses::Registration<'bound>>,
+     _bound: core::marker::PhantomData<&'bound ()>,
+ }
+ 
+@@ -146,24 +267,38 @@ fn probe<'bound>(
+             (id >> 12) & 0xffff
+         );
+ 
++        // The identification stands without the sensor and the fuses, which
++        // each get a mapping of their own (the block is not mapped for
++        // exclusive use).
+         #[cfg(CONFIG_HWMON = "y")]
+-        let soc = CaSaturnSoc {
+-            // The identification stands without the sensor.
+-            _temperature: sensor::start(pdev, iomem)
+-                .inspect_err(|e| dev_warn!(dev, "no die temperature: {:?}\n", e))
+-                .ok(),
+-        };
++        let _temperature = sensor::start(pdev, iomem)
++            .inspect_err(|e| dev_warn!(dev, "no die temperature: {:?}\n", e))
++            .ok();
+         #[cfg(not(CONFIG_HWMON = "y"))]
+-        let soc = CaSaturnSoc {
++        drop(iomem);
++
++        #[cfg(CONFIG_NVMEM = "y")]
++        let _fuses = pdev
++            .io_request_by_index(0)
++            .ok_or(ENODEV)
++            .and_then(|request| request.iomap_sized::<SOC_SIZE>())
++            .and_then(|io| fuses::start(pdev, io))
++            .inspect_err(|e| dev_warn!(dev, "no fuses: {:?}\n", e))
++            .ok();
++
++        Ok(CaSaturnSoc {
++            #[cfg(CONFIG_HWMON = "y")]
++            _temperature,
++            #[cfg(CONFIG_NVMEM = "y")]
++            _fuses,
+             _bound: core::marker::PhantomData,
+-        };
+-        Ok(soc)
++        })
+     }
+ }
+ 
+ kernel::module_platform_driver! {
+     type: CaSaturnSoc<'static>,
+     name: "ca_saturn_soc",
+-    description: "Cortina Access Saturn SFU SoC identification and die temperature (Rust)",
++    description: "Cortina Access Saturn SFU SoC identification, die temperature and fuses (Rust)",
+     license: "GPL v2",
+ }

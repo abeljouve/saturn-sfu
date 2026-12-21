@@ -270,7 +270,7 @@
       "notes": [
         "A read of group g: write FUSE_DO_READ | g to FUSE_CONTROL (0x1000 to 0x101f), wait for FUSE_DONE, read FUSE_VALUE, write 0 to FUSE_CONTROL. The vendor kernel reads this way at every boot and has no programming path. Any value with bit 11 set burns a fuse.",
         "The vendor device tree declares 32 groups with redundancy: group i + 16 duplicates group i, and a word is the OR of the two. Logical cells (byte offset, size): uuid 0x0 (4), hvsid 0x4 (4), param 0xc (4), patch 0x10 (16), calib 0x20 (32). The vendor headers give param, patch and calib as settings and calibration of the integrated gigabit PHY; uuid is a unique identifier of the chip. The network engine driver consumes param and calib.",
-        "On the reference board, under the kernel of this repository, nothing accesses the block: FUSE_CONTROL and FUSE_RESULT read 0 and both timing registers hold their reset values. Its content has not been read.",
+        "On the reference board, read this way: two reads of the 16 words agree; words 0, 1, 3, 7, 8 and 9 are not zero, the others are, as the cells above predict (uuid, hvsid, param, the last patch word, the first calibration words). FUSE_CONTROL reads 0 after each read and both timing registers keep their reset values.",
         "The boot firmware reads a boot image index from the OTP; the access path is not described.",
         "The boot ROM reports an OTP clock of 62 MHz."
       ]

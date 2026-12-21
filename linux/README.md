@@ -94,6 +94,8 @@ Apply `patches/*.patch` in order onto Linux 7.4, the `v7.4` tag of mainline (`gi
 | PON port: limit of the laser watch | The laser watch trips on a transmit-detect line that stays high for 3 s, the mark of a laser held on: a busy link shows runs of more than a hundred samples all high |
 | Rust: hardware monitoring | A monitoring device with one temperature, for a driver that gives a sensor |
 | Die temperature of the SoC | The Rust driver of the SoC control block starts its temperature sensor and registers the monitoring device |
+| Rust: read-only nvmem | A read-only nvmem device, readable by root only, for a driver that gives words of four bytes |
+| Fuses of the SoC | The Rust driver of the SoC control block shows the fuse bank of the block as the nvmem device `ca8271-efuse`, and only ever writes a read command to its controller |
 
 ## Build
 
@@ -139,7 +141,7 @@ The kernel stays within the instructions the vendor software runs on this core: 
 
 ### Rust
 
-`CONFIG_RUST=y` is part of the defconfig. Written in Rust: the SoC identification driver (which also exists in C, and in Rust also reads the die temperature), the built-in PHY driver, the management Ethernet driver and the network engine driver. The Ethernet drivers come with a set of network device abstractions: network device allocation and registration, the `ndo_*` operations, NAPI receive, socket buffers, a poll timer, an interrupt handler that is a method of the driver, coherent DMA buffers, phylib attachment from the MAC side and phylink for a MAC with a built-in PCS, plus a consumer-side reset control and a syscon register-map handle. The C and Rust management drivers sit side by side; a Kconfig choice selects which is built, and the defconfig selects the Rust one, which runs the receive side with NAPI driven by a periodic timer. The network engine driver only exists in Rust and is interrupt driven.
+`CONFIG_RUST=y` is part of the defconfig. Written in Rust: the SoC identification driver (which also exists in C, and in Rust also reads the die temperature and the fuses), the built-in PHY driver, the management Ethernet driver and the network engine driver. The Ethernet drivers come with a set of network device abstractions: network device allocation and registration, the `ndo_*` operations, NAPI receive, socket buffers, a poll timer, an interrupt handler that is a method of the driver, coherent DMA buffers, phylib attachment from the MAC side and phylink for a MAC with a built-in PCS, plus a consumer-side reset control and a syscon register-map handle. The C and Rust management drivers sit side by side; a Kconfig choice selects which is built, and the defconfig selects the Rust one, which runs the receive side with NAPI driven by a periodic timer. The network engine driver only exists in Rust and is interrupt driven.
 
 The interrupt controllers, pin multiplexing, GPIO, the flash controller, the I2C master and the MDIO bus are in C: the kernel has no Rust abstraction yet for interrupt chips, pin controllers, `gpio_chip`, spi-mem controllers, I2C adapters or MDIO buses.
 

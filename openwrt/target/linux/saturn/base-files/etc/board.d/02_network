@@ -3,6 +3,25 @@
 . /lib/functions/uci-defaults.sh
 . /lib/functions/system.sh
 
+# A station address drawn from the identifier of the chip, which the kernel
+# shows in the fuses of the nvmem device "ca8271-efuse", as other targets draw
+# one from the identifier of their SD card: locally administered, and the same
+# at every reset. Nothing when the fuses cannot be read or hold no identifier.
+saturn_efuse_macaddr() {
+	local nvmem=/sys/bus/nvmem/devices/ca8271-efuse/nvmem
+	local id hash
+
+	[ -r "$nvmem" ] || return
+	id=$(dd if="$nvmem" bs=4 count=1 2>/dev/null | hexdump -v -e '4/1 "%02x"')
+	case "$id" in
+	00000000|ffffffff) return ;;
+	????????) ;;
+	*) return ;;
+	esac
+	hash=$(printf "%s" "$id" | sha256sum)
+	macaddr_unsetbit_mc "$(macaddr_setbit_la "$(macaddr_canonicalize "$(echo "$hash" | dd bs=1 count=12 2>/dev/null)")")"
+}
+
 board_config_update
 
 case "$(board_name)" in
@@ -12,10 +31,12 @@ freebox,f-mdonu05a)
 	# PHY, "eth0", which has no connector on this board. The PON ports
 	# ("pon", "pon-bc") are not configured.
 	#
-	# The board has no station address of its own: a random one is drawn
-	# at the first boot and kept in the network configuration, for the
-	# port and for the LAN bridge.
-	lan_mac=$(macaddr_random)
+	# The board has no station address of its own: one is drawn from the
+	# identifier of the chip, else a random one, at the first boot, and
+	# kept in the network configuration, for the port and for the LAN
+	# bridge.
+	lan_mac=$(saturn_efuse_macaddr)
+	[ -n "$lan_mac" ] || lan_mac=$(macaddr_random)
 	if [ -e /sys/class/net/uni ]; then
 		ucidef_set_interface_lan "uni"
 		ucidef_set_network_device_mac "uni" "$lan_mac"

@@ -1,7 +1,7 @@
 From 1594d09a1439193864e09c7cf2cb05d027f37da4 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Wed, 16 Dec 2026 02:40:10 +0100
-Subject: [PATCH 23/83] MIPS: add cortina_saturn_defconfig
+Subject: [PATCH 23/85] MIPS: add cortina_saturn_defconfig
 
 A configuration for the Cortina Access Saturn SFU that boots to a shell on an
 initramfs with the console, the GPIO watchdog, the serial NAND, I2C, the
