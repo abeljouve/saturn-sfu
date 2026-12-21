@@ -1,7 +1,7 @@
 From ae1c80ac8d70d69df4c037d3da83c24de08ae9ac Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 14:02:26 +0100
-Subject: [PATCH 65/81] net: ethernet: cortina: show the switches towards the
+Subject: [PATCH 65/83] net: ethernet: cortina: show the switches towards the
  PON in debugfs
 
 The switches towards the PON could only be read with devmem, through the

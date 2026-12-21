@@ -127,6 +127,7 @@ return view.extend({
 		      service = line.service || {},
 		      port = line.port || {},
 		      module = line.module || {},
+		      soc = line.soc || {},
 		      state = states[service.state] || [ service.state, 'warning' ];
 
 		const wan = Object.keys(line.wan || {}).map(function(name) {
@@ -230,6 +231,14 @@ return view.extend({
 				]),
 				E('div', { 'class': 'cbi-section-descr' }, [
 					_('The powers and the bias current are those of the last burst the module sent, not an average.')
+				])
+			]),
+
+			E('div', { 'class': 'cbi-section' }, [
+				E('h3', {}, [ _('Unit') ]),
+				rows([
+					[ _('Temperature of the processor'), unit(soc.temperature, '°C') ],
+					[ _('Temperature of the optical module'), unit(module.temperature, '°C') ]
 				])
 			]),
 

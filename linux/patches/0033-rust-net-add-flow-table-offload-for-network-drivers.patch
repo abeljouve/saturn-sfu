@@ -1,7 +1,7 @@
 From a1bc68a1028682fcb356dc533c933033dfba9717 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sat, 19 Dec 2026 23:44:20 +0100
-Subject: [PATCH 33/81] rust: net: add flow table offload for network drivers
+Subject: [PATCH 33/83] rust: net: add flow table offload for network drivers
 
 A flow table that offloads asks each of its devices for a block with
 ndo_setup_tc(TC_SETUP_FT), then hands the driver every flow it carries,

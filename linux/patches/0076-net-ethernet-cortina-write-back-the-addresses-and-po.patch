@@ -1,7 +1,7 @@
 From 2b13018944f27c074cf62eac1bec67d6e768b059 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Mon, 21 Dec 2026 11:41:07 +0000
-Subject: [PATCH 76/81] net: ethernet: cortina: write back the addresses and
+Subject: [PATCH 76/83] net: ethernet: cortina: write back the addresses and
  ports of a flow
 
 The layer-3 engine recognises an entry of its exact match table by the

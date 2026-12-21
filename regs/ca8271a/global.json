@@ -178,10 +178,50 @@
       "access_type": "mmio",
       "parent": "global",
       "compatible": ["cortina,thermal-sensor"],
-      "phys": "0x1c10017c", "kseg1": "0xbc10017c", "bus": "0x4410017c", "size": "0x10",
-      "confidence": "confirmed", "sources": ["vendor-device-tree", "console"],
-      "registers": [],
-      "notes": ["Register layout not described yet. The vendor kernel prints the die temperature in degrees Celsius."]
+      "phys": "0x1c10017c", "kseg1": "0xbc10017c", "bus": "0x4410017c", "size": "0x14",
+      "confidence": "confirmed", "sources": ["vendor-device-tree", "console", "published-vendor-header"],
+      "registers": [
+        {
+          "offset": "0x0", "name": "TMS_REG_A", "width": 32, "access": "RW",
+          "description": "First calibration word, bits 28:0. 0x086d6b85 after reset; the vendor driver writes 0x07f80000.",
+          "fields": [{"name": "REG_A", "hi": 28, "lo": 0}]
+        },
+        {
+          "offset": "0x4", "name": "TMS_REG_B", "width": 32, "access": "RW",
+          "description": "Second calibration word, bits 21:0. 0x0036f2cd after reset; the vendor driver writes 0x00374000.",
+          "fields": [{"name": "REG_B", "hi": 21, "lo": 0}]
+        },
+        {
+          "offset": "0x8", "name": "TMS_REG_C", "width": 32, "access": "RW",
+          "description": "Control of the sensor. 0x0101010c after reset, the sensor held in reset; 0x0101011d starts it.",
+          "fields": [
+            {"name": "RSTB", "hi": 0, "lo": 0, "description": "0: sensor in reset. 1: converting."},
+            {"name": "ADCCKSEL", "hi": 1, "lo": 1},
+            {"name": "BIASDEM_EN", "hi": 2, "lo": 2},
+            {"name": "PPOW", "hi": 3, "lo": 3, "description": "Sensor powered."},
+            {"name": "CHOPEN", "hi": 4, "lo": 4, "description": "Chopper enabled."},
+            {"name": "HOLD_DLY", "hi": 9, "lo": 8},
+            {"name": "HOLD_EN", "hi": 10, "lo": 10},
+            {"name": "OSR", "hi": 18, "lo": 16, "description": "Oversampling ratio."},
+            {"name": "CHOPFREQSEL", "hi": 27, "lo": 24}
+          ]
+        },
+        {
+          "offset": "0xc", "name": "TMS_TEMP_DATA", "width": 32, "access": "R",
+          "description": "Die temperature.",
+          "fields": [{"name": "TM_OUT", "hi": 18, "lo": 0, "description": "Degrees Celsius, signed, with ten fractional bits: bit 18 is the sign, bits 17:10 the integer part."}]
+        },
+        {
+          "offset": "0x10", "name": "TMS_ADC_DATA", "width": 32, "access": "R",
+          "description": "Raw output of the converter.",
+          "fields": [{"name": "ADC_OUT", "hi": 21, "lo": 0}]
+        }
+      ],
+      "notes": [
+        "The vendor kernel prints the die temperature in degrees Celsius at boot: 43 to 46 on the reference board, four seconds after the start.",
+        "The sensor converts by itself once RSTB is set, and the first reading is there within 300 ms. Left as the reset leaves it, TMS_TEMP_DATA reads 0x28.",
+        "On the reference board, with the calibration words of the vendor driver: 46.1 degrees half a second after the start of the kernel, 55 in service for some minutes, while the optical module reports 44 for itself. With the words of the reset it reads 64.7 where it reads 55.1 with those of the vendor driver; which of the two is right is not established."
+      ]
     },
     {
       "id": 103,

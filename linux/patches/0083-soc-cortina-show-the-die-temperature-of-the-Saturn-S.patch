@@ -1,0 +1,244 @@
+From 1e18ca1bec52faaeb219f0a295b2d2edd15ca7b3 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Mon, 21 Dec 2026 17:28:28 +0000
+Subject: [PATCH 83/83] soc: cortina: show the die temperature of the Saturn
+ SoC
+
+The SoC control block holds a temperature sensor: two calibration words,
+a control word and the temperature, a signed fixed-point number of
+degrees Celsius with ten fractional bits. The Rust driver of the block
+now starts the sensor, with the calibration words the vendor driver
+programs, and registers a monitoring device, ca8271_soc, that shows the
+temperature as temp1_input. The identification of the chip stands
+without the sensor, and the driver is unchanged in a kernel without
+hardware monitoring.
+
+On a board, with the sensor started by hand: 55.1 degrees Celsius with
+these calibration words, where the optical module of the board reports
+44.4 for itself, and 64.7 with the words the reset leaves.
+
+The defconfig builds hardware monitoring in.
+
+---
+ arch/mips/configs/cortina_saturn_defconfig |   1 -
+ drivers/soc/cortina/Kconfig                |   4 +
+ drivers/soc/cortina/ca_saturn_soc.rs       | 145 ++++++++++++++++++---
+ 3 files changed, 128 insertions(+), 22 deletions(-)
+
+diff --git a/arch/mips/configs/cortina_saturn_defconfig b/arch/mips/configs/cortina_saturn_defconfig
+index d06d2de94..5d35c95ca 100644
+--- a/arch/mips/configs/cortina_saturn_defconfig
++++ b/arch/mips/configs/cortina_saturn_defconfig
+@@ -55,7 +55,6 @@ CONFIG_WATCHDOG=y
+ CONFIG_WATCHDOG_NOWAYOUT=y
+ CONFIG_GPIO_WATCHDOG=y
+ CONFIG_GPIO_WATCHDOG_ARCH_INITCALL=y
+-# CONFIG_HWMON is not set
+ # CONFIG_USB_SUPPORT is not set
+ # CONFIG_VGA_CONSOLE is not set
+ CONFIG_TMPFS=y
+diff --git a/drivers/soc/cortina/Kconfig b/drivers/soc/cortina/Kconfig
+index 91b436b33..61bb7384c 100644
+--- a/drivers/soc/cortina/Kconfig
++++ b/drivers/soc/cortina/Kconfig
+@@ -14,3 +14,7 @@ config SOC_CORTINA_SATURN_RUST
+ 	help
+ 	  Build the Rust version of the Saturn SoC identification driver
+ 	  instead of the C one. Requires a Rust-enabled kernel.
++
++	  With hardware monitoring built into the kernel (HWMON=y), this
++	  version also starts the temperature sensor of the die and shows
++	  it as a monitoring device.
+diff --git a/drivers/soc/cortina/ca_saturn_soc.rs b/drivers/soc/cortina/ca_saturn_soc.rs
+index 60f942fe3..662b3b08b 100644
+--- a/drivers/soc/cortina/ca_saturn_soc.rs
++++ b/drivers/soc/cortina/ca_saturn_soc.rs
+@@ -1,50 +1,142 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+-//! SoC identification for the Cortina Access Saturn SFU (CA8271x).
++//! SoC identification and die temperature for the Cortina Access Saturn SFU
++//! (CA8271x).
+ //!
+-//! Rust counterpart of `ca-saturn-soc.c`: a minimal platform driver that maps
+-//! the SoC control block and reports the chip identification register. It uses
+-//! only abstractions already present in the kernel (`platform`, `io::mem`,
+-//! `of`), which is the point of the exercise: show that a simple
+-//! platform + MMIO driver for this board can be written in Rust today, and
+-//! sit next to its C sibling (only one is built).
++//! Rust counterpart of `ca-saturn-soc.c`: a platform driver that maps the SoC
++//! control block and reports the chip identification register (only one of
++//! the two is built). With hardware monitoring in the kernel it also starts
++//! the temperature sensor of the die, which lives in the same block, and
++//! shows it as the `temp1_input` of a monitoring device.
++//!
++//! The sensor converts by itself once it is out of reset and gives degrees
++//! Celsius, in a signed fixed-point word with ten fractional bits. Its two
++//! calibration words are not documented; the ones written here are those the
++//! vendor driver programs, and with the reset values the sensor of a board
++//! reads about ten degrees higher.
+ 
+ use kernel::{
+     device::Core,
+-    io::Io,
+-    of,
+-    platform,
++    io::{mem::IoMem, Io},
++    of, platform,
+     prelude::*,
+-    sync::aref::ARef,
+ };
+ 
+ /// Chip identification register of the SoC control block.
+ const SOC_JTAG_ID: usize = 0x00;
+ 
+-struct CaSaturnSoc {
+-    _pdev: ARef<platform::Device>,
++/// Calibration words of the temperature sensor.
++const TMS_REG_A: usize = 0x17c;
++const TMS_REG_B: usize = 0x180;
++/// Control of the sensor.
++const TMS_REG_C: usize = 0x184;
++/// The temperature: bits 18:0, signed, in 1/1024 degree Celsius.
++const TMS_TEMP_DATA: usize = 0x188;
++/// What the driver maps of the block.
++const SOC_SIZE: usize = 0x190;
++
++const TMS_CALIBRATION_A: u32 = 0x07f8_0000;
++const TMS_CALIBRATION_B: u32 = 0x0037_4000;
++
++/// Out of reset when set.
++const TMS_C_RSTB: u32 = 1 << 0;
++const TMS_C_BIAS_DEM: u32 = 1 << 2;
++/// Powered.
++const TMS_C_POWER: u32 = 1 << 3;
++/// Chopper.
++const TMS_C_CHOP: u32 = 1 << 4;
++/// Hold delay (bits 9:8), oversampling ratio (bits 18:16) and chopper
++/// frequency (bits 27:24), as the reset leaves them.
++const TMS_C_TIMING: u32 = (1 << 8) | (1 << 16) | (1 << 24);
++/// Time the sensor takes to give its first conversion.
++const TMS_SETTLE_MS: i64 = 300;
++
++/// The temperature in millidegrees Celsius, from the word of the sensor.
++/// Negative temperatures are taken as two's complement: none was seen.
++const fn millicelsius(data: u32) -> i32 {
++    let raw = (data & 0x7_ffff) as i32;
++    let signed = if raw & 0x4_0000 != 0 {
++        raw - 0x8_0000
++    } else {
++        raw
++    };
++    signed * 1000 / 1024
++}
++
++const _: () = assert!(millicelsius(0x0000_dc44) == 55_066);
++const _: () = assert!(millicelsius(0x0000_0400) == 1_000);
++const _: () = assert!(millicelsius(0x0007_fc00) == -1_000);
++const _: () = assert!(millicelsius(0xfff8_0000) == 0);
++
++#[cfg(CONFIG_HWMON = "y")]
++mod sensor {
++    use super::*;
++    use kernel::hwmon;
++    use kernel::time::{delay::fsleep, Delta};
++
++    pub(super) struct Sensor<'bound> {
++        io: IoMem<'bound, SOC_SIZE>,
++    }
++
++    impl hwmon::Temperature for Sensor<'_> {
++        fn temperature(&self) -> Result<i32> {
++            Ok(millicelsius((&self.io).read32(TMS_TEMP_DATA)))
++        }
++    }
++
++    pub(super) type Registration<'bound> = hwmon::Registration<Sensor<'bound>>;
++
++    /// Starts the sensor and registers its monitoring device.
++    pub(super) fn start<'bound>(
++        pdev: &'bound platform::Device<Core<'_>>,
++        io: IoMem<'bound, SOC_SIZE>,
++    ) -> Result<Registration<'bound>> {
++        let on = TMS_C_TIMING | TMS_C_POWER | TMS_C_BIAS_DEM;
++        // Held in reset while the calibration changes, then released.
++        (&io).write32(on, TMS_REG_C);
++        (&io).write32(TMS_CALIBRATION_A, TMS_REG_A);
++        (&io).write32(TMS_CALIBRATION_B, TMS_REG_B);
++        (&io).write32(on, TMS_REG_C);
++        (&io).write32(on | TMS_C_CHOP | TMS_C_RSTB, TMS_REG_C);
++        fsleep(Delta::from_millis(TMS_SETTLE_MS));
++        let now = millicelsius((&io).read32(TMS_TEMP_DATA));
++        dev_info!(
++            pdev.as_ref(),
++            "die temperature {}.{} degrees Celsius\n",
++            now / 1000,
++            (now % 1000).unsigned_abs() / 100
++        );
++        hwmon::Registration::new(pdev.as_ref(), c"ca8271_soc", Sensor { io })
++    }
++}
++
++struct CaSaturnSoc<'bound> {
++    #[cfg(CONFIG_HWMON = "y")]
++    _temperature: Option<sensor::Registration<'bound>>,
++    #[cfg(not(CONFIG_HWMON = "y"))]
++    _bound: core::marker::PhantomData<&'bound ()>,
+ }
+ 
+ kernel::of_device_table!(
+     OF_TABLE,
+-    <CaSaturnSoc as platform::Driver>::IdInfo,
++    <CaSaturnSoc<'static> as platform::Driver>::IdInfo,
+     [(of::DeviceId::new(c"cortina,ca8271a-soc"), ())]
+ );
+ 
+-impl platform::Driver for CaSaturnSoc {
++impl platform::Driver for CaSaturnSoc<'static> {
+     type IdInfo = ();
+-    type Data<'bound> = Self;
++    type Data<'bound> = CaSaturnSoc<'bound>;
+     const OF_ID_TABLE: Option<of::IdTable<Self::IdInfo>> = Some(&OF_TABLE);
+ 
+     fn probe<'bound>(
+         pdev: &'bound platform::Device<Core<'_>>,
+         _info: Option<&'bound Self::IdInfo>,
+-    ) -> impl PinInit<Self, Error> + 'bound {
++    ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
+         let dev = pdev.as_ref();
+ 
+         // Map the SoC control block (device-tree reg 0) and read the chip id.
+         let request = pdev.io_request_by_index(0).ok_or(ENODEV)?;
+-        let iomem = request.iomap_sized::<0x10>()?;
++        let iomem = request.iomap_sized::<SOC_SIZE>()?;
+         let id = (&iomem).read32(SOC_JTAG_ID);
+ 
+         dev_info!(
+@@ -54,13 +146,24 @@ fn probe<'bound>(
+             (id >> 12) & 0xffff
+         );
+ 
+-        Ok(Self { _pdev: pdev.into() })
++        #[cfg(CONFIG_HWMON = "y")]
++        let soc = CaSaturnSoc {
++            // The identification stands without the sensor.
++            _temperature: sensor::start(pdev, iomem)
++                .inspect_err(|e| dev_warn!(dev, "no die temperature: {:?}\n", e))
++                .ok(),
++        };
++        #[cfg(not(CONFIG_HWMON = "y"))]
++        let soc = CaSaturnSoc {
++            _bound: core::marker::PhantomData,
++        };
++        Ok(soc)
+     }
+ }
+ 
+ kernel::module_platform_driver! {
+-    type: CaSaturnSoc,
++    type: CaSaturnSoc<'static>,
+     name: "ca_saturn_soc",
+-    description: "Cortina Access Saturn SFU SoC identification (Rust)",
++    description: "Cortina Access Saturn SFU SoC identification and die temperature (Rust)",
+     license: "GPL v2",
+ }

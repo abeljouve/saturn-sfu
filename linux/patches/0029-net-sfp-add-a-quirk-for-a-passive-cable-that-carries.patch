@@ -1,7 +1,7 @@
 From a62fb51c4598f936f31adef283bf08c5d6096264 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sat, 19 Dec 2026 20:38:11 +0100
-Subject: [PATCH 29/81] net: sfp: add a quirk for a passive cable that carries
+Subject: [PATCH 29/83] net: sfp: add a quirk for a passive cable that carries
  10GBASE-R
 
 The TLE TUNG-LI OF001-003C is a one metre passive direct attach cable

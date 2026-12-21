@@ -9,8 +9,8 @@
 #   pon-line config    the configuration of the OAM daemon, as generated
 #   pon-line release   forget an order of the OLT to keep the transmitter
 #                      off for good
-#   pon-line json      state, port, optical module, counters, laser watch
-#                      and history, as one JSON document
+#   pon-line json      state, port, optical module, die temperature, counters,
+#                      laser watch and history, as one JSON document
 #
 # A session: the OAM daemon is started with transmission allowed, the MAC
 # registers, the OLT provisions the link and opens its user traffic, then
@@ -712,6 +712,16 @@ json() {
 		json_add_string tx_dbm "$(dbm "$tx")"
 		json_add_string rx_dbm "$(dbm "$rx")"
 	fi
+	json_close_object
+
+	# The die temperature of the SoC, from the monitoring device of its
+	# control block, in millidegrees.
+	json_add_object soc
+	for i in /sys/class/hwmon/hwmon*; do
+		[ "$(cat "$i/name" 2> /dev/null)" = ca8271_soc ] || continue
+		value=$(cat "$i/temp1_input" 2> /dev/null) || continue
+		json_add_string temperature "$(awk -v v="$value" 'BEGIN { printf "%.1f", v / 1000 }')"
+	done
 	json_close_object
 
 	json_add_object counters

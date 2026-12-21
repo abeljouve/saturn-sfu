@@ -58,7 +58,7 @@ Done in [`linux/`](../linux/README.md), on the R3000 code path of mainline: a `C
 | Lexra vectored interrupts | Written | None | | Listed |
 | Reset | `reset-simple` with two compatibles (block resets, built-in PHY) | `reset-simple` fits | | |
 | Pin control | | None; one bit per pin selects GPIO | | Listed |
-| Thermal, eFuse | | None | | Thermal listed |
+| Thermal, eFuse | Thermal written, in Rust, as a hardware monitoring device; eFuse not | None | | Thermal listed |
 | Network engine, port 3, MDIO, built-in PHY | Written (XRAM path; PHY in Rust) | None | `cortina_ni`, `ca_phy` (Presidio) | Listed: a simple NI driver, MDIO, integrated PHY |
 | QM, DMA LSO, forwarding engine, XFI PCS | | None | None | Not listed |
 | EPON MAC | | None | None | Not listed |

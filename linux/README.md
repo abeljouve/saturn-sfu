@@ -33,6 +33,7 @@ Apply `patches/*.patch` in order onto Linux 7.4, the `v7.4` tag of mainline (`gi
 | GPIO | Four banks of 32 lines, handed over by the pin controller when requested |
 | Rust for MIPS | `HAVE_RUST` for 32-bit little-endian MIPS, generated target specification, and what a MIPS build of the `kernel` crate needs |
 | SoC identification | Minimal platform driver, in C and in Rust |
+| Die temperature | The temperature sensor of the SoC control block, started by the Rust version of that driver and shown as a hardware monitoring device (`ca8271_soc`, `temp1_input`) |
 | Resets | Block resets and built-in PHY reset through `reset-simple` |
 | Serial flash controller | `cortina,ca8271a-sflash`, spi-mem; quad accesses when a pin state routes data lines 2 and 3 |
 | Serial NAND bad block table | `nand-on-flash-bbt`: read-only use of the table the vendor firmware keeps in the last blocks |
@@ -91,6 +92,8 @@ Apply `patches/*.patch` in order onto Linux 7.4, the `v7.4` tag of mainline (`gi
 | Layer-3 engine: both ends of a tunnel | The classifier rule of a tunnel compares the source of the outer packet as well as its destination: a full key, two entries of the table |
 | Layer-3 engine: port of a flow of the PON | A flow that comes in through the PON is told by its port as well: the logical port of its LLID index |
 | PON port: limit of the laser watch | The laser watch trips on a transmit-detect line that stays high for 3 s, the mark of a laser held on: a busy link shows runs of more than a hundred samples all high |
+| Rust: hardware monitoring | A monitoring device with one temperature, for a driver that gives a sensor |
+| Die temperature of the SoC | The Rust driver of the SoC control block starts its temperature sensor and registers the monitoring device |
 
 ## Build
 
@@ -136,7 +139,7 @@ The kernel stays within the instructions the vendor software runs on this core: 
 
 ### Rust
 
-`CONFIG_RUST=y` is part of the defconfig. Written in Rust: the SoC identification driver (which also exists in C), the built-in PHY driver, the management Ethernet driver and the network engine driver. The Ethernet drivers come with a set of network device abstractions: network device allocation and registration, the `ndo_*` operations, NAPI receive, socket buffers, a poll timer, an interrupt handler that is a method of the driver, coherent DMA buffers, phylib attachment from the MAC side and phylink for a MAC with a built-in PCS, plus a consumer-side reset control and a syscon register-map handle. The C and Rust management drivers sit side by side; a Kconfig choice selects which is built, and the defconfig selects the Rust one, which runs the receive side with NAPI driven by a periodic timer. The network engine driver only exists in Rust and is interrupt driven.
+`CONFIG_RUST=y` is part of the defconfig. Written in Rust: the SoC identification driver (which also exists in C, and in Rust also reads the die temperature), the built-in PHY driver, the management Ethernet driver and the network engine driver. The Ethernet drivers come with a set of network device abstractions: network device allocation and registration, the `ndo_*` operations, NAPI receive, socket buffers, a poll timer, an interrupt handler that is a method of the driver, coherent DMA buffers, phylib attachment from the MAC side and phylink for a MAC with a built-in PCS, plus a consumer-side reset control and a syscon register-map handle. The C and Rust management drivers sit side by side; a Kconfig choice selects which is built, and the defconfig selects the Rust one, which runs the receive side with NAPI driven by a periodic timer. The network engine driver only exists in Rust and is interrupt driven.
 
 The interrupt controllers, pin multiplexing, GPIO, the flash controller, the I2C master and the MDIO bus are in C: the kernel has no Rust abstraction yet for interrupt chips, pin controllers, `gpio_chip`, spi-mem controllers, I2C adapters or MDIO buses.
 
