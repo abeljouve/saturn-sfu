@@ -91,7 +91,7 @@ define Device/freebox_f-mdonu05a
   # management port, user port following its SFP cage, user port forced
   # to 10GBASE-R, user port and listening PON port.
   DEVICE_DTS := f-mdonu05a f-mdonu05a-uni f-mdonu05a-uni-10g f-mdonu05a-pon
-  DEVICE_PACKAGES := kmod-ip6-tunnel kmod-nft-offload map
+  DEVICE_PACKAGES := kmod-ip6-tunnel kmod-nft-offload map oamd
   # The boot loader reads the kernel at the start of the "kernel" partition
   # and, when that one cannot start, the initramfs image at the start of the
   # "recovery" partition. Default configuration: the user port, which

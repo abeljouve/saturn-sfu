@@ -1,0 +1,592 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# pon-line: the unit on its PON line, with nobody at the console.
+#
+#   pon-line run       the service in the foreground (started by procd)
+#   pon-line status    state of the service, of the port and of the laser
+#                      watch
+#   pon-line config    the configuration of the OAM daemon, as generated
+#
+# A session: the OAM daemon is started with transmission allowed, the MAC
+# registers, the OLT provisions the link and opens its user traffic, then
+# the WAN interfaces of netifd are brought up. The service then watches the
+# port. When the registration, the link or the user traffic is lost, or the
+# daemon ends, the WAN interfaces go down, the daemon is stopped and the
+# port is dark again; a new session follows after a delay that doubles at
+# every failure (with some random spread), and goes back to its minimum
+# after a session that held. A port that tripped stays dark: the driver
+# locks transmission until the next boot, and the service only says so.
+#
+# The service never lights the laser by itself. The kernel refuses to arm
+# the port unless its laser watch is sampling the transmit-detect line of
+# the optical module; the service also checks it before every session, and
+# refuses to start without it.
+#
+# With "option transmit '0'" the daemon only listens: nothing is armed, no
+# session is run and the WAN interfaces are left alone.
+#
+# Everything comes from /etc/config/pon. The configuration of the OAM daemon
+# is generated from it at every start, in /var/run/pon; the laser permit of
+# the daemon lives there too, on a volatile file system, written at every
+# session and removed after it.
+#
+# Log: the system log (logread -e pon-line, logread -e oamd).
+
+. /lib/functions.sh
+. /lib/functions/network.sh
+
+RUN=/var/run/pon
+CONF=$RUN/oamd.toml
+PERMIT=$RUN/laser-permit
+STATE=$RUN/state
+OAMD_OUT=$RUN/oamd.out
+LASER_WATCH=/sys/kernel/debug/saturn_ne/pon_laser
+POLL=1
+PON_DEVS="pon pon-bc"
+BC_DEV=pon-bc
+
+mkdir -p "$RUN"
+chmod 700 "$RUN"
+
+now() {
+	read -r up _ < /proc/uptime
+	echo "${up%.*}"
+}
+
+say() {
+	logger -t pon-line -p daemon.notice "$*"
+}
+
+state() {
+	echo "$1 $(now) $2" > "$STATE"
+}
+
+# Sleeps, and lets a signal end the sleep at once.
+pause() {
+	sleep "$1" &
+	wait $!
+}
+
+# --- Configuration ---------------------------------------------------------
+load() {
+	config_load pon
+	config_get_bool TRANSMIT line transmit 0
+	config_get IFACE line interface pon
+	config_get WAN_IFACES line wan
+	config_get BC_VLAN line broadcast_vlan
+	config_get USER_PORT line user_port uni
+	config_get REG_TIMEOUT line reg_timeout 30
+	config_get TRAFFIC_TIMEOUT line traffic_timeout 60
+	config_get CLOSED_GRACE line closed_grace 60
+	config_get WAN_TIMEOUT line wan_timeout 30
+	config_get BACKOFF_MIN line backoff_min 30
+	config_get BACKOFF_MAX line backoff_max 900
+	config_get STABLE line stable 600
+	config_get MAC identity mac
+}
+
+esc() {
+	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+# <key> <section> <option> [default]: key = "value", when there is a value.
+t_str() {
+	local v
+	config_get v "$2" "$3" "$4"
+	[ -n "$v" ] && printf '%s = "%s"\n' "$1" "$(esc "$v")"
+	return 0
+}
+
+# The same for an integer, which is written bare.
+t_int() {
+	local v
+	config_get v "$2" "$3" "$4"
+	[ -n "$v" ] || return 0
+	case "$v" in
+	0x*) echo "${v#0x}" | grep -q '^[0-9A-Fa-f]\{1,16\}$' || bad "$2.$3: not an integer: $v" ;;
+	*) echo "$v" | grep -q '^[0-9]\{1,19\}$' || bad "$2.$3: not an integer: $v" ;;
+	esac
+	printf '%s = %s\n' "$1" "$v"
+}
+
+t_bool() {
+	local v
+	config_get_bool v "$2" "$3" "$4"
+	if [ "$v" = 1 ]; then echo "$1 = true"; else echo "$1 = false"; fi
+}
+
+# A list entry "key=value": "key" = "value".
+t_pair() {
+	case "$1" in
+	?*=*) printf '"%s" = "%s"\n' "$(esc "${1%%=*}")" "$(esc "${1#*=}")" ;;
+	*) bad "not of the form key=value: $1" ;;
+	esac
+}
+
+BAD=
+bad() {
+	BAD="${BAD:+$BAD; }$*"
+}
+
+# The configuration of the OAM daemon, from /etc/config/pon.
+generate() {
+	local oui
+	echo "# Generated from /etc/config/pon by pon-line: do not edit."
+	echo "[daemon]"
+	t_str interface line interface pon
+	echo "[identity]"
+	t_str mac identity mac
+	t_str info_oui identity info_oui
+	t_int info_vendor identity info_vendor
+	echo "[discovery]"
+	t_str mode discovery mode passive
+	t_int max_pdu discovery max_pdu 1518
+	echo "[information]"
+	config_list_foreach information tlv t_pair
+	config_get oui operator oui
+	if [ -n "$oui" ]; then
+		echo "[operator]"
+		t_str oui operator oui
+		t_str default operator default none
+		echo "[operator.answers]"
+		config_list_foreach operator answer t_pair
+	fi
+	echo "[attributes]"
+	config_list_foreach attributes value t_pair
+	echo "[policy]"
+	t_str reset policy reset refuse
+	t_int reset_status policy reset_status 0xA1
+	t_str file_transfer policy file_transfer refuse
+	t_int file_transfer_code policy file_transfer_code 3
+	t_str unhandled_set policy unhandled_set acknowledge
+	t_bool acknowledge_unapplied policy acknowledge_unapplied 0
+	t_bool accept_unenforced_rules policy accept_unenforced_rules 0
+	t_bool zero_missing_counters policy zero_missing_counters 1
+	t_str zero_width policy zero_width 128
+	echo "[safety]"
+	echo "laser_permit = \"$PERMIT\""
+	echo "[platform]"
+	t_str kind line platform kernel
+	echo "[log]"
+	t_str level line log_level info
+	t_bool frames line log_frames 0
+}
+
+write_conf() {
+	local um
+
+	BAD=
+	um=$(umask)
+	umask 077
+	generate > "$CONF.new"
+	umask "$um"
+	[ -z "$BAD" ] || { rm -f "$CONF.new"; return 1; }
+	mv "$CONF.new" "$CONF"
+}
+
+# --- The port, as the driver reports it ------------------------------------
+ST=
+read_port() {
+	ST=$(ponctl status 2>&1) || return 1
+}
+port_has() {
+	case "$ST" in
+	*"$1"*) return 0 ;;
+	esac
+	return 1
+}
+# Only from a status that was read: an error of ponctl is no trip.
+port_tripped() {
+	port_has "gates found open without cause:" &&
+		! port_has "gates found open without cause: none (0x0)"
+}
+port_link() { port_has ", link: true,"; }
+port_registered() { port_has "registered: true"; }
+port_armed() { port_has "armed: true,"; }
+port_traffic() { ! port_has "user traffic 0x0"; }
+
+laser_watched() {
+	grep -q '^watch: sampling' "$LASER_WATCH" 2>/dev/null
+}
+
+# --- What the line needs ---------------------------------------------------
+refuse() {
+	say "REFUSED: $*"
+	echo "pon-line: refused: $*" >&2
+	state refused "$*"
+	# procd starts the service again: leave it time to be read and fixed.
+	pause 300
+	exit 1
+}
+
+check() {
+	for p in oamd ponctl; do
+		command -v "$p" > /dev/null || refuse "no $p in this image"
+	done
+	[ -n "$MAC" ] || refuse "/etc/config/pon: no identity.mac"
+	write_conf || refuse "/etc/config/pon: $BAD"
+	oamd -c "$CONF" --check > "$RUN/oamd-check.txt" 2>&1 ||
+		refuse "the OAM daemon rejects its configuration (see $RUN/oamd-check.txt)"
+	read_port || refuse "the PON port does not answer: $ST"
+	port_tripped && refuse "the port tripped at start: transmission is locked until the next boot"
+	port_has "port: DOWN" && refuse "the PON port is down: $(dmesg | grep 'pon:' | tail -n 1)"
+	[ "$TRANSMIT" = 1 ] || return 0
+	[ -r "$LASER_WATCH" ] ||
+		refuse "the kernel has no laser watch ($LASER_WATCH)"
+	laser_watched ||
+		refuse "the laser watch of the kernel is not sampling: $(head -n 1 "$LASER_WATCH")"
+	port_has "transmit support: kernel true, device tree true" ||
+		refuse "this kernel or device tree does not allow transmission: $(echo "$ST" | grep '^transmit support')"
+}
+
+# --- The WAN ---------------------------------------------------------------
+# The multicast of the operator for the WAN (router advertisements, neighbour
+# solicitations) comes down the broadcast channel, on pon-bc, never on pon:
+# hand the frames of the WAN VLAN to pon, where the router listens. Without
+# it the default route lives as long as the first, solicited, advertisement
+# says and is never renewed. The OAM of the operator is untagged and stays
+# on pon-bc.
+bc_to_wan() {
+	[ -n "$BC_VLAN" ] && [ -d "/sys/class/net/$BC_DEV" ] || return 0
+	tc qdisc replace dev "$BC_DEV" clsact &&
+		tc filter replace dev "$BC_DEV" ingress protocol 802.1Q pref 10 handle 1 \
+			flower vlan_id "$BC_VLAN" \
+			action mirred ingress redirect dev "$IFACE" ||
+		say "the broadcast channel is not handed to the WAN"
+}
+
+iface_up() {
+	network_flush_cache
+	network_is_up "$1"
+}
+
+# Brings the WAN interfaces up in order, each once the one before is up.
+wan_up() {
+	local i n
+	bc_to_wan
+	for i in $WAN_IFACES; do
+		ifup "$i"
+		n=0
+		until iface_up "$i"; do
+			n=$((n + 1))
+			if [ "$n" -ge "$WAN_TIMEOUT" ]; then
+				say "interface $i not up after $WAN_TIMEOUT s"
+				return 1
+			fi
+			pause 1
+		done
+	done
+}
+
+wan_down() {
+	local i rev=
+	for i in $WAN_IFACES; do
+		rev="$i $rev"
+	done
+	for i in $rev; do
+		ifdown "$i"
+	done
+	tc qdisc del dev "$BC_DEV" clsact 2> /dev/null
+}
+
+# --- A session -------------------------------------------------------------
+OAMD_PID=
+WAN_UP=0
+SERVICE_SINCE=
+
+start_oamd() {
+	rm -f "$OAMD_OUT"
+	mkfifo "$OAMD_OUT"
+	logger -t oamd -p daemon.info < "$OAMD_OUT" &
+	# shellcheck disable=SC2086
+	oamd -c "$CONF" $1 > "$OAMD_OUT" 2>&1 &
+	OAMD_PID=$!
+	echo "$OAMD_PID" > "$RUN/oamd.pid"
+}
+
+stop_oamd() {
+	[ -n "$OAMD_PID" ] || return 0
+	if kill -0 "$OAMD_PID" 2> /dev/null; then
+		# The daemon disarms and closes its session; if it does not, the
+		# driver takes the port dark when its socket goes away.
+		kill -TERM "$OAMD_PID" 2> /dev/null
+		i=0
+		while kill -0 "$OAMD_PID" 2> /dev/null && [ $i -lt 10 ]; do
+			sleep 1
+			i=$((i + 1))
+		done
+		kill -KILL "$OAMD_PID" 2> /dev/null
+	fi
+	wait "$OAMD_PID" 2> /dev/null
+	OAMD_PID=
+	rm -f "$RUN/oamd.pid" "$OAMD_OUT"
+}
+
+last_of_oamd() {
+	logread -e 'oamd' 2> /dev/null | tail -n 1 | sed 's/^.*oamd: //'
+}
+
+# Ends whatever a session left: WAN, daemon, permit; checks the dark.
+teardown() {
+	if [ "$WAN_UP" = 1 ]; then
+		wan_down
+		WAN_UP=0
+		say "WAN down"
+	fi
+	stop_oamd
+	rm -f "$PERMIT"
+	i=0
+	until ponctl dark > /dev/null 2>&1; do
+		i=$((i + 1))
+		if [ $i -ge 5 ]; then
+			say "CRITICAL: the port does not read dark 5 s after the session: $(ponctl dark 2>&1 | head -n 1)"
+			return 1
+		fi
+		sleep 1
+	done
+	return 0
+}
+
+links_up() {
+	for d in $PON_DEVS; do
+		echo 1 > "/proc/sys/net/ipv6/conf/$d/disable_ipv6" 2> /dev/null
+		ip link set "$d" up 2> /dev/null
+	done
+	# The PON receives only while the user port is up.
+	[ -n "$USER_PORT" ] && ip link set "$USER_PORT" up 2> /dev/null
+}
+
+# Runs one session; sets REASON when it ends.
+session() {
+	REASON=
+	SERVICE_SINCE=
+	links_up
+	# The OAM daemon draws an encryption key from the random source of the
+	# kernel in the middle of the provisioning. Until that source is
+	# initialised the read waits, longer than an OLT waits for the answer,
+	# and the OLT deregisters the unit. The wait is taken here, before
+	# anything is armed.
+	t0=$(now)
+	head -c 1 /dev/random > /dev/null 2>&1
+	[ $(($(now) - t0)) -gt 0 ] &&
+		say "waited $(($(now) - t0)) s for the random source of the kernel"
+	( umask 077; echo "$MAC" > "$PERMIT" )
+	start_oamd "--transmit --arm-laser"
+	say "session: OAM daemon started (pid $OAMD_PID)"
+	phase=registering
+	state registering
+	since=$(now)
+	closed_since=
+	unwatched=0
+	while :; do
+		pause "$POLL"
+		t=$(now)
+		if ! kill -0 "$OAMD_PID" 2> /dev/null; then
+			REASON="the OAM daemon ended: $(last_of_oamd)"
+			return
+		fi
+		if ! read_port; then
+			REASON="ponctl: $ST"
+			return
+		fi
+		if port_tripped; then
+			REASON=tripped
+			return
+		fi
+		# The kernel takes an armed port dark itself when its watch stops;
+		# here a few looks in a row, not one late sample, end the session.
+		if laser_watched; then
+			unwatched=0
+		else
+			unwatched=$((unwatched + 1))
+			if [ "$unwatched" -ge 3 ]; then
+				REASON="the laser watch stopped sampling"
+				return
+			fi
+		fi
+		if ! port_link; then
+			REASON="link lost"
+			return
+		fi
+		case $phase in
+		registering)
+			if port_registered; then
+				say "registered after $((t - since)) s"
+				phase=provisioning
+				state provisioning
+				since=$t
+			elif [ $((t - since)) -ge "$REG_TIMEOUT" ]; then
+				if port_armed; then
+					REASON="not registered after $REG_TIMEOUT s"
+				else
+					REASON="registration not armed: $(last_of_oamd)"
+				fi
+				return
+			fi
+			;;
+		provisioning)
+			if ! port_registered; then
+				REASON="deregistered during the provisioning"
+				return
+			elif port_traffic; then
+				say "user traffic open after $((t - since)) s of provisioning"
+				phase=service
+				state service
+				SERVICE_SINCE=$t
+				wan_retry=$t
+			elif [ $((t - since)) -ge "$TRAFFIC_TIMEOUT" ]; then
+				REASON="user traffic not opened $TRAFFIC_TIMEOUT s after the registration"
+				return
+			fi
+			;;
+		service)
+			if ! port_registered; then
+				REASON="deregistered"
+				return
+			fi
+			if port_traffic; then
+				[ -n "$closed_since" ] && say "user traffic open again"
+				closed_since=
+			elif [ -z "$closed_since" ]; then
+				say "user traffic closed by the OLT"
+				closed_since=$t
+			elif [ $((t - closed_since)) -ge "$CLOSED_GRACE" ]; then
+				REASON="user traffic closed for $CLOSED_GRACE s"
+				return
+			fi
+			# The link holds whatever the WAN does: an interface that
+			# does not come up is tried again later, from a clean slate.
+			if [ "$WAN_UP" = 0 ] && [ "$t" -ge "$wan_retry" ] && [ -z "$closed_since" ]; then
+				wan_retry=$((t + 60))
+				if wan_up; then
+					WAN_UP=1
+					say "WAN up"
+				else
+					wan_down
+				fi
+			fi
+			;;
+		esac
+	done
+}
+
+locked() {
+	say "TRIPPED: the port is locked dark until the next boot; nothing more is tried"
+	state tripped "transmission locked until the next boot"
+	while :; do
+		pause 3600
+	done
+}
+
+on_signal() {
+	say "stop asked"
+	teardown
+	say "stopped, port dark"
+	state stopped
+	exit 0
+}
+
+spread() {
+	echo $(($(hexdump -n 2 -e '1/2 "%u"' /dev/urandom) % ($1 / 4 + 1)))
+}
+
+# Listening only: the daemon runs without transmission, nothing is armed.
+listen() {
+	say "service started, listening only"
+	while :; do
+		links_up
+		start_oamd ""
+		state listening
+		while kill -0 "$OAMD_PID" 2> /dev/null; do
+			pause 5
+		done
+		say "the OAM daemon ended: $(last_of_oamd)"
+		stop_oamd
+		state backoff "the OAM daemon ended"
+		pause "$BACKOFF_MIN"
+	done
+}
+
+service() {
+	trap on_signal TERM INT HUP
+	if [ "$TRANSMIT" != 1 ]; then
+		listen
+	fi
+	say "service started"
+	backoff=$BACKOFF_MIN
+	n=0
+	while :; do
+		read_port
+		if port_tripped; then
+			locked
+		fi
+		if ! port_link; then
+			state waiting "no link"
+			say "waiting for a synchronised downstream signal"
+			until read_port && port_link; do
+				port_tripped && locked
+				pause 2
+			done
+			say "link up"
+		fi
+		if ! laser_watched; then
+			# Nothing could be armed: wait for the watch, never around it.
+			state waiting "laser watch not sampling"
+			say "the laser watch is not sampling: waiting"
+			until laser_watched; do
+				pause 5
+			done
+		fi
+		n=$((n + 1))
+		say "session $n"
+		session
+		say "session $n ended: $REASON"
+		teardown
+		# The session may have ended on a trip it did not see itself.
+		[ "$REASON" = tripped ] && locked
+		read_port && port_tripped && locked
+		if [ -n "$SERVICE_SINCE" ] && [ $(($(now) - SERVICE_SINCE)) -ge "$STABLE" ]; then
+			backoff=$BACKOFF_MIN
+		fi
+		delay=$((backoff + $(spread "$backoff")))
+		state backoff "$delay s after: $REASON"
+		say "next session in $delay s"
+		pause "$delay"
+		backoff=$((backoff * 2))
+		[ "$backoff" -gt "$BACKOFF_MAX" ] && backoff=$BACKOFF_MAX
+	done
+}
+
+case "$1" in
+run)
+	load
+	check
+	service
+	;;
+status)
+	if [ -r "$STATE" ]; then
+		read -r st since why < "$STATE"
+		echo "state: $st for $(($(now) - since)) s${why:+ ($why)}"
+	else
+		echo "state: not started"
+	fi
+	echo "--- port"
+	ponctl status 2>&1 | grep -E '^(port|signal|gates found|armed|decryption|dark|transmit support)'
+	echo "--- laser watch"
+	cat "$LASER_WATCH" 2>&1
+	;;
+config)
+	load
+	if write_conf; then
+		cat "$CONF"
+	else
+		echo "pon-line: /etc/config/pon: $BAD" >&2
+		exit 1
+	fi
+	;;
+*)
+	echo "usage: pon-line run|status|config" >&2
+	exit 2
+	;;
+esac

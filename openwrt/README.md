@@ -12,8 +12,9 @@ The kernel is the one of the [kernel series](../linux) of this repository: Linux
 | `target/linux/generic/` | Linux 7.4 for OpenWrt: `kernel-7.4` (version and source), `pending-7.4/` and `hack-7.4/` (the generic OpenWrt patches the target uses) |
 | `toolchain/gcc/patches-15.x/` | GCC: `-mlexra` and `-mlexra-tls` |
 | `toolchain/musl/patches/` | musl: thread pointer read from the Lexra TLPTR register |
-| `patches/` | Changes to existing OpenWrt files: the `taroko` CPU type, Rust in the kernel for `taroko` |
-| `install.sh` | Copies the above into an OpenWrt tree, puts the kernel series of `../linux/patches` in `target/linux/saturn/patches-7.4/` and applies `patches/` |
+| `package/oamd/` | The OAM daemon of [`../oamd`](../oamd/README.md) as a package, with the service that keeps the unit on its PON line |
+| `patches/` | Changes to existing OpenWrt files: the `taroko` CPU type, Rust in the kernel and in user space for `taroko` |
+| `install.sh` | Copies the above into an OpenWrt tree, puts the kernel series of `../linux/patches` in `target/linux/saturn/patches-7.4/` and the sources of `../oamd` in `package/oamd/src/`, and applies `patches/` |
 | `Dockerfile` | Build environment |
 
 `target/linux/saturn/config-6.18`, `patches-6.18/`, `dts/ca8271a.dtsi`, `dts/ca8271a_freebox_f-mdonu05a.dts` and `image/saturn-bank.py` belong to a Linux 6.18 build of the target and are not used by the 7.4 build.
@@ -116,7 +117,20 @@ Every binary of the image passes [`isacheck`](../toolchain/isacheck) (check the 
 - `vmlinux`, Rust code included: `kernel` profile, without `sync`; it keeps the forms described in [`../linux`](../linux/README.md#instruction-set), in code never reached on this core;
 - the vDSO: `user` profile, with the cycle counter read that its unused clock mode contains.
 
-The user space holds MIPS I instructions, `ll`/`sc`, `sync` and `mflxc0 $8`, and no `rdhwr`, branch-likely, conditional trap, multiply-to-register, `clz` or FPU instruction.
+The user space holds MIPS I instructions, `ll`/`sc`, `sync` and `mflxc0 $8`, with `movn` and `movz` in the Rust code, and no `rdhwr`, branch-likely, conditional trap, multiply-to-register, `clz` or FPU instruction.
+
+### Rust in user space
+
+A Rust package builds with the Rust support of OpenWrt (`include/rust-package.mk`, the standard library of `package/libs/libstd-rust`), for the `mipsel-unknown-linux-musl` target. That target is a MIPS32r2 one; for the `taroko` CPU type `include/rust-values.mk` adds:
+
+```
+-Ctarget-cpu=mips2 -Ctarget-feature=-mips32r2,-mips32,-mips3_32,-mips3_32r2,-mips4_32r2,-mips5_32r2,+mips4_32
+-Zhas-thread-local=no
+```
+
+The CPU alone is not enough: the features of the target specification win over it, and removing `mips32r2` alone leaves the MIPS32 subsets it implies. What is left is MIPS II with `movn` and `movz`, soft float. LLVM reads the thread pointer with `rdhwr`, which the core lacks: without compiler thread locals the standard library keeps its own with `pthread_getspecific`, and musl reads the thread pointer from the TLPTR register.
+
+The standard library is shared between the packages (`libstd-rust`, about 1 MiB). A package builds offline: `package/oamd` downloads its one external crate, `libc`, as an OpenWrt source pinned by its checksum, whose version and checksum follow `Cargo.lock` of the daemon.
 
 ## Kernel
 
@@ -142,7 +156,7 @@ The device trees are the board files of the series, `f-mdonu05a`, `f-mdonu05a-un
 | Button | `SW800` on GPIO 7, polled: `KEY_RESTART`, the OpenWrt reset button (a press reboots, a press of five seconds and more resets the configuration, a press during the start enters the failsafe mode). Held at power-on it also makes the boot loader start the recovery image |
 | Watchdog | External watchdog on GPIO3, kicked by `gpio_wdt` from early boot; procd keeps `/dev/watchdog` open. The watchdog of the SoC, armed by the boot loader, is stopped at the end of the start (see [Starts counted by the boot loader](#starts-counted-by-the-boot-loader)) |
 | Web interface | LuCI, served by `uhttpd` over HTTP on port 80; the image has no certificate generator, so no HTTPS. `uhttpd` and the SSH server listen on every address, and the default firewall zones keep them out of reach from the WAN side |
-| PON | Listening only with `f-mdonu05a-pon`; the kernel is not built to transmit |
+| PON | Listening only with `f-mdonu05a-pon`; the kernel is not built to transmit. See [PON line](#pon-line) |
 | LEDs | None: the LED controller has no driver |
 
 ## Image
@@ -278,12 +292,88 @@ Measured on the board this way, with a host on each VLAN of the user port: IPv6 
 
 The `map` package also brings `kmod-nat46`, an out-of-tree module that only its MAP-T mode uses; both are built from the stock OpenWrt package definitions.
 
+## PON line
+
+The `oamd` package holds the [OAM daemon](../oamd/README.md), `ponctl`, and the service that keeps the unit on its line: `/etc/init.d/pon`, which runs `/usr/sbin/pon-line` under procd. The service is off until `option enabled '1'`.
+
+Everything it needs is in `/etc/config/pon`, kept by `sysupgrade`. The shipped file holds placeholders only.
+
+| Section | Content |
+| --- | --- |
+| `line` | `enabled`; `transmit` (0: the daemon only listens); `interface`, the device of the OAM channel; `platform`; `wan`, the interfaces of `/etc/config/network` to bring up once the OLT has opened the user traffic; `broadcast_vlan`; `log_level`, `log_frames`; the timeouts of a session |
+| `identity` | The MAC address the unit registers with, the OUI and vendor word of its Local Information TLV |
+| `discovery`, `information`, `operator`, `attributes`, `policy` | The sections of the same names of [the daemon configuration](../oamd/oamd.example.toml); its tables are lists of `key=value` entries |
+
+`pon-line` generates the configuration of the daemon from it at every start, in `/var/run/pon`, and has the daemon check it (`pon-line config` prints it). The laser permit of the daemon is written there at every session and removed after it: a restart always comes back with the transmitter off.
+
+With `transmit '1'` the service runs sessions:
+
+1. it waits for a synchronised downstream signal, and for the laser watch of the driver to be sampling;
+2. it starts the daemon with transmission allowed and follows the port (`ponctl status`): registration, then user traffic opened by the OLT;
+3. it hands the VLAN `broadcast_vlan` of the broadcast channel `pon-bc` to `pon` (a `tc` filter), where the WAN listens, and brings the `wan` interfaces up in order;
+4. when the registration, the link or the user traffic is lost, or the daemon ends, it takes the WAN down, stops the daemon, checks that the port reads dark, and starts again after a delay that doubles at every failure;
+5. a port that tripped stays dark until the next boot: the service says so and tries nothing more.
+
+`/etc/init.d/pon line` shows the state of the service, of the port and of the laser watch. The log is the system log (`logread -e pon-line`, `logread -e oamd`).
+
+The router of the line is netifd configuration, like [the router of the bench](#router). The WAN is a VLAN of `pon`, DHCPv6 with a delegated prefix; the IPv4 tunnel is the `map` protocol in `lw4o6` mode, whose local end may be an address of the delegated prefix: given as a `/128` rule, `map` finds it in the prefix and puts it on the WAN device. Both interfaces have `auto '0'`: the service brings them up.
+
+```
+config device
+	option name 'pon'
+	option mtu '1540'
+	option ipv6 '0'
+
+config device
+	option name 'pon-bc'
+	option ipv6 '0'
+
+config device
+	option type '8021q'
+	option ifname 'pon'
+	option vid '836'
+	option name 'pon.836'
+	option mtu '1540'
+
+config interface 'pon'
+	option device 'pon'
+	option proto 'none'
+
+config interface 'ponbc'
+	option device 'pon-bc'
+	option proto 'none'
+
+config interface 'wan6'
+	option device 'pon.836'
+	option proto 'dhcpv6'
+	option reqaddress 'try'
+	option reqprefix '60'
+	option auto '0'
+
+config interface 'wan'
+	option proto 'map'
+	option maptype 'lw4o6'
+	option peeraddr '2001:db8:ffff::1'
+	option ipaddr '203.0.113.10'
+	option ip4prefixlen '32'
+	option ip6prefix '2001:db8:1000:ff::1'
+	option ip6prefixlen '128'
+	option psidlen '0'
+	option offset '0'
+	option tunlink 'wan6'
+	option mtu '1500'
+	option encaplimit 'ignore'
+	option auto '0'
+```
+
+The image of this repository listens: transmission also needs a kernel built with `CONFIG_CORTINA_SATURN_EPON_TX`, the analog settings of the PON serdes (`cortina/ca8271a-pon-epon-10g-1g.bin`, built into the kernel like those of the user port), and a device tree that carries what the board file `f-mdonu05a-pon` describes and leaves out: the permission to transmit, the station address, and the statement that the lines of the optical module rest dark. A device tree placed in `target/linux/saturn/dts/` that includes `f-mdonu05a-pon.dts` gets the OpenWrt flash layout with it.
+
+Measured on the board, without a fibre, with such a kernel and device tree: `ponctl status` and `oamd --check` answer; the port is up, its module powered, every gate closed, the laser watch sampling; in listening mode the daemon runs and the port stays dark; with `transmit '1'` the service waits for a signal, starts no daemon and arms nothing; stopped, it leaves the port dark. At the bench, with the WAN on a VLAN of the user port, the tunnel whose local end is an address of the delegated prefix comes up by itself and routes 6.6 Gbit/s up and 6.5 Gbit/s down through the hardware. A session on a line under OpenWrt is not measured.
+
 ## What is missing
 
 - **Start confirmation without `/dev/mem`**: a driver for the watchdog of the SoC and an interface to the start count of the boot loader.
 - **Serdes settings from the flash**: the network engine driver built as a module, or the settings read from a flash partition, in place of firmware files built into the kernel.
 - **Second copy of the boot loader**.
-- **Router on a line**: the WAN on a VLAN of `pon` with DHCPv6 and prefix delegation in place of the static addresses above, the multicast of the operator handed from `pon-bc` to `pon`; the station address presented on the PON is still a property of the device tree.
-- **PON**: a kernel built to transmit, the OAM daemon as a package, the laser watch and the switches checked under OpenWrt.
-- **Rust packages**: OpenWrt selects the `mipsel-unknown-linux-musl` Rust target, a MIPS32r2 one; user space Rust needs the Taroko CPU settings first.
+- **PON line**: a session on a line under OpenWrt (registration, provisioning, the WAN brought up by the service, DHCPv6 with a delegated prefix) is not measured. The station address presented on the PON is still a property of the device tree, beside the one of `/etc/config/pon`, which must match it.
 - **LEDs**: the LED controller on channel 2 of the multiplexer has no driver.

@@ -5,9 +5,11 @@
 #
 # usage: install.sh <openwrt-tree>
 #
-# Copies target/linux/saturn, the generic kernel files for Linux 7.4 and the
-# toolchain patches into the tree, puts the kernel series of ../linux/patches
-# in target/linux/saturn/patches-7.4, then applies the patches of patches/
+# Copies target/linux/saturn, the generic kernel files for Linux 7.4, the
+# toolchain patches and package/oamd into the tree, puts the sources of
+# ../oamd in package/oamd/src and the kernel series of
+# ../linux/patches in target/linux/saturn/patches-7.4, then applies the
+# patches of patches/
 # (changes to OpenWrt files) with git apply. Running it twice is harmless:
 # already applied patches are skipped.
 set -eu
@@ -27,6 +29,15 @@ cp "$here"/toolchain/musl/patches/*.patch "$tree/toolchain/musl/patches/"
 # The generic kernel configuration of 7.4 is the one OpenWrt keeps for 6.18;
 # config-7.4 of the target holds every difference, new 7.4 symbols included.
 cp "$tree/target/linux/generic/config-6.18" "$tree/target/linux/generic/config-7.4"
+
+# The oamd package, with the sources of the daemon in its src/ directory,
+# without the build directory of the Cargo workspace.
+rm -rf "$tree/package/oamd"
+cp -R "$here/package/oamd" "$tree/package/oamd"
+mkdir -p "$tree/package/oamd/src"
+for f in "$here"/../oamd/*; do
+	[ "$(basename "$f")" = target ] || cp -R "$f" "$tree/package/oamd/src/"
+done
 
 # The kernel series, unchanged: it applies after the generic patches.
 rm -rf "$tree/target/linux/saturn/patches-7.4"

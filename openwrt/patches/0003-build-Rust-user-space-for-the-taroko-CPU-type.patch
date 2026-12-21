@@ -1,0 +1,59 @@
+From: Abel JOUVE <abel.jouve@live.fr>
+Subject: build: Rust user space for the taroko CPU type
+
+The taroko CPU type has no -mips32 word in its optimization flags, so
+rust-values.mk passes no CPU to rustc, and the mipsel-unknown-linux-musl
+target generates MIPS32r2 code for it. Pass the CPU the core implements:
+MIPS II, with the movn and movz of MIPS IV that MIPS32 also has. The
+features of the target are removed one by one, as -mips32r2 alone would
+leave the MIPS32 subsets it implies.
+
+The target reads the thread pointer of thread locals with rdhwr, which
+these cores lack: the C library reads it from the Lexra TLPTR register.
+Turn compiler thread locals off with -Zhas-thread-local=no, so that std
+keeps its thread locals with pthread_getspecific. It is passed to
+libstd-rust and, as an option of unstable rustc, to the crates of
+packages.
+
+diff --git a/include/rust-values.mk b/include/rust-values.mk
+index 2043bbb..03b20c69 100644
+--- a/include/rust-values.mk
++++ b/include/rust-values.mk
+@@ -279,6 +279,14 @@ ifneq ($(filter mips mipsel mips64 mips64el,$(ARCH)),)
+       RUSTC_TARGET_FLAGS+=-Ctarget-feature=-$(RUSTC_TARGET_CPU)r2
+     endif
+   endif
++  # Realtek Taroko (Lexra): MIPS II with movn and movz. LLVM reads the thread
++  # pointer with rdhwr, which these cores lack: no compiler thread locals, std
++  # keeps them with pthread_getspecific.
++  ifeq ($(call qstrip,$(CONFIG_CPU_TYPE)),taroko)
++    RUSTC_TARGET_FLAGS+=-Ctarget-cpu=mips2 \
++	-Ctarget-feature=-mips32r2,-mips32,-mips3_32,-mips3_32r2,-mips4_32r2,-mips5_32r2,+mips4_32
++    RUSTC_TARGET_UNSTABLE_FLAGS:=-Zhas-thread-local=no
++  endif
+ endif
+ 
+ # mpc85xx (e500v2) has no FPU, but shares the hard-float powerpc triple
+@@ -315,12 +323,12 @@ RUST_LIBSTD_DYNAMIC = $(if $(CONFIG_USE_RUST_TOOLCHAIN), \
+ 
+ RUST_IMMEDIATE_ABORT:=$(if $(CONFIG_DEBUG),,$(CONFIG_RUST_PANIC_IMMEDIATE_ABORT))
+ 
+-# Size options of unstable rustc, for libstd-rust and, through
++# Target and size options of unstable rustc, for libstd-rust and, through
+ # scripts/rust-target-wrapper.sh, for the crates of packages. A package keeps
+ # panic locations with RUST_PKG_LOCATION_DETAIL:=1, and selects the Debug
+ # output with RUST_PKG_FMT_DEBUG:=full or none. immediate-abort applies to all
+ # crates or none, std included.
+-RUST_UNSTABLE_FLAGS = $(if $(CONFIG_DEBUG),, \
++RUST_UNSTABLE_FLAGS = $(RUSTC_TARGET_UNSTABLE_FLAGS) $(if $(CONFIG_DEBUG),, \
+ 	$(if $(filter 1,$(RUST_PKG_LOCATION_DETAIL)),,-Zlocation-detail=none) \
+ 	-Zfmt-debug=$(or $(RUST_PKG_FMT_DEBUG),shallow) \
+ 	$(if $(RUST_IMMEDIATE_ABORT),-Zunstable-options -Cpanic=immediate-abort))
+@@ -333,6 +341,7 @@ RUST_LIBSTD_FLAGS= \
+ 	-Ccodegen-units=1 \
+ 	-Cembed-bitcode=yes \
+ 	$(RUSTC_TARGET_FLAGS) \
++	$(RUSTC_TARGET_UNSTABLE_FLAGS) \
+ 	$(if $(CONFIG_DEBUG),,-Cpanic=abort -Cforce-unwind-tables=no -Copt-level=z -Cstrip=debuginfo \
+ 		-Zlocation-detail=none -Zfmt-debug=shallow \
+ 		$(if $(RUST_IMMEDIATE_ABORT),-Zunstable-options -Cpanic=immediate-abort))
