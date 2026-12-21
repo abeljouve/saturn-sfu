@@ -2,7 +2,7 @@
 
 The goal is a firmware for the CA8271A built from source only: a current kernel, then an OpenWrt target, with the user port at 10G and the 10G-EPON MAC driven by free code. This page lists the steps, what exists in this repository and upstream, and what has to be written. The facts it relies on are in [cpu.md](cpu.md), [soc.md](soc.md), [network.md](network.md) and [pon.md](pon.md).
 
-On the board, started from the U-Boot prompt ([secure-boot.md](secure-boot.md)): the bare-metal probes of [`tools/payloads/`](../tools/payloads/README.md), and the kernel of [`linux/`](../linux/README.md) with its built-in device tree. The kernel boots to the shell of its initramfs, with the console working in both directions. Its serial NAND driver finds the vendor bad block table and reads partitions back as they were written; the I2C master, its multiplexer and the GPIO lines answer; the network engine driver comes up, and the user port links at 10GBASE-R and at 1000BASE-X over a passive cable and exchanges traffic with the CPU. Port 3 has no socket. "Emulated" below means run under QEMU, on models written from the same understanding of the hardware as the code; "on the board" means measured there.
+On the board, from power-on and with nothing typed, [the U-Boot of this repository](../u-boot/README.md) starts the kernel of [`linux/`](../linux/README.md) from the flash; the bare-metal probes of [`tools/payloads/`](../tools/payloads/README.md) run from the vendor U-Boot prompt ([secure-boot.md](secure-boot.md)). The kernel boots to the shell of its initramfs, with the console working in both directions. Its serial NAND driver finds the vendor bad block table and reads partitions back as they were written; the I2C master, its multiplexer and the GPIO lines answer; the network engine driver comes up, the user port links at 10GBASE-R and at 1000BASE-X over a passive cable, the PON port registers on a line with the OAM daemon of [`oamd/`](../oamd/README.md), and the layer-3 engine routes between the two ports in hardware.Port 3 has no socket. "Emulated" below means run under QEMU, on models written from the same understanding of the hardware as the code; "on the board" means measured there.
 
 ## What exists
 
@@ -10,9 +10,11 @@ On the board, started from the U-Boot prompt ([secure-boot.md](secure-boot.md)):
 | --- | --- | --- |
 | [`regs/`](../regs/README.md) | Machine-readable registers: GLOBAL, PER, interrupts, packet engine, network engine, XFI, EPON, board wiring | Validated by its checker |
 | [`toolchain/`](../toolchain/README.md) | Reproducible C and Rust toolchain for the Taroko core, `isacheck` | Test suite passes under the user-mode `Taroko` CPU model |
-| [`linux/`](../linux/README.md) | Mainline kernel series: CPU, platform, UART, interrupt controllers, GPIO, serial NAND, I2C, MDIO, management Ethernet on port 3, built-in PHY (Rust), Rust for MIPS, device tree, defconfig | Boots to a shell with networking, emulated |
-| [`oamd/`](../oamd/README.md) | OAM daemon in Rust: clause 57 discovery, DPoE, key exchange, operator OAM, refusals of pushed updates and resets | Full dialogue against a simulated OLT, and against a simulation that replays exchanges recorded on the operator's line; no driver for the real MAC yet |
-| [`tools/payloads/`](../tools/payloads/README.md) | Read-only probes for the vendor U-Boot prompt (`go`) and for a root shell: instruction set, CPU registers, memory dump over the console, watchdog, flash backup over the network | Tested in a simulator; not run on the board |
+| [`u-boot/`](../u-boot/README.md) | Port of upstream U-Boot: FIT images read from the flash, a spare copy, a count of the starts nobody confirms | Starts the board from power-on |
+| [`linux/`](../linux/README.md) | Mainline kernel series: CPU, platform, UART, interrupt controllers, pin multiplexing, GPIO, serial NAND, I2C, MDIO, management Ethernet on port 3, built-in PHY, the network engine with the user port, the PON port and the layer-3 engine (Rust), Rust for MIPS, device trees, defconfig | Runs on the board; routes in hardware on a line |
+| [`oamd/`](../oamd/README.md) | OAM daemon in Rust: clause 57 discovery, DPoE, key exchange, operator OAM, refusals of pushed updates and resets | Full dialogue against a simulated OLT; on the board, through the kernel driver, it registers the unit on a line and is provisioned by the OLT |
+| [`tools/payloads/`](../tools/payloads/README.md) | Read-only probes for the vendor U-Boot prompt (`go`) and for a root shell: instruction set, CPU registers, memory dump over the console, watchdog, flash backup over the network | Run on the board |
+| [`openwrt/`](../openwrt/README.md) | OpenWrt target: toolchain options for the core, image recipes | Boots under emulation with the management port |
 | [`tools/sfu-flash`](../tools/README.md) | Flash dump inspection, signature verification, re-signing with zero counters, serial NAND raw dumps and clone images | Used on the dump of the reference unit |
 
 The project also has a full-system QEMU machine for the platform, described in [cpu.md](cpu.md#emulation), not yet published here.
@@ -21,7 +23,7 @@ The project also has a full-system QEMU machine for the platform, described in [
 
 | # | Step | Exists | To write | Risk |
 | --- | --- | --- | --- | --- |
-| 0 | Run own code on the board | Done from the console: the BL2 partition table defect leads to the vendor U-Boot prompt, where programs and a kernel are loaded over the serial line and started with `go` ([secure-boot.md](secure-boot.md)) | A start that needs no operator on the console | Medium |
+| 0 | Run own code on the board | Done from the console: the BL2 partition table defect leads to the vendor U-Boot prompt, where programs and a kernel are loaded over the serial line and started with `go` ([secure-boot.md](secure-boot.md)); [the U-Boot of this repository](../u-boot/README.md) then starts a kernel from the flash at power-on, with nothing typed | Nothing | Low |
 | 1 | Validate the instruction set | `isaprobe`, `cpuinfo` and `sfu-probe isa` run on the board ([cpu.md](cpu.md#measured-on-the-board)) | `wait` is not probed | Low |
 | 2 | Toolchain | [`toolchain/`](../toolchain/README.md) | Nothing blocking; an upstream submission of the LLVM fix | Low |
 | 3 | First kernel messages | [`linux/`](../linux/README.md): Taroko CPU, CCTL caches, early console, timer, device tree; on the board | Nothing | Low |
@@ -29,11 +31,11 @@ The project also has a full-system QEMU machine for the platform, described in [
 | 5 | Flash and UBI | spi-mem driver of the flash controller, read-only use of the vendor bad block table, I2C; reads on the board | UBI; flash writes, on a clone first. Never write `ssb`, `image0` or `fbxserial` | Medium |
 | 6 | Both SFP cages visible | `sff,sfp` cage of the user port through the I2C multiplexer; on the board an empty cage is reported as such and a passive cable is identified from its EEPROM | An optical module; the cage of the PON side | Low |
 | 7 | First frame on Ethernet | Port 3 through the XRAM path, emulated | Confirmation on the board; port 3 has no socket on this board ([hardware.md](hardware.md#test-point-row)) | Medium |
-| 8 | User port at 10G | Network engine driver ([`linux/`](../linux/README.md#user-port)): forwarding engine, queue manager, transmit DMA, PCS and SerDes bring-up, phylink. On the board, given the analogue settings of the SerDes, it links at 10GBASE-R and 1000BASE-X over a passive cable and carries traffic both ways without loss | An optical module; throughput, bounded by the CPU path; the analogue settings stay board tuning data, outside this repository | Medium: undocumented analogue settings |
-| 9 | Switching between the user port and the PON | Table formats of the forwarding engine | Forwarding engine as a DSA switch using the CPU tag | High |
-| 10 | 10G-EPON link | Register description of the MAC, MPCP block, encryption core, PON SerDes ([pon.md](pon.md)) | MAC driver: listen-only first, transmission behind an explicit permission, no automatic re-arming; OAM frames on a network device; registration, keys, queues and traffic commands for the daemon | Very high |
-| 11 | Registration on the operator's network | [`oamd/`](../oamd/README.md) | Its `Platform` implementation on the MAC driver; the optical module reads; a first capture of this ONU on the line | Very high, and operational: measure the optical silence first |
-| 12 | OpenWrt target | `realtek` target (ONU sub-target `rtl960x`) as a template | Target, `CPU_TYPE` for MIPS II without MIPS32 instructions, image recipes for the chosen boot chain | Low to medium |
+| 8 | User port at 10G | Network engine driver ([`linux/`](../linux/README.md#user-port)): forwarding engine, queue manager, transmit DMA, PCS and SerDes bring-up, phylink. On the board, given the analogue settings of the SerDes, it links at 10GBASE-R and 1000BASE-X over a passive cable and carries traffic both ways without loss | An optical module; the analogue settings stay board tuning data, outside this repository | Medium: undocumented analogue settings |
+| 9 | Switching between the user port and the PON | Routing in hardware by the layer-3 engine between the two ports: IPv6, IPv4 through NAT and through an IPv4-in-IPv6 tunnel ([`linux/`](../linux/README.md#routing-in-hardware)); table formats of the forwarding engine | Bridging between two front ports in hardware; the forwarding engine as a DSA switch using the CPU tag | Medium |
+| 10 | 10G-EPON link | MAC driver, part of the network engine driver ([`linux/`](../linux/README.md#pon-port)): listening, then transmission behind explicit permissions, independent gates and a laser watch; OAM frames on network devices; registration, keys, queues and traffic commands for the daemon | The classification rules and the queues the OLT provisions, applied in hardware | High |
+| 11 | Registration on the operator's network | [`oamd/`](../oamd/README.md) on the MAC driver: the unit registers, is provisioned and carries user traffic on a line ([`linux/`](../linux/README.md#on-a-line)) | The measurement of the optical silence with a power meter | Operational: your own line only |
+| 12 | OpenWrt target | [`openwrt/`](../openwrt/README.md): target, toolchain options for MIPS II without MIPS32 instructions, image recipes; boots under emulation | The network engine drivers in the target, the OAM daemon as a package, a start from the flash | Medium |
 
 Steps 1 and 2 can start as soon as a prompt or a shell exists on the vendor system. Steps 3 onwards need a way to boot an unsigned kernel.
 
@@ -83,8 +85,7 @@ The second core is not needed: the vendor firmware does not start it on this boa
 
 ## What remains
 
-- A start that needs no operator on the console.
 - The list of assumptions of the kernel of [`linux/`](../linux/README.md#status) that the board has not answered yet.
-- A link and frames on the user port at 10G: a module in the cage and the analogue settings of the SerDes.
-- The EPON MAC driver, the `Platform` implementation of `oamd`, the optical silence measurement, then a first registration.
-- OpenWrt, then a boot chain without the vendor bootloaders where the OTP allows it.
+- An optical module in the cage of the user port.
+- The optical silence measurement; the classification rules of the OLT applied in hardware.
+- OpenWrt with the network engine and the OAM daemon, then a boot chain without the vendor bootloaders where the OTP allows it.

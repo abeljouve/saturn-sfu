@@ -2,7 +2,7 @@
 
 The CA8271A runs Linux on one Realtek "Taroko" core. This page describes what the vendor firmware assumes about it and what that means for a compiler and for a current kernel. Clocks and caches are summarised in [soc.md](soc.md#cpu).
 
-Evidence levels: **static** means read in the vendor binaries; **emulated** means run under emulation (QEMU in user mode, or a full-system model of the platform), not on the board; **measured** means obtained by running the probes of [`tools/payloads/`](../tools/payloads/README.md) on the board, in kernel mode, from the U-Boot prompt. User mode has not been probed on the board.
+Evidence levels: **static** means read in the vendor binaries; **emulated** means run under emulation (QEMU in user mode, or a full-system model of the platform), not on the board; **measured** means obtained by running the probes of [`tools/payloads/`](../tools/payloads/README.md) on the board, in kernel mode, from the U-Boot prompt, or with `sfu-probe isa` in user mode, from a shell.
 
 ## What the core is
 
@@ -146,7 +146,7 @@ Every C and Rust test program of the image passes `isacheck` and runs under the 
 - The R3000 TLB code flushes from entry 8 on, the first one an R3000 Random register can point to. On this core the refill handler also writes entries 0 to 7, which then survive the flush done when the 64 ASIDs wrap, and a process given a recycled ASID can read or write a page of another process. The kernel has to flush from the Wired register on.
 - The kernel has to write TLPTR at each context switch and in `set_thread_area`, as the vendor kernel does, or every binary that reads its thread pointer there loses it.
 
-The series in [`linux/`](../linux/README.md) adds the Taroko CPU on the R3000 base, CCTL cache maintenance, the Lexra vectored interrupt controller, TLPTR handling plus `rdhwr` emulation in the page fault path, the CP0 timer on line 7 at the CPU clock, and builds without `sync` (barriers drain the write buffer with an uncached read, as the vendor kernel does). An unmerged mainline RFC for the Lexra LX5280 has the same shape. Under emulation the kernel boots to a shell; nothing has run on the board.
+The series in [`linux/`](../linux/README.md) adds the Taroko CPU on the R3000 base, CCTL cache maintenance, the Lexra vectored interrupt controller, TLPTR handling plus `rdhwr` emulation in the page fault path, the CP0 timer on line 7 at the CPU clock, and builds without `sync` (barriers drain the write buffer with an uncached read, as the vendor kernel does). An unmerged mainline RFC for the Lexra LX5280 has the same shape. The kernel runs on the board ([linux/](../linux/README.md#status)).
 
 ### Rust in the kernel
 

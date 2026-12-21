@@ -62,7 +62,7 @@ Documentation, tooling and code. On the board: the probes and the kernel of this
 | [`tools/`](tools/README.md) | `sfu-flash`: flash dump inspection, signature verification, firmware package re-signing, serial NAND raw dumps and clone images |
 | [`tools/payloads/`](tools/payloads/README.md) | Read-only probes for the vendor U-Boot prompt and for a root shell, host tool, simulator bench |
 | [`u-boot/`](u-boot/README.md) | U-Boot patch series against upstream: Taroko CPU, platform, serial NAND, GPIO, I2C, watchdog, checked boot of the kernel from the flash |
-| `openwrt/` | OpenWrt target (empty for now) |
+| `openwrt/` | OpenWrt target |
 
 ## Disclaimer
 

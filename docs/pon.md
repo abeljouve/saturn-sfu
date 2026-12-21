@@ -104,7 +104,7 @@ The daemon in [`oamd/`](../oamd/README.md) follows this sequence. Run against a 
 - **09/0005.** A failure status to this Set is followed by a deregistration 0.1 s later, as for the other Sets. Answering it with `0x80` without acting on the user port is accepted.
 - **Thresholds.** D7/000B sets a REPORT threshold of 8000.
 - **Service.** A provisioned link that asks for nothing receives nothing but OAM. On the gateway's VLAN 836 the operator answers with router advertisements, DHCPv6 (one address and a delegated prefix) and its IPv4-in-IPv6 tunnel.
-- **Broadcast channel.** About five frames per second: operator OAM of types 1 (a name of the OLT), 4 and 5 (a list of station addresses), and broadcasts of VLAN 835.
+- **Broadcast channel.** About five frames per second: operator OAM of types 1 (a name of the OLT), 4 and 5 (a list of station addresses), broadcasts of VLAN 835, and the multicast of the service VLAN, the unsolicited router advertisements of the operator among them.
 
 What the driver and the daemon do with it, and the rates reached, is in [linux/README.md](../linux/README.md#on-a-line).
 
@@ -232,7 +232,7 @@ A replacement firmware should also refuse the DPoE file transfer and the reset r
 
 - Which operator OAM behaviour (gateway or module identity) the OLT applies to the identity this firmware presents.
 - Whether the MPCP block stays silent while its start bit is clear, with the permits set: to measure optically, without an OLT.
-- The occupancy of the transmit-detect pin under sustained upstream traffic, and whether the 200 ms limit of the driver's laser watch keeps a margin there; only downstream-heavy transfers are measured.
+- The occupancy of the transmit-detect pin over hours of saturated upstream traffic. Runs of 20 to 30 s show it high in 93 % of the samples, in runs of up to 113 ms, under the 200 ms limit of the driver's laser watch.
 - Whether the OLT requires the DPoE organisation TLV at all, and the longest delay it accepts for the first key after the encryption Set.
 - What the OLT expects the ONU to do on 09/0005 and with the rules it sets, beyond the status of the answer.
 - Byte order of the key expected by the encryption core, and whether the downstream key number selects the slot on its own.
