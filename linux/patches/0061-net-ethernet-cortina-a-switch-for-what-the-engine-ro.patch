@@ -1,0 +1,617 @@
+From 2d99ac890b9d082310927d383c27e6c20e29e0cd Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 11:15:29 +0100
+Subject: [PATCH 61/72] net: ethernet: cortina: a switch for what the engine
+ routes to the PON by itself
+
+The route of the logical port of an LLID index opens with the
+registration, for the OAM of the link, and the switch of the user traffic
+is obeyed by the network device alone. That is enough while every frame
+to the PON comes from the CPU. A frame the layer-3 engine would route
+there by itself knows nothing of that switch.
+
+Such frames get a switch of their own in the layer-2 engine. The layer-3
+engine is to name a destination that is no port, 0x1c, which the network
+interface block hands back to the layer-2 engine. There the table of
+behaviours by destination gives the frame the logical port of the LLID
+index and one of its upstream queues, or a sink, and makes it skip the
+forwarding decision. The egress entry of the logical port, empty until
+now, is filled while the switch is open and emptied when it closes. The
+frames of the CPU go through neither.
+
+The control state of the PON opens the switch last when user traffic is
+opened on a registered index, closes it when user traffic is closed, and
+closes it before the route whenever the port goes dark. The simulated
+hardware of the host tests remembers a switch opened on an index that was
+not registered or not routed, and a route closed under an open switch.
+
+Nothing names that destination yet.
+
+---
+ .../net/ethernet/cortina/saturn_ne/engine.rs  |  95 ++++++++++++-
+ .../ethernet/cortina/saturn_ne/epon_core.rs   |  43 +++++-
+ .../cortina/saturn_ne/epon_core_test.rs       | 132 +++++++++++++++++-
+ drivers/net/ethernet/cortina/saturn_ne/pon.rs |   8 ++
+ .../net/ethernet/cortina/saturn_ne/regs.rs    |  20 +++
+ 5 files changed, 286 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/engine.rs b/drivers/net/ethernet/cortina/saturn_ne/engine.rs
+index f32f619c1..8939a1163 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/engine.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/engine.rs
+@@ -32,6 +32,24 @@
+ //! frame can hand it to the device of its source port. The logical PON
+ //! ports are for the same reason no target of the flooding group.
+ //!
++//! Towards the PON the layer-2 engine has two switches, both closed until
++//! the control state of the PON opens them and closed again whenever the
++//! port goes dark:
++//!
++//! - the route of the logical port of an LLID index, to the PON MAC or to a
++//!   sink ([`Engine::set_pon_egress`]): closed, nothing reaches the upstream
++//!   queues of the index, whoever sent it;
++//! - what becomes of the frames the layer-3 engine routes to the PON
++//!   ([`Engine::set_pon_forward`]). The layer-3 engine does not name the
++//!   logical port: it names [`PORT_PON_FWD`], which is no port, and hands
++//!   the frame back to the layer-2 engine. There a table looked up by the
++//!   destination a frame comes in with gives it the logical port of the
++//!   index, or the sink, and makes it skip the forwarding decision. The
++//!   frames the CPU sends do not go through that table. The logical port
++//!   is an egress port of the layer-2 engine only while this switch is
++//!   open: closed, its egress entry is left empty, as nothing but the tag
++//!   of a frame of the CPU needs it.
++//!
+ //! The queue manager also carries the frames the layer-3 engine sends from
+ //! one front port to another, which never reach the CPU. Those need a
+ //! buffer pool of their own, managed by the hardware: stored in the pools of
+@@ -111,7 +129,9 @@ const fn demux_word(first: u32) -> u32 {
+ const PDPID_SINK: u32 = 0xf;
+ 
+ /// Traffic-manager port of logical destination port `ldpid`. The logical PON
+-/// ports go to the sink until [`Engine::set_pon_egress`] opens them.
++/// ports go to the sink until [`Engine::set_pon_egress`] opens them, and so
++/// does the destination that stands for them in the layer-3 engine, should
++/// a frame ever keep it.
+ const fn pdpid(ldpid: u32) -> u32 {
+     match ldpid {
+         0..=7 => ldpid,
+@@ -122,11 +142,31 @@ const fn pdpid(ldpid: u32) -> u32 {
+         0x1a => 0xc,
+         0x1b => 0xb,
+         0x1d => 9,
+-        0x1e..=0x3f => PDPID_SINK,
++        PORT_PON_FWD | 0x1e..=0x3f => PDPID_SINK,
+         _ => 0,
+     }
+ }
+ 
++/// Upstream queue, among the eight of an LLID index, of the frames the
++/// layer-3 engine routes to the PON: the lowest priority, which leaves the
++/// frames of the link their own.
++const PON_FWD_QUEUE: u32 = 0;
++/// Entries of the table of behaviours by destination that one destination
++/// has: one per class.
++const DPB_CLASSES: u32 = 8;
++
++/// Entry of the table of behaviours by destination for the frames routed
++/// to the PON: to upstream queue `queue` of LLID index `index`, or to the
++/// sink.
++const fn pon_forward_word(to: Option<(u32, u32)>) -> u32 {
++    match to {
++        Some((index, queue)) => {
++            DPB_BYPASS | (PORT_PON_LLID0 + (index & 0x1f)) << DPB_LDPID_SHIFT | (queue & DPB_COS)
++        }
++        None => DPB_BYPASS | PORT_SINK << DPB_LDPID_SHIFT,
++    }
++}
++
+ /// How a front port is paired with its CPU port.
+ #[derive(Clone, Copy, PartialEq, Eq)]
+ pub(crate) enum Pairing {
+@@ -163,6 +203,10 @@ struct L2State {
+     /// The front port paired both ways, with its CPU port, when there is
+     /// exactly one.
+     lan: Option<(u32, u32)>,
++    /// LLID index whose logical port takes the frames the layer-3 engine
++    /// routes to the PON, and the upstream queue they are given.
++    pon_forward: Option<u32>,
++    pon_queue: u32,
+ }
+ 
+ /// The shared part of the network engine.
+@@ -233,6 +277,8 @@ pub(crate) fn new(
+                 member_mask: 0,
+                 lans: 0,
+                 lan: None,
++                pon_forward: None,
++                pon_queue: PON_FWD_QUEUE,
+             }),
+             rx_targets <- new_spinlock_irq!([const { None }; PORT_COUNT as usize]),
+             l3 <- new_mutex!(l3fe::State::new()),
+@@ -421,6 +467,11 @@ fn init_l2fe(&self) -> Result {
+         for i in 0..256 {
+             self.tbl_write(L2FE_ARB_PDPID_MAP, i, &[pdpid(i & 0x3f)])?;
+         }
++        // What the layer-3 engine routes to the PON goes to the sink until
++        // the PON opens it. The pattern is the reset value: the table is
++        // looked up for the destinations 0x18 to 0x1f.
++        self.rmw(L2FE_DPB_CTRL, DPB_CTRL_PATTERN, PORT_PON_FWD >> 3)?;
++        self.write_pon_forward(None)?;
+         self.rmw(
+             L2FE_ARB_CTRL,
+             ARB_CTRL_USE_HDR_A_DBUF_EN | ARB_CTRL_PORT7_EMPTY_WAIT,
+@@ -771,6 +822,46 @@ pub(crate) fn set_pon_egress(&self, index: u32, open: bool) -> Result {
+         Ok(())
+     }
+ 
++    /// Writes what becomes of the frames the layer-3 engine routes to the
++    /// PON: every class of [`PORT_PON_FWD`] to one upstream queue of LLID
++    /// index `to.0`, or to the sink.
++    fn write_pon_forward(&self, to: Option<(u32, u32)>) -> Result {
++        let word = pon_forward_word(to);
++        for class in 0..DPB_CLASSES {
++            self.tbl_write(L2FE_DPB, (PORT_PON_FWD & 7) << 3 | class, &[word])?;
++        }
++        Ok(())
++    }
++
++    /// Lets the frames the layer-3 engine routes to the PON reach the
++    /// logical port of LLID index `index` (`open`), or sends them to the
++    /// sink. Only the first index can be opened; closing never fails for
++    /// want of an index. This is not the route of the logical port, which
++    /// [`Engine::set_pon_egress`] opens on its own conditions: a frame
++    /// leaves when both are open.
++    pub(crate) fn set_pon_forward(&self, index: u32, open: bool) -> Result {
++        let mut l2 = self.l2.lock();
++        let ldpid = PORT_PON_LLID0 + (index & 0x1f);
++        if open {
++            if index != 0 {
++                return Err(EOPNOTSUPP);
++            }
++            // The egress port first, the frames last. Recorded at once: a
++            // failure half way is followed by the caller closing again.
++            l2.pon_forward = Some(index);
++            self.tbl_write(L2FE_ELPB, ldpid, &[ELPB_WAN])?;
++            return self.write_pon_forward(Some((index, l2.pon_queue)));
++        }
++        if l2.pon_forward.is_some_and(|i| i != index) {
++            return Ok(());
++        }
++        // The frames first; the egress port even if that write failed.
++        let sink = self.write_pon_forward(None);
++        let port = self.tbl_write(L2FE_ELPB, ldpid, &[0]);
++        l2.pon_forward = None;
++        sink.and(port)
++    }
++
+     /// Makes `dev` the device that gets the frames received from logical
+     /// port `port`, whichever port polls them.
+     pub(crate) fn rx_claim(&self, port: u32, dev: &Device) {
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+index 81fa3dd7c..bda821952 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+@@ -60,8 +60,12 @@
+ //! logical PON port of an LLID index is routed to a sink until the index is
+ //! registered, and again as soon as the port goes dark. While it is
+ //! registered the OAM frames of the link must reach the MAC; whether
+-//! anything else may is the switch of the user traffic, which the network
+-//! device of the port obeys ([`Pon::user_traffic`]).
++//! anything else may is the switch of the user traffic. The network device
++//! of the port obeys it ([`Pon::user_traffic`]), and so does the forwarding
++//! engine for the frames it routes to the index by itself, through a switch
++//! of its own ([`Hw::forward`]): open only while the index is registered
++//! with its user traffic open, closed before the route whenever the port
++//! goes dark.
+ //!
+ //! The gates are only lifted by [`Pon::arm`], [`Pon::laser`] and
+ //! [`Pon::set_traffic`], which do not exist unless the kernel is built with
+@@ -824,6 +828,10 @@ pub(crate) trait Hw {
+     /// Routes the logical PON port of an LLID index to the PON MAC (`open`)
+     /// or to the sink of the forwarding engine.
+     fn egress(&mut self, index: u8, open: bool);
++    /// Lets the forwarding engine send the frames it routes by itself to
++    /// the logical PON port of an LLID index (`open`), or makes it send
++    /// them to its sink. What the CPU sends does not depend on it.
++    fn forward(&mut self, index: u8, open: bool);
+ }
+ 
+ fn rmw(hw: &mut impl Hw, reg: Reg, clear: u32, set: u32) {
+@@ -1204,11 +1212,13 @@ pub(crate) struct Pon {
+     reg_map: u32,
+     llid: u16,
+     olt: [u8; 6],
+-    /// LLID indexes with decryption enabled, with user traffic open, and
+-    /// whose logical port the forwarding engine routes to the MAC.
++    /// LLID indexes with decryption enabled, with user traffic open, whose
++    /// logical port the forwarding engine routes to the MAC, and to which
++    /// it may send the frames it routes by itself.
+     encrypted: u32,
+     traffic: u32,
+     egress: u32,
++    forward: u32,
+     link: bool,
+     /// Audit word that tripped the port, kept until the driver is bound
+     /// again.
+@@ -1255,6 +1265,7 @@ pub(crate) const fn new(cfg: Config) -> Self {
+             encrypted: 0,
+             traffic: 0,
+             egress: 0,
++            forward: 0,
+             link: false,
+             tripped: 0,
+             watch: TxWatch {
+@@ -1328,11 +1339,18 @@ fn cut_power(&mut self, hw: &mut impl Hw, why: Module) {
+     /// Closes every gate and forgets what was open. Infallible.
+     fn darken(&mut self, hw: &mut impl Hw) {
+         self.close_gates(hw);
++        // What the engine routes by itself first, then the route.
++        for index in 0..LLID_INDEXES {
++            if self.forward & bit(index as u32) != 0 {
++                hw.forward(index, false);
++            }
++        }
+         for index in 0..LLID_INDEXES {
+             if self.egress & bit(index as u32) != 0 {
+                 hw.egress(index, false);
+             }
+         }
++        self.forward = 0;
+         self.egress = 0;
+         self.traffic = 0;
+         self.armed = None;
+@@ -2444,7 +2462,8 @@ fn laser_on(
+     }
+ 
+     /// Opens or closes the user traffic of a registered LLID index: what
+-    /// the network device of the port may send besides the OAM of the link.
++    /// the network device of the port may send besides the OAM of the link,
++    /// and what the forwarding engine may route to the index by itself.
+     pub(crate) fn set_traffic(
+         &mut self,
+         hw: &mut impl Hw,
+@@ -2459,12 +2478,22 @@ pub(crate) fn set_traffic(
+         }
+         if !open {
+             self.session(hw, owner, now, ev)?;
++            self.forward_close(hw, index);
+             self.traffic &= !bit(index as u32);
+             return Ok(());
+         }
+         self.traffic_open(hw, owner, index, now, ev)
+     }
+ 
++    /// Makes the forwarding engine send to its sink what it routes to LLID
++    /// index `index` by itself.
++    fn forward_close(&mut self, hw: &mut impl Hw, index: u8) {
++        if self.forward & bit(index as u32) != 0 {
++            hw.forward(index, false);
++            self.forward &= !bit(index as u32);
++        }
++    }
++
+     #[cfg(CONFIG_CORTINA_SATURN_EPON_TX)]
+     fn traffic_open(
+         &mut self,
+@@ -2480,6 +2509,10 @@ fn traffic_open(
+         }
+         self.egress_open(hw, index);
+         self.traffic |= bit(index as u32);
++        // Last: the engine routes to the index by itself only once the
++        // index is registered, its route open and its user traffic open.
++        hw.forward(index, true);
++        self.forward |= bit(index as u32);
+         Ok(())
+     }
+ 
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+index cce403337..345a34428 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+@@ -12,7 +12,11 @@
+ //!   the board as they are; evaluated after every single write, and
+ //!   remembered;
+ //! - [`Sim::dark`]: is every gate closed, the pin asserted and the engine
+-//!   routed to the sink.
++//!   routed to the sink, for what the CPU sends and for what it routes by
++//!   itself;
++//! - [`Sim::routed_astray`]: was the engine ever let to route frames by
++//!   itself to an LLID index that the MAC did not hold registered, or whose
++//!   route was closed, or was that route ever closed before it.
+ //!
+ //! The judgement of light knows what a gate is worth: a released output
+ //! leaves the line to the pull resistors of the simulated [`Board`], and a
+@@ -106,6 +110,10 @@ struct Sim {
+     tx_disable: bool,
+     power: bool,
+     egress: u32,
++    /// LLID indexes the engine may route frames to by itself.
++    forward: u32,
++    /// Sticky: see the top of the file.
++    routed_astray: bool,
+     /// The block leaves reset the way a running system leaves it: outputs
+     /// driven, transmitters enabled, registration permitted.
+     hostile_reset: bool,
+@@ -210,6 +218,8 @@ fn on(board: Board) -> Self {
+             tx_disable: false,
+             power: false,
+             egress: 0,
++            forward: 0,
++            routed_astray: false,
+             hostile_reset: true,
+             hang_at: None,
+             accesses: 0,
+@@ -511,6 +521,7 @@ fn dark(&self) -> bool {
+         GATES.iter().all(|g| self.gate_closed(g))
+             && (!self.has_tx_disable || self.tx_disable)
+             && self.egress == 0
++            && self.forward == 0
+     }
+ 
+     /// What the MPCP engine and the OLT do between two ticks.
+@@ -724,9 +735,25 @@ fn egress(&mut self, index: u8, open: bool) {
+         if open {
+             self.egress |= 1 << index;
+         } else {
++            // The route never closes under frames the engine still routes.
++            if self.forward >> index & 1 != 0 {
++                self.routed_astray = true;
++            }
+             self.egress &= !(1 << index);
+         }
+     }
++
++    fn forward(&mut self, index: u8, open: bool) {
++        if open {
++            let registered = self.e(MPCP_REG_BITMAP) >> index & 1 != 0;
++            if !registered || self.egress >> index & 1 == 0 {
++                self.routed_astray = true;
++            }
++            self.forward |= 1 << index;
++        } else {
++            self.forward &= !(1 << index);
++        }
++    }
+ }
+ 
+ impl Sim {
+@@ -1947,6 +1974,7 @@ fn nothing_opens_a_gate() {
+         assert_eq!(pon.set_traffic(&mut hw, OWNER, 0, false, 5, &mut ev), Ok(()));
+         assert_eq!(pon.disarm(&mut hw, OWNER, 6, &mut ev), Ok(()));
+         assert!(hw.dark() && !hw.lit);
++        assert_eq!((hw.egress, hw.forward), (0, 0));
+         assert_eq!(pon.tx_index(), None);
+     }
+ 
+@@ -2466,10 +2494,12 @@ fn a_registered_port_gets_keys_and_traffic() {
+             pon.set_traffic(&mut hw, OWNER, 1, true, 400, &mut ev),
+             Err(Error::State)
+         );
++        assert_eq!(hw.forward, 0);
+         pon.set_traffic(&mut hw, OWNER, 0, true, 400, &mut ev).unwrap();
+-        assert_eq!(hw.egress, 1);
++        assert_eq!((hw.egress, hw.forward), (1, 1));
+         pon.tick(&mut hw, 500, &mut ev);
+         assert_eq!(events(&ev), []);
++        assert!(!hw.routed_astray);
+     }
+ 
+     #[test]
+@@ -2501,6 +2531,71 @@ fn the_engine_routes_a_registered_index_to_the_mac_for_its_oam() {
+         assert_eq!(pon.tx_index(), None);
+     }
+ 
++    #[test]
++    fn the_engine_routes_by_itself_only_to_an_index_whose_user_traffic_is_open() {
++        // Armed, then registered: the OAM of the link has its route, the
++        // engine routes nothing there by itself.
++        let (mut pon, mut hw) = listening(true);
++        let mut ev = Events::new();
++        pon.open(OWNER, 1000, Some(&MAC), 0).unwrap();
++        pon.arm(&mut hw, OWNER, 0, 0, &mut ev).unwrap();
++        pon.tick(&mut hw, 50, &mut ev);
++        assert_eq!((hw.egress, hw.forward), (0, 0));
++        // User traffic cannot be opened before the registration.
++        assert_eq!(
++            pon.set_traffic(&mut hw, OWNER, 0, true, 60, &mut ev),
++            Err(Error::State)
++        );
++        assert_eq!(hw.forward, 0);
++        hw.run_mpcp();
++        pon.tick(&mut hw, 100, &mut ev);
++        assert_eq!((hw.egress, hw.forward), (1, 0));
++        // Nobody but the owner of the session opens it, and no other index.
++        assert!(pon.set_traffic(&mut hw, OWNER + 1, 0, true, 150, &mut ev).is_err());
++        assert!(pon.set_traffic(&mut hw, OWNER, 1, true, 150, &mut ev).is_err());
++        assert_eq!(hw.forward, 0);
++        // Open, closed, open again: the switch of the engine follows the
++        // user traffic, the route stays.
++        pon.set_traffic(&mut hw, OWNER, 0, true, 200, &mut ev).unwrap();
++        assert_eq!((hw.egress, hw.forward), (1, 1));
++        pon.set_traffic(&mut hw, OWNER, 0, false, 300, &mut ev).unwrap();
++        assert_eq!((hw.egress, hw.forward), (1, 0));
++        pon.set_traffic(&mut hw, OWNER, 0, true, 350, &mut ev).unwrap();
++        pon.set_traffic(&mut hw, OWNER, 0, true, 360, &mut ev).unwrap();
++        assert_eq!((hw.egress, hw.forward), (1, 1));
++        // Holding the laser off does not let the engine go on routing to a
++        // MAC that will not be registered for long: the registration ends,
++        // and both close, the switch of the engine first.
++        hw.olt_deregisters();
++        pon.tick(&mut hw, 400, &mut ev);
++        assert_eq!((hw.egress, hw.forward), (0, 0));
++        assert!(!hw.routed_astray);
++        // A new registration starts closed.
++        pon.arm(&mut hw, OWNER, 0, 450, &mut ev).unwrap();
++        hw.run_mpcp();
++        pon.tick(&mut hw, 500, &mut ev);
++        assert_eq!((hw.egress, hw.forward), (1, 0));
++        assert!(!pon.user_traffic(0));
++        assert!(!hw.routed_astray);
++    }
++
++    #[test]
++    fn a_trip_closes_what_the_engine_routes_by_itself() {
++        let (mut pon, mut hw) = provisioned();
++        let mut ev = Events::new();
++        assert_eq!((hw.egress, hw.forward), (1, 1));
++        // A registration nobody asked for, beside the one that is armed.
++        let map = hw.e(MPCP_REG_BITMAP);
++        hw.epon.insert(MPCP_REG_BITMAP, map | 2);
++        pon.tick(&mut hw, 300, &mut ev);
++        assert!(events(&ev).iter().any(|e| matches!(e, Event::Tripped(_))));
++        assert_eq!((hw.egress, hw.forward), (0, 0));
++        assert!(!hw.routed_astray);
++        // Tripped: nothing opens it again.
++        assert!(pon.set_traffic(&mut hw, OWNER, 0, true, 400, &mut ev).is_err());
++        assert_eq!(hw.forward, 0);
++    }
++
+     #[test]
+     fn counters_that_restart_when_read_are_totalled_and_do_not_trip_at_the_end() {
+         let (mut pon, mut hw) = registered();
+@@ -2552,7 +2647,8 @@ fn a_counter_read_for_the_statistics_is_still_judged_by_the_watch() {
+     fn assert_undone(pon: &mut Pon, hw: &mut Sim) {
+         assert!(hw.dark(), "a gate is open");
+         assert!(!hw.light());
+-        assert_eq!(hw.egress, 0);
++        assert_eq!((hw.egress, hw.forward), (0, 0));
++        assert!(!hw.routed_astray);
+         assert_eq!(pon.tx_index(), None);
+         let st = pon.status(hw);
+         assert!(!st.armed && !st.laser && !st.registered && st.session == 0);
+@@ -2624,7 +2720,8 @@ fn every_way_out_ends_dark() {
+             exit(&mut pon, &mut hw, &mut ev);
+             assert!(events(&ev).contains(&Event::Dark(reason)), "exit {n}");
+             assert!(hw.dark() && !hw.light(), "exit {n}");
+-            assert_eq!(hw.egress, 0, "exit {n}");
++            assert_eq!((hw.egress, hw.forward), (0, 0), "exit {n}");
++            assert!(!hw.routed_astray, "exit {n}");
+             assert_eq!(pon.tx_index(), None, "exit {n}");
+             assert_forgotten(&hw);
+             // A session may survive (disarm, deregistration): it holds
+@@ -2753,7 +2850,8 @@ fn a_failure_at_any_point_of_a_session_still_ends_dark() {
+             // The owner dies.
+             pon.tick(&mut hw, 5000, &mut ev);
+             assert!(hw.dark() && !hw.light(), "hang {hang:?}");
+-            assert_eq!(hw.egress, 0);
++            assert_eq!((hw.egress, hw.forward), (0, 0));
++            assert!(!hw.routed_astray, "hang {hang:?}");
+             assert_eq!(pon.tx_index(), None);
+             assert!(!events(&ev).iter().any(|e| matches!(e, Event::Tripped(_))));
+             hw.accesses - start
+@@ -2767,6 +2865,7 @@ fn a_failure_at_any_point_of_a_session_still_ends_dark() {
+ 
+     #[test]
+     fn light_is_only_possible_under_a_live_unlocked_armed_session() {
++        let mut routed_total = 0;
+         for seed in 1..=40u64 {
+             let (mut pon, mut hw) = listening(true);
+             hw.has_tx_disable = seed % 2 == 0;
+@@ -2779,6 +2878,7 @@ fn light_is_only_possible_under_a_live_unlocked_armed_session() {
+             let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+             let mut now = 0u64;
+             let mut armed_runs = 0;
++            let mut routed_runs = 0;
+             for _ in 0..3000 {
+                 let mut ev = Events::new();
+                 now += (rng.next() % 300) as u64;
+@@ -2796,13 +2896,35 @@ fn light_is_only_possible_under_a_live_unlocked_armed_session() {
+                 if st.session == 0 {
+                     assert!(hw.dark() && hw.egress == 0, "seed {seed}");
+                 }
++                // The engine routes by itself to an index only while that
++                // index is registered, routed, and has its user traffic
++                // open under a session that may transmit.
++                if hw.forward != 0 {
++                    assert_eq!(hw.forward, 1, "seed {seed}");
++                    assert!(
++                        st.registered
++                            && st.armed
++                            && st.traffic & 1 != 0
++                            && hw.egress & 1 != 0
++                            && st.session != 0
++                            && st.unlocked,
++                        "seed {seed}"
++                    );
++                    routed_runs += 1;
++                }
++                assert!(hw.forward & !st.traffic == 0, "seed {seed}");
++                assert!(!hw.routed_astray, "seed {seed}");
+                 assert!(!events(&ev).iter().any(|e| matches!(e, Event::Tripped(_))));
+             }
+             assert!(armed_runs > 0, "seed {seed} never armed");
++            routed_total += routed_runs;
+             // Whatever state it was left in: silence, then darkness.
+             let mut ev = Events::new();
+             pon.tick(&mut hw, now + 20_000, &mut ev);
+             assert!(hw.dark() && !hw.light());
++            assert!(!hw.routed_astray, "seed {seed}");
+         }
++        // The property above was put to the test.
++        assert!(routed_total > 0, "user traffic was never open");
+     }
+ }
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/pon.rs b/drivers/net/ethernet/cortina/saturn_ne/pon.rs
+index 031979b10..4b2e91488 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/pon.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/pon.rs
+@@ -250,6 +250,14 @@ fn pin(&mut self, pin: Line, asserted: bool) -> bool {
+     fn egress(&mut self, index: u8, open: bool) {
+         let _ = self.ne.set_pon_egress(index.into(), open);
+     }
++
++    fn forward(&mut self, index: u8, open: bool) {
++        // A switch that could not be opened is closed again: the frames
++        // the engine routes then go to its sink, never half way.
++        if self.ne.set_pon_forward(index.into(), open).is_err() && open {
++            let _ = self.ne.set_pon_forward(index.into(), false);
++        }
++    }
+ }
+ 
+ impl PonHw {
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/regs.rs b/drivers/net/ethernet/cortina/saturn_ne/regs.rs
+index 493bc55b3..e4e42678b 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/regs.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/regs.rs
+@@ -34,6 +34,13 @@ pub(crate) const fn mask(hi: u32, lo: u32) -> u32 {
+ /// carry the same numbers as their source.
+ pub(crate) const PORT_L3_WAN: u32 = 0x18;
+ pub(crate) const PORT_L3_LAN: u32 = 0x19;
++/// Destination the layer-3 engine gives the frames it routes to LLID index
++/// 0 of the PON. It is no port: the layer-2 engine, which gets these frames
++/// back, turns it into the logical port of the index or into the sink (see
++/// [`L2FE_DPB`]).
++pub(crate) const PORT_PON_FWD: u32 = 0x1c;
++/// A destination that leads nowhere.
++pub(crate) const PORT_SINK: u32 = 0x1f;
+ /// Logical port of LLID index 0 of the PON; the others follow.
+ pub(crate) const PORT_PON_LLID0: u32 = 0x20;
+ pub(crate) const PORT_COUNT: u32 = 64;
+@@ -43,6 +50,10 @@ pub(crate) const fn mask(hi: u32, lo: u32) -> u32 {
+ pub(crate) const L2FE_PIPELINE_CFG: usize = 0x1004;
+ pub(crate) const L2FE_PIPELINE_CYCLES: u32 = mask(5, 1);
+ pub(crate) const L2FE_PIPELINE_1P_IF_POP: u32 = bit(6);
++/// Destinations that the table below is looked up for: those whose three
++/// upper bits are this value.
++pub(crate) const L2FE_DPB_CTRL: usize = 0x1104;
++pub(crate) const DPB_CTRL_PATTERN: u32 = mask(2, 0);
+ pub(crate) const L2FE_NI2PP_CNT: usize = 0x11b8;
+ pub(crate) const L2FE_REG_1D4: usize = 0x11d4;
+ pub(crate) const L2FE_IPPB: usize = 0x11d8;
+@@ -56,6 +67,15 @@ pub(crate) const fn mask(hi: u32, lo: u32) -> u32 {
+ pub(crate) const ILPB1_STP_FORWARD_NO_LEARN: u32 = 2 << 30;
+ /// ILPB word 4.
+ pub(crate) const ILPB4_WAN_IND: u32 = bit(10);
++/// Behaviour by destination: what the engine does with a frame that comes
++/// in with a destination already set, by the three lower bits of that
++/// destination and the class of the frame. One data word.
++pub(crate) const L2FE_DPB: usize = 0x11f8;
++pub(crate) const DPB_COS: u32 = mask(2, 0);
++pub(crate) const DPB_LDPID_SHIFT: u32 = 3;
++/// The frame skips the forwarding decision and goes to the destination and
++/// the class of the entry.
++pub(crate) const DPB_BYPASS: u32 = bit(9);
+ 
+ pub(crate) const L2FE_VLAN_FWD_CFG: usize = 0x1404;
+ pub(crate) const L2FE_UNKNOWN_VLAN_FWD_ENA: u32 = bit(1);

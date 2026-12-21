@@ -1,0 +1,363 @@
+From 9d6d477457fd71711f3face958a38ace82aeb910 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 14:02:26 +0100
+Subject: [PATCH 65/72] net: ethernet: cortina: show the switches towards the
+ PON in debugfs
+
+The switches towards the PON could only be read with devmem, through the
+same access registers the driver writes them through, without any
+exclusion: a read that lands between the data and the command of a write
+of the driver reloads the data register, and the write then puts the
+old value back. A closing could be undone that way.
+
+The new file pon_tables of the driver in debugfs reads every entry back
+under the lock of the layer-2 engine, the one every write and every
+audit takes: the route of each LLID index and of the destination 0x1c
+in the four sets of the map, the eight entries of the table by
+destination, the egress entries, what the PON last asked, and the
+judgement the audit makes of them.
+
+A bench kernel (CORTINA_SATURN_NE_FAULTS, default n) can also make the
+writes to the switch of the routed frames or to the routes, or every
+read back, fail through the same file ("fault forward|egress|read",
+"fault none"), so that the closing, the trip and the retries of a port
+that is down can be seen on a board. It is refused while the PON
+receiver may have light, or when that cannot be told.
+
+---
+ drivers/net/ethernet/cortina/Kconfig          |  12 ++
+ .../net/ethernet/cortina/saturn_ne/engine.rs  | 110 ++++++++++++++++--
+ drivers/net/ethernet/cortina/saturn_ne/pon.rs |  17 +++
+ .../ethernet/cortina/saturn_ne/saturn_ne.rs   |  56 +++++++++
+ 4 files changed, 185 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/Kconfig b/drivers/net/ethernet/cortina/Kconfig
+index bdb30a4f6..806c537d4 100644
+--- a/drivers/net/ethernet/cortina/Kconfig
++++ b/drivers/net/ethernet/cortina/Kconfig
+@@ -102,4 +102,16 @@ config CORTINA_SATURN_EPON_TX
+ 	  Say N unless the unit is on a line of your own subscription, or on
+ 	  a bench, and you have measured that it stays dark when told to.
+ 
++config CORTINA_SATURN_NE_FAULTS
++	bool "Fault injection into the switches towards the PON"
++	depends on CORTINA_SATURN_NE && EXPERT
++	help
++	  Lets the pon_tables file of the driver in debugfs make the writes
++	  to the switches of the forwarding engine towards the PON, or their
++	  read back, fail, so that a bench can watch the driver take the
++	  port dark and trip it. Refused while the PON receiver may have
++	  light.
++
++	  Say N: this is for a bench kernel without fibre.
++
+ endif # NET_VENDOR_CORTINA
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/engine.rs b/drivers/net/ethernet/cortina/saturn_ne/engine.rs
+index db025e332..aff185b31 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/engine.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/engine.rs
+@@ -168,6 +168,13 @@ const fn pdpid(ldpid: u32) -> u32 {
+ /// LLID indexes of the PON, each with its logical port.
+ pub(crate) const PON_INDEXES: u32 = 32;
+ 
++/// Faults the bench kernel can inject into the switches towards the PON
++/// ([`Engine::set_pon_faults`]): writes to the table of behaviours by
++/// destination, to the routes, and every read back, are not made and fail.
++pub(crate) const FAULT_FORWARD: u32 = 1 << 0;
++pub(crate) const FAULT_EGRESS: u32 = 1 << 1;
++pub(crate) const FAULT_READ: u32 = 1 << 2;
++
+ /// Entry of the table of behaviours by destination for the frames routed
+ /// to the PON: to upstream queue `queue` of LLID index `index`, or to the
+ /// sink.
+@@ -222,6 +229,10 @@ struct L2State {
+     /// routes to the PON, and the upstream queue they are given.
+     pon_forward: Option<u32>,
+     pon_queue: u32,
++    /// LLID indexes whose route the PON last asked open, one bit each.
++    pon_egress: u32,
++    /// Faults injected, bench kernel only.
++    pon_faults: u32,
+ }
+ 
+ // The words the control state of the PON judges the tables by are those
+@@ -309,6 +320,8 @@ pub(crate) fn new(
+                 wans: 0,
+                 pon_forward: None,
+                 pon_queue: PON_FWD_QUEUE,
++                pon_egress: 0,
++                pon_faults: 0,
+             }),
+             rx_targets <- new_spinlock_irq!([const { None }; PORT_COUNT as usize]),
+             l3 <- new_mutex!(l3fe::State::new()),
+@@ -862,9 +875,20 @@ pub(crate) fn set_l3_path(&self, on: bool) -> Result {
+         self.tbl_write(NI_MCE, FLOOD_GROUP, &vec(1 << L3_MC_ENTRY))
+     }
+ 
+-    /// Reads an entry of a switch towards the PON back. The lock is held
+-    /// for the access registers.
+-    fn pon_read(&self, _l2: &L2State, cmd: usize, index: u32) -> Result<u32> {
++    /// Writes an entry of a switch towards the PON, unless a fault is
++    /// injected there.
++    fn pon_write(&self, l2: &L2State, fault: u32, cmd: usize, index: u32, word: u32) -> Result {
++        if l2.pon_faults & fault != 0 {
++            return Err(ETIMEDOUT);
++        }
++        self.tbl_write(cmd, index, &[word])
++    }
++
++    /// Reads an entry of a switch towards the PON back.
++    fn pon_read(&self, l2: &L2State, cmd: usize, index: u32) -> Result<u32> {
++        if l2.pon_faults & FAULT_READ != 0 {
++            return Err(ETIMEDOUT);
++        }
+         let mut w = [0u32; 1];
+         self.tbl_read(cmd, index, &mut w)?;
+         Ok(w[0])
+@@ -876,12 +900,13 @@ fn pon_read(&self, _l2: &L2State, cmd: usize, index: u32) -> Result<u32> {
+     fn pon_write_all(
+         &self,
+         l2: &L2State,
++        fault: u32,
+         cmd: usize,
+         index: impl Iterator<Item = u32> + Clone,
+         word: u32,
+     ) -> Result {
+         for i in index.clone() {
+-            let _ = self.tbl_write(cmd, i, &[word]);
++            let _ = self.pon_write(l2, fault, cmd, i, word);
+         }
+         for i in index {
+             if self.pon_read(l2, cmd, i)? != word {
+@@ -895,12 +920,17 @@ fn pon_write_all(
+     /// (`open`) or back to the sink, in every set of the map, and reads the
+     /// route back.
+     pub(crate) fn set_pon_egress(&self, index: u32, open: bool) -> Result {
+-        let l2 = self.l2.lock();
++        let mut l2 = self.l2.lock();
+         let index = index % PON_INDEXES;
+         let ldpid = PORT_PON_LLID0 + index;
+         let to = if open { PORT_PON } else { PDPID_SINK };
++        if open {
++            l2.pon_egress |= 1 << index;
++        } else {
++            l2.pon_egress &= !(1 << index);
++        }
+         let entries = (0..ARB_SETS).map(|set| 64 * set + ldpid);
+-        self.pon_write_all(&l2, L2FE_ARB_PDPID_MAP, entries, to)
++        self.pon_write_all(&l2, FAULT_EGRESS, L2FE_ARB_PDPID_MAP, entries, to)
+     }
+ 
+     /// Writes what becomes of the frames the layer-3 engine routes to the
+@@ -908,7 +938,7 @@ pub(crate) fn set_pon_egress(&self, index: u32, open: bool) -> Result {
+     /// upstream queue of LLID index `to.0`, or to the sink.
+     fn write_pon_forward(&self, l2: &L2State, to: Option<(u32, u32)>) -> Result {
+         let entries = (0..DPB_CLASSES).map(|class| (PORT_PON_FWD & 7) << 3 | class);
+-        self.pon_write_all(l2, L2FE_DPB, entries, pon_forward_word(to))
++        self.pon_write_all(l2, FAULT_FORWARD, L2FE_DPB, entries, pon_forward_word(to))
+     }
+ 
+     /// Lets the frames the layer-3 engine routes to the PON reach the
+@@ -933,7 +963,7 @@ pub(crate) fn set_pon_forward(&self, index: u32, open: bool) -> Result {
+             // The egress port first, the frames last. Recorded at once: a
+             // failure half way is followed by the caller closing again.
+             l2.pon_forward = Some(index);
+-            let port = self.pon_write_all(&l2, L2FE_ELPB, [ldpid].into_iter(), ELPB_WAN);
++            let port = self.pon_write_all(&l2, FAULT_FORWARD, L2FE_ELPB, [ldpid].into_iter(), ELPB_WAN);
+             let frames = self.write_pon_forward(&l2, Some((index, l2.pon_queue)));
+             return port.and(frames);
+         }
+@@ -941,9 +971,9 @@ pub(crate) fn set_pon_forward(&self, index: u32, open: bool) -> Result {
+         // The frames first, then the egress port, then the route of the
+         // destination; each even if the one before failed.
+         let frames = self.write_pon_forward(&l2, None);
+-        let port = self.pon_write_all(&l2, L2FE_ELPB, [ldpid].into_iter(), 0);
++        let port = self.pon_write_all(&l2, FAULT_FORWARD, L2FE_ELPB, [ldpid].into_iter(), 0);
+         let fwd = (0..ARB_SETS).map(|set| 64 * set + PORT_PON_FWD);
+-        let route = self.pon_write_all(&l2, L2FE_ARB_PDPID_MAP, fwd, PDPID_SINK);
++        let route = self.pon_write_all(&l2, FAULT_FORWARD, L2FE_ARB_PDPID_MAP, fwd, PDPID_SINK);
+         frames.and(port).and(route)
+     }
+ 
+@@ -993,6 +1023,66 @@ fn pon_tables_locked(&self, l2: &L2State) -> Result<PonTables> {
+         Ok(t)
+     }
+ 
++    /// Writes the report of the switches towards the PON: what the PON
++    /// last asked, then every entry as read back, then how the control
++    /// state of the PON judges them.
++    pub(crate) fn pon_show(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
++        let l2 = self.l2.lock();
++        write!(f, "asked: routes {:#010x}, switch ", l2.pon_egress)?;
++        match l2.pon_forward {
++            Some(i) => write!(f, "open to LLID index {}", i)?,
++            None => write!(f, "closed")?,
++        }
++        writeln!(f, ", upstream queue {}, faults {:#x}", l2.pon_queue, l2.pon_faults)?;
++        let t = match self.pon_tables_locked(&l2) {
++            Ok(t) => t,
++            Err(e) => return writeln!(f, "unreadable ({:?})", e),
++        };
++        drop(l2);
++        for (i, sets) in t.route.iter().enumerate() {
++            writeln!(
++                f,
++                "route {:#04x}: {:#x} {:#x} {:#x} {:#x}",
++                PORT_PON_LLID0 + i as u32,
++                sets[0],
++                sets[1],
++                sets[2],
++                sets[3]
++            )?;
++        }
++        let r = &t.route_fwd;
++        writeln!(f, "route {:#04x}: {:#x} {:#x} {:#x} {:#x}", PORT_PON_FWD, r[0], r[1], r[2], r[3])?;
++        write!(f, "dpb {:#04x}..{:#04x}:", (PORT_PON_FWD & 7) << 3, ((PORT_PON_FWD & 7) << 3) + DPB_CLASSES - 1)?;
++        for w in t.dpb.iter() {
++            write!(f, " {:#x}", w)?;
++        }
++        writeln!(f)?;
++        for (i, e) in t.elpb.iter().enumerate() {
++            if *e != 0 || i == 0 {
++                writeln!(f, "elpb {:#04x}: {:#010x}", PORT_PON_LLID0 + i as u32, e)?;
++            }
++        }
++        let v = t.routes();
++        writeln!(
++            f,
++            "read: routes {:#010x}, switch {:#010x}, stray {}",
++            v.egress,
++            v.forward,
++            if v.stray { "yes" } else { "no" }
++        )
++    }
++
++    /// Injects faults into the switches towards the PON, or none: for the
++    /// bench kernel, whose PON has no fibre.
++    #[cfg(CONFIG_CORTINA_SATURN_NE_FAULTS)]
++    pub(crate) fn set_pon_faults(&self, faults: u32) -> Result {
++        if faults & !(FAULT_FORWARD | FAULT_EGRESS | FAULT_READ) != 0 {
++            return Err(EINVAL);
++        }
++        self.l2.lock().pon_faults = faults;
++        Ok(())
++    }
++
+     /// Makes `dev` the device that gets the frames received from logical
+     /// port `port`, whichever port polls them.
+     pub(crate) fn rx_claim(&self, port: u32, dev: &Device) {
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/pon.rs b/drivers/net/ethernet/cortina/saturn_ne/pon.rs
+index 7967716e6..acd59822c 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/pon.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/pon.rs
+@@ -166,6 +166,12 @@
+ /// The control state of the PON MAC of the SoC.
+ static CTL: SetOnce<Arc<Ctl>> = SetOnce::new();
+ 
++/// The control state of the PON, once it was taken.
++#[cfg(CONFIG_CORTINA_SATURN_NE_FAULTS)]
++pub(crate) fn ctl() -> Option<&'static Arc<Ctl>> {
++    CTL.as_ref()
++}
++
+ // Events.
+ const EV_LINK_DOWN: u8 = 0;
+ const EV_LINK_UP: u8 = 1;
+@@ -539,6 +545,17 @@ pub(crate) fn tx_index(&self) -> Option<u32> {
+         }
+     }
+ 
++    /// Whether the receiver of the PON may have light: a signal, or a
++    /// serdes that cannot tell. For what only a port without fibre may do.
++    #[cfg(CONFIG_CORTINA_SATURN_NE_FAULTS)]
++    pub(crate) fn signal(&self) -> bool {
++        let mut g = self.inner.lock();
++        let Inner { pon, hw } = &mut *g;
++        let st = pon.status(hw);
++        // A status word that cannot be read says signal.
++        st.signal || st.link
++    }
++
+     /// Whether frames other than the OAM of the link may be transmitted.
+     pub(crate) fn tx_user(&self) -> bool {
+         self.tx_user.load(Relaxed) != 0
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+index fad79ca66..fb3adf081 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+@@ -73,9 +73,43 @@
+ struct Debug {
+     _l3fe: Pin<KBox<debugfs::File<Arc<Engine>>>>,
+     _counters: Pin<KBox<debugfs::File<Arc<Engine>>>>,
++    _pon: Pin<KBox<debugfs::File<Arc<Engine>>>>,
+     _dir: debugfs::Dir,
+ }
+ 
++/// Takes `fault <none|forward|egress|read>...` on a bench kernel whose PON
++/// has no fibre: the switches towards the PON then refuse those writes, or
++/// every read back, until `fault none`.
++#[cfg(CONFIG_CORTINA_SATURN_NE_FAULTS)]
++fn pon_fault(ne: &Engine, line: &str) -> Result {
++    let mut words = line.split_ascii_whitespace();
++    if words.next() != Some("fault") {
++        return Err(EINVAL);
++    }
++    let mut faults = 0;
++    for w in words {
++        faults |= match w {
++            "none" => 0,
++            "forward" => engine::FAULT_FORWARD,
++            "egress" => engine::FAULT_EGRESS,
++            "read" => engine::FAULT_READ,
++            _ => return Err(EINVAL),
++        };
++    }
++    // Never with light on the receiver, nor when it cannot be told.
++    if faults != 0 && pon::ctl().map_or(true, |c| c.signal()) {
++        pr_warn!("pon_tables: fault refused, the PON may have a fibre\n");
++        return Err(EPERM);
++    }
++    pr_warn!("pon_tables: faults {:#x} injected into the switches towards the PON\n", faults);
++    ne.set_pon_faults(faults)
++}
++
++#[cfg(not(CONFIG_CORTINA_SATURN_NE_FAULTS))]
++fn pon_fault(_ne: &Engine, _line: &str) -> Result {
++    Err(EPERM)
++}
++
+ /// Longest text one write to the command file may bring.
+ const COMMAND_MAX: usize = 512;
+ 
+@@ -110,9 +144,31 @@ fn new(engine: &Arc<Engine>) -> Result<Self> {
+             ),
+             GFP_KERNEL,
+         )?;
++        // The switches towards the PON as the engine holds them, read
++        // under the lock of their writes: the only way to read them while
++        // the driver runs.
++        let pon = KBox::pin_init(
++            dir.read_write_callback_file(
++                c"pon_tables",
++                engine.clone(),
++                &|ne: &Arc<Engine>, f: &mut kernel::fmt::Formatter<'_>| ne.pon_show(f),
++                &|ne: &Arc<Engine>, reader: &mut UserSliceReader| {
++                    let mut text = [0u8; COMMAND_MAX];
++                    let text = text.get_mut(..reader.len()).ok_or(E2BIG)?;
++                    reader.read_slice(text)?;
++                    let text = core::str::from_utf8(text).map_err(|_| EINVAL)?;
++                    for line in text.lines().filter(|l| !l.trim().is_empty()) {
++                        pon_fault(ne, line)?;
++                    }
++                    Ok(())
++                },
++            ),
++            GFP_KERNEL,
++        )?;
+         Ok(Self {
+             _l3fe: l3fe,
+             _counters: counters,
++            _pon: pon,
+             _dir: dir,
+         })
+     }

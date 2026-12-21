@@ -1,0 +1,121 @@
+From 3b59b2b5a18af6ea6f728f5ea46b9d39604aedec Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 10:53:49 +0100
+Subject: [PATCH 60/72] net: ethernet: cortina: flood nothing to the CPU port
+ of a receive-only port
+
+A port paired one way with its CPU port, as the logical PON ports are,
+still brought that CPU port to the flooding group. Its own frames are not
+flooded: the network interface block hands what the PON receives to the
+layer-3 engine, which sends it to CPU port 0. All the target ever got was
+a copy of every frame of the other ports, which the member map of their
+source port does not hold back and which the driver had to drop.
+
+Such a port now brings no target, and no longer counts among the ports
+the layer-3 engine cannot tell apart: with one port paired both ways and
+any number paired one way, the frames of the former can still be sent
+through the layer-3 engine.
+
+---
+ .../net/ethernet/cortina/saturn_ne/engine.rs  | 48 +++++++++++--------
+ 1 file changed, 29 insertions(+), 19 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/engine.rs b/drivers/net/ethernet/cortina/saturn_ne/engine.rs
+index 3478e6881..f32f619c1 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/engine.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/engine.rs
+@@ -24,10 +24,13 @@
+ //! the forwarding decision.
+ //!
+ //! A received frame is not always found in the FIFOs of the CPU port its
+-//! source port is paired with: those of the logical PON ports come out of
+-//! the FIFOs of CPU port 0. The engine therefore keeps the network device of
++//! source port is paired with. The frames of the PON do not go through the
++//! layer-2 engine at all: the network interface block hands what its WAN
++//! port receives straight to the layer-3 engine, which sends what it does
++//! not route to CPU port 0. The engine therefore keeps the network device of
+ //! every port that is up, by logical port, so that the port that polls a
+-//! frame can hand it to the device of its source port.
++//! frame can hand it to the device of its source port. The logical PON
++//! ports are for the same reason no target of the flooding group.
+ //!
+ //! The queue manager also carries the frames the layer-3 engine sends from
+ //! one front port to another, which never reach the CPU. Those need a
+@@ -155,8 +158,8 @@ struct L2State {
+     mce_vec: u64,
+     /// Membership identifiers of the members.
+     member_mask: u32,
+-    /// Front ports paired so far.
+-    pairs: u32,
++    /// Front ports paired both ways so far.
++    lans: u32,
+     /// The front port paired both ways, with its CPU port, when there is
+     /// exactly one.
+     lan: Option<(u32, u32)>,
+@@ -228,7 +231,7 @@ pub(crate) fn new(
+             l2 <- new_mutex!(L2State {
+                 mce_vec: 0,
+                 member_mask: 0,
+-                pairs: 0,
++                lans: 0,
+                 lan: None,
+             }),
+             rx_targets <- new_spinlock_irq!([const { None }; PORT_COUNT as usize]),
+@@ -645,7 +648,8 @@ pub(crate) fn buffer(&self, addr: u32) -> Option<(&DmaBuf, usize)> {
+     // ---- Ports ----
+ 
+     /// Pairs front port `port` with CPU port `cpu`: frames received on one
+-    /// are flooded to the other and to nothing else.
++    /// are flooded to the other and to nothing else. Paired one way, the
++    /// port is opened and nothing is flooded to it or to its CPU port.
+     pub(crate) fn add_port(&self, port: u32, cpu: u32, pairing: Pairing) -> Result {
+         let wan = pairing == Pairing::WanReceiveOnly;
+         let cpu_port = PORT_CPU0 + cpu;
+@@ -677,18 +681,23 @@ pub(crate) fn add_port(&self, port: u32, cpu: u32, pairing: Pairing) -> Result {
+         }
+ 
+         // Two replication targets, then the group vector and the member maps.
+-        for (i, ldpid) in [port, cpu_port].into_iter().enumerate() {
+-            if wan && i == 0 {
+-                continue;
++        // A port paired one way brings none: nothing is flooded to it, and
++        // its own frames are not flooded. Its CPU port as a target would
++        // only get a copy of every frame of the other ports, which the
++        // member map of their source port does not hold back.
++        if !wan {
++            for (i, ldpid) in [port, cpu_port].into_iter().enumerate() {
++                let entry = 2 * cpu + i as u32;
++                let w3 = ldpid << 4 | MC_FIB3_COS1 | MC_FIB3_COS_CMD | MC_FIB3_KEEP_O_LSPID;
++                self.tbl_write(L2FE_ARB_MC_FIB, entry, &[0, 0, 0, w3])?;
++                l2.mce_vec |= 1 << entry;
+             }
+-            let entry = 2 * cpu + i as u32;
+-            let w3 = ldpid << 4 | MC_FIB3_COS1 | MC_FIB3_COS_CMD | MC_FIB3_KEEP_O_LSPID;
+-            self.tbl_write(L2FE_ARB_MC_FIB, entry, &[0, 0, 0, w3])?;
+-            l2.mce_vec |= 1 << entry;
+         }
+         l2.member_mask |= 1 << membership_id(port) | 1 << membership_id(cpu_port);
+-        l2.pairs += 1;
+-        l2.lan = if l2.pairs == 1 && !wan { Some((port, cpu)) } else { None };
++        if !wan {
++            l2.lans += 1;
++            l2.lan = if l2.lans == 1 { Some((port, cpu)) } else { None };
++        }
+         self.tbl_write(
+             NI_MCE,
+             FLOOD_GROUP,
+@@ -700,10 +709,11 @@ pub(crate) fn add_port(&self, port: u32, cpu: u32, pairing: Pairing) -> Result {
+     }
+ 
+     /// The front port whose frames can be sent through the layer-3 engine,
+-    /// with its CPU port: the only port of the engine, paired both ways with
+-    /// CPU port 0. The flooding group is shared by every port and the
++    /// with its CPU port: the only port of the engine paired both ways, with
++    /// CPU port 0. The flooding group is shared by every such port and the
+     /// layer-3 engine hands what it does not forward to CPU port 0, so that
+-    /// nothing else can be told apart yet.
++    /// two of them could not be told apart. The ports paired one way do not
++    /// count: their frames are not flooded.
+     pub(crate) fn l3_port(&self) -> Option<(u32, u32)> {
+         self.l2.lock().lan.filter(|&(_, cpu)| cpu == 0)
+     }

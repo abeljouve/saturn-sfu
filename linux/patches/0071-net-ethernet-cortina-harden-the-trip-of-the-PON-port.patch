@@ -1,0 +1,207 @@
+From 5236e64b8003135cd09bec8f45bab9100509267a Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 15:41:43 +0100
+Subject: [PATCH 71/72] net: ethernet: cortina: harden the trip of the PON port
+
+A trip cuts the supply of the optical module right after the gates,
+before the tables of the engine are closed: those are many accesses, each
+of which may time out, and a laser that no longer obeys the gates must
+not wait for them.
+
+One access to the tables of the engine that fails is tried once more
+before the port is tripped for tables that cannot be read; tables that
+were read and differ are not read again.
+
+The laser watch counts as alive only after its first sample, and it
+starts before the control family is registered.
+
+---
+ .../ethernet/cortina/saturn_ne/epon_core.rs   | 20 +++++++--
+ .../cortina/saturn_ne/epon_core_test.rs       | 43 +++++++++++++++++++
+ .../net/ethernet/cortina/saturn_ne/laser.rs   |  5 +++
+ drivers/net/ethernet/cortina/saturn_ne/pon.rs |  3 +-
+ 4 files changed, 66 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+index 6e3c53c6f..9d8161283 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+@@ -1576,7 +1576,11 @@ fn audit_engine(&self, hw: &mut impl Hw) -> u32 {
+             forward: self.forward,
+             stray: false,
+         };
+-        if hw.routes() == Some(expected) {
++        // An access that fails is not a table that reads wrong: the tables
++        // are read once more before the port is tripped for it. What was
++        // read and differs is not read again.
++        let read = hw.routes().or_else(|| hw.routes());
++        if read == Some(expected) {
+             0
+         } else {
+             AUDIT_ENGINE
+@@ -1655,8 +1659,12 @@ fn cut_power(&mut self, hw: &mut impl Hw, why: Module) {
+     /// follows to tell.
+     fn darken(&mut self, hw: &mut impl Hw) {
+         self.close_gates(hw);
+-        // What the engine routes by itself first, then the route, then the
+-        // user traffic.
++        self.close_tables(hw);
++    }
++
++    /// The slow part of going dark, after the gates: what the engine routes
++    /// by itself first, then the route, then the user traffic.
++    fn close_tables(&mut self, hw: &mut impl Hw) {
+         self.close_engine(hw);
+         self.set_traffic_map(hw, 0);
+         self.armed = None;
+@@ -1666,8 +1674,12 @@ fn darken(&mut self, hw: &mut impl Hw) {
+     /// A gate is open without cause, or would not close: closes everything,
+     /// cuts the supply of the module and locks transmission.
+     fn trip(&mut self, hw: &mut impl Hw, audit: u32, ev: &mut Events) {
+-        self.darken(hw);
++        // The supply of the module goes right after the gates: a laser that
++        // no longer obeys them must not wait for the table accesses, which
++        // are many and may each time out.
++        self.close_gates(hw);
+         self.cut_power(hw, Module::Cut);
++        self.close_tables(hw);
+         if self.tripped == 0 {
+             ev.push(Event::Tripped(audit));
+         }
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+index 18f1338b2..8ecb8b6c0 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+@@ -136,6 +136,11 @@ struct Sim {
+     engine_fail_at: Option<usize>,
+     /// The switches of the engine cannot be read back.
+     engine_unreadable: bool,
++    /// So many of the next reads of the switches of the engine fail.
++    engine_read_failures: u32,
++    /// How many writes to the switches of the engine came before the supply
++    /// of the module was last cut.
++    power_cut_after: Option<usize>,
+     /// An entry of the switch of the routed frames holds a value the driver
+     /// never writes; closing that switch rewrites it.
+     engine_stray: bool,
+@@ -259,6 +264,8 @@ fn on(board: Board) -> Self {
+             engine_fails: 0,
+             engine_fail_at: None,
+             engine_unreadable: false,
++            engine_read_failures: 0,
++            power_cut_after: None,
+             engine_stray: false,
+             engine_log: Vec::new(),
+             hostile_reset: true,
+@@ -769,6 +776,9 @@ fn pin(&mut self, pin: Pin, asserted: bool) -> bool {
+                     if asserted && !self.power && !self.dark() {
+                         self.powered_open = true;
+                     }
++                    if !asserted && self.power {
++                        self.power_cut_after = Some(self.engine_log.len());
++                    }
+                     self.power = asserted;
+                 }
+                 self.note_light();
+@@ -823,6 +833,10 @@ fn forward(&mut self, index: u8, open: bool) -> bool {
+ 
+     fn routes(&mut self) -> Option<Routes> {
+         self.judge_routes();
++        if self.engine_read_failures > 0 {
++            self.engine_read_failures -= 1;
++            return None;
++        }
+         (!self.engine_unreadable).then_some(Routes {
+             egress: self.egress,
+             forward: self.forward,
+@@ -2129,6 +2143,35 @@ fn switches_of_the_engine_that_cannot_be_read_trip_the_port() {
+     }
+ }
+ 
++#[test]
++fn one_read_of_the_engine_that_fails_is_tried_again() {
++    let (mut pon, mut hw) = listening(true);
++    let mut ev = Events::new();
++    hw.engine_read_failures = 1;
++    pon.tick(&mut hw, 100, &mut ev);
++    assert_eq!(events(&ev), []);
++    assert_eq!(hw.engine_read_failures, 0);
++    assert!(hw.power);
++    // Two in a row are a table that cannot be read.
++    hw.engine_read_failures = 2;
++    pon.tick(&mut hw, 200, &mut ev);
++    assert_eq!(events(&ev), [Event::Tripped(AUDIT_ENGINE)]);
++    assert!(hw.dark() && !hw.power);
++}
++
++#[test]
++fn a_trip_cuts_the_module_before_it_closes_the_tables() {
++    let (mut pon, mut hw) = listening(true);
++    let mut ev = Events::new();
++    let before = hw.engine_log.len();
++    hw.engine_unreadable = true;
++    pon.tick(&mut hw, 100, &mut ev);
++    assert_eq!(events(&ev), [Event::Tripped(AUDIT_ENGINE)]);
++    assert!(hw.dark() && !hw.power);
++    assert_eq!(hw.power_cut_after, Some(before));
++    assert!(hw.engine_log.len() > before);
++}
++
+ #[test]
+ fn a_registration_nobody_asked_for_trips_the_port() {
+     let (mut pon, mut hw) = listening(false);
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/laser.rs b/drivers/net/ethernet/cortina/saturn_ne/laser.rs
+index a81c195e3..dba4f66d1 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/laser.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/laser.rs
+@@ -82,6 +82,8 @@ pub(crate) struct LaserSampler {
+     run_since: Atomic<u32>,
+     /// Time of the last sample, in milliseconds since the start.
+     last_ms: Atomic<u32>,
++    /// Set by the first sample: nothing is watched before it.
++    sampled: Atomic<u32>,
+     /// Level of the line in the last sample.
+     line: Atomic<u32>,
+     samples: Atomic<u32>,
+@@ -148,6 +150,7 @@ pub(crate) fn new(soc: Syscon, limit_ms: u32) -> Result<Arc<Self>> {
+                 run_samples: Atomic::new(0),
+                 run_since: Atomic::new(0),
+                 last_ms: Atomic::new(0),
++                sampled: Atomic::new(0),
+                 line: Atomic::new(0),
+                 samples: Atomic::new(0),
+                 high: Atomic::new(0),
+@@ -233,6 +236,7 @@ fn sample(&self) -> bool {
+         }
+         self.line.store(level.into(), Relaxed);
+         self.last_ms.store(now, Relaxed);
++        self.sampled.store(1, Relaxed);
+         if held && self.held_on.xchg(1, Relaxed) == 0 {
+             self.reports.add(1, Relaxed);
+             return true;
+@@ -251,6 +255,7 @@ fn age_ms(&self) -> i32 {
+     /// Whether the line is being watched now.
+     fn alive(&self) -> bool {
+         self.on
++            && self.sampled.load(Relaxed) != 0
+             && self.stopped.load(Relaxed) == 0
+             && self.inject.load(Relaxed) != INJECT_STALL
+             && self.age_ms() <= LASER_WATCH_STALE_MS as i32
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/pon.rs b/drivers/net/ethernet/cortina/saturn_ne/pon.rs
+index a7319e616..986e0e5fc 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/pon.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/pon.rs
+@@ -521,11 +521,12 @@ pub(crate) fn start(
+             dev_err!(dev, "pon: already taken once since boot\n");
+             return Err(EBUSY);
+         }
++        // The line is sampled before anybody can ask for anything.
++        let laser_timer = laser.as_ref().and_then(|l| l.start_sampling());
+         let family = FAMILY.register()?;
+         let release = RELEASE.register()?;
+         let reboot = REBOOT.register()?;
+         let _ = workqueue::system_dfl().enqueue_delayed(ctl.clone(), msecs_to_jiffies(TICK_MS));
+-        let laser_timer = laser.as_ref().and_then(|l| l.start_sampling());
+         match &laser {
+             Some(l) if l.is_on() => dev_info!(
+                 dev,

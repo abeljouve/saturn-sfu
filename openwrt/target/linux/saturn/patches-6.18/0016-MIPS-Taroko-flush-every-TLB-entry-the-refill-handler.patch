@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Mon, 21 Dec 2026 01:57:09 +0100
+Subject: [PATCH 16/16] MIPS: Taroko: flush every TLB entry the refill handler
+ may write
+
+The R3000 code leaves entries 0 to 7 alone when it flushes the TLB,
+because the Random register of an R3000 never points there. The Taroko
+has a Wired register instead, and it reads 0 when the kernel starts: the
+refill handler fills entries 0 to 7 like the others, and they survived
+the flush done when the ASIDs wrap. A process given a recycled ASID could
+then go through a translation left by a former holder of that ASID and
+read, or write, a page of another process.
+
+Flush from the Wired register on, clear it when the TLB is set up, and
+keep it in step with add_wired_entry().
+
+---
+ arch/mips/mm/tlb-r3k.c | 23 ++++++++++++++++++++++-
+ 1 file changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/arch/mips/mm/tlb-r3k.c b/arch/mips/mm/tlb-r3k.c
+index 173f7b360..b98ba8d1e 100644
+--- a/arch/mips/mm/tlb-r3k.c
++++ b/arch/mips/mm/tlb-r3k.c
+@@ -36,6 +36,22 @@
+ 		"nop\n\t"		\
+ 		".set	pop\n\t")
+ 
++/*
++ * The R3000 keeps its Random register within entries 8 to 63: entries 0 to 7
++ * are only ever written on purpose, and a flush of all the others may leave
++ * them alone. The Taroko has a Wired register instead: Random spans the
++ * entries from Wired up, so with nothing wired the refill handler fills
++ * entries 0 to 7 like any other, and they have to go with the rest when the
++ * ASIDs wrap. One left in place maps a page of a former holder of its ASID
++ * into whichever process is given that ASID next.
++ */
++static int tlb_first_random(void)
++{
++	if (IS_ENABLED(CONFIG_CPU_TAROKO))
++		return read_c0_wired();
++	return 8;
++}
++
+ /* TLB operations. */
+ static void local_flush_tlb_from(int entry)
+ {
+@@ -60,7 +76,7 @@ void local_flush_tlb_all(void)
+ 	printk("[tlball]");
+ #endif
+ 	local_irq_save(flags);
+-	local_flush_tlb_from(8);
++	local_flush_tlb_from(tlb_first_random());
+ 	local_irq_restore(flags);
+ }
+ 
+@@ -235,6 +251,8 @@ void add_wired_entry(unsigned long entrylo0, unsigned long entrylo1,
+ 		write_c0_index(wired);
+ 		wired++;				/* BARRIER */
+ 		tlb_write_indexed();
++		if (IS_ENABLED(CONFIG_CPU_TAROKO))
++			write_c0_wired(wired);
+ 		write_c0_entryhi(old_ctx);
+ 		local_flush_tlb_all();
+ 		local_irq_restore(flags);
+@@ -243,6 +261,9 @@ void add_wired_entry(unsigned long entrylo0, unsigned long entrylo1,
+ 
+ void tlb_init(void)
+ {
++	/* Nothing is wired yet, whatever the boot loader left there. */
++	if (IS_ENABLED(CONFIG_CPU_TAROKO))
++		write_c0_wired(0);
+ 	local_flush_tlb_from(0);
+ 	build_tlb_refill_handler();
+ }

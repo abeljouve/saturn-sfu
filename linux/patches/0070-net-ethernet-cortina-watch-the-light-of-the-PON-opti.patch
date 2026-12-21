@@ -1,0 +1,1142 @@
+From 67e0cd0ee66d7eb3750d13c12ad7ec2cf1bae416 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 13:48:41 +0100
+Subject: [PATCH 70/72] net: ethernet: cortina: watch the light of the PON
+ optical module
+
+The optical module tells the SoC that it transmits on a line of its own,
+bit 1 of the status of the optical module lines. A unit in service lights
+its laser in bursts no longer than a grant; one that holds it on jams the
+PON for every other subscriber, whatever the registers of the MAC say, and
+the diagnostics of the module cannot tell: they keep the power of the last
+burst.
+
+Sample that line from a high resolution timer, about a thousand times a
+second at irregular intervals between 0.5 and 1.5 ms, so that the sampler
+cannot run in step with the cycle of an OLT. A run of samples all found
+high that lasts longer than a limit (laser_watch_ms, 200 ms by default,
+at most 2 s) trips the port through the existing path: gates closed,
+module supply cut, transmission locked until the next boot. The sampler
+tells the state machine at once from a work item, and the tick checks it
+in any case.
+
+The watch is a condition of transmission: nothing is armed, released or
+opened unless the line was sampled in the last 50 ms, and an armed port
+whose sampler stops goes dark (reason 5 of the dark event). With
+laser_watch_ms=0 the sampler never starts and transmission cannot be
+armed. The line is only believed while the module may have a supply.
+
+The file pon_laser in debugfs shows what the sampler saw and proves the
+watch without light: "inject high" takes the line as high, "inject stall"
+stops the sampling, "limit <ms>" changes the limit, 0 tripping on the
+first sample found high.
+
+Host tests: the run of samples (dense, unbroken, across the wrap of the
+counter; a busy link at 65 % of a cycle never reaches the default limit,
+a laser held on is reported 200 ms after it lights), a line held high
+trips the port at the tick, between ticks and on a command, armed or not,
+not from a module without supply; nothing is armed while the watch does
+not sample, and an armed port goes dark when it stops.
+
+---
+ .../ethernet/cortina/saturn_ne/epon_core.rs   | 116 ++++++
+ .../cortina/saturn_ne/epon_core_test.rs       | 215 +++++++++++
+ .../net/ethernet/cortina/saturn_ne/laser.rs   | 352 ++++++++++++++++++
+ drivers/net/ethernet/cortina/saturn_ne/pon.rs |  74 +++-
+ .../ethernet/cortina/saturn_ne/saturn_ne.rs   |  40 +-
+ 5 files changed, 791 insertions(+), 6 deletions(-)
+ create mode 100644 drivers/net/ethernet/cortina/saturn_ne/laser.rs
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+index 63d94248b..6e3c53c6f 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+@@ -56,6 +56,16 @@
+ //! the counters are given a bounded time to come to rest before they are
+ //! watched again.
+ //!
++//! The light itself is watched too, on the line by which the optical module
++//! tells that it transmits. An ONU in service lights its laser in short
++//! bursts, inside its grants; one that holds it on jams the PON for every
++//! other subscriber. A sampler outside this file reads the line about a
++//! thousand times a second and reports a run of samples that lasts longer
++//! than a limit ([`LaserRun`]): the port then trips, armed or not, as soon
++//! as it is told ([`Pon::laser_check`]) and at the latest at the next tick.
++//! The sampler must be running for anything to be armed ([`LaserWatch`]):
++//! a port that is armed when it stops goes dark.
++//!
+ //! Another gate, outside the MAC, belongs to the forwarding engine: the
+ //! logical PON port of an LLID index is routed to a sink until the index is
+ //! registered, and again as soon as the port goes dark. While it is
+@@ -150,6 +160,9 @@ const fn mask(hi: u32, lo: u32) -> u32 {
+ const SOC_OPT_INT_ENABLE: u32 = 0x01c;
+ /// Levels of the status pins of the optical module.
+ pub(crate) const SOC_OPT_STATUS: u32 = 0x020;
++/// The module says it transmits (transmit signal detect). High in short
++/// bursts while registered, low otherwise.
++pub(crate) const OPT_STATUS_TX_DETECT: u32 = bit(1);
+ pub(crate) const SOC_PON_CNTL: u32 = 0x024;
+ const PON_CNTL_EPON_MODE: u32 = bit(0);
+ const PON_CNTL_SERDES_RST_N: u32 = bit(1);
+@@ -844,6 +857,61 @@ impl Routes {
+     };
+ }
+ 
++/// The transmit-detect line of the optical module stayed high longer than
++/// a burst can last.
++pub(crate) const AUDIT_TX_DETECT: u32 = bit(30);
++
++/// What the sampler of the transmit-detect line reports.
++#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
++pub(crate) struct LaserWatch {
++    /// It sampled the line less than [`LASER_WATCH_STALE_MS`] ago.
++    pub(crate) alive: bool,
++    /// Since it was last asked, it saw the line high in a run of samples
++    /// longer than its limit.
++    pub(crate) held_on: bool,
++}
++
++/// A sampler that has not sampled for this long is not watching. Samples
++/// are at most 1.5 ms apart; the margin is for the latency of interrupts.
++pub(crate) const LASER_WATCH_STALE_MS: u32 = 50;
++/// Default and greatest time the line may stay high, in milliseconds. A
++/// burst lasts at most the longest grant of EPON, about 1 ms; a few grants
++/// may follow one another. The default is two hundred times that.
++pub(crate) const LASER_LIMIT_DEFAULT_MS: u32 = 200;
++pub(crate) const LASER_LIMIT_MAX_MS: u32 = 2_000;
++
++/// The current run of samples of the transmit-detect line found high.
++///
++/// The samples are meant to be taken at irregular intervals of about a
++/// millisecond: a sampler in step with the cycle of the OLT could fall in
++/// every burst of a busy link and see a line that never comes down.
++#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
++pub(crate) struct LaserRun {
++    /// Consecutive samples found high.
++    pub(crate) samples: u32,
++    /// Time of the first of them, in milliseconds.
++    pub(crate) since_ms: u32,
++}
++
++impl LaserRun {
++    /// Adds a sample taken at `now_ms`. True when the line has been high
++    /// in every sample for `limit_ms` at least, with more than one sample
++    /// per two milliseconds of it, so that a sampler that was held up does
++    /// not count a gap as light. A limit of zero: the first sample found
++    /// high.
++    pub(crate) fn sample(&mut self, high: bool, now_ms: u32, limit_ms: u32) -> bool {
++        if !high {
++            self.samples = 0;
++            return false;
++        }
++        if self.samples == 0 {
++            self.since_ms = now_ms;
++        }
++        self.samples = self.samples.saturating_add(1);
++        now_ms.wrapping_sub(self.since_ms) >= limit_ms && self.samples > limit_ms / 2
++    }
++}
++
+ /// A line of the board.
+ #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+ pub(crate) enum Pin {
+@@ -877,6 +945,9 @@ pub(crate) trait Hw {
+     /// whoever watches the state from the side of the hardware: the order
+     /// in which the switches and the user traffic move.
+     fn traffic(&mut self, _open: u32) {}
++    /// What the sampler of the transmit-detect line of the optical module
++    /// saw since it was last asked.
++    fn laser_watch(&mut self) -> LaserWatch;
+ }
+ 
+ fn rmw(hw: &mut impl Hw, reg: Reg, clear: u32, set: u32) {
+@@ -1181,6 +1252,8 @@ pub(crate) enum Denied {
+     /// A gate was found open without cause; transmission stays locked until
+     /// the driver is bound again.
+     Tripped,
++    /// Nothing samples the transmit-detect line of the optical module.
++    LaserWatch,
+ }
+ 
+ #[cfg_attr(not(CONFIG_CORTINA_SATURN_EPON_TX), allow(dead_code))]
+@@ -1286,6 +1359,8 @@ pub(crate) enum Reason {
+     Deregistered,
+     /// The driver is going away.
+     Shutdown,
++    /// The sampler of the transmit-detect line stopped.
++    LaserWatch,
+ }
+ 
+ #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+@@ -2334,6 +2409,10 @@ pub(crate) fn tick(&mut self, hw: &mut impl Hw, now: u64, ev: &mut Events) {
+         if self.laser_stuck(hw) {
+             audit |= AUDIT_LASER_STUCK;
+         }
++        let light = hw.laser_watch();
++        if light.held_on && self.module_may_light() {
++            audit |= AUDIT_TX_DETECT;
++        }
+         let allowed = self.armed.map_or(0, |i| bit(i as u32)) | self.linger;
+         if reg_map & !allowed != 0 {
+             audit |= AUDIT_REGISTERED;
+@@ -2342,11 +2421,43 @@ pub(crate) fn tick(&mut self, hw: &mut impl Hw, now: u64, ev: &mut Events) {
+             self.trip(hw, audit, ev);
+             return;
+         }
++        if !light.alive && self.armed.is_some() {
++            self.go_dark(hw, Reason::LaserWatch, ev);
++            return;
++        }
+ 
+         self.track_registration(hw, reg_map, ev);
+         self.track_link(hw, ev);
+     }
+ 
++    /// Whether the optical module may have a supply: only then can the
++    /// transmit-detect line be believed.
++    fn module_may_light(&self) -> bool {
++        matches!(self.module, Module::On | Module::NoLine)
++    }
++
++    /// Reads what the sampler of the transmit-detect line saw, trips the
++    /// port if the line stayed high, and says whether the line is watched.
++    fn laser_watched(&mut self, hw: &mut impl Hw, ev: &mut Events) -> bool {
++        let light = hw.laser_watch();
++        if light.held_on && self.phase == Phase::Listening && self.module_may_light() {
++            self.trip(hw, AUDIT_TX_DETECT, ev);
++        }
++        light.alive
++    }
++
++    /// Acts at once on a report of the sampler of the transmit-detect line,
++    /// without waiting for the next tick: trips the port when the line
++    /// stayed high, takes it dark when the sampler stopped while armed.
++    pub(crate) fn laser_check(&mut self, hw: &mut impl Hw, ev: &mut Events) {
++        if self.phase != Phase::Listening {
++            return;
++        }
++        if !self.laser_watched(hw, ev) && self.armed.is_some() {
++            self.go_dark(hw, Reason::LaserWatch, ev);
++        }
++    }
++
+     /// Routes the logical port of a registered LLID index to the MAC, unless
+     /// it is already. A route that does not read back open is sent back to
+     /// the sink: whether it got there is for [`Pon::engine_check`] to tell.
+@@ -2517,12 +2628,17 @@ fn may_transmit(
+         if !self.cfg.tx_allowed {
+             return Err(Error::Denied(Denied::Board));
+         }
++        // Read first: a line found held high trips the port here.
++        let watched = self.laser_watched(hw, ev);
+         if self.tripped != 0 {
+             return Err(Error::Denied(Denied::Tripped));
+         }
+         if !s.unlocked {
+             return Err(Error::Denied(Denied::Locked));
+         }
++        if !watched {
++            return Err(Error::Denied(Denied::LaserWatch));
++        }
+         if self.phase != Phase::Listening {
+             return Err(Error::State);
+         }
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+index 3a468bf68..18f1338b2 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+@@ -185,6 +185,11 @@ struct Sim {
+     puc_ready: bool,
+     /// Resets the upstream controller went through.
+     puc_resets: u32,
++    /// The sampler of the transmit-detect line is running.
++    laser_alive: bool,
++    /// The transmit-detect line is held high, as by a laser that stays on:
++    /// the sampler reports it whenever the module has a supply.
++    line_held: bool,
+ }
+ 
+ /// Reset values of the registers of the upstream controller that are not
+@@ -279,6 +284,8 @@ fn on(board: Board) -> Self {
+             puc_backpressure: HashMap::new(),
+             puc_ready: true,
+             puc_resets: 0,
++            laser_alive: true,
++            line_held: false,
+         };
+         s.reset_block();
+         s
+@@ -832,6 +839,14 @@ fn traffic(&mut self, open: u32) {
+         self.traffic = open;
+         self.judge_routes();
+     }
++
++    fn laser_watch(&mut self) -> LaserWatch {
++        let powered = !self.has_power || self.power;
++        LaserWatch {
++            alive: self.laser_alive,
++            held_on: self.line_held && powered,
++        }
++    }
+ }
+ 
+ impl Sim {
+@@ -1266,6 +1281,135 @@ fn a_laser_that_stays_on_trips_the_port() {
+     assert_eq!(pon.status(&mut hw).module, Module::Cut);
+ }
+ 
++// ---- The transmit-detect line ----
++
++#[test]
++fn a_line_held_high_trips_the_port_at_the_next_tick() {
++    let (mut pon, mut hw) = listening(false);
++    let mut ev = Events::new();
++    pon.tick(&mut hw, 100, &mut ev);
++    assert_eq!(events(&ev), []);
++    hw.line_held = true;
++    pon.tick(&mut hw, 200, &mut ev);
++    assert_eq!(events(&ev), [Event::Tripped(AUDIT_TX_DETECT)]);
++    assert!(!hw.power && hw.dark());
++    let st = pon.status(&mut hw);
++    assert!(!st.up && st.tripped == AUDIT_TX_DETECT && st.module == Module::Cut);
++    assert_eq!(
++        pon.open(OWNER, 1000, Some(&MAC), 300),
++        Err(Error::Denied(Denied::Tripped))
++    );
++}
++
++#[test]
++fn a_line_held_high_trips_the_port_between_two_ticks() {
++    let (mut pon, mut hw) = listening(false);
++    let mut ev = Events::new();
++    pon.laser_check(&mut hw, &mut ev);
++    assert_eq!(events(&ev), []);
++    hw.line_held = true;
++    pon.laser_check(&mut hw, &mut ev);
++    assert_eq!(events(&ev), [Event::Tripped(AUDIT_TX_DETECT)]);
++    assert!(!hw.power && hw.dark());
++    // Once down, nothing more happens.
++    pon.laser_check(&mut hw, &mut ev);
++    pon.tick(&mut hw, 100, &mut ev);
++    assert_eq!(events(&ev), [Event::Tripped(AUDIT_TX_DETECT)]);
++}
++
++#[test]
++fn the_line_is_not_believed_from_a_module_without_supply() {
++    let mut hw = Sim::new();
++    hw.link_down();
++    let mut pon = Pon::new(Config {
++        dark_when_released: false,
++        ..config(true)
++    });
++    pon.bring_up(&mut hw, &PROFILE).unwrap();
++    hw.link_up();
++    // Whatever the line reads, no module supply means no light.
++    hw.line_held = true;
++    hw.has_power = true;
++    let mut ev = Events::new();
++    for t in 0..5 {
++        pon.tick(&mut hw, t * 100, &mut ev);
++        pon.laser_check(&mut hw, &mut ev);
++    }
++    assert!(!events(&ev).iter().any(|e| matches!(e, Event::Tripped(_))));
++    assert_eq!(pon.status(&mut hw).module, Module::HeldOff);
++}
++
++#[test]
++fn a_run_counts_only_an_unbroken_and_dense_line() {
++    // Every millisecond, high: the limit is reached on the sample 200 ms
++    // after the first.
++    let mut run = LaserRun::default();
++    for t in 0..200 {
++        assert!(!run.sample(true, 1000 + t, 200), "{t}");
++    }
++    assert!(run.sample(true, 1200, 200));
++    assert!(run.sample(true, 1201, 200));
++    // One sample low starts it all again.
++    assert!(!run.sample(false, 1202, 200));
++    assert!(!run.sample(true, 1203, 200));
++    assert_eq!(run.samples, 1);
++    // Two samples far apart are not a line seen high all along.
++    let mut run = LaserRun::default();
++    assert!(!run.sample(true, 0, 200));
++    assert!(!run.sample(true, 500, 200));
++    // Across the wrap of the millisecond counter.
++    let mut run = LaserRun::default();
++    let start = u32::MAX - 50;
++    for t in 0..200 {
++        assert!(!run.sample(true, start.wrapping_add(t), 200));
++    }
++    assert!(run.sample(true, start.wrapping_add(200), 200));
++    // A limit of zero: the first sample found high.
++    let mut run = LaserRun::default();
++    assert!(!run.sample(false, 7, 0));
++    assert!(run.sample(true, 8, 0));
++}
++
++/// Samples a line at irregular times around one millisecond, as the
++/// sampler does, for `ms` milliseconds; `high(t_us)` is the line. Returns
++/// the time of the first report, if any.
++fn sample_line(rng: &mut Rng, ms: u64, limit_ms: u32, high: impl Fn(u64) -> bool) -> Option<u64> {
++    let mut run = LaserRun::default();
++    let mut t_us = 0u64;
++    while t_us < ms * 1000 {
++        t_us += 500 + (rng.next() % 1000) as u64;
++        if run.sample(high(t_us), (t_us / 1000) as u32, limit_ms) {
++            return Some(t_us / 1000);
++        }
++    }
++    None
++}
++
++#[test]
++fn a_busy_link_never_looks_like_a_laser_held_on() {
++    let mut rng = Rng(0x1234_5678_9abc_def1);
++    // A cycle of 1 ms with the longest grant of EPON (about 1 ms, 65 535
++    // quanta of 16 ns) in it: the line is high 98 % of the time, every
++    // cycle, a gap of 20 us between two bursts.
++    let busy = |t: u64| t % 1000 >= 20;
++    // A cycle of 2 ms, two grants in a row of 1.9 ms, a gap of 100 us.
++    let two = |t: u64| t % 2000 >= 100;
++    // A link of a shared PON at 600 Mbit/s upstream: lit 65 % of a 1 ms
++    // cycle. The default limit holds it with a wide margin: a run of 101
++    // samples that all miss a gap of 350 us has a chance of about 1e-17.
++    let typical = |t: u64| t % 1000 < 650;
++    // Two minutes each.
++    assert_eq!(sample_line(&mut rng, 120_000, LASER_LIMIT_DEFAULT_MS, typical), None);
++    // A unit alone on its OLT, all of the upstream to itself, with gaps of
++    // 20 us or 100 us only: the default limit could be reached by chance
++    // there, a limit of a second holds.
++    assert_eq!(sample_line(&mut rng, 120_000, 1000, two), None);
++    assert_eq!(sample_line(&mut rng, 120_000, 1000, busy), None);
++    // A laser held on is reported a little after the limit.
++    let t = sample_line(&mut rng, 2_000, 200, |t| t >= 300_000).unwrap();
++    assert!((500..=505).contains(&t), "{t}");
++}
++
+ #[test]
+ fn bring_up_is_dark_on_a_board_without_any_pin() {
+     let mut hw = Sim::new();
+@@ -3390,4 +3534,75 @@ fn light_is_only_possible_under_a_live_unlocked_armed_session() {
+         assert!(routed_total > 0, "user traffic was never open");
+         assert!(refused > 0, "the engine never refused a write");
+     }
++
++    #[test]
++    fn nothing_is_armed_while_the_line_is_not_watched() {
++        let (mut pon, mut hw) = listening(true);
++        let mut ev = Events::new();
++        hw.laser_alive = false;
++        assert_eq!(pon.open(OWNER, 1000, Some(&MAC), 0), Ok(true));
++        let denied = Err(Error::Denied(Denied::LaserWatch));
++        assert_eq!(pon.arm(&mut hw, OWNER, 0, 0, &mut ev), denied);
++        assert_eq!(pon.laser(&mut hw, OWNER, true, 0, &mut ev), denied);
++        assert_eq!(pon.set_traffic(&mut hw, OWNER, 0, true, 0, &mut ev), denied);
++        assert!(hw.dark() && !hw.lit);
++        // Once it runs.
++        hw.laser_alive = true;
++        assert_eq!(pon.arm(&mut hw, OWNER, 0, 10, &mut ev), Ok(()));
++        assert!(hw.lit);
++    }
++
++    #[test]
++    fn a_watch_that_stops_takes_an_armed_port_dark() {
++        let (mut pon, mut hw) = registered();
++        let mut ev = Events::new();
++        hw.laser_alive = false;
++        pon.tick(&mut hw, 200, &mut ev);
++        assert!(events(&ev).contains(&Event::Dark(Reason::LaserWatch)));
++        assert!(hw.dark() && !hw.light());
++        let st = pon.status(&mut hw);
++        assert!(st.up && !st.armed && st.tripped == 0 && st.session == OWNER);
++        // Between two ticks too.
++        let (mut pon, mut hw) = registered();
++        let mut ev = Events::new();
++        hw.laser_alive = false;
++        pon.laser_check(&mut hw, &mut ev);
++        assert!(events(&ev).contains(&Event::Dark(Reason::LaserWatch)));
++        assert!(hw.dark() && !hw.light());
++        // Back, the same session arms again.
++        hw.laser_alive = true;
++        pon.tick(&mut hw, 300, &mut ev);
++        assert_eq!(pon.arm(&mut hw, OWNER, 0, 300, &mut ev), Ok(()));
++    }
++
++    #[test]
++    fn a_line_held_high_trips_an_armed_port() {
++        // At the next tick.
++        let (mut pon, mut hw) = registered();
++        let mut ev = Events::new();
++        hw.line_held = true;
++        pon.tick(&mut hw, 200, &mut ev);
++        assert!(events(&ev).contains(&Event::Tripped(AUDIT_TX_DETECT)));
++        assert!(hw.dark() && !hw.power && !hw.light());
++        // At once, when the sampler says so.
++        let (mut pon, mut hw) = registered();
++        let mut ev = Events::new();
++        hw.line_held = true;
++        pon.laser_check(&mut hw, &mut ev);
++        assert_eq!(events(&ev), [Event::Tripped(AUDIT_TX_DETECT)]);
++        assert!(hw.dark() && !hw.power && !hw.light());
++        let st = pon.status(&mut hw);
++        assert!(!st.up && st.session == 0 && st.module == Module::Cut);
++        // A command that could open something finds it too.
++        let (mut pon, mut hw) = listening(true);
++        let mut ev = Events::new();
++        pon.open(OWNER, 1000, Some(&MAC), 0).unwrap();
++        hw.line_held = true;
++        assert_eq!(
++            pon.arm(&mut hw, OWNER, 0, 0, &mut ev),
++            Err(Error::Denied(Denied::Tripped))
++        );
++        assert_eq!(events(&ev), [Event::Tripped(AUDIT_TX_DETECT)]);
++        assert!(hw.dark() && !hw.lit);
++    }
+ }
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/laser.rs b/drivers/net/ethernet/cortina/saturn_ne/laser.rs
+new file mode 100644
+index 000000000..a81c195e3
+--- /dev/null
++++ b/drivers/net/ethernet/cortina/saturn_ne/laser.rs
+@@ -0,0 +1,352 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! The sampler of the transmit-detect line of the PON optical module.
++//!
++//! The optical module tells the SoC that it transmits on a line of its own
++//! (bit 1 of the status of the optical module lines). A unit in service
++//! lights its laser in bursts no longer than a grant, about a millisecond
++//! at most; a laser that stays on jams the PON for every other subscriber,
++//! whatever the registers of the MAC say. The line is the only witness of
++//! the light itself: the diagnostics of a module report the power of its
++//! bursts and keep the last value once it is dark.
++//!
++//! A high resolution timer reads the line about a thousand times a second,
++//! at irregular intervals between 0.5 and 1.5 ms so that it cannot run in
++//! step with the cycle of an OLT. A run of samples all found high that
++//! lasts longer than a limit (`laser_watch_ms`, 200 ms by default) is
++//! reported to the state machine at once, from a work item, and at its
++//! next tick in any case: the port trips, armed or not, with the module
++//! supply cut and transmission locked until the next boot.
++//!
++//! The sampler is also a condition of transmission. The state machine asks
++//! it whether it sampled the line in the last 50 ms: nothing is armed
++//! otherwise, and an armed port whose sampler stops goes dark. With
++//! `laser_watch_ms=0` the sampler never starts, and transmission can never
++//! be armed.
++//!
++//! The file `pon_laser` of the driver in debugfs shows what the sampler
++//! saw and takes three commands, to prove the watch without light:
++//!
++//! - `inject high`: the line is taken as high in every sample, as with a
++//!   laser that stays on; `inject stall`: the sampler stops sampling;
++//!   `inject off`: back to the line;
++//! - `limit <ms>`: the time the line may stay high, 0 to 2000 ms; 0 trips
++//!   on the first sample found high, which on a registered link proves the
++//!   path from the line to the trip with a real burst.
++
++use core::fmt;
++
++use kernel::net::dev::Syscon;
++use kernel::prelude::*;
++use kernel::sync::atomic::{Atomic, Relaxed};
++use kernel::sync::{Arc, ArcBorrow};
++use kernel::time::hrtimer::{
++    ArcHrTimerHandle, HrTimer, HrTimerCallback, HrTimerCallbackContext, HrTimerPointer,
++    HrTimerRestart, RelativeMode,
++};
++use kernel::time::{Delta, Instant, Monotonic};
++use kernel::uaccess::UserSliceReader;
++use kernel::workqueue::{self, Work, WorkItem};
++use kernel::{impl_has_hr_timer, impl_has_work, new_work};
++
++use crate::epon_core::{
++    LaserRun, LaserWatch, LASER_LIMIT_DEFAULT_MS, LASER_LIMIT_MAX_MS, LASER_WATCH_STALE_MS, OPT_STATUS_TX_DETECT,
++    SOC_OPT_STATUS,
++};
++
++/// What the sampler is made to see.
++const INJECT_NONE: u32 = 0;
++/// The line, read as high in every sample.
++const INJECT_HIGH: u32 = 1;
++/// No sample at all.
++const INJECT_STALL: u32 = 2;
++
++/// Interval between two samples: the shortest, and the spread above it.
++const PERIOD_MIN_US: u32 = 500;
++const PERIOD_SPREAD_US: u32 = 1000;
++
++/// Longest text one write to the file may bring.
++const COMMAND_MAX: usize = 64;
++
++#[pin_data]
++pub(crate) struct LaserSampler {
++    soc: Syscon,
++    start: Instant<Monotonic>,
++    /// The sampler is meant to run (`laser_watch_ms` is not zero).
++    on: bool,
++    limit_ms: Atomic<u32>,
++    inject: Atomic<u32>,
++    /// The current run of high samples ([`LaserRun`]). Written by the
++    /// timer only.
++    run_samples: Atomic<u32>,
++    run_since: Atomic<u32>,
++    /// Time of the last sample, in milliseconds since the start.
++    last_ms: Atomic<u32>,
++    /// Level of the line in the last sample.
++    line: Atomic<u32>,
++    samples: Atomic<u32>,
++    high: Atomic<u32>,
++    longest: Atomic<u32>,
++    /// Runs that went beyond the limit.
++    reports: Atomic<u32>,
++    /// A run went beyond the limit since the state machine last asked.
++    held_on: Atomic<u32>,
++    seed: Atomic<u32>,
++    stopped: Atomic<u32>,
++    #[pin]
++    timer: HrTimer<LaserSampler>,
++    #[pin]
++    work: Work<LaserSampler>,
++}
++
++impl_has_hr_timer! {
++    impl HasHrTimer<Self> for LaserSampler {
++        mode: RelativeMode<Monotonic>, field: self.timer
++    }
++}
++
++impl_has_work! {
++    impl HasWork<Self> for LaserSampler { self.work }
++}
++
++impl HrTimerCallback for LaserSampler {
++    type Pointer<'a> = Arc<Self>;
++
++    fn run(this: ArcBorrow<'_, Self>, mut ctx: HrTimerCallbackContext<'_, Self>) -> HrTimerRestart {
++        if this.stopped.load(Relaxed) != 0 {
++            return HrTimerRestart::NoRestart;
++        }
++        ctx.forward_now(Delta::from_micros(this.next_period_us().into()));
++        if this.sample() {
++            // At once, from process context: the state machine sleeps.
++            let me: Arc<Self> = this.into();
++            let _ = workqueue::system_highpri().enqueue(me);
++        }
++        HrTimerRestart::Restart
++    }
++}
++
++impl WorkItem for LaserSampler {
++    type Pointer = Arc<Self>;
++
++    fn run(_this: Arc<Self>) {
++        crate::pon::laser_check();
++    }
++}
++
++impl LaserSampler {
++    /// A sampler of the line of `soc` with a limit of `limit_ms`; none
++    /// runs with a limit of zero.
++    pub(crate) fn new(soc: Syscon, limit_ms: u32) -> Result<Arc<Self>> {
++        Arc::pin_init(
++            pin_init!(Self {
++                soc,
++                start: Instant::now(),
++                on: limit_ms != 0,
++                limit_ms: Atomic::new(limit_ms.min(LASER_LIMIT_MAX_MS)),
++                inject: Atomic::new(INJECT_NONE),
++                run_samples: Atomic::new(0),
++                run_since: Atomic::new(0),
++                last_ms: Atomic::new(0),
++                line: Atomic::new(0),
++                samples: Atomic::new(0),
++                high: Atomic::new(0),
++                longest: Atomic::new(0),
++                reports: Atomic::new(0),
++                held_on: Atomic::new(0),
++                seed: Atomic::new(0x2545_f491),
++                stopped: Atomic::new(0),
++                timer <- HrTimer::new(),
++                work <- new_work!("saturn_ne::laser"),
++            }),
++            GFP_KERNEL,
++        )
++    }
++
++    /// Starts sampling, unless the sampler is off. The timer runs until
++    /// the handle is dropped.
++    pub(crate) fn start_sampling(self: &Arc<Self>) -> Option<ArcHrTimerHandle<Self>> {
++        if !self.on {
++            return None;
++        }
++        self.last_ms.store(self.now_ms(), Relaxed);
++        Some(HrTimerPointer::start(
++            self.clone(),
++            Delta::from_micros(PERIOD_MIN_US.into()),
++        ))
++    }
++
++    /// No sample after this one.
++    pub(crate) fn stop(&self) {
++        self.stopped.store(1, Relaxed);
++    }
++
++    pub(crate) fn is_on(&self) -> bool {
++        self.on
++    }
++
++    pub(crate) fn limit_ms(&self) -> u32 {
++        self.limit_ms.load(Relaxed)
++    }
++
++    fn now_ms(&self) -> u32 {
++        self.start.elapsed().as_millis() as u32
++    }
++
++    /// The next interval: xorshift, enough to break any rhythm.
++    fn next_period_us(&self) -> u32 {
++        let mut x = self.seed.load(Relaxed);
++        x ^= x << 13;
++        x ^= x >> 17;
++        x ^= x << 5;
++        self.seed.store(x, Relaxed);
++        PERIOD_MIN_US + x % PERIOD_SPREAD_US
++    }
++
++    /// Takes one sample, in the interrupt of the timer. True when a run
++    /// just went beyond the limit and nobody was told yet.
++    fn sample(&self) -> bool {
++        let inject = self.inject.load(Relaxed);
++        if inject == INJECT_STALL || self.stopped.load(Relaxed) != 0 {
++            return false;
++        }
++        // A read that fails is no sample: the watch then goes stale.
++        let Ok(status) = self.soc.read(SOC_OPT_STATUS) else {
++            return false;
++        };
++        let level = status & OPT_STATUS_TX_DETECT != 0;
++        let high = level || inject == INJECT_HIGH;
++        let now = self.now_ms();
++        let mut run = LaserRun {
++            samples: self.run_samples.load(Relaxed),
++            since_ms: self.run_since.load(Relaxed),
++        };
++        let held = run.sample(high, now, self.limit_ms.load(Relaxed));
++        self.run_samples.store(run.samples, Relaxed);
++        self.run_since.store(run.since_ms, Relaxed);
++        if run.samples > self.longest.load(Relaxed) {
++            self.longest.store(run.samples, Relaxed);
++        }
++        self.samples.add(1, Relaxed);
++        if high {
++            self.high.add(1, Relaxed);
++        }
++        self.line.store(level.into(), Relaxed);
++        self.last_ms.store(now, Relaxed);
++        if held && self.held_on.xchg(1, Relaxed) == 0 {
++            self.reports.add(1, Relaxed);
++            return true;
++        }
++        false
++    }
++
++    /// Milliseconds since the last sample. The time of the sample is read
++    /// first: a sample taken between the two reads makes the age negative,
++    /// which is a fresh sample, not a stale one.
++    fn age_ms(&self) -> i32 {
++        let last = self.last_ms.load(Relaxed);
++        self.now_ms().wrapping_sub(last) as i32
++    }
++
++    /// Whether the line is being watched now.
++    fn alive(&self) -> bool {
++        self.on
++            && self.stopped.load(Relaxed) == 0
++            && self.inject.load(Relaxed) != INJECT_STALL
++            && self.age_ms() <= LASER_WATCH_STALE_MS as i32
++    }
++
++    /// For the state machine: whether the line is watched, and whether it
++    /// was held high since the last call.
++    pub(crate) fn report(&self) -> LaserWatch {
++        LaserWatch {
++            alive: self.alive(),
++            held_on: self.held_on.xchg(0, Relaxed) != 0,
++        }
++    }
++
++    /// The `pon_laser` file of debugfs.
++    pub(crate) fn show(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        let state = if !self.on {
++            "off (laser_watch_ms=0): transmission cannot be armed"
++        } else if self.alive() {
++            "sampling"
++        } else {
++            "NOT SAMPLING: transmission cannot be armed"
++        };
++        writeln!(f, "watch: {}", state)?;
++        writeln!(
++            f,
++            "limit: {} ms of the line high, then the port trips (default {} ms)",
++            self.limit_ms(),
++            LASER_LIMIT_DEFAULT_MS
++        )?;
++        writeln!(
++            f,
++            "injection: {}",
++            match self.inject.load(Relaxed) {
++                INJECT_HIGH => "the line is taken as high",
++                INJECT_STALL => "sampling stopped",
++                _ => "none",
++            }
++        )?;
++        let samples = self.samples.load(Relaxed);
++        let high = self.high.load(Relaxed);
++        // In hundredths of a percent, in 32 bits (no 64-bit division here).
++        let (mut h, mut n) = (high, samples);
++        while h > u32::MAX / 10_000 {
++            h >>= 1;
++            n >>= 1;
++        }
++        let per_10k = if n == 0 { 0 } else { h * 10_000 / n };
++        writeln!(
++            f,
++            "samples: {}, high: {} ({}.{:02} %), longest run: {}, current run: {}",
++            samples,
++            high,
++            per_10k / 100,
++            per_10k % 100,
++            self.longest.load(Relaxed),
++            self.run_samples.load(Relaxed)
++        )?;
++        writeln!(
++            f,
++            "line now: {}, last sample {} ms ago, runs beyond the limit: {}",
++            if self.line.load(Relaxed) != 0 { "high" } else { "low" },
++            self.age_ms().max(0),
++            self.reports.load(Relaxed)
++        )
++    }
++
++    /// A command written to the `pon_laser` file of debugfs.
++    pub(crate) fn command(&self, reader: &mut UserSliceReader) -> Result {
++        let mut text = [0u8; COMMAND_MAX];
++        let text = text.get_mut(..reader.len()).ok_or(E2BIG)?;
++        reader.read_slice(text)?;
++        let text = core::str::from_utf8(text).map_err(|_| EINVAL)?;
++        let mut words = text.split_ascii_whitespace();
++        match (words.next(), words.next(), words.next()) {
++            (Some("inject"), Some(what), None) => {
++                let v = match what {
++                    "high" => INJECT_HIGH,
++                    "stall" => INJECT_STALL,
++                    "off" => INJECT_NONE,
++                    _ => return Err(EINVAL),
++                };
++                self.inject.store(v, Relaxed);
++                pr_warn!("saturn_ne: pon: laser watch: injection {}\n", what);
++                Ok(())
++            }
++            (Some("limit"), Some(ms), None) => {
++                let ms: u32 = ms.parse().map_err(|_| EINVAL)?;
++                if ms > LASER_LIMIT_MAX_MS {
++                    return Err(ERANGE);
++                }
++                self.limit_ms.store(ms, Relaxed);
++                pr_warn!("saturn_ne: pon: laser watch: limit {} ms\n", ms);
++                Ok(())
++            }
++            _ => Err(EINVAL),
++        }
++    }
++}
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/pon.rs b/drivers/net/ethernet/cortina/saturn_ne/pon.rs
+index acd59822c..a7319e616 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/pon.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/pon.rs
+@@ -42,9 +42,11 @@
+ 
+ use crate::engine::Engine;
+ use crate::epon_core::{
+-    self as core_, Config, Denied, Detector, Error as PonError, Event, Events, Hold, Hw, Module,
+-    Pin as Line, Pon, Reason, Reg, Routes, Status, EPON_SIZE,
++    self as core_, Config, Denied, Detector, Error as PonError, Event, Events, Hold, Hw,
++    LaserWatch, Module, Pin as Line, Pon, Reason, Reg, Routes, Status, EPON_SIZE,
+ };
++use crate::laser::LaserSampler;
++use kernel::time::hrtimer::ArcHrTimerHandle;
+ 
+ // ---- User interface: commands, attributes ----
+ 
+@@ -200,6 +202,9 @@ pub(crate) struct PonHw {
+     ne: Arc<Engine>,
+     /// The last write to a switch of the engine read back as asked.
+     engine_ok: bool,
++    /// The sampler of the transmit-detect line. Without one, nothing is
++    /// watched and nothing can be armed.
++    laser: Option<Arc<LaserSampler>>,
+ }
+ 
+ impl Hw for PonHw {
+@@ -268,6 +273,10 @@ fn forward(&mut self, index: u8, open: bool) -> bool {
+     fn routes(&mut self) -> Option<Routes> {
+         self.ne.pon_tables().ok().map(|t| t.routes())
+     }
++
++    fn laser_watch(&mut self) -> LaserWatch {
++        self.laser.as_ref().map_or(LaserWatch::default(), |l| l.report())
++    }
+ }
+ 
+ impl PonHw {
+@@ -321,6 +330,7 @@ pub(crate) fn take(
+             power: None,
+             ne,
+             engine_ok: true,
++            laser: None,
+         };
+         // A line that is described but cannot be had is an error, after
+         // the registers have been dealt with.
+@@ -341,6 +351,11 @@ pub(crate) fn take(
+         core_::quiesce(&mut hw);
+         Ok(hw)
+     }
++
++    /// Gives the port the sampler of its transmit-detect line.
++    pub(crate) fn set_laser(&mut self, laser: Arc<LaserSampler>) {
++        self.laser = Some(laser);
++    }
+ }
+ 
+ struct Inner {
+@@ -386,6 +401,10 @@ fn run(this: Arc<Ctl>) {
+ /// Keeps the control interface registered. Dropping it takes the interface
+ /// away, then closes the port for good.
+ pub(crate) struct PonControl {
++    /// Stops the sampler of the transmit-detect line when dropped; after
++    /// the port is closed by `drop`.
++    _laser_timer: Option<ArcHrTimerHandle<LaserSampler>>,
++    laser: Option<Arc<LaserSampler>>,
+     ctl: Arc<Ctl>,
+     _reboot: reboot::Registration,
+     _release: ReleaseRegistration,
+@@ -402,6 +421,18 @@ impl PonControl {
+     pub(crate) fn ctl(&self) -> &Arc<Ctl> {
+         &self.ctl
+     }
++
++    pub(crate) fn laser(&self) -> Option<&Arc<LaserSampler>> {
++        self.laser.as_ref()
++    }
++}
++
++/// The sampler of the transmit-detect line saw something: the state
++/// machine acts on it now.
++pub(crate) fn laser_check() {
++    if let Some(ctl) = CTL.as_ref() {
++        ctl.laser_check();
++    }
+ }
+ 
+ impl Ctl {
+@@ -417,6 +448,7 @@ pub(crate) fn start(
+     ) -> Result<(PonControl, bool)> {
+         let has_tx_disable = hw.tx_disable.is_some();
+         let tx_allowed = config.tx_allowed;
++        let laser = hw.laser.clone();
+         let mut pon = Pon::new(config);
+ 
+         let up = pon.bring_up(&mut hw, &profile);
+@@ -493,8 +525,22 @@ pub(crate) fn start(
+         let release = RELEASE.register()?;
+         let reboot = REBOOT.register()?;
+         let _ = workqueue::system_dfl().enqueue_delayed(ctl.clone(), msecs_to_jiffies(TICK_MS));
++        let laser_timer = laser.as_ref().and_then(|l| l.start_sampling());
++        match &laser {
++            Some(l) if l.is_on() => dev_info!(
++                dev,
++                "pon: laser watch: transmit-detect line sampled about every millisecond, the port trips when it stays high {} ms\n",
++                l.limit_ms()
++            ),
++            _ => dev_warn!(
++                dev,
++                "pon: laser watch off: the transmit-detect line is not sampled, transmission cannot be armed\n"
++            ),
++        }
+         Ok((
+             PonControl {
++                _laser_timer: laser_timer,
++                laser,
+                 ctl,
+                 _reboot: reboot,
+                 _release: release,
+@@ -513,6 +559,9 @@ fn shutdown(&self) {
+             let mut g = self.inner.lock();
+             let Inner { pon, hw } = &mut *g;
+             pon.shutdown(hw, &mut ev);
++            if let Some(l) = &hw.laser {
++                l.stop();
++            }
+             self.refresh(pon);
+         }
+         self.publish(&ev);
+@@ -522,6 +571,19 @@ fn now(&self) -> u64 {
+         self.start.elapsed().as_millis() as u64
+     }
+ 
++    /// What the sampler of the transmit-detect line reported, acted on
++    /// between two ticks.
++    fn laser_check(&self) {
++        let mut ev = Events::new();
++        {
++            let mut g = self.inner.lock();
++            let Inner { pon, hw } = &mut *g;
++            pon.laser_check(hw, &mut ev);
++            self.refresh(pon);
++        }
++        self.publish(&ev);
++    }
++
+     /// Publishes what the atomic context needs to know.
+     fn refresh(&self, pon: &Pon) {
+         let index = pon.tx_index();
+@@ -881,6 +943,12 @@ fn log_audit(dev: &device::Device, audit: u32, what: &str) {
+             dev_crit!(dev, "pon: {} while gated\n", text);
+         }
+     }
++    if audit & core_::AUDIT_TX_DETECT != 0 {
++        dev_crit!(
++            dev,
++            "pon: the transmit-detect line of the optical module stayed high longer than a burst may last\n"
++        );
++    }
+ }
+ 
+ fn reason_code(reason: Reason) -> u8 {
+@@ -890,6 +958,7 @@ fn reason_code(reason: Reason) -> u8 {
+         Reason::OwnerGone => 2,
+         Reason::Deregistered => 3,
+         Reason::Shutdown => 4,
++        Reason::LaserWatch => 5,
+     }
+ }
+ 
+@@ -903,6 +972,7 @@ fn errno(e: PonError) -> Error {
+         PonError::Denied(Denied::Locked) => EPERM,
+         PonError::Denied(Denied::WrongUnit) => EADDRNOTAVAIL,
+         PonError::Denied(Denied::Tripped) => ESHUTDOWN,
++        PonError::Denied(Denied::LaserWatch) => EHOSTDOWN,
+         PonError::Invalid | PonError::Profile(_) => EINVAL,
+         PonError::NoLink => ENETDOWN,
+         PonError::State => EPROTO,
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+index 94860d910..44579ea91 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+@@ -54,6 +54,7 @@
+ mod l3fe;
+ mod l3fe_core;
+ mod l3fe_ctl;
++mod laser;
+ mod offload;
+ mod pon;
+ mod port;
+@@ -62,6 +63,7 @@
+ 
+ use engine::Engine;
+ use epon_core::{Config, Mode, EPON_SIZE};
++use laser::LaserSampler;
+ use pon::{Ctl, PonControl, PonHw};
+ use port::{Kind, Port, PortConfig};
+ use regs::{NE_SIZE, PORT_PON, PORT_PON_LLID0};
+@@ -74,6 +76,7 @@ struct Debug {
+     _l3fe: Pin<KBox<debugfs::File<Arc<Engine>>>>,
+     _counters: Pin<KBox<debugfs::File<Arc<Engine>>>>,
+     _pon: Pin<KBox<debugfs::File<Arc<Engine>>>>,
++    _laser: Option<Pin<KBox<debugfs::File<Arc<LaserSampler>>>>>,
+     _dir: debugfs::Dir,
+ }
+ 
+@@ -133,7 +136,9 @@ fn pon_fault(_ne: &Engine, _line: &str) -> Result {
+ impl Debug {
+     /// `l3fe` shows the state of the layer-3 engine and takes the commands
+     /// of `l3fe_ctl.rs`; `l3fe_counters` tells where routed frames are lost.
+-    fn new(engine: &Arc<Engine>) -> Result<Self> {
++    /// `pon_laser` shows the sampler of the transmit-detect line of the PON
++    /// optical module and takes its test commands (`laser.rs`).
++    fn new(engine: &Arc<Engine>, laser: Option<&Arc<LaserSampler>>) -> Result<Self> {
+         let dir = debugfs::Dir::new(c"saturn_ne");
+         let l3fe = KBox::pin_init(
+             dir.read_write_callback_file(
+@@ -182,10 +187,23 @@ fn new(engine: &Arc<Engine>) -> Result<Self> {
+             ),
+             GFP_KERNEL,
+         )?;
++        let laser = match laser {
++            Some(l) => Some(KBox::pin_init(
++                dir.read_write_callback_file(
++                    c"pon_laser",
++                    l.clone(),
++                    &|l: &Arc<LaserSampler>, f: &mut kernel::fmt::Formatter<'_>| l.show(f),
++                    &|l: &Arc<LaserSampler>, reader: &mut UserSliceReader| l.command(reader),
++                ),
++                GFP_KERNEL,
++            )?),
++            None => None,
++        };
+         Ok(Self {
+             _l3fe: l3fe,
+             _counters: counters,
+             _pon: pon,
++            _laser: laser,
+             _dir: dir,
+         })
+     }
+@@ -374,7 +392,17 @@ fn pon_probe(
+         dev_err!(dev, "pon: cortina,syscon is required\n");
+         return Err(ENODEV);
+     };
+-    let hw = PonHw::take(&node, io, soc, engine.clone())?;
++    let mut hw = PonHw::take(&node, io, soc, engine.clone())?;
++    // The watch on the light, with its own handle on the register map: it
++    // samples from the interrupt of a timer. Without it nothing is armed.
++    let limit = module_parameters::laser_watch_ms.value();
++    match Syscon::from_phandle(dev, c"cortina,syscon")
++        .and_then(|soc| soc.ok_or(ENODEV))
++        .and_then(|soc| LaserSampler::new(soc, limit))
++    {
++        Ok(laser) => hw.set_laser(laser),
++        Err(e) => dev_err!(dev, "pon: no laser watch ({:?}): transmission cannot be armed\n", e),
++    }
+ 
+     let config = pon_config(dev, &node)?;
+     let select = config.burst_select;
+@@ -482,7 +510,7 @@ fn probe(pdev: &platform::Device<device::Core<'_>>) -> Result<SaturnNe> {
+     let Some(list) = root.get_child_by_name(c"ethernet-ports") else {
+         dev_warn!(dev, "no port described\n");
+         return Ok(SaturnNe {
+-            _debug: Debug::new(&engine)?,
++            _debug: Debug::new(&engine, None)?,
+             _ports: ports,
+             _pon: pon,
+             _engine: engine,
+@@ -534,7 +562,7 @@ fn probe(pdev: &platform::Device<device::Core<'_>>) -> Result<SaturnNe> {
+     }
+ 
+     Ok(SaturnNe {
+-        _debug: Debug::new(&engine)?,
++        _debug: Debug::new(&engine, pon.as_ref().and_then(|p| p.laser()))?,
+         _ports: ports,
+         _pon: pon,
+         _engine: engine,
+@@ -568,5 +596,9 @@ fn probe<'bound>(
+             default: false,
+             description: "Send the frames of the front port through the layer-3 engine",
+         },
++        laser_watch_ms: u32 {
++            default: 200,
++            description: "Time the transmit-detect line of the PON optical module may stay high before the port trips, at most 2000; 0: no watch, and transmission can never be armed",
++        },
+     },
+ }

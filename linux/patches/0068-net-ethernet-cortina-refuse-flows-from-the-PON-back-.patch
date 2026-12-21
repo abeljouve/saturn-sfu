@@ -1,0 +1,93 @@
+From 67e8e6a29c42debc5176c7329146f35b8bf779c3 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 14:02:52 +0100
+Subject: [PATCH 68/72] net: ethernet: cortina: refuse flows from the PON back
+ to the PON
+
+The key of an entry of the layer-3 engine does not hold the port a frame
+comes in through. A flow of a flow table that came in through the PON
+and was redirected back to it was taken: its entry would have sent back
+to the PON, past the stack and its firewall, whatever the PON brings
+with the same addresses and ports. Such a flow now stays with the stack.
+
+A flow from the front port to the PON still matches a frame of the PON
+with the same key; this is now said where the flows and the commands
+are described.
+
+---
+ drivers/net/ethernet/cortina/saturn_ne/l3fe.rs |  2 +-
+ .../net/ethernet/cortina/saturn_ne/l3fe_ctl.rs |  4 +++-
+ .../net/ethernet/cortina/saturn_ne/offload.rs  | 18 ++++++++++++++----
+ 3 files changed, 18 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+index 5a9f7be0c..ade87f3ce 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+@@ -279,7 +279,7 @@ fn tunnel_in_use(&self, n: u32) -> bool {
+ }
+ 
+ /// Whether `port` is a logical port of the PON.
+-fn is_pon(port: u32) -> bool {
++pub(crate) fn is_pon(port: u32) -> bool {
+     (PORT_PON_LLID0..PORT_COUNT).contains(&port)
+ }
+ 
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
+index fe93e959c..595967b44 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
+@@ -32,7 +32,9 @@
+ //! upstream queues 0 to 6 of the index, the one these frames are given;
+ //! queue 7 is that of every frame the CPU sends, the OAM of the link among
+ //! them, and is refused. A tunnel `over pon` is one whose outer frames go
+-//! to and come from the PON.
++//! to and come from the PON. The key of an entry does not hold the port a
++//! frame comes in through: an entry `to pon` also sends back to the PON
++//! what comes from it for the same key.
+ //!
+ //! `layout wide` is the table of 1024 entries with the layout the driver
+ //! starts with, `layout narrow` the table of 2048 entries with a layout
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/offload.rs b/drivers/net/ethernet/cortina/saturn_ne/offload.rs
+index f5b976d41..2e26ea685 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/offload.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/offload.rs
+@@ -30,9 +30,13 @@
+ //!   known to tell them apart: every frame of the connection is routed in
+ //!   hardware, and the stack only learns the end of a connection whose flow
+ //!   went back to it;
+-//! - the VLAN a frame comes with is not part of the key either: a flow is
+-//!   recognised by its addresses, protocol and ports alone, and so is a
+-//!   packet taken out of a tunnel, whatever the far end it came from;
++//! - the VLAN a frame comes with is not part of the key either, nor the
++//!   port it comes in through: a flow is recognised by its addresses,
++//!   protocol and ports alone, and so is a packet taken out of a tunnel,
++//!   whatever the far end it came from. A flow from the PON back to the
++//!   PON is therefore refused; a flow from the front port to the PON still
++//!   catches a frame of the PON that carries the same addresses and
++//!   ports;
+ //! - a tunnel device gives its outer packets a hop limit the rule does not
+ //!   tell: the engine writes [`HOP_LIMIT`].
+ 
+@@ -41,7 +45,7 @@
+ use kernel::prelude::*;
+ 
+ use crate::engine::Engine;
+-use crate::l3fe::{FlowSpec, Out, Tunnel, Via};
++use crate::l3fe::{is_pon, FlowSpec, Out, Tunnel, Via};
+ use crate::l3fe_core::{v4, Exit, Rewrite, Tuple, MASK_FLOW};
+ use crate::regs::HL_AGE_START;
+ 
+@@ -189,6 +193,12 @@ pub(crate) fn spec(
+     // An egress interface replaces the tag of a frame: it is not known to
+     // add one to a frame without, nor to remove one.
+     let exit = exit.ok_or(EOPNOTSUPP)?;
++    // The key of an entry does not hold the port a frame comes in through:
++    // a flow from the PON back to the PON would send back to it whatever
++    // the PON brings with the same addresses and ports, past the stack.
++    if is_pon(front) && is_pon(exit) {
++        return Err(EOPNOTSUPP);
++    }
+     if pop != (out != Out::Unchanged) {
+         return Err(EOPNOTSUPP);
+     }

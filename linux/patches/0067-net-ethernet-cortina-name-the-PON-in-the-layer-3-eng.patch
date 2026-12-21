@@ -1,0 +1,200 @@
+From a0090f9909cfc8cd035bf16eb802adf77ec68a51 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 14:02:47 +0100
+Subject: [PATCH 67/72] net: ethernet: cortina: name the PON in the layer-3
+ engine only through its switch
+
+The destination an entry of the layer-3 engine names for the PON was
+chosen in l3fe.rs, which does not run on the host: nothing checked that
+no entry, egress interface or tunnel ever names the PON MAC or a logical
+PON port, which would reach the PON past the switch of the layer-2
+engine and leave only the route as a lock.
+
+destination() and written() move to l3fe_core.rs and refuse every port
+of the PON but the first LLID index, which they turn into the
+destination 0x1c, and every port beyond the logical ports; l3fe.rs
+refuses a flow or a tunnel they refuse. A host test goes through every
+port, as an exit, in the action and in an egress interface. The values
+the formats use are checked against those of the driver at build time.
+
+---
+ .../net/ethernet/cortina/saturn_ne/l3fe.rs    | 41 +++++++++++--------
+ .../ethernet/cortina/saturn_ne/l3fe_core.rs   | 41 +++++++++++++++++++
+ .../cortina/saturn_ne/l3fe_core_test.rs       | 33 +++++++++++++++
+ 3 files changed, 97 insertions(+), 18 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+index 54c1b92c7..5a9f7be0c 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+@@ -283,22 +283,24 @@ fn is_pon(port: u32) -> bool {
+     (PORT_PON_LLID0..PORT_COUNT).contains(&port)
+ }
+ 
+-/// The destination the engine names to send a frame out of `port`: the
+-/// port itself, or what stands for the first LLID index of the PON.
+-fn destination(port: u32) -> u32 {
+-    if port == PORT_PON_LLID0 {
+-        PORT_PON_FWD
+-    } else {
+-        port
+-    }
++// What the formats name the PON by is what the driver names it by:
++// `destination` and `written` never let an entry name the PON past the
++// switch of the layer-2 engine.
++const _: () = assert!(
++    DEST_PON_MAC == PORT_PON
++        && DEST_PON_LLID0 == PORT_PON_LLID0
++        && DEST_PON_LAST == PORT_COUNT - 1
++        && DEST_PON_FWD == PORT_PON_FWD
++);
++
++/// The destination the engine names to send a frame out of `port`.
++fn dest(port: u32) -> Result<u32> {
++    destination(port).ok_or(EOPNOTSUPP)
+ }
+ 
+-/// `r` as the engine is told it: the exit by its destination.
+-fn written(r: &Rewrite) -> Rewrite {
+-    match r.exit {
+-        Exit::Port(port) => Rewrite { exit: Exit::Port(destination(port)), ..*r },
+-        Exit::Cpu(_) => *r,
+-    }
++/// `r` as the engine is told it, exit by its destination.
++fn rewrite(r: &Rewrite) -> Result<Rewrite> {
++    written(r).ok_or(EOPNOTSUPP)
+ }
+ 
+ /// Profile of the first stage that the frames received on `port` take, and
+@@ -529,7 +531,10 @@ fn l3_write_tunnel_if(&self, st: &State, n: u32) -> Result {
+             None => [0; EGRESS_IF_WORDS],
+             Some(t) => Interface {
+                 vid: t.vid,
+-                ldpid: (!st.action_has_destination()).then_some(destination(t.port)),
++                ldpid: match st.action_has_destination() {
++                    true => None,
++                    false => Some(dest(t.port)?),
++                },
+             }
+             .words(),
+         };
+@@ -744,7 +749,7 @@ fn l3_flow_revive(&self, st: &mut State, pos: usize) -> Result {
+             return Ok(());
+         }
+         let action =
+-            route_action(st.groups, spec.mask, &written(&spec.rewrite)).map_err(|_| EOPNOTSUPP)?;
++            route_action(st.groups, spec.mask, &rewrite(&spec.rewrite)?).map_err(|_| EOPNOTSUPP)?;
+         self.l3_entry_write(st.wide, &hash, way, &action, spec.age)?;
+         st.flows[pos].seen_age = spec.age;
+         Ok(())
+@@ -790,7 +795,7 @@ fn l3_flow_insert(
+         // The egress interface: the one of the tunnel, else one that gives
+         // the frame its tag, and its port when the action cannot.
+         let by_interface = match spec.rewrite.exit {
+-            Exit::Port(port) if !st.action_has_destination() => Some(destination(port)),
++            Exit::Port(port) if !st.action_has_destination() => Some(dest(port)?),
+             _ => None,
+         };
+         let mut rewrite = spec.rewrite;
+@@ -820,7 +825,7 @@ fn l3_flow_insert(
+                 }
+             }
+         };
+-        let action = route_action(st.groups, spec.mask, &written(&rewrite)).map_err(|missing| {
++        let action = route_action(st.groups, spec.mask, &self::rewrite(&rewrite)?).map_err(|missing| {
+             pr_debug!("flow needs action groups {:#x} beside {:#x}\n", missing, st.groups);
+             EOPNOTSUPP
+         })?;
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe_core.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe_core.rs
+index 122890f0d..00f28ae24 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe_core.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe_core.rs
+@@ -434,6 +434,47 @@ pub(crate) const fn to(exit: Exit) -> Self {
+     }
+ }
+ 
++// ---- Destinations ----
++
++/// The PON MAC, the logical ports of the LLID indexes of the PON, and the
++/// destination that stands for the first of these in this engine: values of
++/// the register map, checked against those of the driver where both meet.
++pub(crate) const DEST_PON_MAC: u32 = 7;
++pub(crate) const DEST_PON_LLID0: u32 = 0x20;
++pub(crate) const DEST_PON_LAST: u32 = 0x3f;
++pub(crate) const DEST_PON_FWD: u32 = 0x1c;
++
++/// The destination the engine names to send a frame out of logical port
++/// `port`: the port itself, or, for the first LLID index of the PON, the
++/// destination that the layer-2 engine turns into that port only while
++/// the PON lets user traffic through. None for the PON MAC, for any other
++/// logical port of the PON and for what is no port: a frame that named one
++/// of them would reach the PON past that switch.
++pub(crate) const fn destination(port: u32) -> Option<u32> {
++    match port {
++        DEST_PON_LLID0 => Some(DEST_PON_FWD),
++        DEST_PON_MAC => None,
++        p if p >= DEST_PON_LLID0 => None,
++        p => Some(p),
++    }
++}
++
++/// `r` as the engine is told it: the exit by its destination. None when
++/// the exit has none.
++pub(crate) const fn written(r: &Rewrite) -> Option<Rewrite> {
++    let exit = match r.exit {
++        Exit::Port(port) => match destination(port) {
++            Some(d) => Exit::Port(d),
++            None => return None,
++        },
++        Exit::Cpu(port) => match destination(port) {
++            Some(d) if d == port => Exit::Cpu(port),
++            _ => return None,
++        },
++    };
++    Some(Rewrite { exit, ..*r })
++}
++
+ /// Action of an entry stored under key mask `mask_index`, for a profile
+ /// whose actions are made of `groups`. `Err` gives the groups the rewrite
+ /// needs and the layout lacks.
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe_core_test.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe_core_test.rs
+index 09684e0ec..61b1fb70f 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe_core_test.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe_core_test.rs
+@@ -218,3 +218,36 @@ fn egress() {
+     let remote = [0x20, 0x01, 0x0d, 0xb8, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+     assert_eq!(tunnel(&local, &remote, 64), TUNNEL_REF);
+ }
++
++#[test]
++fn nothing_routed_names_the_pon_but_through_the_switch_of_the_layer_2_engine() {
++    let forbidden = |d: u32| d == DEST_PON_MAC || (DEST_PON_LLID0..=DEST_PON_LAST).contains(&d) || d > 0x3f;
++    for port in 0..=0x1ffu32 {
++        for exit in [Exit::Port(port), Exit::Cpu(port)] {
++            let Some(w) = written(&routed(Some(1), exit)) else {
++                continue;
++            };
++            let (Exit::Port(d) | Exit::Cpu(d)) = w.exit;
++            assert!(!forbidden(d), "{exit:?} written as {d:#x}");
++            // In the action, when the layout names the destination.
++            let a = route_action(GROUPS_GENERIC, 2, &w).unwrap();
++            let b = Bits::<ACTION_WORDS>(a);
++            let lo = action_bits(GROUPS_GENERIC & ((1 << act::LDPID.group) - 1)) + act::LDPID.lo as usize;
++            let ldpid = (0..act::LDPID.width as usize).fold(0, |v, i| v | b.get(lo + i) << i);
++            assert!(!forbidden(ldpid), "{exit:?}: action names {ldpid:#x}");
++        }
++        // In an egress interface.
++        if let Some(d) = destination(port) {
++            let e = Bits::<EGRESS_IF_WORDS>(egress_if(None, Some(d)));
++            let ldpid = (0..6).fold(0, |v, i| v | e.get(86 + i) << i);
++            assert!(!forbidden(ldpid), "port {port:#x}: interface names {ldpid:#x}");
++        }
++    }
++    // The ports that are routed to keep their way out.
++    assert_eq!(destination(DEST_PON_LLID0), Some(DEST_PON_FWD));
++    assert_eq!(destination(5), Some(5));
++    assert_eq!(destination(6), Some(6));
++    assert_eq!(written(&routed(None, Exit::Cpu(0x10))).map(|r| r.exit), Some(Exit::Cpu(0x10)));
++    assert_eq!(destination(DEST_PON_MAC), None);
++    assert_eq!(destination(DEST_PON_LLID0 + 1), None);
++}

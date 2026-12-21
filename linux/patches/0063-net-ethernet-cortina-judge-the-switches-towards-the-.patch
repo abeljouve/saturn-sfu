@@ -1,0 +1,202 @@
+From c4d93e5360de90e7504b57518a39802676643336 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 13:57:05 +0100
+Subject: [PATCH 63/72] net: ethernet: cortina: judge the switches towards the
+ PON at every step in the host tests
+
+The simulated hardware judged the switch of what the engine routes to
+the PON against the user traffic only between two calls of the state
+machine: a switch opened, or left open, for the length of one call while
+the user traffic was closed went unseen, and so did a state machine that
+closed the user traffic before the switch.
+
+The state machine now tells the hardware the user traffic of every LLID
+index whenever it changes (Hw::traffic, nothing in the kernel), and the
+simulation judges at every access that the switch is open only where the
+user traffic is, that user traffic only opens on a registered index with
+its route, and that a route only opens to a registered index.
+
+The test of the switch said that holding the laser off was tried, and
+did not try it: it now holds the laser off with user traffic open.
+
+---
+ .../ethernet/cortina/saturn_ne/epon_core.rs   | 16 ++++--
+ .../cortina/saturn_ne/epon_core_test.rs       | 51 +++++++++++++++++--
+ 2 files changed, 59 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+index bda821952..cb08ca18e 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+@@ -832,6 +832,10 @@ pub(crate) trait Hw {
+     /// the logical PON port of an LLID index (`open`), or makes it send
+     /// them to its sink. What the CPU sends does not depend on it.
+     fn forward(&mut self, index: u8, open: bool);
++    /// The user traffic of these LLID indexes is open from now on. Only for
++    /// whoever watches the state from the side of the hardware: the order
++    /// in which the switches and the user traffic move.
++    fn traffic(&mut self, _open: u32) {}
+ }
+ 
+ fn rmw(hw: &mut impl Hw, reg: Reg, clear: u32, set: u32) {
+@@ -1352,11 +1356,17 @@ fn darken(&mut self, hw: &mut impl Hw) {
+         }
+         self.forward = 0;
+         self.egress = 0;
+-        self.traffic = 0;
++        self.set_traffic_map(hw, 0);
+         self.armed = None;
+         self.laser = false;
+     }
+ 
++    /// Records the user traffic of every LLID index at once.
++    fn set_traffic_map(&mut self, hw: &mut impl Hw, open: u32) {
++        self.traffic = open;
++        hw.traffic(open);
++    }
++
+     /// A gate is open without cause, or would not close: closes everything,
+     /// cuts the supply of the module and locks transmission.
+     fn trip(&mut self, hw: &mut impl Hw, audit: u32, ev: &mut Events) {
+@@ -2479,7 +2489,7 @@ pub(crate) fn set_traffic(
+         if !open {
+             self.session(hw, owner, now, ev)?;
+             self.forward_close(hw, index);
+-            self.traffic &= !bit(index as u32);
++            self.set_traffic_map(hw, self.traffic & !bit(index as u32));
+             return Ok(());
+         }
+         self.traffic_open(hw, owner, index, now, ev)
+@@ -2508,7 +2518,7 @@ fn traffic_open(
+             return Err(Error::State);
+         }
+         self.egress_open(hw, index);
+-        self.traffic |= bit(index as u32);
++        self.set_traffic_map(hw, self.traffic | bit(index as u32));
+         // Last: the engine routes to the index by itself only once the
+         // index is registered, its route open and its user traffic open.
+         hw.forward(index, true);
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+index 345a34428..e7799083c 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+@@ -16,7 +16,12 @@
+ //!   itself;
+ //! - [`Sim::routed_astray`]: was the engine ever let to route frames by
+ //!   itself to an LLID index that the MAC did not hold registered, or whose
+-//!   route was closed, or was that route ever closed before it.
++//!   route was closed, or whose user traffic was not open, or was that
++//!   route ever closed before it, or a route opened to an index the MAC
++//!   did not hold registered, or user traffic opened without registration
++//!   and route. Judged at every access to the hardware, not only between
++//!   two calls of the state machine: the user traffic is what the state
++//!   announces through [`Hw::traffic`].
+ //!
+ //! The judgement of light knows what a gate is worth: a released output
+ //! leaves the line to the pull resistors of the simulated [`Board`], and a
+@@ -114,6 +119,8 @@ struct Sim {
+     forward: u32,
+     /// Sticky: see the top of the file.
+     routed_astray: bool,
++    /// User traffic, as the state machine last announced it.
++    traffic: u32,
+     /// The block leaves reset the way a running system leaves it: outputs
+     /// driven, transmitters enabled, registration permitted.
+     hostile_reset: bool,
+@@ -220,6 +227,7 @@ fn on(board: Board) -> Self {
+             egress: 0,
+             forward: 0,
+             routed_astray: false,
++            traffic: 0,
+             hostile_reset: true,
+             hang_at: None,
+             accesses: 0,
+@@ -609,6 +617,7 @@ fn note_light(&mut self) {
+ 
+ impl Hw for Sim {
+     fn rd(&mut self, reg: Reg) -> u32 {
++        self.judge_routes();
+         self.bus(reg, false);
+         if reg == Soc(SOC_OPT_INTERRUPT) && self.s(SOC_OPT_CTRL) & OPT_STUCK_DETECT != 0 {
+             // The detector: a laser on outside any grant, or whatever the
+@@ -633,6 +642,7 @@ fn rd(&mut self, reg: Reg) -> u32 {
+     }
+ 
+     fn wr(&mut self, reg: Reg, mut v: u32) {
++        self.judge_routes();
+         self.bus(reg, true);
+         self.log.push((reg, v));
+         self.log_at.push(self.slept);
+@@ -732,7 +742,12 @@ fn pin(&mut self, pin: Pin, asserted: bool) -> bool {
+     }
+ 
+     fn egress(&mut self, index: u8, open: bool) {
++        self.judge_routes();
+         if open {
++            // A route only opens to an index the MAC holds registered.
++            if self.e(MPCP_REG_BITMAP) >> index & 1 == 0 {
++                self.routed_astray = true;
++            }
+             self.egress |= 1 << index;
+         } else {
+             // The route never closes under frames the engine still routes.
+@@ -744,19 +759,39 @@ fn egress(&mut self, index: u8, open: bool) {
+     }
+ 
+     fn forward(&mut self, index: u8, open: bool) {
++        self.judge_routes();
+         if open {
+             let registered = self.e(MPCP_REG_BITMAP) >> index & 1 != 0;
+-            if !registered || self.egress >> index & 1 == 0 {
++            if !registered || self.egress >> index & 1 == 0 || self.traffic >> index & 1 == 0 {
+                 self.routed_astray = true;
+             }
+             self.forward |= 1 << index;
+         } else {
+             self.forward &= !(1 << index);
+         }
++        self.judge_routes();
++    }
++
++    fn traffic(&mut self, open: u32) {
++        // User traffic opens only on a registered index with its route.
++        let opened = open & !self.traffic;
++        if opened & !(self.e(MPCP_REG_BITMAP) & self.egress) != 0 {
++            self.routed_astray = true;
++        }
++        self.traffic = open;
++        self.judge_routes();
+     }
+ }
+ 
+ impl Sim {
++    /// The engine routes by itself only to indexes whose user traffic is
++    /// open, at every step.
++    fn judge_routes(&mut self) {
++        if self.forward & !self.traffic != 0 {
++            self.routed_astray = true;
++        }
++    }
++
+     /// Runs an indirect access, unless it is the one chosen to hang.
+     fn command(&mut self, o: u32, v: u32, busy: u32) {
+         let n = self.accesses;
+@@ -2563,9 +2598,15 @@ fn the_engine_routes_by_itself_only_to_an_index_whose_user_traffic_is_open() {
+         pon.set_traffic(&mut hw, OWNER, 0, true, 350, &mut ev).unwrap();
+         pon.set_traffic(&mut hw, OWNER, 0, true, 360, &mut ev).unwrap();
+         assert_eq!((hw.egress, hw.forward), (1, 1));
+-        // Holding the laser off does not let the engine go on routing to a
+-        // MAC that will not be registered for long: the registration ends,
+-        // and both close, the switch of the engine first.
++        // Holding the laser off darkens the transmitter and leaves both
++        // switches as the OLT set them: frames may queue, none leaves.
++        hw.has_tx_disable = true;
++        pon.laser(&mut hw, OWNER, false, 370, &mut ev).unwrap();
++        assert!(!hw.light() && hw.tx_disable);
++        assert_eq!((hw.egress, hw.forward), (1, 1));
++        assert_eq!(pon.audit(&mut hw), 0);
++        // The registration ends: both close, the switch of the engine
++        // first.
+         hw.olt_deregisters();
+         pon.tick(&mut hw, 400, &mut ev);
+         assert_eq!((hw.egress, hw.forward), (0, 0));

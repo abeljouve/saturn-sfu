@@ -1,7 +1,7 @@
 From d62461e8b53c8dd7073ea08ea3d52cd8f0f2c166 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 01:43:02 +0100
-Subject: [PATCH 50/59] net: ethernet: cortina: let the OLT provision FEC and
+Subject: [PATCH 50/72] net: ethernet: cortina: let the OLT provision FEC and
  REPORT thresholds
 
 Once a link is registered, the OLT provisions it through OAM: whether

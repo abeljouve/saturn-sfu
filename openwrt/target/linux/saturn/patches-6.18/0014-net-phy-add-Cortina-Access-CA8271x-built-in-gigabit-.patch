@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sat, 5 Dec 2026 04:14:03 +0000
-Subject: [PATCH 14/15] net: phy: add Cortina Access CA8271x built-in gigabit
+Subject: [PATCH 14/16] net: phy: add Cortina Access CA8271x built-in gigabit
  PHY driver (C)
 
 C version of the Rust driver ca8271_gphy.rs, for kernels built without

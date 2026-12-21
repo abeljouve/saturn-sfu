@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sat, 5 Dec 2026 04:51:19 +0100
-Subject: [PATCH 13/15] net: ethernet: cortina: add CA8271x management Ethernet
+Subject: [PATCH 13/16] net: ethernet: cortina: add CA8271x management Ethernet
  driver
 
 Add a network driver for a gigabit port of the Cortina Access CA8271x through

@@ -1,0 +1,85 @@
+From 1c1dadedf4a152328a4e6b021059128dae171d51 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 14:02:39 +0100
+Subject: [PATCH 66/72] net: ethernet: cortina: keep routed frames out of the
+ upstream queue of the CPU
+
+Every frame the CPU sends to the PON, the OAM of the link among them,
+goes to upstream queue 7 of its LLID index. "pon-queue 7" let the
+frames the layer-3 engine routes to the PON share that queue: a routed
+flow could then hold the OAM back until the OLT takes the registration
+back. The queue is refused; the others stay available.
+
+The number of that queue moves to regs.rs, where both users find it.
+
+---
+ drivers/net/ethernet/cortina/saturn_ne/engine.rs   | 7 +++++--
+ drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs | 6 ++++--
+ drivers/net/ethernet/cortina/saturn_ne/port.rs     | 2 --
+ drivers/net/ethernet/cortina/saturn_ne/regs.rs     | 4 ++++
+ 4 files changed, 13 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/engine.rs b/drivers/net/ethernet/cortina/saturn_ne/engine.rs
+index aff185b31..353f3a9fc 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/engine.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/engine.rs
+@@ -977,9 +977,12 @@ pub(crate) fn set_pon_forward(&self, index: u32, open: bool) -> Result {
+         frames.and(port).and(route)
+     }
+ 
+-    /// Chooses the upstream queue of the frames routed to the PON.
++    /// Chooses the upstream queue of the frames routed to the PON. The
++    /// queue of the frames of the CPU, the OAM of the link among them, is
++    /// not one: routed frames there could hold the OAM back until the OLT
++    /// takes the registration back.
+     pub(crate) fn set_pon_queue(&self, queue: u32) -> Result {
+-        if queue >= DPB_CLASSES {
++        if queue >= DPB_CLASSES || queue == PON_CONTROL_QUEUE {
+             return Err(EINVAL);
+         }
+         let mut l2 = self.l2.lock();
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
+index 6901d707e..fe93e959c 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
+@@ -29,8 +29,10 @@
+ //! destination, or `to pon` sends them to the first LLID index of the PON.
+ //! A flow to the PON carries frames only while the PON has its user traffic
+ //! open: until then they are discarded. `pon-queue` chooses, among the
+-//! eight upstream queues of the index, the one these frames are given; a
+-//! tunnel `over pon` is one whose outer frames go to and come from the PON.
++//! upstream queues 0 to 6 of the index, the one these frames are given;
++//! queue 7 is that of every frame the CPU sends, the OAM of the link among
++//! them, and is refused. A tunnel `over pon` is one whose outer frames go
++//! to and come from the PON.
+ //!
+ //! `layout wide` is the table of 1024 entries with the layout the driver
+ //! starts with, `layout narrow` the table of 2048 entries with a layout
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/port.rs b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+index 87e202e05..65cfa6f9d 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/port.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+@@ -108,8 +108,6 @@
+ const PON_HEADER_PREFIX: [u8; 3] = [0x00, 0x13, 0x25];
+ const PON_HEADER_TYPE_HI: u8 = 0xff;
+ const PON_HEADER_TYPE_TX: u8 = 0xf0;
+-/// Upstream queue of control frames among the eight of an LLID index.
+-const PON_CONTROL_QUEUE: u32 = 7;
+ /// EtherType of the slow protocols, which carry the OAM of the link.
+ const ETH_P_SLOW: [u8; 2] = [0x88, 0x09];
+ 
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/regs.rs b/drivers/net/ethernet/cortina/saturn_ne/regs.rs
+index 84979fbdb..7f445c858 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/regs.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/regs.rs
+@@ -43,6 +43,10 @@ pub(crate) const fn mask(hi: u32, lo: u32) -> u32 {
+ pub(crate) const PORT_SINK: u32 = 0x1f;
+ /// Logical port of LLID index 0 of the PON; the others follow.
+ pub(crate) const PORT_PON_LLID0: u32 = 0x20;
++/// Upstream queue, among the eight of an LLID index, of every frame the
++/// CPU sends to the PON: the OAM of the link, and the user traffic of the
++/// CPU.
++pub(crate) const PON_CONTROL_QUEUE: u32 = 7;
+ pub(crate) const PORT_COUNT: u32 = 64;
+ 
+ // ---- Layer-2 forwarding engine (0x1000) ----

@@ -1,0 +1,116 @@
+From a5bdbca39babb6b4e63972f2d628e08c54d79a61 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sun, 20 Dec 2026 14:13:37 +0100
+Subject: [PATCH 69/72] net: ethernet: cortina: let the bench kernel open the
+ switch towards the PON from outside
+
+A write to the switch of the routed frames from outside the driver, as
+a bench would make it with devmem to see the audit trip the port, goes
+through the access registers the audit reads the tables through at
+every tick: the read can reload the data register between the two
+accesses of the write, and the write then puts back the closed value.
+Such a test may show nothing.
+
+The bench kernel (CORTINA_SATURN_NE_FAULTS) takes "stray <class>" in
+pon_tables: it opens that entry to LLID index 0 under the lock of the
+writes, behind the back of the control state, for its audit to catch.
+Refused, as the faults are, while the PON receiver may have light.
+
+---
+ drivers/net/ethernet/cortina/Kconfig          |  7 ++---
+ .../net/ethernet/cortina/saturn_ne/engine.rs  | 15 +++++++++++
+ .../ethernet/cortina/saturn_ne/saturn_ne.rs   | 27 +++++++++++++++----
+ 3 files changed, 41 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/Kconfig b/drivers/net/ethernet/cortina/Kconfig
+index 806c537d4..90eae5689 100644
+--- a/drivers/net/ethernet/cortina/Kconfig
++++ b/drivers/net/ethernet/cortina/Kconfig
+@@ -108,9 +108,10 @@ config CORTINA_SATURN_NE_FAULTS
+ 	help
+ 	  Lets the pon_tables file of the driver in debugfs make the writes
+ 	  to the switches of the forwarding engine towards the PON, or their
+-	  read back, fail, so that a bench can watch the driver take the
+-	  port dark and trip it. Refused while the PON receiver may have
+-	  light.
++	  read back, fail, or open one entry of the switch of the routed
++	  frames behind the back of the control state, so that a bench can
++	  watch the driver take the port dark and trip it. Refused while the
++	  PON receiver may have light.
+ 
+ 	  Say N: this is for a bench kernel without fibre.
+ 
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/engine.rs b/drivers/net/ethernet/cortina/saturn_ne/engine.rs
+index 353f3a9fc..326f9654b 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/engine.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/engine.rs
+@@ -1086,6 +1086,21 @@ pub(crate) fn set_pon_faults(&self, faults: u32) -> Result {
+         Ok(())
+     }
+ 
++    /// Opens entry `class` of the switch of the routed frames to upstream
++    /// queue 0 of LLID index 0 behind the back of the control state of the
++    /// PON, as a write from outside the driver would, but under the lock
++    /// of the writes, so that no write of the driver can undo it before the
++    /// audit reads it. For the bench kernel, to show that the audit catches
++    /// it.
++    #[cfg(CONFIG_CORTINA_SATURN_NE_FAULTS)]
++    pub(crate) fn pon_stray(&self, class: u32) -> Result {
++        if class >= DPB_CLASSES {
++            return Err(EINVAL);
++        }
++        let _l2 = self.l2.lock();
++        self.tbl_write(L2FE_DPB, (PORT_PON_FWD & 7) << 3 | class, &[pon_forward_word(Some((0, 0)))])
++    }
++
+     /// Makes `dev` the device that gets the frames received from logical
+     /// port `port`, whichever port polls them.
+     pub(crate) fn rx_claim(&self, port: u32, dev: &Device) {
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+index fb3adf081..94860d910 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+@@ -79,12 +79,30 @@ struct Debug {
+ 
+ /// Takes `fault <none|forward|egress|read>...` on a bench kernel whose PON
+ /// has no fibre: the switches towards the PON then refuse those writes, or
+-/// every read back, until `fault none`.
++/// every read back, until `fault none`. `stray <class>` opens one entry of
++/// the switch of the routed frames behind the back of the control state,
++/// for its audit to catch.
+ #[cfg(CONFIG_CORTINA_SATURN_NE_FAULTS)]
+ fn pon_fault(ne: &Engine, line: &str) -> Result {
+     let mut words = line.split_ascii_whitespace();
+-    if words.next() != Some("fault") {
+-        return Err(EINVAL);
++    let stray = match words.next() {
++        Some("fault") => false,
++        Some("stray") => true,
++        _ => return Err(EINVAL),
++    };
++    // Never with light on the receiver, nor when it cannot be told.
++    let dark = pon::ctl().map_or(false, |c| !c.signal());
++    if stray {
++        let class = match (words.next().map(|w| w.parse::<u32>()), words.next()) {
++            (Some(Ok(class)), None) => class,
++            _ => return Err(EINVAL),
++        };
++        if !dark {
++            pr_warn!("pon_tables: stray entry refused, the PON may have a fibre\n");
++            return Err(EPERM);
++        }
++        pr_warn!("pon_tables: class {} of the switch towards the PON opened from outside the state\n", class);
++        return ne.pon_stray(class);
+     }
+     let mut faults = 0;
+     for w in words {
+@@ -96,8 +114,7 @@ fn pon_fault(ne: &Engine, line: &str) -> Result {
+             _ => return Err(EINVAL),
+         };
+     }
+-    // Never with light on the receiver, nor when it cannot be told.
+-    if faults != 0 && pon::ctl().map_or(true, |c| c.signal()) {
++    if faults != 0 && !dark {
+         pr_warn!("pon_tables: fault refused, the PON may have a fibre\n");
+         return Err(EPERM);
+     }
