@@ -42,6 +42,18 @@
 		reg = <0x00000000 0x10000000>;	/* 256 MiB */
 	};
 
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/* The memory of the second core, where its vendor firmware sits. */
+		second_core_mem: second-core@2000000 {
+			reg = <0x02000000 0x200000>;
+			no-map;
+		};
+	};
+
 	ext_wdt: watchdog {
 		compatible = "linux,wdt-gpio";
 		pinctrl-names = "default";
@@ -242,4 +254,9 @@
 			};
 		};
 	};
+};
+
+&second_core {
+	memory-region = <&second_core_mem>;
+	status = "okay";
 };

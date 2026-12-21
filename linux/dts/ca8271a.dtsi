@@ -140,6 +140,20 @@
 			#reset-cells = <1>;
 		};
 
+		/*
+		 * The second core, held by bits 19 and 21 of the reset
+		 * register, with its address translation unit (bit 24), whose
+		 * command words are given here. The board gives it its memory,
+		 * 2 MiB aligned on 2 MiB.
+		 */
+		second_core: remoteproc@1c101200 {
+			compatible = "cortina,ca8271a-second-core";
+			reg = <0x1c101200 0x10>;
+			resets = <&rst 19>, <&rst 21>, <&rst 24>;
+			reset-names = "hold-a", "hold-b", "atu";
+			status = "disabled";
+		};
+
 		/* Reset of the built-in gigabit PHYs, clear = held in reset */
 		gphy_rst: reset-controller@1c100068 {
 			compatible = "cortina,ca8271a-gphy-reset";

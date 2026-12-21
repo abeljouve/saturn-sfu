@@ -393,6 +393,17 @@ Measured on a registered line, with the image in the flash: started cold, the un
 
 Two things seen there. The firewall takes the device of the WAN from the configuration when it loads: after the WAN is moved to another device while its interface is down, `fw4 reload` is needed once, or the replies of the DHCPv6 server are dropped at the input of the unit and `wan6` never comes up; a unit that starts with its configuration in place does not need it. When the DHCPv6 server of the line announces a MAP rule (options 94 to 96), netifd brings a tunnel up from it by itself, as `wan6_4`, next to a `wan` set by hand. odhcp6c logs `Failed to send RS (Address not available)` and `error connecting LLA socket` in the second the VLAN device comes up, while its link-local address is still tentative, and goes on.
 
+## Second core
+
+The image has the remoteproc driver of the second core. The core stays held until a program is started:
+
+```sh
+cp saturn-second-core.elf /lib/firmware/
+echo start > /sys/class/remoteproc/remoteproc0/state
+```
+
+No package installs a program for it yet; [`heartbeat`](../tools/payloads/second-core/README.md#from-linux) is a test program. The 2 MiB it runs in are reserved whether it runs or not.
+
 ## What is missing
 
 - **Start confirmation without `/dev/mem`**: an interface to the start count of the boot loader.

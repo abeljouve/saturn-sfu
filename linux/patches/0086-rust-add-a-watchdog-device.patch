@@ -1,7 +1,7 @@
 From 8f1887b923af46c6590dc7757e5648c8dd495816 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Mon, 21 Dec 2026 18:38:53 +0000
-Subject: [PATCH 86/93] rust: add a watchdog device
+Subject: [PATCH 86/96] rust: add a watchdog device
 
 Add what a driver needs to register a watchdog through the watchdog
 core: a trait with the start, stop, ping and timeout operations, and a

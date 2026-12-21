@@ -1,7 +1,7 @@
 From a86f23645a0db5ccfbeb278e956a8d6fbb641de9 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Mon, 21 Dec 2026 12:24:45 +0000
-Subject: [PATCH 77/93] net: ethernet: cortina: tell a flow by its TCP flags
+Subject: [PATCH 77/96] net: ethernet: cortina: tell a flow by its TCP flags
  and its port
 
 The key masks of flows compared the addresses, the protocol and the ports

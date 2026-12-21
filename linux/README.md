@@ -102,6 +102,9 @@ Apply `patches/*.patch` in order onto Linux 7.4, the `v7.4` tag of mainline (`gi
 | Rust: interrupt line of a network device | A network device that requests several lines learns which one fired |
 | PON port: dying gasp | A netlink command stores, for the session, an OAMPDU of at most 64 bytes; on the interrupt named `dying-gasp`, the PON link port queues three copies of it, only while its LLID index may transmit |
 | Dying gasp line of the board | GPIO 1, falling when the supply fails, is the `dying-gasp` interrupt of the engine in `f-mdonu05a-pon.dts` |
+| Second core | A remoteproc driver that loads an ELF program into a reserved region of 2 MiB, maps it at address 0 of the second core and its reset vector to the start of the region through the address translation unit of that core, releases the core, and holds it again when stopped and at shutdown |
+| Second core held at restart | The restart code sets the reset bits of the second core, which survive the restart while its address translation does not |
+| Memory of the second core | 2 MiB at `0x02000000` reserved for the second core in the board device tree; remoteproc and its driver in the defconfig |
 | LEDs of the board | The ST LED1202 behind the multiplexer and its four LEDs, for the upstream `leds-st1202` driver, each limited to the average current of the vendor settings; the LED class and the timer and netdev triggers in the defconfig |
 
 ## Build

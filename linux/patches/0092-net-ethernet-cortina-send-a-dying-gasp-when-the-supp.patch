@@ -1,7 +1,7 @@
 From 35a3e70ec10266df73866e06298462c21f20322a Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Mon, 21 Dec 2026 19:12:18 +0000
-Subject: [PATCH 92/93] net: ethernet: cortina: send a dying gasp when the
+Subject: [PATCH 92/96] net: ethernet: cortina: send a dying gasp when the
  supply fails
 
 An ONU tells the OLT that it loses its supply with a dying gasp: an

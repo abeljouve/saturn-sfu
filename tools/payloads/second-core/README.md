@@ -7,7 +7,7 @@ The CA8271A has two Taroko cores. Linux runs on the first one; the vendor softwa
 | `stub` | assembly, in a Rust crate | on-chip SRAM, at the reset vector | Proof of life: identifies the core, counts, catches exceptions, optionally jumps to a program |
 | `probe` | Rust `no_std`, leaf functions in assembly | DDR at physical `0x02000000` | Coprocessor 0 and Lexra registers, clock rate, cache sizes |
 
-Both are built for the `mipsel-taroko-none` target of [`../onboard/`](../onboard), and `isacheck` accepts them with the `kernel` profile.
+`stub` and `probe` are built for the `mipsel-taroko-none` target of [`../onboard/`](../onboard), and `isacheck` accepts them with the `kernel` profile.
 
 ```sh
 ISACHECK=<isacheck> ./build.sh        # out/stub.bin, out/probe.bin
@@ -110,9 +110,33 @@ Every step of `smpprobe` completes on the board and leaves the second core in re
 
 **A symmetric multiprocessor kernel cannot run on these two cores as they are**: it needs caches that agree and an atomic primitive that works across the cores, and the board gives neither. The second core is usable as the vendor software uses it: a program of its own, with its own memory, that shares uncached memory and doorbells with the first.
 
-## Not tried
+## From Linux
 
-- Starting it from Linux: the memory of its program has to be kept out of the kernel memory, and the core put back in reset before a reboot.
+The kernel of this repository has a remoteproc driver for the second core (`drivers/remoteproc/saturn_rproc.c`, [linux/README.md](../../../linux/README.md)). The board device tree reserves 2 MiB at physical `0x02000000`, where the vendor firmware puts its packet engine, and hands them to the core. The driver:
+
+- holds the core (bits 19 and 21) when it probes, when it is stopped and when the system shuts down; the restart code of the platform holds it as well, on every path to a restart;
+- loads an ELF file whose segments carry the addresses of the core, 0 to 2 MiB, into that region;
+- releases the translation unit (bit 24), points entry 7 to the start of the region and maps the region at address 0 of the core with entry 6, then releases the core. The first instruction of the program, at its address 0, is fetched from the reset vector; no stub in the SRAM is needed.
+
+```sh
+cp saturn-second-core.elf /lib/firmware/
+echo start > /sys/class/remoteproc/remoteproc0/state
+echo stop > /sys/class/remoteproc/remoteproc0/state
+```
+
+`heartbeat/` is a program of a few instructions for it, in assembly, built with GNU binutils (`heartbeat/build.sh`). It writes at offset `0x100` of its memory a magic word, its processor ID, a turn counter and Count, all uncached, which the first core reads with `devmem 0x02000100` and the following words.
+
+### Measured with the heartbeat
+
+| | Result |
+| --- | --- |
+| Probe | Region reserved and kept out of the kernel memory map; the core held, reset word `0x4b280000` |
+| Start | The state goes to `running`; the processor ID is `0x0001dc02`; Count advances by about 690 million between two reads one second apart (the reads themselves add time); about 1.7 million turns a second, each with two uncached stores |
+| Stop | The state goes to `offline`, bits 19 and 21 are set again, the counters stay still |
+| Start again | The program runs again from its first instruction |
+| Warm reboot with the core running | The system restarts once and boots; the core is held after the restart. The shutdown hook of the driver ran before the restart code here: the restart code alone, as after a panic, is not exercised |
+
+## Not tried
 - Whether a cache mode or a register of the SoC makes the caches coherent; the release of a hardware semaphore.
 - The local memories, the second UART, any access to the network engine.
 - The vendor firmware images.

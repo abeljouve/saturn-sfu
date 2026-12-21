@@ -1,7 +1,7 @@
 From 79590ddf86016a1700e5149809bf4816f37cddc5 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Mon, 21 Dec 2026 19:12:18 +0000
-Subject: [PATCH 91/93] rust: net: tell the interrupt handler which line fired
+Subject: [PATCH 91/96] rust: net: tell the interrupt handler which line fired
 
 A network device may request more than one interrupt line for the same
 handler. Add Driver::irq_line, which receives the line, and calls

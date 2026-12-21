@@ -1,7 +1,7 @@
 From 31ee08afaa76833d9c7eae2457c03ed27e5b5656 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Mon, 21 Dec 2026 16:48:38 +0000
-Subject: [PATCH 81/93] net: ethernet: cortina: trip on a laser held on for
+Subject: [PATCH 81/96] net: ethernet: cortina: trip on a laser held on for
  seconds, not on a busy link
 
 The laser watch trips the port when every sample of the transmit-detect

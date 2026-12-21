@@ -1,7 +1,7 @@
 From 5a0555022f9c56318acd9c4cc340b809dcc9ce4d Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Mon, 21 Dec 2026 19:12:18 +0000
-Subject: [PATCH 93/93] MIPS: dts: cortina: add the dying gasp line of the
+Subject: [PATCH 93/96] MIPS: dts: cortina: add the dying gasp line of the
  F-MDONU05A
 
 GPIO 1 of the F-MDONU05A falls when the supply of the board fails, and

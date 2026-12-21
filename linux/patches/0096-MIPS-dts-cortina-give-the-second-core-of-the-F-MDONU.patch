@@ -1,0 +1,59 @@
+From 08003e10d4b1a55201308d733d31e2af7d860859 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Mon, 21 Dec 2026 20:05:49 +0000
+Subject: [PATCH 96/96] MIPS: dts: cortina: give the second core of the
+ F-MDONU05A its memory
+
+Reserve the 2 MiB at 0x02000000 that the vendor firmware gives to its
+packet engine, hand them to the second core, and enable remoteproc and
+its driver in the defconfig.
+---
+ arch/mips/boot/dts/cortina/f-mdonu05a.dtsi | 17 +++++++++++++++++
+ arch/mips/configs/cortina_saturn_defconfig |  2 ++
+ 2 files changed, 19 insertions(+)
+
+diff --git a/arch/mips/boot/dts/cortina/f-mdonu05a.dtsi b/arch/mips/boot/dts/cortina/f-mdonu05a.dtsi
+index 49d9f5e31..5541dc4a7 100644
+--- a/arch/mips/boot/dts/cortina/f-mdonu05a.dtsi
++++ b/arch/mips/boot/dts/cortina/f-mdonu05a.dtsi
+@@ -42,6 +42,18 @@ memory@0 {
+ 		reg = <0x00000000 0x10000000>;	/* 256 MiB */
+ 	};
+ 
++	reserved-memory {
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		/* The memory of the second core, where its vendor firmware sits. */
++		second_core_mem: second-core@2000000 {
++			reg = <0x02000000 0x200000>;
++			no-map;
++		};
++	};
++
+ 	ext_wdt: watchdog {
+ 		compatible = "linux,wdt-gpio";
+ 		pinctrl-names = "default";
+@@ -243,3 +255,8 @@ led@3 {
+ 		};
+ 	};
+ };
++
++&second_core {
++	memory-region = <&second_core_mem>;
++	status = "okay";
++};
+diff --git a/arch/mips/configs/cortina_saturn_defconfig b/arch/mips/configs/cortina_saturn_defconfig
+index 2307c7cc4..a560e2271 100644
+--- a/arch/mips/configs/cortina_saturn_defconfig
++++ b/arch/mips/configs/cortina_saturn_defconfig
+@@ -62,6 +62,8 @@ CONFIG_LEDS_ST1202=y
+ CONFIG_LEDS_TRIGGERS=y
+ CONFIG_LEDS_TRIGGER_TIMER=y
+ CONFIG_LEDS_TRIGGER_NETDEV=y
++CONFIG_REMOTEPROC=y
++CONFIG_SATURN_REMOTEPROC=y
+ # CONFIG_USB_SUPPORT is not set
+ # CONFIG_VGA_CONSOLE is not set
+ CONFIG_TMPFS=y

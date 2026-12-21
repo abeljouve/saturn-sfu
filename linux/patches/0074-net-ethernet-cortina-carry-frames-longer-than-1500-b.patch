@@ -1,7 +1,7 @@
 From 12ac0d6c7a4540442f48cf5299897f0e0bde77e9 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 14:51:56 +0100
-Subject: [PATCH 74/93] net: ethernet: cortina: carry frames longer than 1500
+Subject: [PATCH 74/96] net: ethernet: cortina: carry frames longer than 1500
  bytes
 
 The ports took an MTU of 1500 at most. On a line where IPv4 is carried in

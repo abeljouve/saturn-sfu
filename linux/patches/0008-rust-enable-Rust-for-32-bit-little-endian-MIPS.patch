@@ -1,7 +1,7 @@
 From de68c1b252d4d3dc8215cb6b135a3f9b5c6eb395 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Wed, 16 Dec 2026 02:40:07 +0100
-Subject: [PATCH 08/93] rust: enable Rust for 32-bit little-endian MIPS
+Subject: [PATCH 08/96] rust: enable Rust for 32-bit little-endian MIPS
 
 Reprise of the 2024 "Initial MIPS support" series on current mainline. Select
 HAVE_RUST for little-endian 32-bit MIPS and add a MIPS branch to

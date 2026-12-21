@@ -1,7 +1,7 @@
 From 7d736105f6adbe446b3abbec6503f2f84bc9eff1 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Mon, 21 Dec 2026 19:12:17 +0000
-Subject: [PATCH 90/93] gpio: cortina: add interrupts to the Saturn SFU GPIO
+Subject: [PATCH 90/96] gpio: cortina: add interrupts to the Saturn SFU GPIO
  driver
 
 Each bank of 32 lines of the CA8271A raises its own line of the

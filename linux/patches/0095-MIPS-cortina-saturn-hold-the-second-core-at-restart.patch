@@ -1,0 +1,45 @@
+From 1004ec38a340aa769bae17fbaf01609b1638e1f0 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Mon, 21 Dec 2026 20:05:49 +0000
+Subject: [PATCH 95/96] MIPS: cortina-saturn: hold the second core at restart
+
+The reset register of the SoC keeps its value through the warm restart
+while the address translation unit of the second core goes back to its
+reset entries, which send the reset vector of that core to the boot ROM.
+A second core left running would then start the boot ROM beside the
+first one. Hold it before the restart, on every path, a panic included.
+---
+ arch/mips/cortina-saturn/reset.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/arch/mips/cortina-saturn/reset.c b/arch/mips/cortina-saturn/reset.c
+index a71678c55..cd09062fa 100644
+--- a/arch/mips/cortina-saturn/reset.c
++++ b/arch/mips/cortina-saturn/reset.c
+@@ -22,6 +22,14 @@
+  * power blocks down and are left clear.
+  */
+ #define SATURN_SOC_GLOBAL_CONFIG	0x1c100048
++
++/*
++ * Reset register of the SoC: bits 19 and 21 hold the second core. It keeps
++ * its value through the restart while the address translation of that core
++ * does not: a core left running would restart from the boot ROM.
++ */
++#define SATURN_SOC_RESET		0x1c100028
++#define  RESET_SECOND_CORE		(BIT(19) | BIT(21))
+ #define  GLOBAL_CONFIG_RESTART		0x3d0
+ 
+ /* Peripheral watchdog. */
+@@ -35,9 +43,11 @@ static void saturn_restart(char *command)
+ 	void __iomem *config =
+ 		(void __iomem *)CKSEG1ADDR(SATURN_SOC_GLOBAL_CONFIG);
+ 	void __iomem *wdt = (void __iomem *)CKSEG1ADDR(SATURN_WDT_BASE);
++	void __iomem *reset = (void __iomem *)CKSEG1ADDR(SATURN_SOC_RESET);
+ 
+ 	local_irq_disable();
+ 
++	__raw_writel(__raw_readl(reset) | RESET_SECOND_CORE, reset);
+ 	__raw_writel(GLOBAL_CONFIG_RESTART, config);
+ 	__raw_writel(1, wdt + WDT_LD);
+ 	__raw_writel(3, wdt + WDT_LOADE);

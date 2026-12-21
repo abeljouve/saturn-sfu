@@ -1,7 +1,7 @@
 From e83bc7aba6b5a2652ba4e60e3b785e1b4e30ea98 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Mon, 21 Dec 2026 18:38:53 +0000
-Subject: [PATCH 87/93] watchdog: add a driver for the Cortina Access Saturn
+Subject: [PATCH 87/96] watchdog: add a driver for the Cortina Access Saturn
  SFU watchdog
 
 The peripheral block of the CA8271A has a watchdog that counts
