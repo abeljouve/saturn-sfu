@@ -297,6 +297,18 @@ global_asm!(
     "nop",
     // TLB: tlb_read(i) -> EntryHi (EntryLo left in the register);
     // tlb_write(i, hi, lo); tlb_probe(hi) -> Index.
+    // One load or store with nothing in its delay slot: the accesses of the
+    // cache tests, which may go through the TLB.
+    ".globl mload",
+    "mload:",
+    "lw $2, 0($4)",
+    "jr $31",
+    "nop",
+    ".globl mstore",
+    "mstore:",
+    "sw $5, 0($4)",
+    "jr $31",
+    "nop",
     ".globl tlb_read",
     "tlb_read:",
     "sll $8, $4, 8",
@@ -467,6 +479,8 @@ unsafe extern "C" {
     pub fn lx_intvec() -> u32;
     pub fn lx_set_estatus(v: u32);
     pub fn lx_set_intvec(v: u32);
+    pub fn mload(a: u32) -> u32;
+    pub fn mstore(a: u32, v: u32);
     pub fn tlb_read(i: u32) -> u32;
     pub fn tlb_write(i: u32, hi: u32, lo: u32);
     pub fn tlb_probe(hi: u32) -> u32;

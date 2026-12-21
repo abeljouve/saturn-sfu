@@ -181,6 +181,48 @@ fn cache() {
     assert!(t.contains("5. code rewritten by the first core, run cached by the second: 1, rewritten 2: 1, after Hit_Invalidate_I 2; rewritten 3: 2, after CCTL 0x2 3"), "{t}");
 }
 
+/// `attr=`, `aru=`, `awu=`: both windows set before the release, taken away after.
+#[test]
+fn cache_ace() {
+    let r = go(&["cache", "attr=7ff0022", "aru=80", "awu=80"], config());
+    let t = r.text();
+    assert_eq!(r.stop, Stop::Returned(0), "{t}");
+    assert!(t.contains("ace: window 0210/fffe -> 0210, attributes 0x07ff0022 0x00000080 0x00000080"), "{t}");
+    assert!(
+        t.contains("read back, first core entry 5: 0x00000210 0x0000fffe 0x00000210 0x07ff0022 0x00000080 0x00000080 , second core entry 6: 0x00000210 0x0000fffe 0x00000210 0x07ff0022 0x00000080 0x00000080 , enable masks bf df"),
+        "{t}"
+    );
+    assert!(t.contains("second core back in reset: GLOBAL+0x28 0x4f29002f, everything restored"), "{t}");
+    let s = r.smp.as_ref().unwrap();
+    assert_eq!(s.atu0_en, 0x9f, "first core's enable mask not restored");
+    assert_eq!(s.atu0_entry5, [0; 6], "first core's entry 5 not cleared");
+    assert_eq!(s.atu_entry6, [0; 6], "second core's entry 6 not cleared");
+    for &(_, a, _) in &r.io_writes {
+        assert!(allowed_io(a) || (0x1c10_1100..0x1c10_111c).contains(&a) || (0x1c10_1210..0x1c10_121c).contains(&a), "I/O store to {a:#x}");
+    }
+}
+
+#[test]
+fn ace_refused_values() {
+    for bad in ["attr=17ff0022", "aru=4000", "awu=80x", "attr=8"] {
+        let r = go(&["cache", bad], config());
+        assert_eq!(r.stop, Stop::Returned(0xdead_0500), "{bad}: {}", r.text());
+        assert_eq!(r.smp.as_ref().unwrap().released, 0);
+    }
+}
+
+/// `cohere`: the page mapped on both cores and taken away again. The bench
+/// has no data cache: every read is fresh and the total exact.
+#[test]
+fn cohere() {
+    let r = ok(&["cohere", "cca=a0", "n=2000"]);
+    let t = r.text();
+    assert!(t.contains("1. 0x11111111 0x22222222 0x22222222"), "{t}");
+    // No link is modelled through the TLB: the total is not checked.
+    assert!(t.contains("4. 2000 "), "{t}");
+    assert!(t.contains("first core: entry 63 and registers restored\r\n") || t.contains("first core: entry 63 and registers restored\n"), "{t}");
+}
+
 #[test]
 fn llsc() {
     let r = ok(&["llsc", "n=300"]);

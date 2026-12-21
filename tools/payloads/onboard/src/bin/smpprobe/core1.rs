@@ -550,8 +550,8 @@ fn cache_op(op: u32, a: u32, v: u32) -> u32 {
         return E_ARGS;
     }
     match op {
-        K_LOAD => res(0, rd(a)),
-        K_STORE => w1(a, v),
+        K_LOAD => res(0, unsafe { mload(a) }),
+        K_STORE => unsafe { mstore(a, v) },
         K_INV_D => unsafe { cache_inv_d(a) },
         K_WBINV_D => unsafe { cache_wbinv_d(a) },
         K_CCTL_WBINV_D => unsafe { cctl_pulse(0x200) },

@@ -167,6 +167,11 @@ struct State {
     at_dirty: bool,
     per: bool,
     seq: u32,
+    /// `attr=`, `aru=`, `awu=`: the attributes, and what to put back.
+    ace: Option<[u32; 3]>,
+    ace0_en: u32,
+    ace0_set: bool,
+    ace1_set: bool,
 }
 
 static mut ST: State = State {
@@ -185,6 +190,10 @@ static mut ST: State = State {
     at_dirty: false,
     per: false,
     seq: 0,
+    ace: None,
+    ace0_en: 0,
+    ace0_set: false,
+    ace1_set: false,
 };
 
 fn st() -> &'static mut State {
@@ -215,7 +224,10 @@ fn writable0(a: u32, v: u32) -> bool {
         return true;
     }
     // Read through a raw pointer: callers may hold the state.
-    let (at, per) = unsafe { ((*(&raw const ST)).at, (*(&raw const ST)).per) };
+    let (at, per, ace) = unsafe { ((*(&raw const ST)).at, (*(&raw const ST)).per, (*(&raw const ST)).ace.is_some()) };
+    if ace && (a == ATU0 || (ATU0 + 4..=ATU0 + ATU_AWUSER).contains(&a) || (ATU1 + ATU_ATTR..=ATU1 + ATU_AWUSER).contains(&a)) {
+        return ace_write_ok(a, v);
+    }
     let p = a & 0x1fff_ffff;
     if at != 0 && (0xa000_0000..0xb000_0000).contains(&a) && (p == at || p == at + 4) {
         return true;
@@ -296,6 +308,104 @@ fn atu_write(n: u32, e: [u32; 3]) {
 }
 
 // ---------------------------------------------------------------------------
+// `attr=`, `aru=`, `awu=`: bus attributes on an identity window over the scratch DRAM.
+
+/// The command word of the first core's unit may change the enable bit of
+/// `ACE_ENTRY0` only, and select that entry only.
+fn ace_write_ok(a: u32, v: u32) -> bool {
+    if a != ATU0 {
+        return true;
+    }
+    let en = unsafe { (*(&raw const ST)).ace0_en };
+    let idx = (v >> 24) & 0x3f;
+    let mask = v & 0xff;
+    (v & 0x00ff_ff00) == 0 && idx == ACE_ENTRY0 && (mask & !(1 << ACE_ENTRY0)) == (en & !(1 << ACE_ENTRY0))
+}
+
+/// Reads entry `n` of the unit at `base`: compare, mask, output, attributes.
+fn atu_read6(base: u32, en: u32, n: u32) -> [u32; 6] {
+    w(base, 0x4000_0000 | (n << 24) | en);
+    let mut e = [0u32; 6];
+    for (i, v) in e.iter_mut().enumerate() {
+        *v = rd(base + 4 + 4 * i as u32);
+    }
+    for v in e.iter_mut().take(3) {
+        *v &= 0xffff;
+    }
+    e
+}
+
+fn atu_write6(base: u32, en: u32, n: u32, e: [u32; 6]) {
+    for (i, v) in e.iter().enumerate() {
+        w(base + 4 + 4 * i as u32, *v);
+    }
+    w(base, 0x8000_0000 | (n << 24) | en);
+}
+
+fn ace_entry(a: [u32; 3]) -> [u32; 6] {
+    [ACE_WINDOW[0], ACE_WINDOW[1], ACE_WINDOW[2], a[0], a[1], a[2]]
+}
+
+/// Sets the window in both units before the second core is released.
+fn ace_apply(u: &mut P, a: [u32; 3]) -> Result<(), u32> {
+    let s = st();
+    let en0 = rd(ATU0) & 0xff;
+    s.ace0_en = en0;
+    if en0 & (1 << ACE_ENTRY0) != 0 || s.atu_en & (1 << ACE_ENTRY1) != 0 {
+        u.s("ace: entry already in use (first core ").hexn(en0, 2).s(", second ").hexn(s.atu_en, 2).s("): nothing done").ln();
+        return Err(RC_NOSTART);
+    }
+    let want = ace_entry(a);
+    s.ace1_set = true;
+    atu_write6(ATU1, s.atu_en | (1 << ACE_ENTRY1), ACE_ENTRY1, want);
+    s.atu_en |= 1 << ACE_ENTRY1;
+    let got1 = atu_read6(ATU1, s.atu_en, ACE_ENTRY1);
+    s.ace0_set = true;
+    atu_write6(ATU0, en0 | (1 << ACE_ENTRY0), ACE_ENTRY0, want);
+    let got0 = atu_read6(ATU0, en0 | (1 << ACE_ENTRY0), ACE_ENTRY0);
+    u.s("ace: window ").hexn(want[0], 4).s("/").hexn(want[1], 4).s(" -> ").hexn(want[2], 4);
+    u.s(", attributes ").x(a[0]).s(" ").x(a[1]).s(" ").x(a[2]).ln();
+    u.s("  read back, first core entry 5: ");
+    for v in got0 {
+        u.x(v).s(" ");
+    }
+    u.s(", second core entry 6: ");
+    for v in got1 {
+        u.x(v).s(" ");
+    }
+    u.s(", enable masks ").hexn(rd(ATU0) & 0xff, 2).s(" ").hexn(rd(ATU1) & 0xff, 2).ln();
+    if got0[..3] != want[..3] || got1[..3] != want[..3] {
+        u.s("ace: window not read back: core not released").ln();
+        return Err(RC_NOSTART);
+    }
+    Ok(())
+}
+
+/// Takes both entries away again, attributes cleared. Idempotent.
+fn ace_restore() -> bool {
+    let s = st();
+    let mut ok = true;
+    if s.ace0_set {
+        // The data cache of the first core may hold lines read through the
+        // window: write them back before the attributes go.
+        for i in 0..(SCR_SIZE / 32) {
+            unsafe { cache_wbinv_d(0x8000_0000 | (SCR_PHYS + 32 * i)) };
+        }
+        atu_write6(ATU0, s.ace0_en & !(1 << ACE_ENTRY0), ACE_ENTRY0, [0; 6]);
+        ok &= atu_read6(ATU0, s.ace0_en & !(1 << ACE_ENTRY0), ACE_ENTRY0) == [0; 6];
+        ok &= rd(ATU0) & 0xff == s.ace0_en;
+        s.ace0_set = false;
+    }
+    if s.ace1_set {
+        s.atu_en &= !(1 << ACE_ENTRY1);
+        atu_write6(ATU1, s.atu_en, ACE_ENTRY1, [0; 6]);
+        ok &= atu_read6(ATU1, s.atu_en, ACE_ENTRY1) == [0; 6];
+        s.ace1_set = false;
+    }
+    ok
+}
+
+// ---------------------------------------------------------------------------
 // Starting and stopping the second core.
 
 fn mbr(i: u32) -> u32 {
@@ -367,6 +477,9 @@ fn start_core1(u: &mut P, ddr: bool) -> Result<(), u32> {
         return Err(RC_NOSTART);
     }
     u.s("entry 7 set 1fc0/fff0 -> ").hexn(out, 4).s(if ddr { " (DRAM " } else { " (SRAM " }).x(base & 0x1fff_ffff).s(")").ln();
+    if let Some(a) = st().ace {
+        ace_apply(u, a)?;
+    }
 
     let t0 = count();
     w(BLOCK_RESET, rd(BLOCK_RESET) & !CORE1_RESET);
@@ -406,6 +519,7 @@ fn stop_core1(u: &mut P) -> bool {
         s.at_dirty = false;
         ok &= rd(uncached(s.at)) == s.at_words[0] && rd(uncached(s.at + 4)) == s.at_words[1];
     }
+    ok &= ace_restore();
     if s.e7_saved {
         atu_write(7, s.e7);
         ok &= atu_read(7) == s.e7;
@@ -926,6 +1040,18 @@ fn step_tlb(u: &mut P) -> u32 {
     bad += !ok as u32;
     u.s("first core: entry 63 still ").x(hi).s(" ").x(lo).s(", tlbp ").x(va1).s(" Index ").x(p);
     u.s(if ok { "  ok" } else { "  UNEXPECTED" }).ln();
+    // Bits 7:5 of EntryLo: the cache attribute (coherent, write-through or
+    // mergeable, write-allocate) of the Taroko cores built as a coherent
+    // cluster. Written with N clear; the pages are not accessed.
+    u.s("EntryLo 7:5:").ln();
+    for attr in [0x20u32, 0x40, 0x80, 0xa0, 0xe0] {
+        unsafe { tlb_write(63, va0, PAGE_A | LO_V | LO_G | attr) };
+        let _ = unsafe { tlb_read(63) };
+        let l0 = entrylo();
+        try_cmd!(u, "write", cmd(C_TLB, [T_WRITE, 63, va1, PAGE_B | LO_V | LO_G | attr]));
+        try_cmd!(u, "read", cmd(C_TLB, [T_READ, 63, 0, 0]));
+        u.s("  ").hexn(attr, 2).s(" ").x(l0).s(" ").x(r(1)).ln();
+    }
     unsafe { tlb_write(63, s63_hi, s63_lo) };
     set_index(s_index);
     set_entryhi(s_hi);
@@ -938,6 +1064,130 @@ fn step_tlb(u: &mut P) -> u32 {
     u.s("first core: entry 63 and registers restored").s(if back { "" } else { " BUT ENTRY 63 READS BACK DIFFERENT" }).ln();
     u.s("TLB: ").dec(bad).s(" unexpected result(s)").ln();
     if back { 0 } else { RC_RESTORE }
+}
+
+const LO_D: u32 = 1 << 10;
+
+/// The cache tests again, through a page both cores map with bits 7:5 of
+/// EntryLo set to `attr` (on clustered Taroko cores: coherent, write-through
+/// or mergeable, write-allocate).
+fn step_cohere(u: &mut P, attr: u32, n: u32) -> u32 {
+    let (s_index, s_hi, s_lo) = (index(), entryhi(), entrylo());
+    let s63_hi = unsafe { tlb_read(63) };
+    let s63_lo = entrylo();
+    if unsafe { tlb_probe(COH_VA) } & 0x8000_0000 == 0 {
+        u.s("in use").ln();
+        set_entryhi(s_hi);
+        return 0;
+    }
+    for i in 0..0x400 {
+        w(uncached(COH_PHYS) + 4 * i, 0);
+    }
+    let lo = COH_PHYS | LO_D | LO_V | LO_G | attr;
+    unsafe { tlb_write(63, COH_VA, lo) };
+    let _ = unsafe { tlb_read(63) };
+    let lo_back = entrylo();
+    let rc = cohere_tests(u, lo, lo_back, n);
+    // Lines back to memory on both cores, entries taken away.
+    for i in 0..4 {
+        unsafe { cache_wbinv_d(COH_VA + 0x40 * i) };
+    }
+    if rc == 0 {
+        for i in 0..4 {
+            let _ = cmd(C_CACHE, [K_WBINV_D, COH_VA + 0x40 * i, 0, 0]);
+        }
+        let _ = cmd(C_TLB, [T_FLUSH, 0, 0, 0]);
+    }
+    unsafe { tlb_write(63, s63_hi, s63_lo) };
+    set_index(s_index);
+    set_entryhi(s_hi);
+    set_entrylo(s_lo);
+    let back = unsafe { tlb_read(63) } == s63_hi && entrylo() == s63_lo;
+    set_index(s_index);
+    set_entryhi(s_hi);
+    set_entrylo(s_lo);
+    u.s("first core: entry 63 and registers restored").s(if back { "" } else { " BUT ENTRY 63 READS BACK DIFFERENT" }).ln();
+    if rc != 0 { rc } else if back { 0 } else { RC_RESTORE }
+}
+
+/// Output, terse for the size of the slot (values written: 0x11111111 in
+/// memory, then 0x22222222 or 0x33333333 through a cache):
+/// `1. <second reads, holding the line> <second reads after the first stores 0x22222222> <memory>`;
+/// `2. <second reads a line the first holds dirty with 0x33333333> <memory>`;
+/// `3. <first reads, holding the line, after the second stores 0x33333333> <memory>`;
+/// `4. <n> <first sees> <second sees> <memory after the second writes back>
+/// <after the first> <failed sc, first> <failed sc, second>`: coherent ll/sc
+/// leaves 2n everywhere.
+fn cohere_tests(u: &mut P, lo: u32, lo_back: u32, n: u32) -> u32 {
+    try_cmd!(u, "flush", cmd(C_TLB, [T_FLUSH, 0, 0, 0]));
+    try_cmd!(u, "write", cmd(C_TLB, [T_WRITE, 63, COH_VA, lo]));
+    try_cmd!(u, "read", cmd(C_TLB, [T_READ, 63, 0, 0]));
+    u.s("EntryLo ").x(lo).s(" read ").x(lo_back).s(" ").x(r(1)).ln();
+    let l = |i: u32| COH_VA + 0x40 * i;
+    let m = |i: u32| uncached(COH_PHYS + 0x40 * i);
+    let (a, b, c) = (0x1111_1111u32, 0x2222_2222u32, 0x3333_3333u32);
+
+    // (1) The second core holds a line; the first stores to it through its
+    // own cached mapping of the page.
+    w(m(0), a);
+    unsafe { cache_inv_d(l(0)) };
+    try_cmd!(u, "c", cmd(C_CACHE, [K_INV_D, l(0), 0, 0]));
+    try_cmd!(u, "c", cmd(C_CACHE, [K_LOAD, l(0), 0, 0]));
+    let r0 = r(0);
+    let _ = unsafe { mload(l(0)) };
+    unsafe { mstore(l(0), b) };
+    try_cmd!(u, "c", cmd(C_CACHE, [K_LOAD, l(0), 0, 0]));
+    let r1 = r(0);
+    u.s("1. ").x(r0).s(" ").x(r1).s(" ").x(rd(m(0))).ln();
+
+    // (2) A dirty line of the first core, read by the second cached.
+    w(m(1), a);
+    unsafe { cache_inv_d(l(1)) };
+    try_cmd!(u, "c", cmd(C_CACHE, [K_INV_D, l(1), 0, 0]));
+    let _ = unsafe { mload(l(1)) };
+    unsafe { mstore(l(1), c) };
+    try_cmd!(u, "c", cmd(C_CACHE, [K_LOAD, l(1), 0, 0]));
+    let r2 = r(0);
+    u.s("2. ").x(r2).s(" ").x(rd(m(1))).ln();
+
+    // (3) The reverse: the first holds the line, the second stores cached.
+    w(m(2), a);
+    unsafe { cache_inv_d(l(2)) };
+    let _ = unsafe { mload(l(2)) };
+    try_cmd!(u, "c", cmd(C_CACHE, [K_INV_D, l(2), 0, 0]));
+    try_cmd!(u, "c", cmd(C_CACHE, [K_STORE, l(2), c, 0]));
+    let v = unsafe { mload(l(2)) };
+    u.s("3. ").x(v).s(" ").x(rd(m(2))).ln();
+
+    // (4) ll/sc on a word of the page, cached on both cores.
+    let k = l(3);
+    w(m(3), 0);
+    unsafe { cache_inv_d(k) };
+    try_cmd!(u, "c", cmd(C_CACHE, [K_INV_D, k, 0, 0]));
+    let lp = cached(llsc_loop as usize as u32);
+    for i in 0..4 {
+        unsafe { cache_inv_i(lp + 32 * i) };
+    }
+    let lpf: unsafe extern "C" fn(u32, u32) -> u32 = unsafe { core::mem::transmute(lp as usize) };
+    mbw(MB_FLAG, 0);
+    mbw(MB_FLAG + 1, 0);
+    issue(C_LLSC, [k, n, 0, 0]);
+    if !wait_ticks(100 * TICKS_PER_MS, || mbr(MB_FLAG + 1) == 1) {
+        try_cmd!(u, "llsc", wait_ack(200));
+    }
+    mbw(MB_FLAG, 1);
+    let f0 = unsafe { lpf(k, n) };
+    try_cmd!(u, "llsc", wait_ack(5000));
+    let f1 = r(0);
+    try_cmd!(u, "view", cmd(C_CACHE, [K_LOAD, k, 0, 0]));
+    let v1 = r(0);
+    let v0 = unsafe { mload(k) };
+    try_cmd!(u, "write back", cmd(C_CACHE, [K_WBINV_D, k, 0, 0]));
+    let m1 = rd(m(3));
+    unsafe { cache_wbinv_d(k) };
+    let m0 = rd(m(3));
+    u.s("4. ").dec(n).s(" ").dec(v0).s(" ").dec(v1).s(" ").dec(m1).s(" ").dec(m0).s(" ").dec(f0).s(" ").dec(f1).ln();
+    0
 }
 
 fn step_timer(u: &mut P, ram: bool) -> u32 {
@@ -1544,6 +1794,7 @@ enum Step {
     Tlb,
     Timer,
     Cache,
+    Cohere,
     Llsc,
     Sem,
     Ipi,
@@ -1558,6 +1809,20 @@ struct Opts {
     at: u32,
     sem: u32,
     n: u32,
+    ace: Option<[u32; 3]>,
+    cca: u32,
+}
+
+/// `attr=`, `aru=`, `awu=` (hex): attributes, read user word, write user
+/// word of the windows; any of them sets the windows, the others are 0.
+fn ace_word(o: &mut Opts, i: usize, v: &[u8]) -> Option<()> {
+    let v = parse_hex_u32(v)?;
+    let bad = if i == 0 { v & 0xf000_0088 } else { v & !0x3fff };
+    if bad != 0 {
+        return None;
+    }
+    o.ace.get_or_insert([0; 3])[i] = v;
+    Some(())
 }
 
 fn parse_dec(s: &[u8]) -> Option<u32> {
@@ -1583,13 +1848,14 @@ fn parse(args: &Args) -> Option<Opts> {
         b"tlb" => Step::Tlb,
         b"timer" => Step::Timer,
         b"cache" => Step::Cache,
+        b"cohere" => Step::Cohere,
         b"llsc" => Step::Llsc,
         b"sem" => Step::Sem,
         b"ipi" => Step::Ipi,
         b"perirq" => Step::Perirq,
         _ => return None,
     };
-    let mut o = Opts { step, ddr: false, ram: false, route: false, at: AT_DEFAULT, sem: 8, n: 0 };
+    let mut o = Opts { step, ddr: false, ram: false, route: false, at: AT_DEFAULT, sem: 8, n: 0, ace: None, cca: 0xa0 };
     let mut i = 1;
     while let Some(a) = args.get(i) {
         i += 1;
@@ -1615,6 +1881,15 @@ fn parse(args: &Args) -> Option<Opts> {
                             return None;
                         }
                     }
+                    b"cca" => {
+                        o.cca = parse_hex_u32(v)?;
+                        if o.cca & !0xe0 != 0 {
+                            return None;
+                        }
+                    }
+                    b"attr" => ace_word(&mut o, 0, v)?,
+                    b"aru" => ace_word(&mut o, 1, v)?,
+                    b"awu" => ace_word(&mut o, 2, v)?,
                     b"n" => {
                         o.n = parse_dec(v)?;
                         if o.n == 0 || o.n > 1_000_000 {
@@ -1648,8 +1923,8 @@ fn install_vectors() {
 fn main(args: Args) -> u32 {
     let mut u = P;
     let Some(o) = parse(&args) else {
-        u.ln().s("usage: go <addr> regs|boot|view|exc|tlb|timer|cache|llsc|sem|ipi|perirq").ln();
-        u.s("  [vec=ddr] [ram] [route] [at=<hex>] [sem=<1..47>] [n=<count>]").ln();
+        u.ln().s("usage: go <addr> regs|boot|view|exc|tlb|timer|cache|cohere|llsc|sem|ipi|perirq").ln();
+        u.s("  [vec=ddr] [ram] [route] [at=<hex>] [sem=<1..47>] [n=<count>] [attr=<hex>] [aru=<hex>] [awu=<hex>] [cca=<e0 mask>]").ln();
         return RC_ARGS;
     };
     u.ln().s("smpprobe: ");
@@ -1657,6 +1932,7 @@ fn main(args: Args) -> u32 {
     u.s(", first core PRId ").x(prid()).s(", Status ").x(status()).ln();
     install_vectors();
     st().at = o.at;
+    st().ace = o.ace;
     let rc = if o.step == Step::Regs {
         step_regs(&mut u)
     } else {
@@ -1669,6 +1945,7 @@ fn main(args: Args) -> u32 {
                 Step::Tlb => step_tlb(&mut u),
                 Step::Timer => step_timer(&mut u, o.ram),
                 Step::Cache => step_cache(&mut u),
+                Step::Cohere => step_cohere(&mut u, o.cca, if o.n == 0 { 20_000 } else { o.n }),
                 Step::Llsc => step_llsc(&mut u, if o.n == 0 { 20_000 } else { o.n }),
                 Step::Sem => step_sem(&mut u, o.sem, if o.n == 0 { 5_000 } else { o.n }),
                 Step::Ipi => step_ipi(&mut u, o.route),

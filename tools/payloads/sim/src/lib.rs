@@ -238,9 +238,17 @@ impl Cpu {
 struct SmpState {
     block_reset: u32,
     atu: [[u32; 3]; 8],
+    /// Bus attribute words of each entry of the second core's unit.
+    atu_attr: [[u32; 3]; 8],
     atu_en: u32,
-    atu_data: [u32; 3],
+    atu_data: [u32; 6],
     atu_ctl: u32,
+    /// Unit of the first core (GLOBAL+0x1100): entries, enable mask, data
+    /// words, command. Its translation is not modelled.
+    atu0: [[u32; 6]; 8],
+    atu0_en: u32,
+    atu0_data: [u32; 6],
+    atu0_ctl: u32,
     sem: [Option<usize>; 48],
     ipc_stat: [u32; 3],
     ipc_en: [u32; 3],
@@ -272,9 +280,14 @@ impl SmpState {
         SmpState {
             block_reset: 0x4f29_002f,
             atu: ATU_RESET,
+            atu_attr: [[0; 3]; 8],
             atu_en: 0x9f,
-            atu_data: [0; 3],
+            atu_data: [0; 6],
             atu_ctl: 0x9f,
+            atu0: ATU_RESET.map(|e| [e[0], e[1], e[2], 0, 0, 0]),
+            atu0_en: 0x9f,
+            atu0_data: [0; 6],
+            atu0_ctl: 0x9f,
             sem: [None; 48],
             ipc_stat: [0; 3],
             ipc_en: [0; 3],
@@ -313,6 +326,11 @@ pub struct SmpRun {
     pub block_reset: u32,
     pub atu_entry7: [u32; 3],
     pub atu_en: u32,
+    /// Entry 6 of the second core's unit and its attributes.
+    pub atu_entry6: [u32; 6],
+    /// Enable mask and entry 5 of the first core's unit.
+    pub atu0_en: u32,
+    pub atu0_entry5: [u32; 6],
     /// Times the second core was released.
     pub released: u32,
     pub core1_insns: u64,
@@ -835,6 +853,9 @@ pub fn run(image: &[u8], addr: u32, args: &[&str], cfg: Config) -> Run {
         block_reset: s.block_reset,
         atu_entry7: s.atu[7],
         atu_en: s.atu_en,
+        atu_entry6: [s.atu[6][0], s.atu[6][1], s.atu[6][2], s.atu_attr[6][0], s.atu_attr[6][1], s.atu_attr[6][2]],
+        atu0_en: s.atu0_en,
+        atu0_entry5: s.atu0[5],
         released: s.releases,
         core1_insns: s.core1_insns,
         sram_restored: sram_now.iter().enumerate().all(|(i, &b)| b == sram_byte(i as u32)),
@@ -960,7 +981,9 @@ impl Model {
             0x1c10_01c4 => s.sw_ext[0],
             0x1c10_01c8 => s.sw_ext[1],
             0x1c10_1200 => s.atu_ctl & 0xff00_0000 | s.atu_en,
-            0x1c10_1204..=0x1c10_120c => s.atu_data[((a - 0x1c10_1204) / 4) as usize],
+            0x1c10_1204..=0x1c10_1218 => s.atu_data[((a - 0x1c10_1204) / 4) as usize],
+            0x1c10_1100 => s.atu0_ctl & 0xff00_0000 | s.atu0_en,
+            0x1c10_1104..=0x1c10_1118 => s.atu0_data[((a - 0x1c10_1104) / 4) as usize],
             0x1222_4004 | 0x1222_400c => s.per_status(),
             0x1222_4008 => s.per_mask[0],
             0x1222_4010 => s.per_mask[1],
@@ -997,6 +1020,7 @@ impl Model {
                 s.block_reset = v;
                 if v & (1 << 24) != 0 {
                     s.atu = ATU_RESET;
+                    s.atu_attr = [[0; 3]; 8];
                     s.atu_en = 0x9f;
                 }
                 if was & HOLD != 0 && v & HOLD == 0 {
@@ -1024,15 +1048,36 @@ impl Model {
             0x1c10_1200 => {
                 let n = ((v >> 24) & 7) as usize;
                 if v & 0x8000_0000 != 0 {
-                    s.atu[n] = s.atu_data;
+                    let d = s.atu_data;
+                    s.atu[n] = [d[0], d[1], d[2]];
+                    s.atu_attr[n] = [d[3], d[4], d[5]];
                 }
                 if v & 0x4000_0000 != 0 {
-                    s.atu_data = s.atu[n];
+                    let (e, t) = (s.atu[n], s.atu_attr[n]);
+                    s.atu_data = [e[0], e[1], e[2], t[0], t[1], t[2]];
                 }
                 s.atu_en = v & 0xff;
                 s.atu_ctl = v & 0x00ff_ffff;
             }
-            0x1c10_1204..=0x1c10_120c => s.atu_data[((a - 0x1c10_1204) / 4) as usize] = v & 0xffff,
+            0x1c10_1204..=0x1c10_1218 => {
+                let i = ((a - 0x1c10_1204) / 4) as usize;
+                s.atu_data[i] = if i < 3 { v & 0xffff } else { v };
+            }
+            0x1c10_1100 => {
+                let n = ((v >> 24) & 7) as usize;
+                if v & 0x8000_0000 != 0 {
+                    s.atu0[n] = s.atu0_data;
+                }
+                if v & 0x4000_0000 != 0 {
+                    s.atu0_data = s.atu0[n];
+                }
+                s.atu0_en = v & 0xff;
+                s.atu0_ctl = v & 0x00ff_ffff;
+            }
+            0x1c10_1104..=0x1c10_1118 => {
+                let i = ((a - 0x1c10_1104) / 4) as usize;
+                s.atu0_data[i] = if i < 3 { v & 0xffff } else { v };
+            }
             0x1222_4004 | 0x1222_400c => {}
             0x1222_4008 => s.per_mask[0] = v,
             0x1222_4010 => s.per_mask[1] = v,
@@ -1709,7 +1754,9 @@ fn code_hook(uc: &mut Uc<'_>, address: u64, _size: u32) {
 #[allow(clippy::too_many_arguments)]
 fn mapped_access(uc: &mut Uc<'_>, d: &isa::Insn, w: u32, pc: u32, ea: u32, store: bool, size: u32, in_slot: bool) {
     let m = uc.get_data().clone();
-    if in_slot || matches!(d.mnemonic, "lwl" | "lwr" | "swl" | "swr" | "ll" | "sc") {
+    // `ll` loads, `sc` stores and always succeeds: no link is modelled
+    // through the TLB.
+    if in_slot || matches!(d.mnemonic, "lwl" | "lwr" | "swl" | "swr") {
         m.borrow_mut().stop = Some(Stop::Error(format!("{} through the TLB at {pc:#x} not modelled", d.mnemonic)));
         uc.emu_stop().ok();
         return;
@@ -1771,6 +1818,9 @@ fn mapped_access(uc: &mut Uc<'_>, d: &isa::Insn, w: u32, pc: u32, ea: u32, store
     if store {
         let v = gpr(uc, rt).to_le_bytes();
         uc.mem_write(off as u64, &v[..size as usize]).unwrap();
+        if d.mnemonic == "sc" {
+            set_gpr(uc, rt, 1);
+        }
     } else {
         let mut b = [0u8; 4];
         uc.mem_read(off as u64, &mut b[..size as usize]).unwrap();

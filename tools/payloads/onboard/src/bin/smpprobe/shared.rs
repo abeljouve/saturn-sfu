@@ -17,6 +17,19 @@ pub const ATU1: u32 = GLOBAL + 0x1200;
 pub const ATU_CMP: u32 = ATU1 + 4;
 pub const ATU_MASK: u32 = ATU1 + 8;
 pub const ATU_OUT: u32 = ATU1 + 0xc;
+/// Bus attributes of an entry: AXI configuration (protection, cache and
+/// quality-of-service overrides and their enables), then the AXI user words of
+/// reads and writes (shareability domain in bits 7:6, snoop type in 13:10).
+pub const ATU_ATTR: u32 = 0x10;
+pub const ATU_ARUSER: u32 = 0x14;
+pub const ATU_AWUSER: u32 = 0x18;
+/// Address translation unit of the first core, same layout.
+pub const ATU0: u32 = GLOBAL + 0x1100;
+/// `attr=`, `aru=`, `awu=`: entry of each unit given an identity window over the scratch DRAM
+/// (128 KiB from `SCR_PHYS`) with the attributes of the option.
+pub const ACE_ENTRY0: u32 = 5;
+pub const ACE_ENTRY1: u32 = 6;
+pub const ACE_WINDOW: [u32; 3] = [SCR_PHYS >> 16, 0xfffe, SCR_PHYS >> 16];
 
 /// Interrupt aggregators and software interrupt registers of GLOBAL (published
 /// register names; `_0` serves the first core, `_1` the second).
@@ -219,8 +232,14 @@ pub const fn cached(a: u32) -> u32 {
 /// True for the scratch area of the program, through KSEG0 or KSEG1.
 pub fn in_scratch(a: u32) -> bool {
     let p = a & 0x1fff_ffff;
-    (a >= 0x8000_0000 && a < 0xc000_0000) && (SCR_PHYS..SCR_PHYS + SCR_SIZE).contains(&p)
+    ((a >= 0x8000_0000 && a < 0xc000_0000) && (SCR_PHYS..SCR_PHYS + SCR_SIZE).contains(&p))
+        || (COH_VA..COH_VA + 0x1000).contains(&a)
 }
+
+/// `cohere`: a page of the scratch DRAM mapped through entry 63 of each
+/// core's TLB at the same address, with the cache attribute of the option.
+pub const COH_VA: u32 = 0x7e00_0000;
+pub const COH_PHYS: u32 = SCR_PHYS + 0x1_4000;
 
 /// DRAM words a write test may use besides the scratch area (`at=`).
 pub const AT_MIN: u32 = 0x0220_0000;

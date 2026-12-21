@@ -108,6 +108,20 @@ Every step of `smpprobe` completes on the board and leaves the second core in re
 | Peripheral interrupts | Routed per core: the peripheral block has one mask per core, and a source enabled for the second core only interrupts that core alone (`Cause` bit 11) |
 | Hardware semaphores | The first read of a free semaphore returns all ones; what releases it is not established: after the release the vendor software uses, both cores read zero |
 
+### Looking for a coherence switch
+
+Taroko cores built as a coherent cluster by their vendor have a control block at physical `0x1fbfa000` (core states with an online and a coherent bit, a cache coherency unit, a level 2 cache), a coherent cache attribute in bits 7:5 of EntryLo, and `sync` as the barrier. The translation units of this SoC also carry AXI bus attributes per entry, with the shareability domain and snoop type of the AMBA coherency extensions. Measured:
+
+| Tried | Result |
+| --- | --- |
+| Reading `0x1fbfa000` to `0x1fbfa500` and `0x1fbfb000` from the first core | Bus error at every address: no such block |
+| Bus attributes on both cores' accesses to the test area (`cache attr=7ff0022`, read and write user words `80`, `40`/`440`, `c0`: outer, inner and system domains, ReadOnce, ReadShared, WriteUnique) | No change: stale lines, write-back, `ll`/`sc` as without them |
+| Bits 7:5 of EntryLo | Kept by the TLB of both cores (`0x20`, `0x40`, `0x80`, `0xa0`, `0xe0` read back) |
+| A page mapped on both cores with bits 7:5 at `0x20`, `0x80`, `0xa0`, `0xe0` (`cohere`) | The bits change when a store reaches memory: through a page with any of them, a store of the first core is in memory before any write back, and one of the second core is with `0x80` and `0xe0` only. A line one core holds is never refreshed or invalidated when the other writes, whatever the value. `ll`/`sc` on a word of the page: 20000 left of 2 × 20000 increments, no `sc` failed |
+| `ll`/`sc` with the bus attributes | The link of the first core survives every write of the second core |
+
+No coherence was found: no control block, no effect of the bus attributes on the caches, and a cache attribute that changes the write policy of a core without making it see the other one.
+
 **A symmetric multiprocessor kernel cannot run on these two cores as they are**: it needs caches that agree and an atomic primitive that works across the cores, and the board gives neither. The second core is usable as the vendor software uses it: a program of its own, with its own memory, that shares uncached memory and doorbells with the first.
 
 ## From Linux
@@ -137,6 +151,7 @@ echo stop > /sys/class/remoteproc/remoteproc0/state
 | Warm reboot with the core running | The system restarts once and boots; the core is held after the restart. The shutdown hook of the driver ran before the restart code here: the restart code alone, as after a panic, is not exercised |
 
 ## Not tried
-- Whether a cache mode or a register of the SoC makes the caches coherent; the release of a hardware semaphore.
+- The release of a hardware semaphore. The vendor driver of the semaphore block of this family writes a mask of Taroko bus identifiers at `+0xc4` (it reads `0x1f` here) before using it.
+- The coprocessor 0 registers with a select field, and the Lexra registers not listed in [cpu.md](../../../docs/cpu.md).
 - The local memories, the second UART, any access to the network engine.
 - The vendor firmware images.

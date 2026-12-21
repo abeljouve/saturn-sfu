@@ -1,56 +1,56 @@
 smpprobe
-code (instruction set of the vendor firmware required): 11725 words
-  MIPS I     11460
-  MIPS IV/32 95
-  CP0        170
-    MIPS I     addiu          2558
-    MIPS I     addu           208
-    MIPS I     and            92
-    MIPS I     andi           93
+code (instruction set of the vendor firmware required): 13144 words
+  MIPS I     12851
+  MIPS IV/32 107
+  CP0        186
+    MIPS I     addiu          2879
+    MIPS I     addu           212
+    MIPS I     and            112
+    MIPS I     andi           103
     MIPS I     b              4
-    MIPS I     beq            272
+    MIPS I     beq            312
     MIPS I     bgez           1
-    MIPS I     bltz           6
-    MIPS I     bne            322
+    MIPS I     bltz           7
+    MIPS I     bne            361
     MIPS I     divu           7
-    MIPS I     j              237
-    MIPS I     jal            1367
-    MIPS I     jalr           5
-    MIPS I     jr             87
-    MIPS I     lbu            102
-    MIPS I     lhu            1
-    MIPS I     lui            937
-    MIPS I     lw             1061
+    MIPS I     j              261
+    MIPS I     jal            1553
+    MIPS I     jalr           6
+    MIPS I     jr             92
+    MIPS I     lbu            118
+    MIPS I     lhu            2
+    MIPS I     lui            1066
+    MIPS I     lw             1148
     MIPS I     mfhi           11
     MIPS I     mflo           10
     MIPS I     mthi           1
     MIPS I     mtlo           1
     MIPS I     mult           1
     MIPS I     multu          3
-    MIPS I     nop            1079
+    MIPS I     nop            1198
     MIPS I     nor            10
-    MIPS I     or             901
-    MIPS I     ori            468
-    MIPS I     sb             24
+    MIPS I     or             1070
+    MIPS I     ori            522
+    MIPS I     sb             28
     MIPS I     sh             1
-    MIPS I     sll            83
+    MIPS I     sll            87
     MIPS I     sllv           9
     MIPS I     slt            7
     MIPS I     slti           3
-    MIPS I     sltiu          61
-    MIPS I     sltu           83
+    MIPS I     sltiu          70
+    MIPS I     sltu           87
     MIPS I     srl            67
     MIPS I     srlv           6
-    MIPS I     subu           75
-    MIPS I     sw             1142
-    MIPS I     xor            36
+    MIPS I     subu           76
+    MIPS I     sw             1283
+    MIPS I     xor            38
     MIPS I     xori           18
-    MIPS IV/32 movn           53
-    MIPS IV/32 movz           42
-    CP0        mfc0           134
-    CP0        mtc0           36
-.isaprobe (instructions under test, not checked): 516 words
-  MIPS I     431
+    MIPS IV/32 movn           63
+    MIPS IV/32 movz           44
+    CP0        mfc0           143
+    CP0        mtc0           43
+.isaprobe (instructions under test, not checked): 524 words
+  MIPS I     439
   MIPS II    12
   MIPS IV/32 3
   MIPS32     13
@@ -69,20 +69,20 @@ code (instruction set of the vendor firmware required): 11725 words
     MIPS I     break          2
     MIPS I     j              8
     MIPS I     jalr           1
-    MIPS I     jr             71
+    MIPS I     jr             73
     MIPS I     lui            7
-    MIPS I     lw             10
+    MIPS I     lw             11
     MIPS I     lwl            1
     MIPS I     lwr            1
     MIPS I     mflo           6
     MIPS I     mthi           4
     MIPS I     mtlo           4
     MIPS I     mult           2
-    MIPS I     nop            210
+    MIPS I     nop            214
     MIPS I     ori            7
     MIPS I     sll            3
     MIPS I     sltu           1
-    MIPS I     sw             17
+    MIPS I     sw             18
     MIPS I     syscall        2
     MIPS II    beql           1
     MIPS II    bnel           1
@@ -130,6 +130,6 @@ code (instruction set of the vendor firmware required): 11725 words
     FPU        cop1           2
     unknown    op?            2
 instruction-set check: PASS
-store census: 71 stores through a constant address, 1116 through a computed one
-I/O addresses formed by the code (loads, arguments of the checked write helpers): b2224004 b2224008 b222400c b2224010 b2224018 b2224158 b2224160 bbbb0001 bc100028 bc100070 bc10007c bc100080 bc1000a4 bc1000af bc1000b0 bc1000b4 bc1000d8 bc101200 bc101204 bc101208 bc10120c bc1100fc bc110100 bc110108 bc11010c bfc003e4 bfc003f0 bfc003f4 bfc003fc bfffffff
+store census: 78 stores through a constant address, 1255 through a computed one
+I/O addresses formed by the code (loads, arguments of the checked write helpers): b2224004 b2224008 b222400c b2224010 b2224018 b2224158 b2224160 bbbb0001 bc100028 bc100070 bc10007c bc100080 bc1000a4 bc1000af bc1000b0 bc1000b4 bc1000d8 bc101100 bc101119 bc101200 bc101204 bc101208 bc10120c bc1100fc bc110100 bc110108 bc11010c bfc003e4 bfc003f0 bfc003f4 bfc003fc bfffffff
 store census: PASS
