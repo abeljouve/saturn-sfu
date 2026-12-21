@@ -124,3 +124,40 @@ pub fn udelay(us: u32) {
 pub fn us_since(start: u32) -> u32 {
     count().wrapping_sub(start) / TICKS_PER_US
 }
+
+/// Invalidates both caches, then jumps to `entry` with `a0` = `arg`. The
+/// program at `entry` was written through the uncached segment; the dirty
+/// lines of this stage are dropped, which is why nothing is read from
+/// memory between the invalidation and the jump.
+///
+/// # Safety
+/// `entry` must hold code that never returns.
+pub unsafe fn jump_uncached_image(entry: u32, arg: u32) -> ! {
+    unsafe {
+        asm!(
+            ".set push",
+            ".set noreorder",
+            ".set noat",
+            "mfc0 $8, $20",
+            "nop",
+            "ori $8, $8, 3",
+            "xori $8, $8, 3",
+            "mtc0 $8, $20",
+            "nop",
+            "nop",
+            "ori $9, $8, 3",
+            "mtc0 $9, $20",
+            "nop",
+            "nop",
+            "mtc0 $8, $20",
+            "nop",
+            "nop",
+            "jr $25",
+            "nop",
+            ".set pop",
+            in("$25") entry,
+            in("$4") arg,
+            options(noreturn),
+        );
+    }
+}

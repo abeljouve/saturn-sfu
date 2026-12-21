@@ -5,7 +5,8 @@ The boot ROM loads it at `0x98055000` in the on-chip SRAM and enters it there
 ([secure-boot.md](../docs/secure-boot.md#the-boot-rom-and-the-result-on-the-board)
 explains how a stage that the vendor did not sign is accepted). It then:
 
-1. prints its banner on UART0, which the ROM leaves at 115200 baud;
+1. prints its banner on UART0, which the ROM leaves at 115200 baud, and
+   offers a serial loader for one second (below);
 2. brings up the DDR3 (below), then checks it with the built-in self-test of
    the controller and a short CPU test;
 3. sets the serial NAND in buffer read mode, reads the firmware image package
@@ -23,7 +24,8 @@ of U-Boot.
 | Path | Content |
 | --- | --- |
 | `src/rt.rs` | Entry, stack and `.bss`, stop on error, instruction cache, jump |
-| `src/console.rs` | UART0, polled transmit |
+| `src/console.rs` | UART0, polled |
+| `src/sload.rs` | Serial loader into the SRAM |
 | `src/spinand.rs` | Serial flash controller at `0x12223000` and the W25N01GV: identification, page read, ECC status |
 | `src/fip.rs` | Firmware image package: the U-Boot entry |
 | `src/ddr.rs` | DDR3: clocks, PHY, impedance calibrations, controller, trained settings, self-test |
@@ -93,3 +95,14 @@ has 256 MiB.
 The words that the vendor stage leaves at physical `0x01111000` for its own
 U-Boot and kernel driver (read delay, bus width, generation, size, clock) are
 written as well.
+
+## Serial loader
+
+After the banner the stage prints `CSLD>` and waits one second. If the host
+sends `CSLD`, a little-endian address A and length L, L bytes and the 32-bit
+sum of those bytes, with A 4-aligned and A..A+L inside `0x98000000`-
+`0x98054fff`, the stage writes them through the uncached segment, answers
+`OK`, invalidates both caches and jumps to A with `a0` = A. A wrong sum or a
+range outside the window gets `E` and a new prompt. Any other first byte, or
+none, resumes the normal boot. `out/bl2-sram.bin` is a build of this stage for
+that window: a new version can be tried without writing the flash.

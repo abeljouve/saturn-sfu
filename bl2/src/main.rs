@@ -16,6 +16,7 @@ mod fip;
 mod mmio;
 mod rt;
 mod spinand;
+mod sload;
 
 use console::{print, println};
 
@@ -32,6 +33,7 @@ static mut FLASH: spinand::SpiNand = spinand::SpiNand::new();
 extern "C" fn bl2_main(rom_arg: u32) -> ! {
     println!("\nsaturn-bl2 {}", env!("CARGO_PKG_VERSION"));
     println!("ROM argument {:#010x}", rom_arg);
+    sload::offer();
 
     if let Err(e) = ddr::init() {
         rt::halt(format_args!("DDR: {}", e));
