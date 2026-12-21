@@ -87,6 +87,7 @@ Apply `patches/*.patch` in order onto Linux 7.4, the `v7.4` tag of mainline (`gi
 | Network engine: MTU above 1500 | An MTU of 68 to 1946 on the user port and on the PON, changed with the port up: the frame length bounds of the driver follow it, and the packet editor of the layer-3 engine takes the largest MTU of the ports; `tx_too_long` counts what is dropped for its length; `saturn_ne.max_mtu` raises the bound to frames spread over several buffers, which no path of the engine has been seen to carry |
 | Layer-3 engine: flows written back | The action of every flow writes the addresses and ports its packets leave with, so that a frame that meets the signature of an entry leaves as a packet of its flow |
 | Layer-3 engine: flags and port of a flow | The key masks of flows compare the FIN, SYN and RST flags, so that a segment that opens or ends a TCP connection goes to the stack, and, for a flow that comes in through the front port, the port |
+| Flow tables that share a device | A device may be held by several flow tables at a time, as when a firewall replaces its rule set or tries a table before it uses one; each flow goes with the table that gave it |
 
 ## Build
 

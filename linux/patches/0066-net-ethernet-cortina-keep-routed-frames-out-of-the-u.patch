@@ -1,7 +1,7 @@
 From 7d74d500750e0ab5cb32784748ff5def7351fe60 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 14:02:39 +0100
-Subject: [PATCH 66/77] net: ethernet: cortina: keep routed frames out of the
+Subject: [PATCH 66/78] net: ethernet: cortina: keep routed frames out of the
  upstream queue of the CPU
 
 Every frame the CPU sends to the PON, the OAM of the link among them,

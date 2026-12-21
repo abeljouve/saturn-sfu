@@ -1,7 +1,7 @@
 From 90d645ce719440a1aa81300f72fdb2547fc9fed2 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Sun, 20 Dec 2026 14:02:52 +0100
-Subject: [PATCH 68/77] net: ethernet: cortina: refuse flows from the PON back
+Subject: [PATCH 68/78] net: ethernet: cortina: refuse flows from the PON back
  to the PON
 
 The key of an entry of the layer-3 engine does not hold the port a frame

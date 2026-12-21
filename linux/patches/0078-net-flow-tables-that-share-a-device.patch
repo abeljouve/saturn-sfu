@@ -1,0 +1,439 @@
+From c032230f6522434927fe5189145fc7a0dfede032 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Mon, 21 Dec 2026 13:12:22 +0000
+Subject: [PATCH 78/78] net: flow tables that share a device
+
+A flow table whose device another table held already was refused: the
+block of a device was bound with flow_block_cb_setup_simple(), which takes
+one block per device. A firewall that replaces its rule set binds the new
+table while the old one is still there, and one that first tries a table
+to learn whether the device offloads does so next to the table in use:
+both were told the device was busy, and the second fell back to a table
+without offload.
+
+The helper now binds a block per table and device, and gives its callback
+the device and the block. The abstraction passes the block on as a name of
+the table, to the calls that bind, unbind and add a flow.
+
+The network engine driver records the table and the port each flow came
+through. A table that lets go of a port takes its own flows with it and
+leaves those of the other tables, where the last table to go took every
+flow.
+
+---
+ .../net/ethernet/cortina/saturn_ne/l3fe.rs    | 54 +++++++++++---
+ .../net/ethernet/cortina/saturn_ne/port.rs    | 21 ++++--
+ rust/helpers/net/flow.c                       | 73 +++++++++++++++++--
+ rust/kernel/net/flow.rs                       | 55 +++++++++-----
+ 4 files changed, 161 insertions(+), 42 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+index 7c5813af0..9393f821a 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+@@ -34,7 +34,9 @@
+ //! reaches it until the layer-2 engine sends it the frames of the front
+ //! port, which can be undone at any time: a flow table that takes the port
+ //! does it ([`Engine::l3_table_bind`]) and the last one that goes undoes it,
+-//! and so does [`Engine::l3_set_path`] for whoever routes by hand.
++//! and so does [`Engine::l3_set_path`] for whoever routes by hand. Several
++//! tables may hold the port at a time, as one does while another is being
++//! replaced: each flow goes with the table that gave it.
+ //!
+ //! A flow of a flow table that goes through an IPv4-in-IPv6 tunnel brings
+ //! the tunnel with it: the first such flow, of either direction, takes a
+@@ -82,6 +84,7 @@
+ 
+ use core::fmt;
+ 
++use kernel::net::flow;
+ use kernel::prelude::*;
+ 
+ use crate::engine::Engine;
+@@ -153,9 +156,18 @@ pub(crate) struct Via {
+     pub(crate) enter: bool,
+ }
+ 
++/// Who gave a flow: a flow table, through one of the ports it holds.
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub(crate) struct Owner {
++    pub(crate) table: flow::Table,
++    pub(crate) port: u32,
++}
++
+ struct Flow {
+     /// Name given by whoever added the flow; 0 for none.
+     cookie: u64,
++    /// The flow table it belongs to; none for a flow added by hand.
++    owner: Option<Owner>,
+     /// What was asked for.
+     asked: (FlowSpec, Option<Via>),
+     /// What was written: the tunnel and the egress interface are chosen.
+@@ -530,12 +542,19 @@ pub(crate) fn l3_table_bind(&self) -> Result {
+         Ok(())
+     }
+ 
+-    /// A flow table lets go of a port. With the last one go the flows that
+-    /// were added under a name, and the frames of the front port go
+-    /// straight to the CPU port again unless they were sent through the
++    /// A flow table lets go of a port: the flows it gave through that port
++    /// go, those of the other tables stay. With the last table go the
++    /// flows that were added under a name, and the frames of the front port
++    /// go straight to the CPU port again unless they were sent through the
+     /// engine by hand.
+-    pub(crate) fn l3_table_unbind(&self) {
++    pub(crate) fn l3_table_unbind(&self, owner: Owner) {
+         let mut st = self.l3.lock();
++        while let Some(pos) = st.flows.iter().rposition(|f| f.owner == Some(owner)) {
++            if let Err(e) = self.l3_flow_remove(&mut st, pos) {
++                pr_warn!("flows of a flow table left in the layer-3 engine ({:?})\n", e);
++                break;
++            }
++        }
+         st.tables = st.tables.saturating_sub(1);
+         if st.tables != 0 {
+             return;
+@@ -733,27 +752,36 @@ fn l3_tunnel_write(&self, st: &mut State, n: u32, tunnel: Option<Tunnel>) -> Res
+     /// not tell from this one; `ENOSPC` that its bucket is full.
+     pub(crate) fn l3_flow_add(&self, cookie: u64, spec: &FlowSpec) -> Result {
+         let mut st = self.l3.lock();
+-        self.l3_flow_insert(&mut st, cookie, (*spec, None), spec, None)
++        self.l3_flow_insert(&mut st, None, cookie, (*spec, None), spec, None)
+     }
+ 
+-    /// Adds the flow of a flow table under the name `cookie`, or takes it
+-    /// again when the table gives a flow it already gave: one the engine
+-    /// let die is then made valid again, and one that changed is replaced.
++    /// Adds the flow of the flow table of `owner` under the name `cookie`,
++    /// or takes it again when the table gives a flow it already gave: one
++    /// the engine let die is then made valid again, and one that changed is
++    /// replaced.
+     ///
+     /// With `via` the flow goes through that tunnel, which is one the
+     /// engine already has or takes a free one, and `spec.out` is not read
+     /// for a flow that enters it.
+-    pub(crate) fn l3_flow_set(&self, cookie: u64, spec: &FlowSpec, via: Option<&Via>) -> Result {
++    pub(crate) fn l3_flow_set(
++        &self,
++        owner: Owner,
++        cookie: u64,
++        spec: &FlowSpec,
++        via: Option<&Via>,
++    ) -> Result {
+         let mut st = self.l3.lock();
+         let asked = (*spec, via.copied());
+         if let Some(pos) = st.flows.iter().position(|f| f.cookie == cookie) {
+             if st.flows[pos].asked == asked {
++                st.flows[pos].owner = Some(owner);
+                 return self.l3_flow_revive(&mut st, pos);
+             }
+             self.l3_flow_remove(&mut st, pos)?;
+         }
++        let owner = Some(owner);
+         let Some(via) = via else {
+-            return self.l3_flow_insert(&mut st, cookie, asked, spec, None);
++            return self.l3_flow_insert(&mut st, owner, cookie, asked, spec, None);
+         };
+ 
+         let found = (0..TUNNELS).find(|&n| {
+@@ -774,7 +802,7 @@ pub(crate) fn l3_flow_set(&self, cookie: u64, spec: &FlowSpec, via: Option<&Via>
+         if via.enter {
+             spec.out = Out::Tunnel(n);
+         }
+-        let r = self.l3_flow_insert(&mut st, cookie, asked, &spec, Some(n));
++        let r = self.l3_flow_insert(&mut st, owner, cookie, asked, &spec, Some(n));
+         if r.is_err() {
+             self.l3_tunnel_release(&mut st, n);
+         }
+@@ -839,6 +867,7 @@ fn l3_flow_revive(&self, st: &mut State, pos: usize) -> Result {
+     fn l3_flow_insert(
+         &self,
+         st: &mut State,
++        owner: Option<Owner>,
+         cookie: u64,
+         asked: (FlowSpec, Option<Via>),
+         spec: &FlowSpec,
+@@ -931,6 +960,7 @@ fn l3_flow_insert(
+         });
+         let flow = Flow {
+             cookie,
++            owner,
+             asked,
+             spec: FlowSpec { rewrite, ..*spec },
+             hash,
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/port.rs b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+index d4a87a06d..cc78a485d 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/port.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+@@ -47,6 +47,7 @@
+ use kernel::{bindings, device};
+ 
+ use crate::engine::{Engine, Pairing, BUF_SIZE, FIFO_BYTES, HEAD_ROOM, VOQS};
++use crate::l3fe::Owner;
+ use crate::offload;
+ use crate::pon::Ctl;
+ use crate::regs::*;
+@@ -945,20 +946,30 @@ fn stat(data: &Self::Data, index: usize) -> u64 {
+ /// A table that holds several of these ports binds each of them, and gives
+ /// each of them every flow: a port takes the flows that come in through it,
+ /// and answers for any flow of the engine when asked about its use.
++///
++/// Several tables may hold a port at a time: the flows a table gave through
++/// a port go when it lets go of that port, and those of the others stay.
+ impl flow::Offload for Port {
+-    fn flow_bind(_dev: &Device, data: &Self::Data) -> Result {
++    fn flow_bind(_dev: &Device, data: &Self::Data, _table: flow::Table) -> Result {
+         if !data.ne.l3_routes(data.port) {
+             return Err(EOPNOTSUPP);
+         }
+         data.ne.l3_table_bind()
+     }
+ 
+-    fn flow_replace(dev: &Device, data: &Self::Data, cookie: u64, rule: &Rule) -> Result {
++    fn flow_replace(
++        dev: &Device,
++        data: &Self::Data,
++        table: flow::Table,
++        cookie: u64,
++        rule: &Rule,
++    ) -> Result {
+         if !data.ne.l3_routes(data.port) || !data.ne.l3_path() {
+             return Err(EOPNOTSUPP);
+         }
+         let (spec, via) = offload::spec(dev, &data.ne, data.port, rule)?;
+-        data.ne.l3_flow_set(cookie, &spec, via.as_ref())
++        let owner = Owner { table, port: data.port };
++        data.ne.l3_flow_set(owner, cookie, &spec, via.as_ref())
+     }
+ 
+     fn flow_destroy(_dev: &Device, data: &Self::Data, cookie: u64) -> Result {
+@@ -972,8 +983,8 @@ fn flow_stats(_dev: &Device, data: &Self::Data, cookie: u64) -> Result<flow::Sta
+         })
+     }
+ 
+-    fn flow_unbind(_dev: &Device, data: &Self::Data) {
+-        data.ne.l3_table_unbind();
++    fn flow_unbind(_dev: &Device, data: &Self::Data, table: flow::Table) {
++        data.ne.l3_table_unbind(Owner { table, port: data.port });
+     }
+ }
+ 
+diff --git a/rust/helpers/net/flow.c b/rust/helpers/net/flow.c
+index 6b3c3fa8b..547a3d262 100644
+--- a/rust/helpers/net/flow.c
++++ b/rust/helpers/net/flow.c
+@@ -4,27 +4,86 @@
+  * Helpers for the flow offload abstractions.
+  *
+  * A flow rule is read through inline functions, a flexible array and unions
+- * of anonymous structures, none of which a Rust caller can name. The block
+- * of a device is bound with flow_block_cb_setup_simple(), which wants the
+- * list of the blocks its caller bound: one list serves every Rust driver.
+- * The statistics of a flow are dated in jiffies.
++ * of anonymous structures, none of which a Rust caller can name. Several
++ * flow tables may hold a device at a time, as one does while another is
++ * being replaced: the callback of a bound block is given the device and the
++ * block, which tells the tables apart. One list of bound blocks serves every
++ * Rust driver. The statistics of a flow are dated in jiffies.
+  */
+ 
+ #include <linux/jiffies.h>
+ #include <linux/netdevice.h>
++#include <linux/slab.h>
+ #include <net/flow_offload.h>
+ #include <net/ip_tunnels.h>
+ 
+ #ifdef CONFIG_NET
+ 
++/* What the callback of a bound block is given. */
++struct rust_flow_bound {
++	struct net_device *dev;
++	const struct flow_block *block;
++};
++
+ static LIST_HEAD(rust_flow_block_cb_list);
+ 
++static void rust_flow_bound_release(void *cb_priv)
++{
++	kfree(cb_priv);
++}
++
++/*
++ * Binds the block of a flow table to a device, or unbinds it. A table binds
++ * a device once; another table may hold the device already.
++ */
+ __rust_helper int rust_helper_net_flow_block_setup(struct flow_block_offload *f,
+ 						   flow_setup_cb_t *cb,
+-						   void *cb_priv)
++						   struct net_device *dev)
++{
++	struct rust_flow_bound *bound;
++	struct flow_block_cb *block_cb;
++
++	f->driver_block_list = &rust_flow_block_cb_list;
++
++	switch (f->command) {
++	case FLOW_BLOCK_BIND:
++		if (flow_block_cb_lookup(f->block, cb, dev))
++			return -EBUSY;
++		bound = kmalloc_obj(*bound);
++		if (!bound)
++			return -ENOMEM;
++		bound->dev = dev;
++		bound->block = f->block;
++		block_cb = flow_block_cb_alloc(cb, dev, bound,
++					       rust_flow_bound_release);
++		if (IS_ERR(block_cb)) {
++			kfree(bound);
++			return PTR_ERR(block_cb);
++		}
++		flow_block_cb_add(block_cb, f);
++		list_add_tail(&block_cb->driver_list, &rust_flow_block_cb_list);
++		return 0;
++	case FLOW_BLOCK_UNBIND:
++		block_cb = flow_block_cb_lookup(f->block, cb, dev);
++		if (!block_cb)
++			return -ENOENT;
++		flow_block_cb_remove(block_cb, f);
++		list_del(&block_cb->driver_list);
++		return 0;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++__rust_helper struct net_device *rust_helper_net_flow_bound_dev(void *cb_priv)
++{
++	return ((struct rust_flow_bound *)cb_priv)->dev;
++}
++
++__rust_helper const struct flow_block *
++rust_helper_net_flow_bound_block(void *cb_priv)
+ {
+-	return flow_block_cb_setup_simple(f, &rust_flow_block_cb_list, cb,
+-					  cb_priv, cb_priv, true);
++	return ((struct rust_flow_bound *)cb_priv)->block;
+ }
+ 
+ __rust_helper bool
+diff --git a/rust/kernel/net/flow.rs b/rust/kernel/net/flow.rs
+index 63fcccdba..c7f13f7c2 100644
+--- a/rust/kernel/net/flow.rs
++++ b/rust/kernel/net/flow.rs
+@@ -9,7 +9,8 @@
+ //! [`Offload::flow_bind`] and [`Offload::flow_unbind`] when a table takes the
+ //! device and lets go of it, [`Offload::flow_replace`] and
+ //! [`Offload::flow_destroy`] for a flow, and gives a read-only view of a
+-//! rule.
++//! rule. Several tables may hold a device at a time, as one does while
++//! another is being replaced: a [`Table`] tells them apart.
+ //!
+ //! A table asks about each flow it gave, about once a second while the flow
+ //! nears its expiry: [`Offload::flow_stats`] tells whether the hardware saw
+@@ -392,23 +393,30 @@ fn next(&mut self) -> Option<Action<'a>> {
+     }
+ }
+ 
++/// Names a flow table for as long as it holds a device of the driver. A
++/// table that holds several devices has the same name on each.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub struct Table(usize);
++
+ /// A network driver that takes the flows of a flow table in hardware.
+ ///
+ /// The calls about a flow come from a work queue, those about a table from
+ /// whoever configures it; all may sleep.
+ pub trait Offload: dev::Driver {
+-    /// A flow table takes the device. An error refuses it; each success is
+-    /// undone by one [`Offload::flow_unbind`].
+-    fn flow_bind(_dev: &dev::Device, _data: &Self::Data) -> Result {
++    /// Flow table `table` takes the device, which other tables may hold
++    /// already. An error refuses it; each success is undone by one
++    /// [`Offload::flow_unbind`].
++    fn flow_bind(_dev: &dev::Device, _data: &Self::Data, _table: Table) -> Result {
+         Ok(())
+     }
+ 
+-    /// Adds a flow under the name `cookie`, or gives again one that was
+-    /// added: a table does so when the stack sees a frame of a flow it
+-    /// gave. An error leaves the flow to the stack.
++    /// Adds a flow of `table` under the name `cookie`, or gives again one
++    /// that was added: a table does so when the stack sees a frame of a
++    /// flow it gave. An error leaves the flow to the stack.
+     fn flow_replace(
+         dev: &dev::Device,
+         data: &Self::Data,
++        table: Table,
+         cookie: u64,
+         rule: &Rule,
+     ) -> Result;
+@@ -423,9 +431,10 @@ fn flow_stats(_dev: &dev::Device, _data: &Self::Data, _cookie: u64) -> Result<St
+         Err(EOPNOTSUPP)
+     }
+ 
+-    /// A flow table lets go of the device. No call comes for the flows it
+-    /// still had there: the driver removes them.
+-    fn flow_unbind(dev: &dev::Device, data: &Self::Data);
++    /// Flow table `table` lets go of the device. No call comes for the
++    /// flows it still had there: the driver removes them, and keeps those
++    /// of the other tables that hold the device.
++    fn flow_unbind(dev: &dev::Device, data: &Self::Data, table: Table);
+ }
+ 
+ /// The `ndo_setup_tc` of a driver that implements [`Offload`]: to be given as
+@@ -447,19 +456,21 @@ pub const fn setup_tc<T: Offload>() -> dev::SetupTc {
+     let command = unsafe { (*request).command };
+     let bind = command == bindings::flow_block_command_FLOW_BLOCK_BIND;
+     let unbind = command == bindings::flow_block_command_FLOW_BLOCK_UNBIND;
++    // SAFETY: a valid request; the address of its block is only a name.
++    let table = Table(unsafe { (*request).block } as usize);
+     // SAFETY: the callback of a registered device of driver `T`.
+     let (dev, data) = unsafe { dev::dev_and_data::<T>(ndev) };
+     if bind {
+-        if let Err(e) = T::flow_bind(dev, data) {
++        if let Err(e) = T::flow_bind(dev, data, table) {
+             return e.to_errno();
+         }
+     }
+     // SAFETY: a valid request. The block is unbound before the device goes
+-    // away, so the device is a valid private pointer of the callback.
+-    let r = unsafe { bindings::net_flow_block_setup(request, Some(block_cb::<T>), ndev.cast()) };
++    // away, so the device stays valid for the callback of the block.
++    let r = unsafe { bindings::net_flow_block_setup(request, Some(block_cb::<T>), ndev) };
+     // A table that was not bound after all, or one that goes.
+     if (r != 0 && bind) || (r == 0 && unbind) {
+-        T::flow_unbind(dev, data);
++        T::flow_unbind(dev, data, table);
+     }
+     r
+ }
+@@ -472,9 +483,17 @@ pub const fn setup_tc<T: Offload>() -> dev::SetupTc {
+     if ty != bindings::tc_setup_type_TC_SETUP_CLSFLOWER {
+         return EOPNOTSUPP.to_errno();
+     }
+-    // SAFETY: the private pointer is the device the block was bound for, a
+-    // registered device of driver `T`.
+-    let (dev, data) = unsafe { dev::dev_and_data::<T>(cb_priv.cast()) };
++    // SAFETY: the private pointer is what `net_flow_block_setup()` gave the
++    // block when it was bound: the device, a registered device of driver
++    // `T`, and the block, whose address is only a name.
++    let (ndev, table) = unsafe {
++        (
++            bindings::net_flow_bound_dev(cb_priv),
++            Table(bindings::net_flow_bound_block(cb_priv) as usize),
++        )
++    };
++    // SAFETY: a registered device of driver `T`.
++    let (dev, data) = unsafe { dev::dev_and_data::<T>(ndev) };
+     let request = type_data.cast::<bindings::flow_cls_offload>();
+     // SAFETY: for this type the data is a classifier offload request.
+     let cls = unsafe { &*request };
+@@ -483,7 +502,7 @@ pub const fn setup_tc<T: Offload>() -> dev::SetupTc {
+         bindings::flow_cls_command_FLOW_CLS_REPLACE => {
+             // SAFETY: a replace request carries a valid rule.
+             let rule = unsafe { Rule::from_raw(cls.rule) };
+-            T::flow_replace(dev, data, cookie, rule)
++            T::flow_replace(dev, data, table, cookie, rule)
+         }
+         bindings::flow_cls_command_FLOW_CLS_DESTROY => T::flow_destroy(dev, data, cookie),
+         bindings::flow_cls_command_FLOW_CLS_STATS => {
