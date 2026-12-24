@@ -6,8 +6,8 @@
 # usage: install.sh <openwrt-tree>
 #
 # Copies target/linux/saturn, the generic kernel files for Linux 7.4, the
-# toolchain patches, package/oamd and package/luci-app-pon into the tree,
-# puts the sources of
+# toolchain patches, package/oamd, package/luci-app-pon and package/latency
+# into the tree, puts the sources of
 # ../oamd in package/oamd/src and the kernel series of
 # ../linux/patches in target/linux/saturn/patches-7.4, then applies the
 # patches of patches/
@@ -43,6 +43,10 @@ done
 # The LuCI pages of the PON line service.
 rm -rf "$tree/package/luci-app-pon"
 cp -R "$here/package/luci-app-pon" "$tree/package/luci-app-pon"
+
+# The history of the round-trip times.
+rm -rf "$tree/package/latency"
+cp -R "$here/package/latency" "$tree/package/latency"
 
 # The kernel series, unchanged: it applies after the generic patches.
 rm -rf "$tree/target/linux/saturn/patches-7.4"

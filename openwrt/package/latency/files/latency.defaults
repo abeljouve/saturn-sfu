@@ -1,0 +1,15 @@
+#!/bin/sh
+# Have collectd run the probe, through the configuration of
+# luci-app-statistics. Nothing is touched when the section exists.
+uci -q get luci_statistics.latency > /dev/null && exit 0
+[ -f /etc/config/luci_statistics ] || exit 1
+uci -q batch <<-EOT
+	set luci_statistics.collectd_exec=statistics
+	set luci_statistics.collectd_exec.enable='1'
+	set luci_statistics.latency=collectd_exec_input
+	set luci_statistics.latency.cmdline='/usr/libexec/latency-probe'
+	set luci_statistics.latency.cmduser='nobody'
+	set luci_statistics.latency.cmdgroup='nogroup'
+	commit luci_statistics
+EOT
+exit 0

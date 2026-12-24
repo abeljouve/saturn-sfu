@@ -1,0 +1,32 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Run by the exec plugin of collectd: one ping a second to each target of
+# /var/run/latency/targets, and every ten seconds the minimum, mean and
+# maximum round-trip time (milliseconds) and the share of lost packets (0 to
+# 1) of each, as the types "ping" and "ping_droprate" of collectd.
+
+TARGETS=/var/run/latency/targets
+STEP=10
+
+while :; do
+	addresses=$(cut -d ' ' -f 2 "$TARGETS" 2> /dev/null)
+	# fping reports on its standard error.
+	# shellcheck disable=SC2086
+	[ -n "$addresses" ] && fping -l -Q "$STEP" -p 1000 $addresses 2>&1 > /dev/null |
+		awk -v list="$TARGETS" -v host="${COLLECTD_HOSTNAME:-localhost}" -v step="$STEP" '
+		function put(type, value) {
+			printf "PUTVAL \"%s/ping-%s/%s\" interval=%d N:%s\n", host, name[$1], type, step, value
+		}
+		BEGIN { while ((getline line < list) > 0) { split(line, f, " "); name[f[2]] = f[1] } }
+		$3 == "xmt/rcv/%loss" && $1 in name {
+			split($5, n, "/")
+			if (n[1] > 0) put("ping_droprate", (n[1] > n[2] ? n[1] - n[2] : 0) / n[1])
+			if (split($8, t, "/") == 3) {
+				put("ping-min", t[1]); put("ping-avg", t[2]); put("ping-max", t[3])
+			}
+			fflush()
+		}'
+	# No target yet, or a new list.
+	sleep 2
+done

@@ -14,6 +14,7 @@ The kernel is the one of the [kernel series](../linux) of this repository: Linux
 | `toolchain/musl/patches/` | musl: thread pointer read from the Lexra TLPTR register |
 | `package/oamd/` | The OAM daemon of [`../oamd`](../oamd/README.md) as a package, with the service that keeps the unit on its PON line |
 | `package/luci-app-pon/` | The pages of that service in the web interface: state of the line, history, settings |
+| `package/latency/` | The history of the round-trip times to the gateway of the WAN and beyond |
 | `patches/` | Changes to existing OpenWrt files: the `taroko` CPU type, Rust in the kernel and in user space for `taroko` |
 | `install.sh` | Copies the above into an OpenWrt tree, puts the kernel series of `../linux/patches` in `target/linux/saturn/patches-7.4/` and the sources of `../oamd` in `package/oamd/src/`, and applies `patches/` |
 | `Dockerfile` | Build environment |
@@ -366,6 +367,36 @@ Measured on the board, without a fibre, with such a kernel and device tree: `pon
 Measured on a registered line, with the image in the flash: started cold, the unit registers and provisions without a command (registered one to two seconds after the daemon starts, user traffic open four to five seconds later), the service brings `wan6` then `wan` up (about twenty seconds after its start, most of it the DHCPv6 exchange), a prefix is delegated, a host of the LAN reaches the Internet over IPv6 and over IPv4, and downloads through the unit run at 3.0 Gbit/s for both, in hardware, the CPU idle; `/etc/init.d/pon stop` takes the WAN down and leaves the port dark. The laser watch stays far under its limit all along.
 
 Two things seen there. The firewall takes the device of the WAN from the configuration when it loads: after the WAN is moved to another device while its interface is down, `fw4 reload` is needed once, or the replies of the DHCPv6 server are dropped at the input of the unit and `wan6` never comes up; a unit that starts with its configuration in place does not need it. When the DHCPv6 server of the line announces a MAP rule (options 94 to 96), netifd brings a tunnel up from it by itself, as `wan6_4`, next to a `wan` set by hand. odhcp6c logs `Failed to send RS (Address not available)` and `error connecting LLA socket` in the second the VLAN device comes up, while its link-local address is still tentative, and goes on.
+
+## Round-trip times
+
+The package `latency` (`CONFIG_PACKAGE_latency`, after `./scripts/feeds install fping collectd rrdtool1 luci-app-statistics`) records how long a packet takes to come back from a few targets: the access point, the first router of the operator, a host of the Internet. It is made of packages of the OpenWrt feeds: [fping](https://fping.org) sends one packet a second to each target, collectd stores the minimum, the mean, the maximum and the losses of every ten seconds in RRD files under `/tmp`, and `luci-app-statistics` draws them (*Statistics → Graphs → Ping*).
+
+The targets are the sections of `/etc/config/latency`:
+
+```
+config target 'access_point'
+	option host '192.168.1.2'
+
+config target 'operator'
+	option gateway 'wan6'
+
+config target 'internet'
+	option host '1.1.1.1'
+```
+
+`gateway` names an interface of `/etc/config/network`: its gateway is asked to netifd each time the interface changes, link-local addresses included. While there is none, nothing is recorded, which is not the same as a loss.
+
+A local program reads the history over ubus, without knowing how it is stored:
+
+```sh
+ubus call latency targets
+ubus call latency history '{"target": "operator", "seconds": 3600}'
+```
+
+`history` answers `step`, the seconds between two samples, and `samples`, a list of `[time, minimum, mean, maximum, loss]`: seconds since 1970, milliseconds, percent, `null` where nothing was recorded. With the `RRARows` option of luci-app-statistics at `720`, the step is 10 seconds for up to two hours, two minutes for a day, 14 minutes for a week and 62 minutes for a month.
+
+The files are in RAM. With `option backup '1'` in the section `collectd_rrdtool` of `/etc/config/luci_statistics` they are saved to the flash when the system stops in order, by `sysupgrade` included, and read back at the next start; a loss of power loses what came after the last save.
 
 ## Second core
 

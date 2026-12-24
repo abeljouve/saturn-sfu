@@ -1,0 +1,6 @@
+# fping schedules its packets on the wall clock: start it again when the
+# clock is set, or it sends at once all those of the time skipped.
+[ "$ACTION" = step ] || exit 0
+for pid in $(pgrep -f '^fping -l -Q '); do
+	kill "$pid"
+done
