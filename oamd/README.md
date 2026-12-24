@@ -117,6 +117,11 @@ the broadcast channel is the interface `pon-bc`, the link is `pon`:
 oamd -c oamd.toml
 ```
 
+`level = "info"` keeps what changes the state of the unit (registration,
+discovery, sets, keys, rules, commands to the transmitter); an OLT polls its
+counters for as long as the link lives, and a read answered with a value is
+only logged at `debug`. A read refused is a warning.
+
 The kernel platform implements the registration state, arming, the
 transmitter, the downstream keys, encryption, FEC, report thresholds, user
 traffic and the user port's administrative state. The driver gives a link a

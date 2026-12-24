@@ -103,6 +103,9 @@ impl Event {
             | Self::Malformed(_) => Level::Warning,
             // One line per part of a rule would drown the commit that matters.
             Self::Set { variable, .. } if *variable == rule::ATTRIBUTE => Level::Debug,
+            // The OLT polls its counters for as long as the link lives, and a
+            // read answered with a value changes nothing.
+            Self::Get { .. } => Level::Debug,
             Self::Ignored(_) | Self::Heard { .. } => Level::Debug,
             _ => Level::Info,
         }
@@ -179,6 +182,11 @@ mod tests {
         assert_eq!(set(Variable::action(0x0601), status::BAD_PARAMETERS).level(), Level::Warning);
         assert_eq!(set(rule::ATTRIBUTE, status::OK).level(), Level::Debug);
         assert_eq!(set(rule::ATTRIBUTE, status::BAD_PARAMETERS).level(), Level::Warning);
+        let get = |status| Event::Get { object: Object::ONU, variable: Variable::attribute(0x0006), status };
+        assert_eq!(get(status::OK).level(), Level::Debug);
+        assert_eq!(get(status::UNSUPPORTED).level(), Level::Warning);
+        assert_eq!(Event::KeyExchange { link: 0, key_number: 1 }.level(), Level::Info);
+        assert_eq!(Event::Mpcp(MpcpStatus::Unregistered).level(), Level::Info);
         assert_eq!(Event::LinkLost.level(), Level::Warning);
         assert_eq!(Event::Ignored("x").level(), Level::Debug);
         assert!(Level::Debug < Level::Info && Level::Info < Level::Warning);
