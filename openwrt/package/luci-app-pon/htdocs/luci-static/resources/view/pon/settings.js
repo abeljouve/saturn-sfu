@@ -70,7 +70,7 @@ return view.extend({
 		o.rmempty = true;
 
 		s = m.section(form.NamedSection, 'identity', 'identity', _('Identity'),
-			_('What the unit presents to the OLT. The unit registers with this MAC address, which is on its label; until one is given, the service waits and nothing is transmitted.'));
+			_('What the unit presents to the OLT. The unit registers with this MAC address, the one the line knows; until one is given, the service waits and nothing is transmitted.'));
 
 		o = s.option(form.Value, 'mac', _('MAC address'));
 		o.datatype = 'macaddr';

@@ -33,9 +33,9 @@
 # the optical module; the service also checks it before every session, and
 # refuses to start without it.
 #
-# The unit registers with the address of the section "identity", which the
-# service gives to the device of the link: that of the unit is on its label.
-# Without one the service waits, in the state "unconfigured".
+# The unit registers with the address of the section "identity", the one the
+# line knows, which the service gives to the device of the link. Without one
+# the service waits, in the state "unconfigured".
 #
 # With "option transmit '0'" the daemon only listens: nothing is armed, no
 # session is run and the WAN interfaces are left alone.
