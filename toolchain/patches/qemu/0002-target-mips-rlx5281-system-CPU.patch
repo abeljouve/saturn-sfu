@@ -1,0 +1,597 @@
+target/mips: rlx5281 system CPU for the Taroko core
+
+diff --git a/target/mips/cpu-defs.c.inc b/target/mips/cpu-defs.c.inc
+index 5f6fa29..e0f513a 100644
+--- a/target/mips/cpu-defs.c.inc
++++ b/target/mips/cpu-defs.c.inc
+@@ -243,6 +243,49 @@ const mips_def_t mips_defs[] =
+         .insn_flags = CPU_MIPS32R2 | ASE_MIPS16 | ASE_DSP,
+         .mmu_type = MMU_TYPE_R4000,
+     },
++    {
++        /*
++         * Realtek Taroko, a Lexra RLX5281 derivative used in the Cortina
++         * Access CA8271A (Saturn SFU platform). PRID 0x0000dc02: legacy
++         * company 0, implementation 0xdc, revision 2. The vendor firmware
++         * never reads Config0..5 for this core; it treats it as an R3000
++         * class part (MIPS I exception/TLB model, extended by ll/sc,
++         * movn/movz, sync and the Lexra CCTL / extended CP0 registers).
++         *
++         * insn_flags: CPU_MIPS32R1 | ISA_MIPS4 accepts MIPS I, MIPS II
++         * (ll/sc, sync), the cache and wait instructions the vendor firmware
++         * executes (measured in the kernel and U-Boot), and the MIPS IV
++         * conditional moves (movn/movz) emitted by the vendor GCC
++         * (-march=5281). It still rejects the MIPS32r2 extensions the core
++         * lacks (ext/ins/seb/seh/rotr/wsbh) and the FPU. mul/clz/clo become
++         * accepted as a side effect of enabling MIPS32r1, but the vendor
++         * toolchain never emits them, so the real firmware never exercises that gap.
++         *
++         * The core uses the R3000 exception model (KU/IE Status stack, rfe)
++         * and an R3000 TLB of 64 entries, both implemented here under
++         * MMU_TYPE_R3000 (see tlb_helper.c r3k_* and internal.h cpu_mips_r3k).
++         * U-Boot and BL2 run in unmapped kseg0/kseg1 and never touch the TLB;
++         * the TLB and exception model carry the Linux kernel into user space.
++         */
++        .name = "rlx5281",
++        .CP0_PRid = 0x0000dc02,
++        .CP0_Config0 = MIPS_CONFIG0 | (MMU_TYPE_R4000 << CP0C0_MT),
++        .CP0_Config1 = MIPS_CONFIG1 | (63 << CP0C1_MMU) |
++                       (0 << CP0C1_IS) | (4 << CP0C1_IL) | (1 << CP0C1_IA) |
++                       (0 << CP0C1_DS) | (3 << CP0C1_DL) | (1 << CP0C1_DA),
++        .CP0_Config2 = MIPS_CONFIG2,
++        .CP0_Config3 = MIPS_CONFIG3,
++        .CP0_LLAddr_rw_bitmask = 0xFFFFFFFF,
++        .CP0_LLAddr_shift = 4,
++        .SYNCI_Step = 32,
++        .CCRes = 1,
++        /* CU0, plus the low Status bits used by the R3000-style core. */
++        .CP0_Status_rw_bitmask = 0x1058FF3F,
++        .SEGBITS = 32,
++        .PABITS = 32,
++        .insn_flags = CPU_MIPS32R1 | ISA_MIPS4,
++        .mmu_type = MMU_TYPE_R3000,
++    },
+     {
+         .name = "24Kf",
+         .CP0_PRid = 0x00019300,
+diff --git a/target/mips/cpu.h b/target/mips/cpu.h
+index 65d302a..012d197 100644
+--- a/target/mips/cpu.h
++++ b/target/mips/cpu.h
+@@ -863,6 +863,7 @@ typedef struct CPUArchState {
+  * CP0 Register 14
+  */
+     target_ulong CP0_EPC;
++    uint32_t lxc0[32];      /* Lexra extended CP0 registers (mflxc0/mtlxc0) */
+ /*
+  * CP0 Register 15
+  */
+diff --git a/target/mips/internal.h b/target/mips/internal.h
+index d4a4fda..4d16620 100644
+--- a/target/mips/internal.h
++++ b/target/mips/internal.h
+@@ -166,8 +166,22 @@ void cpu_mips_store_cause(CPUMIPSState *env, target_ulong val);
+ 
+ extern const VMStateDescription vmstate_mips_cpu;
+ 
++/* R3000-class core: KU/IE stack in Status, R3000 TLB, Lexra CP0 extensions. */
++static inline bool cpu_mips_r3k(const CPUMIPSState *env)
++{
++    return env->cpu_model->mmu_type == MMU_TYPE_R3000;
++}
++
++#define LEXRA_ESTATUS   0
++#define LEXRA_ECAUSE    1
++#define LEXRA_INTVEC    2
++#define LEXRA_IP_MASK   0x00ff0000
++
+ static inline bool cpu_mips_hw_interrupts_enabled(const CPUMIPSState *env)
+ {
++    if (cpu_mips_r3k(env)) {
++        return env->CP0_Status & 1;     /* IEc */
++    }
+     return (env->CP0_Status & (1 << CP0St_IE)) &&
+         !(env->CP0_Status & (1 << CP0St_EXL)) &&
+         !(env->CP0_Status & (1 << CP0St_ERL)) &&
+@@ -187,6 +201,10 @@ static inline bool cpu_mips_hw_interrupts_pending(const CPUMIPSState *env)
+     int32_t status;
+     bool r;
+ 
++    if (cpu_mips_r3k(env) && (env->lxc0[LEXRA_ESTATUS] &
++                              env->lxc0[LEXRA_ECAUSE] & LEXRA_IP_MASK)) {
++        return true;
++    }
+     pending = env->CP0_Cause & CP0Ca_IP_mask;
+     status = env->CP0_Status & CP0Ca_IP_mask;
+ 
+@@ -315,10 +333,15 @@ static inline void compute_hflags(CPUMIPSState *env)
+                      MIPS_HFLAG_AWRAP | MIPS_HFLAG_DSP | MIPS_HFLAG_DSP_R2 |
+                      MIPS_HFLAG_DSP_R3 | MIPS_HFLAG_SBRI | MIPS_HFLAG_MSA |
+                      MIPS_HFLAG_FRE | MIPS_HFLAG_ELPA | MIPS_HFLAG_ERL);
+-    if (env->CP0_Status & (1 << CP0St_ERL)) {
++    if (cpu_mips_r3k(env)) {
++        if (env->CP0_Status & 2) {      /* KUc */
++            env->hflags |= MIPS_HFLAG_UM;
++        }
++    } else if (env->CP0_Status & (1 << CP0St_ERL)) {
+         env->hflags |= MIPS_HFLAG_ERL;
+     }
+-    if (!(env->CP0_Status & (1 << CP0St_EXL)) &&
++    if (!cpu_mips_r3k(env) &&
++        !(env->CP0_Status & (1 << CP0St_EXL)) &&
+         !(env->CP0_Status & (1 << CP0St_ERL)) &&
+         !(env->hflags & MIPS_HFLAG_DM)) {
+         env->hflags |= (env->CP0_Status >> CP0St_KSU) &
+diff --git a/target/mips/tcg/system/cp0_helper.c b/target/mips/tcg/system/cp0_helper.c
+index 9c2dd17..112f045 100644
+--- a/target/mips/tcg/system/cp0_helper.c
++++ b/target/mips/tcg/system/cp0_helper.c
+@@ -247,6 +247,9 @@ target_ulong HELPER(mfc0_mvpconf1)(CPUMIPSState *env)
+ 
+ target_ulong HELPER(mfc0_random)(CPUMIPSState *env)
+ {
++    if (cpu_mips_r3k(env)) {
++        return (8 + cpu_mips_get_random(env) % 56) << 8;
++    }
+     return (int32_t)cpu_mips_get_random(env);
+ }
+ 
+@@ -505,6 +508,10 @@ target_ulong HELPER(dmfc0_watchhi)(CPUMIPSState *env, uint32_t sel)
+ 
+ void HELPER(mtc0_index)(CPUMIPSState *env, target_ulong arg1)
+ {
++    if (cpu_mips_r3k(env)) {
++        env->CP0_Index = (env->CP0_Index & 0x80000000) | (arg1 & 0x3f00);
++        return;
++    }
+     uint32_t index_p = env->CP0_Index & 0x80000000;
+     uint32_t tlb_index = arg1 & 0x7fffffff;
+     if (tlb_index < env->tlb->nb_tlb) {
+@@ -652,6 +659,10 @@ void HELPER(mtc0_vpeopt)(CPUMIPSState *env, target_ulong arg1)
+ 
+ void HELPER(mtc0_entrylo0)(CPUMIPSState *env, target_ulong arg1)
+ {
++    if (cpu_mips_r3k(env)) {
++        env->CP0_EntryLo0 = (int32_t)(arg1 & 0xffffff00);
++        return;
++    }
+     /* 1k pages not implemented */
+     target_ulong rxi = arg1 & (env->CP0_PageGrain & (3u << CP0PG_XIE));
+     env->CP0_EntryLo0 = (arg1 & MTC0_ENTRYLO_MASK(env))
+@@ -858,6 +869,11 @@ void HELPER(dmtc0_entrylo1)(CPUMIPSState *env, uint64_t arg1)
+ 
+ void HELPER(mtc0_context)(CPUMIPSState *env, target_ulong arg1)
+ {
++    if (cpu_mips_r3k(env)) {
++        env->CP0_Context = (env->CP0_Context & 0x001fffff) |
++                           (arg1 & 0xffe00000);
++        return;
++    }
+     env->CP0_Context = (env->CP0_Context & 0x007FFFFF) | (arg1 & ~0x007FFFFF);
+ }
+ 
+@@ -1075,6 +1091,15 @@ void HELPER(mtc0_count)(CPUMIPSState *env, target_ulong arg1)
+ void HELPER(mtc0_entryhi)(CPUMIPSState *env, target_ulong arg1)
+ {
+     target_ulong old, val, mask;
++
++    if (cpu_mips_r3k(env)) {
++        old = env->CP0_EntryHi;
++        env->CP0_EntryHi = (int32_t)(arg1 & 0xffffffc0);
++        if ((old ^ arg1) & 0xfc0) {
++            tlb_flush(env_cpu(env));
++        }
++        return;
++    }
+     mask = (TARGET_PAGE_MASK << 1) | env->CP0_EntryHi_ASID_mask;
+     if (((env->CP0_Config4 >> CP0C4_IE) & 0x3) >= 2) {
+         mask |= 1 << CP0EnHi_EHINV;
+diff --git a/target/mips/tcg/system/special_helper.c b/target/mips/tcg/system/special_helper.c
+index cc46542..1148ea5 100644
+--- a/target/mips/tcg/system/special_helper.c
++++ b/target/mips/tcg/system/special_helper.c
+@@ -127,6 +127,35 @@ void HELPER(eretnc)(CPUMIPSState *env)
+     exception_return(env);
+ }
+ 
++void HELPER(rfe)(CPUMIPSState *env)
++{
++    /*
++     * R3000 / Lexra "restore from exception": pop the three-level KUo/IEo,
++     * KUp/IEp, KUc/IEc stack in the low six bits of Status. The current
++     * level takes the previous level and the previous takes the old; the
++     * old level (bits 5:4) is left unchanged. Used by the vendor kernel's
++     * restore_partial exception-return path.
++     */
++    env->CP0_Status = (env->CP0_Status & ~0xfu) |
++                      ((env->CP0_Status >> 2) & 0xfu);
++    compute_hflags(env);
++}
++
++target_ulong HELPER(mflxc0)(CPUMIPSState *env, uint32_t reg)
++{
++    return (int32_t)env->lxc0[reg & 31];
++}
++
++void HELPER(mtlxc0)(CPUMIPSState *env, target_ulong val, uint32_t reg)
++{
++    reg &= 31;
++    if (reg == LEXRA_ECAUSE) {
++        /* The IP8..15 bits follow the interrupt lines. */
++        return;
++    }
++    env->lxc0[reg] = val;
++}
++
+ void HELPER(deret)(CPUMIPSState *env)
+ {
+     debug_pre_eret(env);
+diff --git a/target/mips/tcg/system/tlb_helper.c b/target/mips/tcg/system/tlb_helper.c
+index 976226a..53e9121 100644
+--- a/target/mips/tcg/system/tlb_helper.c
++++ b/target/mips/tcg/system/tlb_helper.c
+@@ -468,6 +468,103 @@ static void r4k_mmu_init(CPUMIPSState *env, const mips_def_t *def)
+     env->tlb->helper_tlbinvf = r4k_helper_tlbinvf;
+ }
+ 
++/*
++ * R3000-style TLB: single 4 KiB page per entry.
++ * EntryHi: VPN 31:12, ASID 11:6.  EntryLo: PFN 31:12, N 11, D 10, V 9, G 8.
++ * Index and Random hold the entry number in bits 13:8.
++ */
++static int r3k_map_address(const CPUMIPSState *env, hwaddr *physical,
++                           int *prot, target_ulong address,
++                           MMUAccessType access_type)
++{
++    uint32_t asid = (env->CP0_EntryHi >> 6) & 0x3f;
++    uint32_t vpn = address & 0xfffff000;
++
++    for (int i = 0; i < env->tlb->nb_tlb; i++) {
++        const r4k_tlb_t *tlb = &env->tlb->mmu.r4k.tlb[i];
++
++        if ((uint32_t)tlb->VPN == vpn && (tlb->G || tlb->ASID == asid)) {
++            if (!tlb->V0) {
++                return TLBRET_INVALID;
++            }
++            if (access_type == MMU_DATA_STORE && !tlb->D0) {
++                return TLBRET_DIRTY;
++            }
++            *physical = tlb->PFN[0] | (address & 0xfff);
++            *prot = PAGE_READ | PAGE_EXEC;
++            if (tlb->D0) {
++                *prot |= PAGE_WRITE;
++            }
++            return TLBRET_MATCH;
++        }
++    }
++    return TLBRET_NOMATCH;
++}
++
++static void r3k_fill_tlb(CPUMIPSState *env, int idx)
++{
++    r4k_tlb_t *tlb = &env->tlb->mmu.r4k.tlb[idx];
++    CPUState *cs = env_cpu(env);
++
++    tlb_flush_page(cs, (int32_t)tlb->VPN);
++    tlb->VPN = (int32_t)(env->CP0_EntryHi & 0xfffff000);
++    tlb->ASID = (env->CP0_EntryHi >> 6) & 0x3f;
++    tlb->G = (env->CP0_EntryLo0 >> 8) & 1;
++    tlb->V0 = (env->CP0_EntryLo0 >> 9) & 1;
++    tlb->D0 = (env->CP0_EntryLo0 >> 10) & 1;
++    tlb->PFN[0] = env->CP0_EntryLo0 & 0xfffff000;
++    tlb_flush_page(cs, (int32_t)tlb->VPN);
++}
++
++static void r3k_helper_tlbwi(CPUMIPSState *env)
++{
++    r3k_fill_tlb(env, (env->CP0_Index >> 8) & 0x3f);
++}
++
++static void r3k_helper_tlbwr(CPUMIPSState *env)
++{
++    r3k_fill_tlb(env, 8 + cpu_mips_get_random(env) % 56);
++}
++
++static void r3k_helper_tlbp(CPUMIPSState *env)
++{
++    uint32_t asid = (env->CP0_EntryHi >> 6) & 0x3f;
++    uint32_t vpn = env->CP0_EntryHi & 0xfffff000;
++
++    for (int i = 0; i < env->tlb->nb_tlb; i++) {
++        const r4k_tlb_t *tlb = &env->tlb->mmu.r4k.tlb[i];
++
++        if ((uint32_t)tlb->VPN == vpn && (tlb->G || tlb->ASID == asid)) {
++            env->CP0_Index = i << 8;
++            return;
++        }
++    }
++    env->CP0_Index |= 0x80000000;
++}
++
++static void r3k_helper_tlbr(CPUMIPSState *env)
++{
++    const r4k_tlb_t *tlb = &env->tlb->mmu.r4k.tlb[(env->CP0_Index >> 8) & 0x3f];
++    uint32_t old = env->CP0_EntryHi;
++
++    env->CP0_EntryHi = (int32_t)((uint32_t)tlb->VPN | (tlb->ASID << 6));
++    env->CP0_EntryLo0 = (int32_t)((uint32_t)tlb->PFN[0] | (tlb->D0 << 10) |
++                                  (tlb->V0 << 9) | (tlb->G << 8));
++    if ((old ^ env->CP0_EntryHi) & 0xfc0) {
++        tlb_flush(env_cpu(env));
++    }
++}
++
++static void r3k_mmu_init(CPUMIPSState *env, const mips_def_t *def)
++{
++    env->tlb->nb_tlb = 64;
++    env->tlb->map_address = &r3k_map_address;
++    env->tlb->helper_tlbwi = r3k_helper_tlbwi;
++    env->tlb->helper_tlbwr = r3k_helper_tlbwr;
++    env->tlb->helper_tlbp = r3k_helper_tlbp;
++    env->tlb->helper_tlbr = r3k_helper_tlbr;
++}
++
+ void mmu_init(CPUMIPSState *env, const mips_def_t *def)
+ {
+     env->tlb = g_malloc0(sizeof(CPUMIPSTLBContext));
+@@ -483,6 +580,8 @@ void mmu_init(CPUMIPSState *env, const mips_def_t *def)
+         fixed_mmu_init(env, def);
+         break;
+     case MMU_TYPE_R3000:
++        r3k_mmu_init(env, def);
++        break;
+     case MMU_TYPE_R6000:
+     case MMU_TYPE_R8000:
+     default:
+@@ -560,6 +659,15 @@ static void raise_mmu_exception(CPUMIPSState *env, target_ulong address,
+     if (!(env->hflags & MIPS_HFLAG_DM)) {
+         env->CP0_BadVAddr = address;
+     }
++    if (cpu_mips_r3k(env)) {
++        env->CP0_Context = (env->CP0_Context & 0xffe00000) |
++                           ((address >> 10) & 0x001ffffc);
++        env->CP0_EntryHi = (int32_t)((address & 0xfffff000) |
++                                     (env->CP0_EntryHi & 0xfc0));
++        cs->exception_index = exception;
++        env->error_code = error_code;
++        return;
++    }
+     env->CP0_Context = (env->CP0_Context & ~0x007fffff) |
+                        ((address >> 9) & 0x007ffff0);
+     env->CP0_EntryHi = (env->CP0_EntryHi & env->CP0_EntryHi_ASID_mask) |
+@@ -1037,6 +1145,99 @@ static inline void set_badinstr_registers(CPUMIPSState *env)
+     }
+ }
+ 
++/*
++ * R3000 exception entry: no EXL/ERL, the KU/IE stack in Status is pushed.
++ * General vector 0x80000080, user TLB refill 0x80000000. Lexra vectored
++ * interrupts IP8..15 enter at INTVEC + 8 * n.
++ */
++static void r3k_do_interrupt(CPUState *cs)
++{
++    CPUMIPSState *env = cpu_env(cs);
++    target_ulong vector = (env->CP0_Status & (1 << CP0St_BEV)) ?
++                          (int32_t)0xbfc00180 : (int32_t)0x80000080;
++    uint32_t lx;
++    int cause;
++
++    switch (cs->exception_index) {
++    case EXCP_EXT_INTERRUPT:
++        cause = 0;
++        lx = env->lxc0[LEXRA_ESTATUS] & env->lxc0[LEXRA_ECAUSE] & LEXRA_IP_MASK;
++        if (lx) {
++            vector = (int32_t)(env->lxc0[LEXRA_INTVEC] +
++                               8 * (31 - clz32(lx) - 16));
++        }
++        break;
++    case EXCP_LTLBL:
++        cause = 1;
++        break;
++    case EXCP_TLBL:
++    case EXCP_TLBS:
++        cause = cs->exception_index == EXCP_TLBL ? 2 : 3;
++        if ((env->error_code & EXCP_TLB_NOMATCH) &&
++            !(env->CP0_BadVAddr & 0x80000000)) {
++            vector -= 0x80;
++        }
++        break;
++    case EXCP_AdEL:
++        cause = 4;
++        break;
++    case EXCP_AdES:
++        cause = 5;
++        break;
++    case EXCP_IBE:
++        cause = 6;
++        break;
++    case EXCP_DBE:
++        cause = 7;
++        break;
++    case EXCP_SYSCALL:
++        cause = 8;
++        break;
++    case EXCP_BREAK:
++        cause = 9;
++        break;
++    case EXCP_RI:
++        cause = 10;
++        break;
++    case EXCP_CpU:
++        cause = 11;
++        env->CP0_Cause = (env->CP0_Cause & ~(0x3 << CP0Ca_CE)) |
++                         (env->error_code << CP0Ca_CE);
++        break;
++    case EXCP_OVERFLOW:
++        cause = 12;
++        break;
++    case EXCP_TRAP:
++        cause = 13;
++        break;
++    default:
++        cpu_abort(cs, "r3k: unhandled exception %d (%s)\n",
++                  cs->exception_index,
++                  mips_exception_name(cs->exception_index));
++    }
++    if (qemu_loglevel_mask(CPU_LOG_INT)
++        && cs->exception_index != EXCP_EXT_INTERRUPT) {
++        qemu_log("r3k exception %s: PC " TARGET_FMT_lx " BadVAddr "
++                 TARGET_FMT_lx " Status %08x\n",
++                 mips_exception_name(cs->exception_index),
++                 env->active_tc.PC, env->CP0_BadVAddr, env->CP0_Status);
++    }
++    env->CP0_EPC = exception_resume_pc(env);
++    if (env->hflags & MIPS_HFLAG_BMASK) {
++        env->CP0_Cause |= (1U << CP0Ca_BD);
++    } else {
++        env->CP0_Cause &= ~(1U << CP0Ca_BD);
++    }
++    env->hflags &= ~MIPS_HFLAG_BMASK;
++    env->CP0_Status = (env->CP0_Status & ~0x3f) |
++                      ((env->CP0_Status & 0xf) << 2);
++    compute_hflags(env);
++    env->active_tc.PC = vector;
++    env->CP0_Cause = (env->CP0_Cause & ~(0x1f << CP0Ca_EC)) |
++                     (cause << CP0Ca_EC);
++    cs->exception_index = EXCP_NONE;
++}
++
+ void mips_cpu_do_interrupt(CPUState *cs)
+ {
+     MIPSCPU *cpu = MIPS_CPU(cs);
+@@ -1046,6 +1247,11 @@ void mips_cpu_do_interrupt(CPUState *cs)
+     int cause = -1;
+     uint64_t last_pc = env->active_tc.PC;
+ 
++    if (cpu_mips_r3k(env)) {
++        r3k_do_interrupt(cs);
++        return;
++    }
++
+     if (qemu_loglevel_mask(CPU_LOG_INT)
+         && cs->exception_index != EXCP_EXT_INTERRUPT) {
+         qemu_log("%s enter: PC " TARGET_FMT_lx " EPC " TARGET_FMT_lx
+diff --git a/target/mips/tcg/system_helper.h.inc b/target/mips/tcg/system_helper.h.inc
+index eaac5e2..d88cff1 100644
+--- a/target/mips/tcg/system_helper.h.inc
++++ b/target/mips/tcg/system_helper.h.inc
+@@ -174,6 +174,9 @@ DEF_HELPER_1(ei, tl, env)
+ DEF_HELPER_1(eret, void, env)
+ DEF_HELPER_1(eretnc, void, env)
+ DEF_HELPER_1(deret, void, env)
++DEF_HELPER_1(rfe, void, env)
++DEF_HELPER_2(mflxc0, tl, env, i32)
++DEF_HELPER_3(mtlxc0, void, env, tl, i32)
+ DEF_HELPER_3(cache, void, env, tl, i32)
+ 
+ #ifdef TARGET_MIPS64
+diff --git a/target/mips/tcg/translate.c b/target/mips/tcg/translate.c
+index bbcccbb..51a8fdd 100644
+--- a/target/mips/tcg/translate.c
++++ b/target/mips/tcg/translate.c
+@@ -8708,6 +8708,19 @@ static void gen_cp0(CPUMIPSState *env, DisasContext *ctx, uint32_t opc,
+         gen_helper_wait(tcg_env);
+         ctx->base.is_jmp = DISAS_NORETURN;
+         break;
++    case OPC_RFE:
++        /*
++         * R3000 / Lexra restore-from-exception. rfe is not a jump: it only
++         * pops the Status KU/IE stack and execution continues at the next
++         * instruction. Because it changes Status (and thus hflags), end the
++         * TB with DISAS_STOP so the next TB is entered with fresh hflags at
++         * pc_next (DISAS_EXIT would be wrong here: it assumes a helper set
++         * the PC, as eret does, and would restart this TB instead).
++         */
++        opn = "rfe";
++        gen_helper_rfe(tcg_env);
++        ctx->base.is_jmp = DISAS_STOP;
++        break;
+     default:
+  die:
+         MIPS_INVAL(opn);
+@@ -14469,6 +14482,27 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
+         }
+         break;
+     case OPC_CP0:
++#ifndef CONFIG_USER_ONLY
++        if (cpu_mips_r3k(env) && (rs == 3 || rs == 7)) {
++            /* Lexra mflxc0 (rs = 3) / mtlxc0 (rs = 7). */
++            TCGv t0 = tcg_temp_new();
++
++            if (rs == 7 || rd != 8) {
++                /* TLPTR ($8) is readable from user mode. */
++                check_cp0_enabled(ctx);
++            }
++            if (rs == 7) {
++                gen_load_gpr(t0, rt);
++                gen_helper_mtlxc0(tcg_env, t0, tcg_constant_i32(rd));
++                gen_save_pc(ctx->base.pc_next + 4);
++                ctx->base.is_jmp = DISAS_EXIT;
++            } else {
++                gen_helper_mflxc0(t0, tcg_env, tcg_constant_i32(rd));
++                gen_store_gpr(t0, rt);
++            }
++            break;
++        }
++#endif
+         check_cp0_enabled(ctx);
+         op1 = MASK_CP0(ctx->opcode);
+         switch (op1) {
+@@ -15063,6 +15097,46 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
+     return true;
+ }
+ 
++/*
++ * Instructions the Taroko core was measured to refuse or to ignore, in
++ * kernel mode, although the ISA level chosen for the model accepts them.
++ * Returns true when the instruction has been dealt with.
++ */
++static bool decode_taroko_measured(DisasContext *ctx, uint32_t insn)
++{
++    uint32_t op = insn >> 26;
++    uint32_t rs = (insn >> 21) & 0x1f;
++    uint32_t rt = (insn >> 16) & 0x1f;
++    uint32_t fn = insn & 0x3f;
++    bool ri = false;
++
++    switch (op) {
++    case 0x00: /* SPECIAL: teq, tne and the other conditional traps */
++        ri = fn >= 0x30 && fn <= 0x36 && fn != 0x35;
++        break;
++    case 0x01: /* REGIMM */
++        if (rt == 0x02 || rt == 0x03 || rt == 0x12 || rt == 0x13) {
++            ri = true;          /* branch-likely */
++        } else if ((rt >= 0x08 && rt <= 0x0c) || rt == 0x0e) {
++            return true;        /* trap-immediate: executes, never traps */
++        }
++        break;
++    case 0x14: case 0x15: case 0x16: case 0x17: /* beql, bnel, blezl, bgtzl */
++        ri = true;
++        break;
++    case 0x1c: /* SPECIAL2: mul, clz, clo; madd and msub do exist */
++        ri = fn == 0x02 || fn == 0x20 || fn == 0x21;
++        break;
++    case 0x10: /* COP0: di, ei */
++        ri = rs == 0x0b;
++        break;
++    }
++    if (ri) {
++        gen_reserved_instruction(ctx);
++    }
++    return ri;
++}
++
+ static void decode_opc(CPUMIPSState *env, DisasContext *ctx)
+ {
+     /* make sure instructions are on a word boundary */
+@@ -15085,6 +15159,10 @@ static void decode_opc(CPUMIPSState *env, DisasContext *ctx)
+     ctx->opcode = translator_ldl_end(env, &ctx->base, ctx->base.pc_next,
+                                      mo_endian(ctx));
+ 
++    if (cpu_mips_r3k(env) && decode_taroko_measured(ctx, ctx->opcode)) {
++        return;
++    }
++
+     /* Transition to the auto-generated decoder.  */
+ 
+     /* Vendor specific extensions */

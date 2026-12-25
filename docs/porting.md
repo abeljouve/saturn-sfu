@@ -17,7 +17,7 @@ On the board, from power-on and with nothing typed, [the U-Boot of this reposito
 | [`openwrt/`](../openwrt/README.md) | OpenWrt target: toolchain options for the core, image recipes | Runs from the flash of the board, as ONU and router |
 | [`tools/sfu-flash`](../tools/README.md) | Flash dump inspection, signature verification, re-signing with zero counters, serial NAND raw dumps and clone images | Used on the dump of the reference unit |
 
-The project also has a full-system QEMU machine for the platform, described in [cpu.md](cpu.md#emulation), not yet published here.
+The project also has a full-system QEMU machine for the platform, described in [cpu.md](cpu.md#emulation) and published as patches in [../toolchain/patches/qemu](../toolchain/patches/qemu).
 
 ## Steps
 

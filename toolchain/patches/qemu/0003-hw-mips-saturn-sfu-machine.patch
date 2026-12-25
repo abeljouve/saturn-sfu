@@ -1,0 +1,3359 @@
+hw/mips: saturn-sfu machine and CA8271A device models
+
+diff --git a/hw/block/meson.build b/hw/block/meson.build
+index d646323..6d54fee 100644
+--- a/hw/block/meson.build
++++ b/hw/block/meson.build
+@@ -19,3 +19,4 @@ system_ss.add(when: 'CONFIG_VHOST_USER_BLK', if_true: files('vhost-user-blk.c'))
+ system_ss.add(when: 'CONFIG_VHOST_USER_BLK', if_true: files('virtio-blk-common.c'))
+ 
+ subdir('dataplane')
++system_ss.add(when: 'CONFIG_SATURN_SFU', if_true: files('saturn_spinand.c'))
+diff --git a/hw/block/saturn_spinand.c b/hw/block/saturn_spinand.c
+new file mode 100644
+index 0000000..71bf5bf
+--- /dev/null
++++ b/hw/block/saturn_spinand.c
+@@ -0,0 +1,441 @@
++/*
++ * Cortina Access CA8271A serial NAND controller + Winbond W25N01GV
++ *
++ * Copyright (c) 2026 Saturn SFU Linux porting effort
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Physical base 0x12223000 (kseg1 0xb2223000). The controller is a simple
++ * command engine: software writes an opcode and address to the command
++ * registers, triggers it via ACCESS_START, polls ACCESS_START for completion
++ * and reads the result through the data register. The register sequence was
++ * recovered by tracing the vendor U-Boot (saturn-sfu/regs/ca8271a/per.json).
++ *
++ * The attached chip is a Winbond W25N01GV (ID EF AA 21), 65536 pages of 2048
++ * bytes, 64-byte OOB. This models the xxxR variant whose read-mode (BUF) bit
++ * is fixed at 1: GET FEATURES on SR-2 always returns 0x18 (ECC-E=1, BUF=1),
++ * so a SET FEATURES that writes 0x10 (BUF=0) has no effect and the vendor
++ * firmware prints "OTP Status :0x18 != 0x10 ?".
++ *
++ * Flash contents come from a data-only dump (2048 bytes/page, no OOB) given
++ * by the "dump" property. The dump is opened read-only into a private RAM
++ * copy; PROGRAM/ERASE change only that copy, never the file. OOB reads return
++ * 0xFF (the real OOB holds only ECC parity, unused by the boot path).
++ */
++
++#include "qemu/osdep.h"
++#include "hw/core/sysbus.h"
++#include "hw/core/qdev-properties.h"
++#include "migration/vmstate.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qom/object.h"
++#include "qapi/error.h"
++
++#define TYPE_SATURN_SPINAND "saturn-spinand"
++OBJECT_DECLARE_SIMPLE_TYPE(SaturnSpinandState, SATURN_SPINAND)
++
++/* Is the quad-I/O pin group routed (GLOBAL PIN_MUX bit 24)? From the GLOBAL
++ * block, hw/misc/saturn_soc.c. When it is not, the extra data lines IO2/IO3
++ * are not on the pads and a quad read clocks in nothing on them. */
++bool saturn_soc_sflash_quad_enabled(void);
++
++#define SPINAND_WINDOW   0x50
++#define REG_CFG_0C       0x0c
++#define REG_START        0x10   /* write 2 = go; read: bit1 busy (0 = done) */
++#define REG_CMD30        0x30   /* flags / length */
++#define REG_CMD34        0x34   /* command: byte0 = SPI opcode */
++#define REG_ADDR38       0x38   /* address (feature reg, or page/column) */
++#define REG_DATA3C       0x3c   /* data FIFO */
++#define REG_CFG_40       0x40
++
++/* W25N01GV geometry. */
++#define NAND_PAGE        2048
++#define NAND_OOB         64
++#define NAND_PAGES       65536
++#define NAND_SIZE        ((uint64_t)NAND_PAGE * NAND_PAGES)
++
++/* SPI NAND opcodes. */
++#define OP_RESET         0xff
++#define OP_READ_ID       0x9f
++#define OP_GET_FEATURE   0x0f
++#define OP_SET_FEATURE   0x1f
++#define OP_WRITE_ENABLE  0x06
++#define OP_PAGE_READ     0x13   /* load page (row addr) into cache */
++#define OP_READ_CACHE    0x03
++#define OP_READ_CACHE_F  0x0b
++#define OP_READ_CACHE_X2 0x3b
++#define OP_READ_CACHE_X4 0x6b
++#define OP_READ_CACHE_QIO 0xeb  /* quad I/O; used by the vendor controller */
++#define OP_PROGRAM_LOAD  0x02
++#define OP_PROGRAM_EXEC  0x10
++#define OP_BLOCK_ERASE   0xd8
++
++struct SaturnSpinandState {
++    SysBusDevice parent_obj;
++    MemoryRegion iomem;
++
++    char *dump;             /* path to the data-only flash dump */
++    bool neutral_serial;    /* blank the fbxserial partition (no identity) */
++    bool strict_pinmux;     /* a quad read needs PIN_MUX bit 24 set */
++    bool quad_bad;          /* the current cache read used unrouted quad lines */
++    uint8_t *data;          /* private RAM copy, NAND_SIZE bytes */
++
++    uint32_t cfg0c, cfg40, cmd30, cmd34, addr38, data3c;
++    bool regs_dirty;        /* command registers written since last start */
++
++    /* Feature registers. SR-2 read value is fixed at 0x18 (xxxR BUF=1). */
++    uint8_t sr1;            /* protection (A0h) */
++    uint8_t sr3;            /* status (C0h): ready, no ECC error */
++
++    /* Page+OOB cache with a read pointer that auto-increments across the
++     * successive READ-FROM-CACHE ops the controller issues (it does not
++     * restart at the column on every op; only a PAGE READ or a column change
++     * reseeks). Status polls (GET FEATURE) happen between cache reads, so the
++     * cache must be kept separate from the small ID/feature FIFO. */
++    uint8_t cache[NAND_PAGE + NAND_OOB];
++    uint32_t rdptr;
++    bool need_seek;         /* a PAGE READ happened; next cache read reseeks */
++    uint32_t last_col;      /* column of the current cache-read stream */
++
++    uint8_t out[8];         /* ID / feature result FIFO */
++    unsigned out_len, out_pos;
++    bool cache_mode;        /* data register serves the cache, not the FIFO */
++
++    uint32_t cur_page;      /* page loaded into cache by PAGE READ */
++};
++
++static void spinand_fill_byte(SaturnSpinandState *s, uint8_t b)
++{
++    if (s->out_len < sizeof(s->out)) {
++        s->out[s->out_len++] = b;
++    }
++}
++
++/* Load a page (2048 data from the dump + 64 bytes of 0xFF OOB) into cache. */
++static void spinand_page_to_cache(SaturnSpinandState *s, uint32_t page)
++{
++    uint64_t base = (uint64_t)page * NAND_PAGE;
++
++    s->cur_page = page;
++    memset(s->cache, 0xff, sizeof(s->cache)); /* OOB = 0xFF (ECC parity) */
++    if (page < NAND_PAGES) {
++        memcpy(s->cache, s->data + base, NAND_PAGE);
++    }
++    s->need_seek = true; /* next READ-FROM-CACHE reseeks to its column */
++}
++
++/* Execute the command currently latched in the command registers. */
++static void spinand_exec(SaturnSpinandState *s)
++{
++    /*
++     * The opcode is in the extended access register 0x34 when the access code
++     * (0x30 bits 11:8) is 0xf, in the low byte of 0x30 otherwise (bare opcodes
++     * such as reset and write enable, and the block erase). Correction from
++     * linux-drivers, tracing U-Boot and Linux spi_nand.
++     */
++    uint8_t op = ((s->cmd30 >> 8) & 0xf) == 0xf ? s->cmd34 & 0xff
++                                                : s->cmd30 & 0xff;
++    uint8_t faddr = s->addr38 & 0xff;
++
++    switch (op) {
++    case OP_RESET:
++        s->out_len = s->out_pos = 0;
++        break;
++    case OP_READ_ID: {
++        /*
++         * Winbond W25N01GV JEDEC ID: 0xEF 0xAA 0x21, preceded on the wire by a
++         * dummy byte (READ ID clocks out one address/dummy byte after the
++         * opcode). How many of those leading bytes the controller consumes
++         * itself is set by the address-byte field of 0x34 ([23:21], value =
++         * bytes-1, all-ones = none, per saturn-sfu/regs):
++         *   vendor U-Boot sets 1 address byte  -> software reads EF AA 21;
++         *   the vendor kernel sets 0            -> software reads 00 EF AA 21,
++         *     and the vendor kernel takes the manufacturer from
++         *     data byte 1 and the device from byte 2.
++         * Model the full device stream {00,EF,AA,21} and drop the address
++         * bytes the controller sends, so both drivers identify the chip.
++         */
++        static const uint8_t id_stream[4] = { 0x00, 0xef, 0xaa, 0x21 };
++        unsigned af = (s->cmd34 >> 21) & 7;         /* address-byte field */
++        unsigned addr_bytes = (af == 7) ? 0 : af + 1;
++
++        s->out_len = s->out_pos = 0;
++        s->cache_mode = false;
++        for (unsigned i = addr_bytes; i < sizeof(id_stream); i++) {
++            spinand_fill_byte(s, id_stream[i]);
++        }
++        break;
++    }
++    case OP_GET_FEATURE:
++        s->out_len = s->out_pos = 0;
++        s->cache_mode = false;
++        switch (faddr) {
++        case 0xa0: spinand_fill_byte(s, s->sr1); break;
++        case 0xb0: spinand_fill_byte(s, 0x18); break; /* ECC-E=1, BUF=1 fixed */
++        case 0xc0: spinand_fill_byte(s, s->sr3); break; /* ready */
++        default:   spinand_fill_byte(s, 0x00); break;
++        }
++        break;
++    case OP_SET_FEATURE:
++        /* Feature register address in 0x38, data byte in the data register
++         * 0x3c (written before start). Store SR-1; ignore writes to SR-2
++         * (BUF/ECC-E fixed on the modelled xxxR). */
++        if (faddr == 0xa0) {
++            s->sr1 = s->data3c & 0xff;
++        }
++        break;
++    case OP_WRITE_ENABLE:
++        break;
++    case OP_PAGE_READ:
++        /* Row address (page number) is in the address register. */
++        spinand_page_to_cache(s, s->addr38 & 0xffff);
++        break;
++    case OP_PROGRAM_LOAD:    /* 0x02 program load */
++    case 0x84:              /* random data program load (Linux) */
++    case 0x32:              /* quad program load (U-Boot) */
++    case 0x34:              /* quad random data program load */
++    {
++        /*
++         * The data register 0x3c is written before each start; every start of
++         * the burst appends its bytes. The first start of the command (command
++         * registers written since the previous start) seeks to the column and,
++         * for the non-random opcodes (0x02/0x32), resets the buffer to 0xff.
++         * Writes land only in the private RAM copy, at PROGRAM EXECUTE.
++         */
++        unsigned n = ((s->cmd34 >> 8) & 0x1fff) + 1;
++
++        if (s->regs_dirty) {
++            if (op == OP_PROGRAM_LOAD || op == 0x32) {
++                memset(s->cache, 0xff, sizeof(s->cache));
++            }
++            s->rdptr = s->addr38 & 0xffff;
++            s->last_col = s->rdptr;
++            s->need_seek = false;
++        }
++        s->cache_mode = true;
++        for (unsigned i = 0; i < n && i < 4; i++) {
++            if (s->rdptr < sizeof(s->cache)) {
++                s->cache[s->rdptr++] = (s->data3c >> (8 * i)) & 0xff;
++            }
++        }
++        break;
++    }
++    case OP_PROGRAM_EXEC: {
++        /* Commit the cache to the addressed page in the RAM copy. */
++        uint32_t page = s->addr38 & 0xffff;
++        if (page < NAND_PAGES) {
++            memcpy(s->data + (uint64_t)page * NAND_PAGE, s->cache, NAND_PAGE);
++        }
++        break;
++    }
++    case OP_BLOCK_ERASE: {
++        /* Erase the 64-page (128 KiB) block of the row address in the copy. */
++        uint32_t page = (s->addr38 & 0xffff) & ~0x3f;
++        if (page < NAND_PAGES) {
++            memset(s->data + (uint64_t)page * NAND_PAGE, 0xff,
++                   64 * NAND_PAGE);
++        }
++        break;
++    }
++    case OP_READ_CACHE:
++    case OP_READ_CACHE_F:
++    case OP_READ_CACHE_X2:
++    case OP_READ_CACHE_X4:
++    case OP_READ_CACHE_QIO: {
++        /*
++         * Column (byte offset in the 2112-byte page+OOB buffer: 0x000 = data,
++         * 0x800 = OOB). The controller streams from an internal pointer that
++         * auto-increments as the data register is read; it only reseeks after
++         * a PAGE READ or when the column changes. The page+OOB is already in
++         * out[] from the PAGE READ, so here we only (re)position the pointer.
++         */
++        uint32_t col = s->addr38 & 0xffff;
++        s->cache_mode = true;
++        if (s->need_seek || col != s->last_col) {
++            s->rdptr = col;
++            s->last_col = col;
++            s->need_seek = false;
++        }
++        /* A quad read (x4 / QIO) clocks data on IO0..IO3. If the quad pin
++         * group is not routed (PIN_MUX bit 24 clear), IO2/IO3 carry nothing
++         * and the data comes back corrupt. Model that, optionally, so a driver
++         * that issues quad reads without setting the mux is caught. */
++        s->quad_bad = false;
++        if (s->strict_pinmux
++            && (op == OP_READ_CACHE_X4 || op == OP_READ_CACHE_QIO)
++            && !saturn_soc_sflash_quad_enabled()) {
++            s->quad_bad = true;
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "saturn-spinand: quad read (op 0x%02x) with the "
++                          "quad pin group not routed (PIN_MUX bit 24 clear): "
++                          "returning corrupt data\n", op);
++        }
++        break;
++    }
++    default:
++        qemu_log_mask(LOG_UNIMP,
++                      "saturn-spinand: unhandled opcode 0x%02x\n", op);
++        break;
++    }
++}
++
++static uint64_t spinand_read(void *opaque, hwaddr off, unsigned size)
++{
++    SaturnSpinandState *s = opaque;
++    uint64_t r = 0;
++
++    switch (off) {
++    case REG_START:
++        return 0; /* always done */
++    case REG_DATA3C:
++        for (unsigned i = 0; i < size; i++) {
++            uint8_t b;
++            if (s->cache_mode) {
++                b = (s->rdptr < sizeof(s->cache)) ? s->cache[s->rdptr++] : 0xff;
++                if (s->quad_bad) {
++                    b ^= 0xff; /* IO2/IO3 not routed: corrupt bytes */
++                }
++            } else {
++                b = (s->out_pos < s->out_len) ? s->out[s->out_pos++] : 0xff;
++            }
++            r |= (uint64_t)b << (8 * i);
++        }
++        return r;
++    case REG_CFG_0C: return s->cfg0c;
++    case REG_CMD30:  return s->cmd30;
++    case REG_CMD34:  return s->cmd34;
++    case REG_ADDR38: return s->addr38;
++    case REG_CFG_40: return s->cfg40;
++    default:         return 0;
++    }
++}
++
++static void spinand_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
++{
++    SaturnSpinandState *s = opaque;
++
++    switch (off) {
++    case REG_CFG_0C: s->cfg0c = val; break;
++    case REG_CFG_40: s->cfg40 = val; break;
++    case REG_CMD30:
++        /* Terminating a program-load burst (bit 12) is not a new command. */
++        s->cmd30 = val;
++        if (!(val & (1 << 12))) {
++            s->regs_dirty = true;
++        }
++        break;
++    case REG_CMD34:  s->cmd34 = val; s->regs_dirty = true; break;
++    case REG_ADDR38: s->addr38 = val; s->regs_dirty = true; break;
++    case REG_START:
++        if (val & 2) {
++            spinand_exec(s);
++            s->regs_dirty = false;
++        }
++        break;
++    case REG_DATA3C:
++        /* Latched; consumed at the next start (SET FEATURE / program load). */
++        s->data3c = val;
++        break;
++    default:
++        break;
++    }
++}
++
++static const MemoryRegionOps spinand_ops = {
++    .read = spinand_read,
++    .write = spinand_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 1,
++    .valid.max_access_size = 4,
++};
++
++static void spinand_reset(DeviceState *dev)
++{
++    SaturnSpinandState *s = SATURN_SPINAND(dev);
++    s->sr1 = 0x7c;  /* BP all set after power-up */
++    s->sr3 = 0x00;  /* ready */
++    s->out_len = s->out_pos = 0;
++    s->cur_page = 0;
++}
++
++static void spinand_realize(DeviceState *dev, Error **errp)
++{
++    SaturnSpinandState *s = SATURN_SPINAND(dev);
++
++    s->data = g_malloc(NAND_SIZE);
++    memset(s->data, 0xff, NAND_SIZE);
++
++    if (s->dump && s->dump[0]) {
++        GError *gerr = NULL;
++        gchar *buf = NULL;
++        gsize len = 0;
++        if (!g_file_get_contents(s->dump, &buf, &len, &gerr)) {
++            error_setg(errp, "saturn-spinand: cannot read dump '%s': %s",
++                       s->dump, gerr ? gerr->message : "?");
++            if (gerr) {
++                g_error_free(gerr);
++            }
++            return;
++        }
++        memcpy(s->data, buf, MIN(len, NAND_SIZE));
++        g_free(buf);
++    }
++
++    /*
++     * Identity scrub: blank the fbxserial partition so no serial number
++     * or MAC from a captured dump is presented to the firmware (and hence
++     * printed on the console). fbxserial is the last 1 MiB of the vendor
++     * layout (4M ssb, 1M uboot-env, 47M image0, 47M image1, 20M userdata,
++     * 1M fbxserial) -> offset 0x7700000. It is RSA-signed with a key that is
++     * not available, so a neutral-but-valid serial cannot be forged: the
++     * firmware's signature check then fails. U-Boot prints a read failure
++     * instead of a serial, and the vendor init falls back to a fixed OUI MAC
++     * in Testbed mode (GPIO6 low) and still reaches the login prompt.
++     */
++    if (s->neutral_serial) {
++        memset(s->data + 0x7700000, 0xff, 0x100000);
++    }
++}
++
++static void spinand_init(Object *obj)
++{
++    SaturnSpinandState *s = SATURN_SPINAND(obj);
++    memory_region_init_io(&s->iomem, obj, &spinand_ops, s,
++                          TYPE_SATURN_SPINAND, SPINAND_WINDOW);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++}
++
++static const Property spinand_properties[] = {
++    DEFINE_PROP_STRING("dump", SaturnSpinandState, dump),
++    DEFINE_PROP_BOOL("neutral-serial", SaturnSpinandState, neutral_serial,
++                     false),
++    /* Off by default so ordinary runs are unaffected; set it to catch a quad
++     * read issued without routing the quad pin group (PIN_MUX bit 24). */
++    DEFINE_PROP_BOOL("strict-pinmux", SaturnSpinandState, strict_pinmux,
++                     false),
++};
++
++static void spinand_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    dc->realize = spinand_realize;
++    device_class_set_legacy_reset(dc, spinand_reset);
++    device_class_set_props(dc, spinand_properties);
++    set_bit(DEVICE_CATEGORY_STORAGE, dc->categories);
++}
++
++static const TypeInfo spinand_info = {
++    .name = TYPE_SATURN_SPINAND,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(SaturnSpinandState),
++    .instance_init = spinand_init,
++    .class_init = spinand_class_init,
++};
++
++static void spinand_register_types(void)
++{
++    type_register_static(&spinand_info);
++}
++
++type_init(spinand_register_types)
+diff --git a/hw/char/cortina_uart.c b/hw/char/cortina_uart.c
+new file mode 100644
+index 0000000..d89b5fb
+--- /dev/null
++++ b/hw/char/cortina_uart.c
+@@ -0,0 +1,213 @@
++/*
++ * Cortina Access CA77xx / CA8271A UART
++ *
++ * Copyright (c) 2026 Saturn SFU Linux porting effort
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Register layout and behaviour follow the vendor kernel early console
++ * (polls UINFO.TX_EMPTY before each UTX write), the U-Boot cortina serial
++ * driver and the related-SoC U-Boot driver. Only the behaviour exercised by
++ * the boot firmware and a Linux console is modelled; baud timing is ignored.
++ */
++
++#include "qemu/osdep.h"
++#include "hw/char/cortina_uart.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
++#include "migration/vmstate.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++
++static void cortina_uart_update_irq(CortinaUartState *s)
++{
++    /*
++     * INT0 holds latched causes, cleared by writing 1. Measured on the
++     * board: the transmit cause is set when the FIFO drains, not while it
++     * is empty, so enabling it with an idle transmitter and a cleared cause
++     * raises nothing; a driver has to fill the FIFO itself to start.
++     */
++    qemu_set_irq(s->irq, (s->int0 & s->int_en0) != 0);
++}
++
++static uint64_t cortina_uart_read(void *opaque, hwaddr offset, unsigned size)
++{
++    CortinaUartState *s = opaque;
++    uint64_t r = 0;
++
++    switch (offset) {
++    case CORTINA_UART_REG_CFG:
++        r = s->cfg;
++        break;
++    case CORTINA_UART_REG_RX_SAMPLE:
++        r = s->rx_sample;
++        break;
++    case CORTINA_UART_REG_RX_DATA:
++        r = s->rx_byte;
++        s->rx_valid = false;
++        qemu_chr_fe_accept_input(&s->chr);
++        cortina_uart_update_irq(s);
++        break;
++    case CORTINA_UART_REG_INFO:
++        /* TX FIFO is always empty (instantaneous drain). On the silicon
++         * RX_FULL reflects a full multi-entry RX FIFO, not a single byte
++         * waiting (regs-verif 5.4); drivers test RX_EMPTY. This model holds
++         * one byte and applies receive backpressure, so it never reports
++         * RX_FULL; RX_EMPTY is cleared while a byte waits. */
++        r = CORTINA_UART_INFO_TX_EMPTY;
++        if (!s->rx_valid) {
++            r |= CORTINA_UART_INFO_RX_EMPTY;
++        }
++        break;
++    case CORTINA_UART_REG_INT_EN0:
++        r = s->int_en0;
++        break;
++    case CORTINA_UART_REG_INT0:
++        r = s->int0;
++        break;
++    case CORTINA_UART_REG_INT_STAT:
++        r = s->int0 & s->int_en0;
++        break;
++    default:
++        break;
++    }
++    return r;
++}
++
++static void cortina_uart_write(void *opaque, hwaddr offset, uint64_t value,
++                               unsigned size)
++{
++    CortinaUartState *s = opaque;
++    unsigned char ch;
++
++    switch (offset) {
++    case CORTINA_UART_REG_CFG:
++        s->cfg = value;
++        break;
++    case CORTINA_UART_REG_RX_SAMPLE:
++        s->rx_sample = value;
++        break;
++    case CORTINA_UART_REG_TX_DATA:
++        ch = value & 0xff;
++        qemu_chr_fe_write_all(&s->chr, &ch, 1);
++        /* The model drains at once: every byte is a drain event. */
++        s->int0 |= CORTINA_UART_INT_TX_EMPTY;
++        cortina_uart_update_irq(s);
++        break;
++    case CORTINA_UART_REG_INT_EN0:
++        s->int_en0 = value;
++        cortina_uart_update_irq(s);
++        break;
++    case CORTINA_UART_REG_INT0:
++        s->int0 &= ~(uint32_t)value;
++        cortina_uart_update_irq(s);
++        break;
++    default:
++        break;
++    }
++}
++
++static const MemoryRegionOps cortina_uart_ops = {
++    .read = cortina_uart_read,
++    .write = cortina_uart_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 1,
++    .valid.max_access_size = 4,
++};
++
++static int cortina_uart_can_receive(void *opaque)
++{
++    CortinaUartState *s = opaque;
++    return s->rx_valid ? 0 : 1;
++}
++
++static void cortina_uart_receive(void *opaque, const uint8_t *buf, int size)
++{
++    CortinaUartState *s = opaque;
++
++    if (size < 1) {
++        return;
++    }
++    s->rx_byte = buf[0];
++    s->rx_valid = true;
++    s->int0 |= CORTINA_UART_INT_RX_NON_EMPTY;
++    cortina_uart_update_irq(s);
++}
++
++static void cortina_uart_reset(DeviceState *dev)
++{
++    CortinaUartState *s = CORTINA_UART(dev);
++
++    s->cfg = 0;
++    s->rx_sample = 0;
++    s->int_en0 = 0;
++    s->int0 = 0;
++    s->rx_byte = 0;
++    s->rx_valid = false;
++    cortina_uart_update_irq(s);
++}
++
++static void cortina_uart_realize(DeviceState *dev, Error **errp)
++{
++    CortinaUartState *s = CORTINA_UART(dev);
++
++    qemu_chr_fe_set_handlers(&s->chr, cortina_uart_can_receive,
++                             cortina_uart_receive, NULL, NULL, s, NULL, true);
++}
++
++static void cortina_uart_init(Object *obj)
++{
++    CortinaUartState *s = CORTINA_UART(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->iomem, obj, &cortina_uart_ops, s,
++                          TYPE_CORTINA_UART, 0x30);
++    sysbus_init_mmio(sbd, &s->iomem);
++    sysbus_init_irq(sbd, &s->irq);
++}
++
++static const VMStateDescription vmstate_cortina_uart = {
++    .name = TYPE_CORTINA_UART,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(cfg, CortinaUartState),
++        VMSTATE_UINT32(rx_sample, CortinaUartState),
++        VMSTATE_UINT32(int_en0, CortinaUartState),
++        VMSTATE_UINT32(int0, CortinaUartState),
++        VMSTATE_UINT8(rx_byte, CortinaUartState),
++        VMSTATE_BOOL(rx_valid, CortinaUartState),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
++static const Property cortina_uart_properties[] = {
++    DEFINE_PROP_CHR("chardev", CortinaUartState, chr),
++};
++
++static void cortina_uart_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = cortina_uart_realize;
++    device_class_set_legacy_reset(dc, cortina_uart_reset);
++    dc->vmsd = &vmstate_cortina_uart;
++    device_class_set_props(dc, cortina_uart_properties);
++    set_bit(DEVICE_CATEGORY_INPUT, dc->categories);
++}
++
++static const TypeInfo cortina_uart_info = {
++    .name = TYPE_CORTINA_UART,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(CortinaUartState),
++    .instance_init = cortina_uart_init,
++    .class_init = cortina_uart_class_init,
++};
++
++static void cortina_uart_register_types(void)
++{
++    type_register_static(&cortina_uart_info);
++}
++
++type_init(cortina_uart_register_types)
+diff --git a/hw/char/meson.build b/hw/char/meson.build
+index 111bc1d..1fb86ee 100644
+--- a/hw/char/meson.build
++++ b/hw/char/meson.build
+@@ -42,3 +42,4 @@ system_ss.add(when: 'CONFIG_DW8250', if_true: files('dw8250.c'))
+ 
+ specific_ss.add(when: 'CONFIG_TERMINAL3270', if_true: files('terminal3270.c'))
+ specific_ss.add(when: 'CONFIG_PSERIES', if_true: files('spapr_vty.c'))
++system_ss.add(when: 'CONFIG_SATURN_SFU', if_true: files('cortina_uart.c'))
+diff --git a/hw/gpio/meson.build b/hw/gpio/meson.build
+index d60dc42..ca5633e 100644
+--- a/hw/gpio/meson.build
++++ b/hw/gpio/meson.build
+@@ -21,3 +21,4 @@ system_ss.add(when: 'CONFIG_SIFIVE_GPIO', if_true: files('sifive_gpio.c'))
+ system_ss.add(when: 'CONFIG_PCF8574', if_true: files('pcf8574.c'))
+ system_ss.add(when: 'CONFIG_CADENCE_GPIO', if_true: files('cadence_gpio.c'))
+ system_ss.add(when: 'CONFIG_ALLWINNER_GPIO', if_true: files('allwinner-gpio.c'))
++system_ss.add(when: 'CONFIG_SATURN_SFU', if_true: files('saturn_gpio.c'))
+diff --git a/hw/gpio/saturn_gpio.c b/hw/gpio/saturn_gpio.c
+new file mode 100644
+index 0000000..5303782
+--- /dev/null
++++ b/hw/gpio/saturn_gpio.c
+@@ -0,0 +1,298 @@
++/*
++ * Cortina Access CA8271A GPIO (four banks of 32 lines)
++ *
++ * Copyright (c) 2026 Saturn SFU Linux porting effort
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Physical base 0x12224280 (kseg1 0xb2224280). Bank n starts at base +
++ * 0x24 * n. Per bank: CFG (dir, 1=input), OUT, IN, interrupt type/polarity,
++ * IE, INT (W1C), STAT. Register layout: saturn-sfu/regs/ca8271a/per.json.
++ *
++ * Input levels of bank 0 are a "scenario" input to the machine: the vendor
++ * U-Boot and init read bit 6 (MODE_TEST, active low: 0 = Testbed, the factory
++ * test mode) and bit 7 (RESCUE_BANK0, active low) of bank 0 IN. These are
++ * exposed as the properties gpio6/gpio7 (and the full-bank in0), settable on
++ * the command line with -global saturn-gpio.gpio6=0 or at runtime from the
++ * QEMU monitor with qom-set.
++ */
++
++#include "qemu/osdep.h"
++#include "hw/core/sysbus.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "migration/vmstate.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qom/object.h"
++#include "qapi/visitor.h"
++
++#define TYPE_SATURN_GPIO "saturn-gpio"
++OBJECT_DECLARE_SIMPLE_TYPE(SaturnGpioState, SATURN_GPIO)
++
++#define SATURN_GPIO_BANKS  4
++#define SATURN_GPIO_STRIDE 0x24
++#define SATURN_GPIO_SIZE   (SATURN_GPIO_STRIDE * SATURN_GPIO_BANKS)
++
++#define GPIO_REG_CFG   0x00 /* direction, bit n: 1 = input */
++#define GPIO_REG_OUT   0x04
++#define GPIO_REG_IN    0x08
++#define GPIO_REG_LVL   0x0c
++#define GPIO_REG_EDGE  0x10
++#define GPIO_REG_BOTH  0x14
++#define GPIO_REG_IE    0x18
++#define GPIO_REG_INT   0x1c /* write-1-to-clear */
++#define GPIO_REG_STAT  0x20
++
++typedef struct {
++    uint32_t cfg;   /* direction */
++    uint32_t out;
++    uint32_t lvl;
++    uint32_t edge;
++    uint32_t both;
++    uint32_t ie;
++    uint32_t intr; /* interrupt status */
++} SaturnGpioBank;
++
++struct SaturnGpioState {
++    SysBusDevice parent_obj;
++    MemoryRegion iomem;
++    qemu_irq irq[SATURN_GPIO_BANKS];
++
++    SaturnGpioBank bank[SATURN_GPIO_BANKS];
++
++    uint32_t in0;   /* external input level, bank 0 */
++    uint8_t gpio6;  /* overrides bank 0 bit 6 (MODE_TEST) */
++    uint8_t gpio7;  /* overrides bank 0 bit 7 (RESCUE_BANK0) */
++    uint8_t mux_sense; /* GPIO_MUX bit value that means "pin is GPIO": 1 or 0 */
++};
++
++/* GPIO_MUX word of a bank, from the GLOBAL block (hw/misc/saturn_soc.c). */
++uint32_t saturn_soc_gpio_mux(unsigned bank);
++
++/*
++ * Pins the GPIO controller actually owns in a bank: those whose GPIO_MUX bit
++ * equals mux_sense. The default sense is 1 (the GPIO_MUX_0 field name gpio0en
++ * and the vendor pinctrl read it as "1 = GPIO"); the BL1 HGU code sets the bit
++ * to route UART1 instead, which is left unresolved, so the
++ * sense is selectable.
++ */
++static uint32_t saturn_gpio_owned(SaturnGpioState *s, unsigned b)
++{
++    uint32_t mux = saturn_soc_gpio_mux(b);
++
++    return s->mux_sense ? mux : ~mux;
++}
++
++/* Pins the GPIO controller both configures as output and owns through the
++ * mux: only these are actually driven onto the board. */
++static uint32_t saturn_gpio_driven_mask(SaturnGpioState *s, unsigned b)
++{
++    return ~s->bank[b].cfg & saturn_gpio_owned(s, b);
++}
++
++static uint32_t saturn_gpio_in_level(SaturnGpioState *s, unsigned b)
++{
++    uint32_t level = (b == 0) ? s->in0 : 0xffffffff;
++    uint32_t driven = saturn_gpio_driven_mask(s, b);
++
++    if (b == 0) {
++        level = (level & ~(1u << 6)) | ((s->gpio6 & 1u) << 6);
++        level = (level & ~(1u << 7)) | ((s->gpio7 & 1u) << 7);
++    }
++    /* A pin reads its driven value only where the controller both drives it
++     * (output) and owns it (muxed to GPIO); every other pin follows the
++     * external level. An output pin that is not muxed to GPIO does not reach
++     * the board: this is what makes a driver that forgets GPIO_MUX ineffective
++     */
++    level = (level & ~driven) | (s->bank[b].out & driven);
++    return level;
++}
++
++static uint64_t saturn_gpio_read(void *opaque, hwaddr addr, unsigned size)
++{
++    SaturnGpioState *s = opaque;
++    unsigned b = addr / SATURN_GPIO_STRIDE;
++    hwaddr off = addr % SATURN_GPIO_STRIDE;
++
++    if (b >= SATURN_GPIO_BANKS) {
++        return 0;
++    }
++
++    switch (off) {
++    case GPIO_REG_CFG:
++        return s->bank[b].cfg;
++    case GPIO_REG_OUT:
++        return s->bank[b].out;
++    case GPIO_REG_IN:
++        return saturn_gpio_in_level(s, b);
++    case GPIO_REG_LVL:
++        return s->bank[b].lvl;
++    case GPIO_REG_EDGE:
++        return s->bank[b].edge;
++    case GPIO_REG_BOTH:
++        return s->bank[b].both;
++    case GPIO_REG_IE:
++        return s->bank[b].ie;
++    case GPIO_REG_INT:
++    case GPIO_REG_STAT:
++        return s->bank[b].intr;
++    default:
++        return 0;
++    }
++}
++
++static void saturn_gpio_write(void *opaque, hwaddr addr, uint64_t val,
++                              unsigned size)
++{
++    SaturnGpioState *s = opaque;
++    unsigned b = addr / SATURN_GPIO_STRIDE;
++    hwaddr off = addr % SATURN_GPIO_STRIDE;
++
++    if (b >= SATURN_GPIO_BANKS) {
++        return;
++    }
++
++    switch (off) {
++    case GPIO_REG_CFG:
++        s->bank[b].cfg = val;
++        break;
++    case GPIO_REG_OUT:
++        s->bank[b].out = val;
++        break;
++    case GPIO_REG_LVL:
++        s->bank[b].lvl = val;
++        break;
++    case GPIO_REG_EDGE:
++        s->bank[b].edge = val;
++        break;
++    case GPIO_REG_BOTH:
++        s->bank[b].both = val;
++        break;
++    case GPIO_REG_IE:
++        s->bank[b].ie = val;
++        break;
++    case GPIO_REG_INT:
++        s->bank[b].intr &= ~(uint32_t)val; /* write 1 to clear */
++        break;
++    default:
++        break;
++    }
++}
++
++static const MemoryRegionOps saturn_gpio_ops = {
++    .read = saturn_gpio_read,
++    .write = saturn_gpio_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 1,
++    .valid.max_access_size = 4,
++};
++
++static void saturn_gpio_reset(DeviceState *dev)
++{
++    SaturnGpioState *s = SATURN_GPIO(dev);
++    memset(s->bank, 0, sizeof(s->bank));
++    /* All lines default to inputs after reset. */
++    for (unsigned b = 0; b < SATURN_GPIO_BANKS; b++) {
++        s->bank[b].cfg = 0xffffffff;
++    }
++}
++
++/*
++ * Readable QOM property "pinstate0": the effective level the board sees on
++ * bank 0, with the driven value only where the controller both outputs and
++ * owns the pin. Read it with qom-get from the monitor to check that a driver
++ * actually drives a line (e.g. PON power GPIO 10, SFP power GPIO 2): a pin the
++ * driver sets as output but does not mux to GPIO reads its external level
++ * here, not its intended value.
++ */
++static void saturn_gpio_get_pinstate0(Object *obj, Visitor *v,
++                                      const char *name, void *opaque,
++                                      Error **errp)
++{
++    SaturnGpioState *s = SATURN_GPIO(obj);
++    uint32_t driven = saturn_gpio_driven_mask(s, 0);
++    uint32_t level = (s->in0 & ~driven) | (s->bank[0].out & driven);
++
++    visit_type_uint32(v, name, &level, errp);
++}
++
++static void saturn_gpio_init(Object *obj)
++{
++    SaturnGpioState *s = SATURN_GPIO(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->iomem, obj, &saturn_gpio_ops, s,
++                          TYPE_SATURN_GPIO, SATURN_GPIO_SIZE);
++    sysbus_init_mmio(sbd, &s->iomem);
++    for (unsigned b = 0; b < SATURN_GPIO_BANKS; b++) {
++        sysbus_init_irq(sbd, &s->irq[b]);
++    }
++    object_property_add(obj, "pinstate0", "uint32", NULL,
++                        saturn_gpio_get_pinstate0, NULL, NULL, NULL);
++}
++
++static const VMStateDescription vmstate_saturn_gpio_bank = {
++    .name = "saturn-gpio-bank",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(cfg, SaturnGpioBank),
++        VMSTATE_UINT32(out, SaturnGpioBank),
++        VMSTATE_UINT32(lvl, SaturnGpioBank),
++        VMSTATE_UINT32(edge, SaturnGpioBank),
++        VMSTATE_UINT32(both, SaturnGpioBank),
++        VMSTATE_UINT32(ie, SaturnGpioBank),
++        VMSTATE_UINT32(intr, SaturnGpioBank),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
++static const VMStateDescription vmstate_saturn_gpio = {
++    .name = TYPE_SATURN_GPIO,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_STRUCT_ARRAY(bank, SaturnGpioState, SATURN_GPIO_BANKS, 1,
++                             vmstate_saturn_gpio_bank, SaturnGpioBank),
++        VMSTATE_UINT32(in0, SaturnGpioState),
++        VMSTATE_UINT8(gpio6, SaturnGpioState),
++        VMSTATE_UINT8(gpio7, SaturnGpioState),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
++static const Property saturn_gpio_properties[] = {
++    DEFINE_PROP_UINT32("in0", SaturnGpioState, in0, 0xffffffff),
++    DEFINE_PROP_UINT8("gpio6", SaturnGpioState, gpio6, 1),
++    DEFINE_PROP_UINT8("gpio7", SaturnGpioState, gpio7, 1),
++    /* 1 (default): a set GPIO_MUX bit routes the pin to the GPIO controller
++     * ("1 = GPIO", the field name and vendor pinctrl reading). 0: a clear bit
++     * routes it (the unresolved BL1 HGU alternative). regs-verif.md issue 4. */
++    DEFINE_PROP_UINT8("mux-sense", SaturnGpioState, mux_sense, 1),
++};
++
++static void saturn_gpio_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    device_class_set_legacy_reset(dc, saturn_gpio_reset);
++    dc->vmsd = &vmstate_saturn_gpio;
++    device_class_set_props(dc, saturn_gpio_properties);
++    set_bit(DEVICE_CATEGORY_INPUT, dc->categories);
++}
++
++static const TypeInfo saturn_gpio_info = {
++    .name = TYPE_SATURN_GPIO,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(SaturnGpioState),
++    .instance_init = saturn_gpio_init,
++    .class_init = saturn_gpio_class_init,
++};
++
++static void saturn_gpio_register_types(void)
++{
++    type_register_static(&saturn_gpio_info);
++}
++
++type_init(saturn_gpio_register_types)
+diff --git a/hw/i2c/i2c_mux_pca954x.c b/hw/i2c/i2c_mux_pca954x.c
+index 597e57d..71c3540 100644
+--- a/hw/i2c/i2c_mux_pca954x.c
++++ b/hw/i2c/i2c_mux_pca954x.c
+@@ -70,6 +70,7 @@ typedef struct Pca954xClass {
+ 
+     uint8_t nchans;
+     bool has_irq;
++    bool encoded;   /* PCA9544: channel number plus an enable bit */
+ } Pca954xClass;
+ 
+ #define TYPE_PCA954X "pca954x"
+@@ -135,6 +136,12 @@ static void pca954x_write(Pca954xState *s, uint8_t data)
+ {
+     Pca954xClass *c = PCA954X_GET_CLASS(s);
+ 
++    if (c->encoded) {
++        s->control = data & 0x7;
++        pca954x_enable_channel(s, (data & 0x4) ? 1 << (data & 0x3) : 0);
++        trace_pca954x_write_bytes(data);
++        return;
++    }
+     s->control = c->has_irq ? data & ((1 << c->nchans) - 1) : data;
+     pca954x_enable_channel(s, s->control);
+ 
+@@ -224,6 +231,13 @@ static void pca9545_class_init(ObjectClass *klass, const void *data)
+     s->has_irq = true;
+ }
+ 
++static void pca9544_class_init(ObjectClass *klass, const void *data)
++{
++    Pca954xClass *s = PCA954X_CLASS(klass);
++    s->nchans = PCA9546_CHANNEL_COUNT;
++    s->encoded = true;
++}
++
+ static void pca9546_class_init(ObjectClass *klass, const void *data)
+ {
+     Pca954xClass *s = PCA954X_CLASS(klass);
+@@ -333,6 +347,11 @@ static const TypeInfo pca954x_info[] = {
+         .parent        = TYPE_PCA954X,
+         .class_init    = pca9545_class_init,
+     },
++    {
++        .name          = "pca9544",
++        .parent        = TYPE_PCA954X,
++        .class_init    = pca9544_class_init,
++    },
+     {
+         .name          = TYPE_PCA9546,
+         .parent        = TYPE_PCA954X,
+diff --git a/hw/i2c/meson.build b/hw/i2c/meson.build
+index 88aea35..74b0074 100644
+--- a/hw/i2c/meson.build
++++ b/hw/i2c/meson.build
+@@ -20,3 +20,4 @@ i2c_ss.add(when: 'CONFIG_PCA954X', if_true: files('i2c_mux_pca954x.c'))
+ i2c_ss.add(when: 'CONFIG_PMBUS', if_true: files('pmbus_device.c'))
+ i2c_ss.add(when: 'CONFIG_BCM2835_I2C', if_true: files('bcm2835_i2c.c'))
+ system_ss.add_all(when: 'CONFIG_I2C', if_true: i2c_ss)
++system_ss.add(when: 'CONFIG_SATURN_SFU', if_true: files('saturn_i2c.c'))
+diff --git a/hw/i2c/saturn_i2c.c b/hw/i2c/saturn_i2c.c
+new file mode 100644
+index 0000000..4e4d933
+--- /dev/null
++++ b/hw/i2c/saturn_i2c.c
+@@ -0,0 +1,225 @@
++/*
++ * Cortina Access CA8271x I2C master ("ca77xx-i2c").
++ *
++ * Interrupt-driven, byte-at-a-time controller. The vendor Linux driver
++ * drives it like this:
++ *
++ *   CFG   0x00  bit0 enable, bit1 soft-reset (self-clearing), [31:16] prescaler
++ *   CTRL  0x04  write: START 0x80, STOP 0x40, READ 0x20, WRITE 0x10,
++ *               ACK_IN 0x08 (send NACK after a read, i.e. last byte);
++ *               read:  bit0 = byte-transfer done (checked by the ISR)
++ *   TXR   0x08  byte to send
++ *   RXR   0x0c  byte received
++ *   ACK   0x10  bit0 AL (arbitration lost), bit1 BUSY, bit2 ACK_OUT (the
++ *               acknowledge sampled from the slave: 1 = not acknowledged).
++ *               The vendor driver's ISR reads it and the FSM turns AL/ACK_OUT
++ *               into an error; the project driver polls ACK_OUT (bit 2).
++ *               Bit positions per saturn-sfu/regs/ca8271a/per.json.
++ *   IE0   0x14  bit0 = interrupt enable
++ *   INT0  0x18  bit0 = transfer-complete interrupt, write-1-to-clear
++ *   IE1   0x1c  / INT1 0x20 / STAT 0x24: unused by the vendor driver here
++ *
++ * Each CTRL write that carries an operation performs that step on the QEMU
++ * I2C bus, sets the DONE bit and raises INT0; the external interrupt line is
++ * asserted while (INT0 & IE0). The ISR disables IE0, W1C-acks INT0, reads the
++ * status, lets the FSM queue the next CTRL write, then re-enables IE0 (which
++ * re-asserts the line for the queued byte).
++ *
++ * Register layout reverse-engineered from the vendor kernel driver;
++ * no firmware bytes are embedded here.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/core/sysbus.h"
++#include "hw/core/irq.h"
++#include "hw/i2c/i2c.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qom/object.h"
++
++#define TYPE_SATURN_I2C "saturn-i2c"
++OBJECT_DECLARE_SIMPLE_TYPE(SaturnI2CState, SATURN_I2C)
++
++#define I2C_CFG     0x00
++#define I2C_CTRL    0x04
++#define I2C_TXR     0x08
++#define I2C_RXR     0x0c
++#define I2C_ACK     0x10
++#define I2C_IE0     0x14
++#define I2C_INT0    0x18
++#define I2C_IE1     0x1c
++#define I2C_INT1    0x20
++#define I2C_STAT    0x24
++
++#define CFG_ENABLE  (1 << 0)
++#define CFG_RESET   (1 << 1)
++
++#define CTRL_DONE   (1 << 0)
++#define CTRL_ACK_IN (1 << 3)
++#define CTRL_WRITE  (1 << 4)
++#define CTRL_READ   (1 << 5)
++#define CTRL_STOP   (1 << 6)
++#define CTRL_START  (1 << 7)
++
++#define INT0_DONE   (1 << 0)
++
++#define ACK_AL      (1 << 0)    /* arbitration lost */
++#define ACK_BUSY    (1 << 1)
++#define ACK_OUT     (1 << 2)    /* slave acknowledge: 1 = not acknowledged */
++
++struct SaturnI2CState {
++    SysBusDevice parent_obj;
++    MemoryRegion iomem;
++    I2CBus *bus;
++    qemu_irq irq;
++    uint32_t cfg, txr, rxr;
++    bool done;      /* CTRL bit0: last byte transferred */
++    bool nack;      /* ACK  bit0: slave did not acknowledge */
++    bool busy;      /* a transfer is open on the bus */
++    bool ie0;       /* interrupt enable */
++    bool int0;      /* interrupt pending */
++};
++
++static void saturn_i2c_update_irq(SaturnI2CState *s)
++{
++    qemu_set_irq(s->irq, s->int0 && s->ie0);
++}
++
++static void saturn_i2c_reset_bus(SaturnI2CState *s)
++{
++    if (s->busy) {
++        i2c_end_transfer(s->bus);
++    }
++    s->busy = s->done = s->nack = s->int0 = false;
++    saturn_i2c_update_irq(s);
++}
++
++static void saturn_i2c_do_ctrl(SaturnI2CState *s, uint32_t val)
++{
++    if (!(s->cfg & CFG_ENABLE)) {
++        return;
++    }
++    s->nack = false;
++
++    if (val & CTRL_WRITE) {
++        if (val & CTRL_START) {
++            /* TXR holds (addr << 1 | r/w); open the transfer. */
++            s->nack = i2c_start_transfer(s->bus, s->txr >> 1,
++                                         s->txr & 1) != 0;
++            s->busy = true;
++        } else {
++            s->nack = i2c_send(s->bus, s->txr) != 0;
++        }
++    } else if (val & CTRL_READ) {
++        s->rxr = i2c_recv(s->bus);
++        if (val & CTRL_ACK_IN) {
++            i2c_nack(s->bus);   /* NACK: this was the last byte */
++        }
++    }
++
++    if (val & CTRL_STOP) {
++        i2c_end_transfer(s->bus);
++        s->busy = false;
++    }
++
++    /* The byte is over: raise the completion interrupt. */
++    s->done = true;
++    s->int0 = true;
++    saturn_i2c_update_irq(s);
++}
++
++static uint64_t saturn_i2c_read(void *opaque, hwaddr off, unsigned size)
++{
++    SaturnI2CState *s = opaque;
++
++    switch (off) {
++    case I2C_CFG:
++        return s->cfg;
++    case I2C_CTRL:
++        return s->done ? CTRL_DONE : 0;
++    case I2C_RXR:
++        return s->rxr;
++    case I2C_ACK:
++        /* AL always 0 (no multi-master), BUSY while a transfer is open,
++         * ACK_OUT (bit 2) set when the slave did not acknowledge. Matches the
++         * polling project driver (reads bit 2) and the vendor ISR (bits 0|2). */
++        return (s->busy ? ACK_BUSY : 0) | (s->nack ? ACK_OUT : 0);
++    case I2C_IE0:
++        return s->ie0 ? 1 : 0;
++    case I2C_INT0:
++        return s->int0 ? INT0_DONE : 0;
++    default:
++        return 0;
++    }
++}
++
++static void saturn_i2c_write(void *opaque, hwaddr off, uint64_t val,
++                             unsigned size)
++{
++    SaturnI2CState *s = opaque;
++
++    switch (off) {
++    case I2C_CFG:
++        if (val & CFG_RESET) {
++            saturn_i2c_reset_bus(s);
++        }
++        s->cfg = val & ~(uint32_t)CFG_RESET;
++        break;
++    case I2C_TXR:
++        s->txr = val & 0xff;
++        break;
++    case I2C_CTRL:
++        if (val & (CTRL_WRITE | CTRL_READ | CTRL_STOP | CTRL_START)) {
++            saturn_i2c_do_ctrl(s, val);
++        } else if (val & CTRL_DONE) {
++            s->done = false;    /* write-1-to-clear the done bit */
++        }
++        break;
++    case I2C_IE0:
++        s->ie0 = val & 1;
++        saturn_i2c_update_irq(s);
++        break;
++    case I2C_INT0:
++        if (val & INT0_DONE) {
++            s->int0 = false;    /* write-1-to-clear */
++            saturn_i2c_update_irq(s);
++        }
++        break;
++    default:
++        break;
++    }
++}
++
++static const MemoryRegionOps saturn_i2c_ops = {
++    .read = saturn_i2c_read,
++    .write = saturn_i2c_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void saturn_i2c_init(Object *obj)
++{
++    SaturnI2CState *s = SATURN_I2C(obj);
++
++    memory_region_init_io(&s->iomem, obj, &saturn_i2c_ops, s,
++                          TYPE_SATURN_I2C, 0x28);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
++    s->bus = i2c_init_bus(DEVICE(obj), "i2c");
++}
++
++static const TypeInfo saturn_i2c_info = {
++    .name = TYPE_SATURN_I2C,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(SaturnI2CState),
++    .instance_init = saturn_i2c_init,
++};
++
++static void saturn_i2c_register_types(void)
++{
++    type_register_static(&saturn_i2c_info);
++}
++type_init(saturn_i2c_register_types)
+diff --git a/hw/mips/Kconfig b/hw/mips/Kconfig
+index b59cb2f..187cce6 100644
+--- a/hw/mips/Kconfig
++++ b/hw/mips/Kconfig
+@@ -84,5 +84,15 @@ config MIPS_BOSTON
+     select AHCI_ICH9
+     select SERIAL_MM
+ 
++config SATURN_SFU
++    bool
++    default y
++    depends on MIPS && !TARGET_BIG_ENDIAN
++    select UNIMP
++    select DEVICE_TREE
++    select I2C
++    select PCA954X
++    select AT24C
++
+ config FW_CFG_MIPS
+     bool
+diff --git a/hw/mips/meson.build b/hw/mips/meson.build
+index 390f0fd..52ddfb9 100644
+--- a/hw/mips/meson.build
++++ b/hw/mips/meson.build
+@@ -10,6 +10,7 @@ if 'CONFIG_TCG' in config_all_accel
+ mips_ss.add(when: 'CONFIG_JAZZ', if_true: files('jazz.c'))
+ mips_ss.add(when: 'CONFIG_FULOONG', if_true: files('fuloong2e.c'))
+ mips_ss.add(when: 'CONFIG_MIPS_BOSTON', if_true: files('boston.c'))
++mips_ss.add(when: 'CONFIG_SATURN_SFU', if_true: files('saturn_sfu.c'))
+ endif
+ 
+ hw_arch += {'mips': mips_ss}
+diff --git a/hw/mips/mips_int.c b/hw/mips/mips_int.c
+index 26e7dd6..c171ff6 100644
+--- a/hw/mips/mips_int.c
++++ b/hw/mips/mips_int.c
+@@ -43,13 +43,39 @@ static void cpu_mips_irq_request(void *opaque, int irq, int level)
+         env->CP0_Cause &= ~(1 << (irq + CP0Ca_IP));
+     }
+ 
+-    if (env->CP0_Cause & CP0Ca_IP_mask) {
++    if ((env->CP0_Cause & CP0Ca_IP_mask) || (env->lxc0[1] & 0x00ff0000)) {
+         cpu_interrupt(cs, CPU_INTERRUPT_HARD);
+     } else {
+         cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
+     }
+ }
+ 
++/* Lexra vectored interrupt lines IP8..15 (ECAUSE bits 16..23). */
++static void cpu_lexra_irq_request(void *opaque, int irq, int level)
++{
++    MIPSCPU *cpu = opaque;
++    CPUMIPSState *env = &cpu->env;
++    CPUState *cs = CPU(cpu);
++
++    BQL_LOCK_GUARD();
++
++    if (level) {
++        env->lxc0[1] |= 1 << (irq + 16);
++    } else {
++        env->lxc0[1] &= ~(1 << (irq + 16));
++    }
++    if ((env->CP0_Cause & CP0Ca_IP_mask) || (env->lxc0[1] & 0x00ff0000)) {
++        cpu_interrupt(cs, CPU_INTERRUPT_HARD);
++    } else {
++        cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
++    }
++}
++
++qemu_irq *cpu_lexra_irq_init(MIPSCPU *cpu)
++{
++    return qemu_allocate_irqs(cpu_lexra_irq_request, cpu, 8);
++}
++
+ void cpu_mips_irq_init_cpu(MIPSCPU *cpu)
+ {
+     CPUMIPSState *env = &cpu->env;
+diff --git a/hw/mips/saturn_sfu.c b/hw/mips/saturn_sfu.c
+new file mode 100644
+index 0000000..31e110e
+--- /dev/null
++++ b/hw/mips/saturn_sfu.c
+@@ -0,0 +1,682 @@
++/*
++ * Cortina Access CA8271A "Saturn SFU" board (F-MDONU05A ONU)
++ *
++ * Copyright (c) 2026 Saturn SFU Linux porting effort
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * A minimal machine for the Realtek Taroko (Lexra RLX5281) core of the
++ * CA8271A. Models DDR, the internal SRAM used by BL2, the Cortina UART,
++ * the GPIO banks, the GLOBAL (SoC control / clocks) block and a permissive
++ * logging fallback for the rest of the SoC register space.
++ *
++ * Address model: the Taroko core maps kseg0 (0x80000000-0x9fffffff) and
++ * kseg1 (0xa0000000-0xbfffffff) to physical 0x00000000-0x1fffffff. Devices
++ * are therefore placed at their physical addresses and reached through kseg1
++ * (e.g. UART0 kseg1 0xb2224148 -> phys 0x12224148); DDR at phys 0 is reached
++ * through kseg0 (0x80000000). See the register notes in regs/.
++ *
++ * Firmware entry: the vendor U-Boot (bl33.bin) is linked and entered at
++ * 0x84000000 (kseg0 -> phys 0x04000000). Pass it with -bios; the machine
++ * loads it into DDR and sets the reset PC to 0x84000000. BL2 (bl2.bin, base
++ * 0x98055000 -> phys 0x18055000) can be loaded into the SRAM with
++ * -device loader,file=...,addr=0x98055000 and entered likewise. See the
++ * README for the exact command lines.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/units.h"
++#include "qapi/error.h"
++#include "hw/core/boards.h"
++#include "hw/core/sysbus.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/char/cortina_uart.h"
++#include "hw/misc/unimp.h"
++#include "hw/mips/mips.h"
++#include "hw/core/cpu.h"
++#include "hw/core/loader.h"
++#include "system/system.h"
++#include "system/reset.h"
++#include "system/qtest.h"
++#include "target/mips/cpu.h"
++#include "hw/core/clock.h"
++#include "qemu/error-report.h"
++#include "qemu/module.h"
++#include "hw/core/irq.h"
++#include "system/device_tree.h"
++#include "hw/i2c/i2c.h"
++#include "hw/i2c/i2c_mux_pca954x.h"
++#include "hw/nvram/eeprom_at24c.h"
++#include "net/net.h"
++#include "elf.h"
++
++qemu_irq *cpu_lexra_irq_init(MIPSCPU *cpu);
++
++/*
++ * Interrupt aggregator: status at +0 (follows the input lines), enable mask
++ * at +4, one output. Used for system_ictl, per_ictl, qm_ictl, ne_ictl and
++ * ipc0_ictl.
++ */
++#define TYPE_SATURN_ICTL "saturn-ictl"
++OBJECT_DECLARE_SIMPLE_TYPE(SaturnIctlState, SATURN_ICTL)
++
++struct SaturnIctlState {
++    SysBusDevice parent_obj;
++    MemoryRegion iomem;
++    qemu_irq out;
++    uint32_t level, mask;
++};
++
++static void saturn_ictl_update(SaturnIctlState *s)
++{
++    qemu_set_irq(s->out, (s->level & s->mask) != 0);
++}
++
++static uint64_t saturn_ictl_read(void *opaque, hwaddr off, unsigned size)
++{
++    SaturnIctlState *s = opaque;
++
++    return off == 0 ? s->level : s->mask;
++}
++
++static void saturn_ictl_write(void *opaque, hwaddr off, uint64_t val,
++                              unsigned size)
++{
++    SaturnIctlState *s = opaque;
++
++    if (off == 4) {
++        s->mask = val;
++        saturn_ictl_update(s);
++    }
++}
++
++static const MemoryRegionOps saturn_ictl_ops = {
++    .read = saturn_ictl_read,
++    .write = saturn_ictl_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void saturn_ictl_set(void *opaque, int n, int level)
++{
++    SaturnIctlState *s = opaque;
++
++    s->level = deposit32(s->level, n, 1, !!level);
++    saturn_ictl_update(s);
++}
++
++static void saturn_ictl_init(Object *obj)
++{
++    SaturnIctlState *s = SATURN_ICTL(obj);
++
++    memory_region_init_io(&s->iomem, obj, &saturn_ictl_ops, s,
++                          TYPE_SATURN_ICTL, 8);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->out);
++    qdev_init_gpio_in(DEVICE(obj), saturn_ictl_set, 32);
++}
++
++static const TypeInfo saturn_ictl_info = {
++    .name = TYPE_SATURN_ICTL,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(SaturnIctlState),
++    .instance_init = saturn_ictl_init,
++};
++
++static void saturn_ictl_register(void)
++{
++    type_register_static(&saturn_ictl_info);
++}
++type_init(saturn_ictl_register)
++
++static DeviceState *saturn_add_ictl(hwaddr base, qemu_irq out)
++{
++    DeviceState *dev = qdev_new(TYPE_SATURN_ICTL);
++
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, base, 1);
++    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, out);
++    return dev;
++}
++
++/*
++ * Hardware semaphore block (SDK bus 0x44110000, phys 0x1c110000). The vendor
++ * ca-ne driver takes a lock: it reads the
++ * semaphore word and a non-zero read means the lock was granted. With the
++ * permissive fallback returning 0 the lock is never acquired and ca-ne spins
++ * forever (measured: read poll on bus-lo +0x04110004). There is no real
++ * contention under emulation (the PE coprocessor is not running), so granting
++ * every read (return 1) is correct. Writes (release) are ignored.
++ */
++static uint64_t saturn_hwsem_read(void *opaque, hwaddr off, unsigned size)
++{
++    return 1;
++}
++
++static void saturn_hwsem_write(void *opaque, hwaddr off, uint64_t v,
++                               unsigned size)
++{
++}
++
++static const MemoryRegionOps saturn_hwsem_ops = {
++    .read = saturn_hwsem_read,
++    .write = saturn_hwsem_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++/*
++ * PON SerDes (PSDS) block (SDK bus 0xd003a000, phys 0x1403a000). The vendor
++ * ca-ne driver brings the PON SerDes out of reset and then uses an Rx-clock
++ * status word at offset 0x214 (documented in saturn-sfu/regs/ca8271a/epon.json,
++ * block "PON SerDes (PSDS)"):
++ *   - aal_psds_out_of_reset (ca-ne 0x148134) polls it, requiring
++ *     (x & 0x9c01) == 0x9c00  (CLK_RDY_RX/TX/MPCP + SYNC set, LOS clear);
++ *   - aal_psds_reset / __xgpon_chk_psds_rx_clock want (x & 0x8c01) == 0x8c00;
++ *   - aal_psds_status_get decodes LOS (bit 0) and bits 10..15 into a byte
++ *     array, and aal_epon_init (0x154e34) only requires CLK_RDY_RX/TX/MPCP
++ *     (bits 10,11,12 = 1): its test is (status & 0xffffff00) == 0x01010100,
++ *     which masks out LOS.
++ *
++ * The register file records that with NO FIBRE connected the real board reads
++ * 0x5c01 (LOS=1, the three CLK_RDY bits set, B14 set, SYNC=0). That is exactly
++ * the mandated bench configuration (no fibre, no PON SFP), so it is the
++ * faithful default here: aal_epon_init still succeeds (clock-ready bits are
++ * set) so ca_pon_init()/ca_init() proceed and register the eth0/eth1 netdevs,
++ * while aal_psds_out_of_reset correctly fails its sync wait and logs the
++ * (non-fatal) "Failed to do psds_sync", reproducing the real no-fibre console.
++ * A locked-fibre experiment would instead report 0x9c00 (SYNC set, LOS clear);
++ * that is a one-constant change (PSDS_STATUS_NOFIBRE -> 0x9c00). The analog
++ * calibration read-backs (indirect 0x1b0/0x260, amplitude trims) have no
++ * silicon to act on and read 0 harmlessly.
++ */
++#define PSDS_STATUS_OFF      0x214
++#define PSDS_STATUS_NOFIBRE  0x5c01  /* epon.json: no-fibre reading */
++
++static uint64_t saturn_psds_read(void *opaque, hwaddr off, unsigned size)
++{
++    if (off == PSDS_STATUS_OFF) {
++        return PSDS_STATUS_NOFIBRE;
++    }
++    return 0;
++}
++
++static void saturn_psds_write(void *opaque, hwaddr off, uint64_t v,
++                              unsigned size)
++{
++}
++
++static const MemoryRegionOps saturn_psds_ops = {
++    .read = saturn_psds_read,
++    .write = saturn_psds_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++/*
++ * EPON MAC MIB indirect-access status, SDK 0xd0030600 / phys 0x14030600.
++ * __pmac_mib_init (ca-ne 0x157508) toggles a reset bit in the command word
++ * 0x...604 and then polls this status word for bit 0 (MIB-reset done) up to
++ * 0x1fff times; aal_epon_mac_mib_* read/clear the counters through the same
++ * done bit. With the permissive fallback (reads 0) the done bit never sets, so
++ * every call spins the full 8191-iteration timeout and returns -1 ("failed to
++ * invoke __pmac_mib_init"). Under emulation the MIB block has no counters to
++ * clear, so the operation is instantaneous: report bit 0 set. The command word
++ * 0x...604 and the counter data words are left to the fallback (read 0), which
++ * is correct for an all-zero MIB.
++ */
++static uint64_t saturn_eponmib_read(void *opaque, hwaddr off, unsigned size)
++{
++    return 1; /* bit 0 = access/clear done */
++}
++
++static void saturn_eponmib_write(void *opaque, hwaddr off, uint64_t v,
++                                 unsigned size)
++{
++}
++
++static const MemoryRegionOps saturn_eponmib_ops = {
++    .read = saturn_eponmib_read,
++    .write = saturn_eponmib_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++
++#define SATURN_DTB_PHYS     0x05001000
++#define SATURN_INITRD_PHYS  0x06000000
++
++/* Physical addresses (kseg1 - 0xa0000000, kseg0 - 0x80000000). */
++#define SATURN_DDR_BASE     0x00000000
++#define SATURN_SRAM_BASE    0x18000000  /* internal SRAM, BL2 runs here */
++#define SATURN_SRAM_SIZE    (1 * MiB)
++#define SATURN_OTP_BASE     0x1a000000  /* OTP window read by BL2 */
++#define SATURN_OTP_SIZE     0x1000
++#define SATURN_PER_BASE     0x12220000  /* peripheral block */
++#define SATURN_UART0_BASE   0x12224148
++#define SATURN_UART1_BASE   0x12224178
++#define SATURN_SPINAND_BASE 0x12223000
++#define SATURN_GPIO_BASE    0x12224280
++#define SATURN_GLOBAL_BASE  0x1c100000
++#define SATURN_GLOBAL_SIZE  0x10000
++#define SATURN_NE_BASE      0x14000000  /* network engine window */
++#define SATURN_NE_SIZE      0x200000
++
++/* Vendor U-Boot (BL33) link/entry address. */
++#define SATURN_UBOOT_ENTRY  0x84000000
++#define SATURN_UBOOT_PHYS   0x04000000
++#define SATURN_DDR_SIZE_WORD 0x0111100c  /* BL2 writes the DDR size (MiB) here for U-Boot */
++#define SATURN_BL2_ENTRY    0x98055000  /* BL2 link base (kseg0 -> phys 0x18055000) */
++#define SATURN_BL2_PHYS     0x18055000
++#define SATURN_BL2_SP       0x98080000  /* top of the SRAM BL1 gives to BL2 */
++#define SATURN_BL2_A0       0x9807ff00  /* scratch parameter block in SRAM */
++
++#define SATURN_CPU_HZ       666666666
++
++static struct {
++    uint64_t entry;
++    uint64_t sp;        /* initial stack pointer, when set */
++    uint64_t a0;        /* initial a0 (BL1 -> BL2 param pointer), when set */
++    uint64_t a1;
++    bool have_entry;
++    bool have_sp;
++    bool have_args;
++} saturn_boot;
++
++/* Path to a BL2 image to run in place of U-Boot (machine "bl2" option). */
++static char *saturn_bl2_file;
++
++static void saturn_cpu_reset(void *opaque)
++{
++    MIPSCPU *cpu = opaque;
++    CPUMIPSState *env = &cpu->env;
++
++    cpu_reset(CPU(cpu));
++    if (saturn_boot.have_entry) {
++        env->active_tc.PC = saturn_boot.entry;
++        /* Run from the normal (non-boot) vectors, interrupts disabled. */
++        env->CP0_Status &= ~((1 << CP0St_BEV) | (1 << CP0St_ERL));
++    }
++    if (saturn_boot.have_sp) {
++        /* BL2 is entered by BL1 with a stack already set up in SRAM and a0
++         * pointing to a parameter block; it does not set sp itself. */
++        env->active_tc.gpr[29] = saturn_boot.sp; /* sp */
++        env->active_tc.gpr[4] = saturn_boot.a0;  /* a0 */
++    }
++    if (saturn_boot.have_args) {
++        /* Kernel entry, UHI convention: a0 = -2, a1 = device tree. */
++        env->active_tc.gpr[4] = saturn_boot.a0;
++        env->active_tc.gpr[5] = saturn_boot.a1;
++        env->active_tc.gpr[6] = 0;
++        env->active_tc.gpr[7] = 0;
++    }
++}
++
++static DeviceState *saturn_add_sysbus(const char *type, hwaddr base,
++                                      Chardev *chr)
++{
++    DeviceState *dev = qdev_new(type);
++
++    if (chr) {
++        qdev_prop_set_chr(dev, "chardev", chr);
++    }
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
++    return dev;
++}
++
++static void saturn_sfu_init(MachineState *machine)
++{
++    MemoryRegion *sysmem = get_system_memory();
++    MemoryRegion *sram = g_new(MemoryRegion, 1);
++    MemoryRegion *otp = g_new(MemoryRegion, 1);
++    Clock *cpuclk;
++    MIPSCPU *cpu;
++    DeviceState *sys_ictl, *per_ictl, *ne_ictl, *qm_ictl, *dev;
++    qemu_irq *lexra;
++
++    cpuclk = clock_new(OBJECT(machine), "cpu-refclk");
++    clock_set_hz(cpuclk, SATURN_CPU_HZ);
++    cpu = mips_cpu_create_with_clock(machine->cpu_type, cpuclk, false);
++    qemu_register_reset(saturn_cpu_reset, cpu);
++
++    /* Wire the CPU interrupt lines and the CP0 Count/Compare timer, so that
++     * the firmware's early writes to CP0 Count/Compare have a backing timer. */
++    cpu_mips_irq_init_cpu(cpu);
++    cpu_mips_clock_init(cpu);
++
++    /* DDR at physical 0 (reached through kseg0 0x80000000). */
++    memory_region_add_subregion(sysmem, SATURN_DDR_BASE, machine->ram);
++
++    /* Internal SRAM where BL1 loads BL2. */
++    memory_region_init_ram(sram, NULL, "saturn.sram", SATURN_SRAM_SIZE,
++                           &error_fatal);
++    memory_region_add_subregion(sysmem, SATURN_SRAM_BASE, sram);
++
++    /* OTP window: blank by default (reads 0). A real image can be mapped
++     * over it later. */
++    memory_region_init_ram(otp, NULL, "saturn.otp", SATURN_OTP_SIZE,
++                           &error_fatal);
++    memory_region_add_subregion(sysmem, SATURN_OTP_BASE, otp);
++
++    /* BL1 mask-ROM window at phys 0x1fc00000. The BL1 image is not available
++     * (SoC mask ROM); BL2 reads version strings and a chip sub-revision byte
++     * here, so back it with zero-filled RAM to avoid a bus error. */
++    MemoryRegion *brom = g_new(MemoryRegion, 1);
++    memory_region_init_ram(brom, NULL, "saturn.brom", 0x20000, &error_fatal);
++    memory_region_add_subregion(sysmem, 0x1fc00000, brom);
++
++    /* GLOBAL (SoC control + clocks). */
++    saturn_add_sysbus("saturn-soc", SATURN_GLOBAL_BASE, NULL);
++
++    /*
++     * PON SerDes (PSDS) status word, SDK 0xd003a214 / phys 0x1403a214. Modelled
++     * (see saturn_psds_ops): reports the no-fibre reading 0x5c01, so ca-ne's
++     * EPON bring-up (aal_epon_init, clock-ready bits set) succeeds and ca_init()
++     * registers the eth0/eth1 netdevs, while aal_psds_out_of_reset logs its
++     * non-fatal sync failure as on the real no-fibre bench. Also the EPON MAC
++     * MIB status at 0x14030600 (bit 0 = access done) so __pmac_mib_init does
++     * not spin its 8191-iteration timeout.
++     */
++    {
++        MemoryRegion *psds = g_new(MemoryRegion, 1);
++        MemoryRegion *emib = g_new(MemoryRegion, 1);
++        memory_region_init_io(psds, NULL, &saturn_psds_ops, NULL,
++                              "saturn.psds", 0x300);
++        memory_region_add_subregion_overlap(sysmem, 0x1403a000, psds, 1);
++        memory_region_init_io(emib, NULL, &saturn_eponmib_ops, NULL,
++                              "saturn.epon-mib", 4);
++        memory_region_add_subregion_overlap(sysmem, 0x14030600, emib, 1);
++    }
++
++    /* Hardware semaphores, reached both at the SDK bus address the ca-ne
++     * driver ioremaps (0x44110000) and at the GLOBAL+0x10000 physical view
++     * (0x1c110000). Reads grant the lock (return 1). Size 0xc8; the IPC-PE
++     * block just above (0x...100c8) is left to the fallback. */
++    {
++        MemoryRegion *sem0 = g_new(MemoryRegion, 1);
++        MemoryRegion *sem1 = g_new(MemoryRegion, 1);
++        memory_region_init_io(sem0, NULL, &saturn_hwsem_ops, NULL,
++                              "saturn.hwsem", 0xc8);
++        memory_region_add_subregion_overlap(sysmem, 0x44110000, sem0, 1);
++        memory_region_init_io(sem1, NULL, &saturn_hwsem_ops, NULL,
++                              "saturn.hwsem-kseg1", 0xc8);
++        memory_region_add_subregion_overlap(sysmem, 0x1c110000, sem1, 1);
++    }
++
++    /* "SSB" revision area (phys 0x12040000, SDK 0x42040000): the vendor
++     * kernel ca_soc driver reads a chip-revision byte near 0x1205fffc via
++     * ioremap. Back it with zero-filled RAM so the probe does not oops.
++     * A faithful model of this register belongs to the device-model work. */
++    MemoryRegion *ssb = g_new(MemoryRegion, 1);
++    memory_region_init_ram(ssb, NULL, "saturn.ssb", 0x20000, &error_fatal);
++    memory_region_add_subregion(sysmem, 0x12040000, ssb);
++
++    /* Interrupt aggregators and the Lexra vectored lines. */
++    lexra = cpu_lexra_irq_init(cpu);
++    sys_ictl = saturn_add_ictl(SATURN_GLOBAL_BASE + 0x70, cpu->env.irq[2]);
++    per_ictl = saturn_add_ictl(SATURN_PER_BASE + 0x4004, cpu->env.irq[3]);
++    qm_ictl = saturn_add_ictl(SATURN_GLOBAL_BASE + 0x94, cpu->env.irq[4]);
++    ne_ictl = saturn_add_ictl(SATURN_GLOBAL_BASE + 0x9c, lexra[4]);
++    saturn_add_ictl(SATURN_GLOBAL_BASE + 0x7c, lexra[6]);
++    (void)ne_ictl;
++
++    /* UARTs. UART0 is the console. */
++    dev = saturn_add_sysbus(TYPE_CORTINA_UART, SATURN_UART0_BASE,
++                            serial_hd(0));
++    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
++                       qdev_get_gpio_in(sys_ictl, 4));
++    dev = saturn_add_sysbus(TYPE_CORTINA_UART, SATURN_UART1_BASE,
++                            serial_hd(1) ? serial_hd(1) : NULL);
++    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
++                       qdev_get_gpio_in(sys_ictl, 5));
++
++    /* GPIO banks. */
++    dev = saturn_add_sysbus("saturn-gpio", SATURN_GPIO_BASE, NULL);
++    for (int b = 0; b < 4; b++) {
++        sysbus_connect_irq(SYS_BUS_DEVICE(dev), b,
++                           qdev_get_gpio_in(per_ictl, 6 + b));
++    }
++
++    /* Serial NAND controller + W25N01GV. The flash image is given with
++     * -global saturn-spinand.dump=<data-only dump>. Takes priority over the
++     * PER logging fallback below by its higher memory-region priority. */
++    saturn_add_sysbus("saturn-spinand", SATURN_SPINAND_BASE, NULL);
++
++    /* Network interface block (linux-drivers): registers, XRAM, built-in PHY,
++     * MDIO; IRQ -> ne_ictl input 0 -> Lexra vector 4. NIC via -nic user. */
++    dev = qdev_new("saturn-ni");
++    qemu_configure_nic_device(dev, true, NULL);
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, SATURN_NE_BASE + 0x4000, 1);
++    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 1, SATURN_NE_BASE + 0x40000, 1);
++    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 2, SATURN_NE_BASE + 0xb000, 1);
++    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 3, SATURN_PER_BASE + 0x40d8, 1);
++    /* QM (CPU RX datapath) at 0x7000, DMA LSO (CPU TX) at 0xa000. */
++    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 4, SATURN_NE_BASE + 0x7000, 1);
++    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 5, SATURN_NE_BASE + 0xa000, 1);
++    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 6, SATURN_NE_BASE + 0x5000, 1);
++    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, qdev_get_gpio_in(ne_ictl, 0));
++    /* QM RX interrupt (CPU port 0) -> qm_ictl input 8 (IRQ Linux 31). */
++    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 1, qdev_get_gpio_in(qm_ictl, 8));
++
++    /* I2C master, PCA9544 mux at 0x70: channel 0 the PON module, channel 1
++     * the cage of the user port, channel 2 the LED controller (measured on
++     * the board: 0x59 answers on channel 2 only). */
++    dev = qdev_new("saturn-i2c");
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, SATURN_PER_BASE + 0x4120, 1);
++    /* I2C interrupt -> per_ictl input 11 (DT: i2c is per_ictl cell 0xb). */
++    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, qdev_get_gpio_in(per_ictl, 11));
++    {
++        I2CBus *i2c = I2C_BUS(qdev_get_child_bus(dev, "i2c"));
++        I2CSlave *mux = i2c_slave_create_simple(i2c, "pca9544", 0x70);
++
++        at24c_eeprom_init(pca954x_i2c_get_bus(mux, 0), 0x50, 256);
++        at24c_eeprom_init(pca954x_i2c_get_bus(mux, 0), 0x51, 256);
++        at24c_eeprom_init(pca954x_i2c_get_bus(mux, 1), 0x50, 256);
++        at24c_eeprom_init(pca954x_i2c_get_bus(mux, 1), 0x51, 256);
++    }
++
++    /*
++     * Permissive RAZ/WI logging fallback over the whole SoC register space
++     * (phys 0x10000000-0x1fffffff, reached through kseg1). The vendor kernel
++     * probes many Cortina blocks that are not modelled here (ca_soc revision,
++     * thermal, efuse, network engine, ...); without this their reads raise a
++     * data bus error and the driver probe oopses. With it, unmodelled reads
++     * return 0 (logged under -d unimp) and the boot proceeds to the console.
++     * This is a documented workaround, NOT a faithful model: drivers that need
++     * real register behaviour (notably the network engine for eth0) will not
++     * function. Faithful device models are tracked by linux-drivers. Its
++     * priority is -1000; DDR, SRAM, OTP, BL1 ROM, SSB and all the modelled
++     * devices above sit at higher priority and override it where they overlap.
++     */
++    create_unimplemented_device("saturn.soc", 0x10000000, 0x10000000);
++    /* The vendor kernel also ioremaps SoC "bus" addresses (SDK view, e.g.
++     * 0x4205fffc for the chip revision, 0x44110000 semaphores, 0xd0000000
++     * network engine, 0xf4500000 XRAM). Cover those ranges too. */
++    create_unimplemented_device("saturn.bus-lo", 0x40000000, 0x40000000);
++    create_unimplemented_device("saturn.bus-hi", 0xc0000000, 0x40000000);
++
++    /*
++     * BL2 mode: -machine saturn-sfu,bl2=<bl2.bin> loads BL2 into the SRAM.
++     *
++     * The real BL1 runs BL2 from 0x98055000, but that path trains the DDR PHY
++     * (a feedback loop that cannot be stubbed, and which depends on the
++     * unavailable BL1 mask ROM for its sub-revision path). As a documented
++     * workaround, BL2 is entered past memory init through a small trampoline in
++     * SRAM that reproduces the boot ROM's call sequence:
++     * set sp, then call io-setup, boot-select (partition-table parse) and
++     * bl2_main in turn. This reaches the partition-table parser and the
++     * authentication with the real NAND and OTP models, so the boot scenarios
++     * (partition-table overflow -> UART monitor, OTP checks) can be replayed.
++     * It bypasses DDR training entirely; it is NOT
++     * a faithful BL2 boot and says nothing about the DDR init itself.
++     *
++     * Function addresses are constants of this bl2.bin (SHA-256 364d6cb6...):
++     *   io-setup 0x9805567c, boot-select 0x98056068, bl2_main 0x980684f8.
++     */
++    if (saturn_bl2_file) {
++        uint32_t *tr;
++        ssize_t sz = load_image_targphys(saturn_bl2_file, SATURN_BL2_PHYS,
++                                         SATURN_SRAM_SIZE -
++                                         (SATURN_BL2_PHYS - SATURN_SRAM_BASE),
++                                         &error_fatal);
++        if (sz < 0) {
++            error_report("saturn-sfu: could not load bl2 '%s'",
++                         saturn_bl2_file);
++            exit(1);
++        }
++        /*
++         * BL2's early init (which we skip along with DDR) runs otp_init, which
++         * leaves an OTP-driver descriptor in SRAM and a pointer to it. Recreate
++         * that generic state (geometry only, no firmware secret) so the code
++         * after io-setup does not dereference a null OTP-info pointer. The OTP
++         * shadow at 0x9807fc00 stays zero (blank OTP), i.e. the "OTP undeployed"
++         * case. Values are geometry only, no firmware secret.
++         */
++        {
++            uint8_t *s = (uint8_t *)memory_region_get_ram_ptr(sram);
++            static const uint32_t otps[10] = {
++                1, 0xba000000, 0x1f00, 0x9807fc00, 0x538,
++                20000, 20000, 1, 0, 1
++            };
++            for (int i = 0; i < 10; i++) {
++                stl_le_p(s + 0x74b4c + 4 * i, otps[i]); /* OTP descriptor */
++            }
++            stl_le_p(s + 0x74c14, 0x98074b4c);          /* pointer to it */
++            /*
++             * The delay routine (0x9806b3c0) spins on CP0 Count and divides the
++             * elapsed count by a "ticks per microsecond" global at 0x98074b74;
++             * that global is computed by the clock init we skip with DDR
++             * training, so it is zero and the first delay divides by zero
++             * (break 7). CP0 Count itself is a real modelled timer here
++             * (cpu_mips_clock_init, 666 MHz); recreate only the constant the
++             * skipped init would have left, so the delay loop runs against the
++             * real counter instead of being neutralised. Count runs at the CPU
++             * clock, so the constant is CPU_HZ / 1e6.
++             */
++            stl_le_p(s + 0x74b74, SATURN_CPU_HZ / 1000000);
++        }
++#define JAL(a) (0x0c000000u | (((a) >> 2) & 0x03ffffffu))
++        /* Trampoline at phys 0x1807f000 (kseg0 0x9807f000), in the SRAM. */
++        tr = (uint32_t *)((uint8_t *)memory_region_get_ram_ptr(sram) + 0x7f000);
++        tr[0] = cpu_to_le32(0x3c1d9807);     /* lui  sp, 0x9807            */
++        tr[1] = cpu_to_le32(0x37bd2200);     /* ori  sp, sp, 0x2200        */
++        tr[2] = cpu_to_le32(JAL(0x9805567c));/* jal  io-setup              */
++        tr[3] = 0;                           /* nop                        */
++        tr[4] = cpu_to_le32(JAL(0x98056068));/* jal  boot-select (GPT)     */
++        tr[5] = 0;                           /* nop                        */
++        tr[6] = cpu_to_le32(JAL(0x980684f8));/* jal  bl2_main              */
++        tr[7] = 0;                           /* nop                        */
++        tr[8] = cpu_to_le32(0x1000ffff);     /* 1: b 1b                    */
++        tr[9] = 0;                           /* nop                        */
++#undef JAL
++        saturn_boot.entry = 0x9807f000;
++        saturn_boot.have_entry = true;
++    }
++
++    /*
++     * -kernel <vmlinux> [-dtb <dtb>] [-initrd <cpio>] [-append <cmdline>]:
++     * load an ELF kernel and enter it with the UHI convention, as the
++     * bootloader does.
++     */
++    if (machine->kernel_filename) {
++        uint64_t entry = 0;
++
++        if (load_elf(machine->kernel_filename, NULL, cpu_mips_kseg0_to_phys,
++                     NULL, &entry, NULL, NULL, NULL, ELFDATA2LSB, EM_MIPS,
++                     1, 0) < 0) {
++            error_report("saturn-sfu: could not load kernel '%s'",
++                         machine->kernel_filename);
++            exit(1);
++        }
++        saturn_boot.entry = (int32_t)entry;
++        saturn_boot.have_entry = true;
++        if (machine->dtb) {
++            int size = 0;
++            void *fdt = load_device_tree(machine->dtb, &size);
++
++            if (!fdt) {
++                error_report("saturn-sfu: could not load dtb '%s'",
++                             machine->dtb);
++                exit(1);
++            }
++            if (machine->initrd_filename) {
++                ssize_t isz = load_image_targphys(machine->initrd_filename,
++                                                  SATURN_INITRD_PHYS,
++                                                  64 * MiB, &error_fatal);
++                qemu_fdt_setprop_cell(fdt, "/chosen", "linux,initrd-start",
++                                      0x80000000 + SATURN_INITRD_PHYS);
++                qemu_fdt_setprop_cell(fdt, "/chosen", "linux,initrd-end",
++                                      0x80000000 + SATURN_INITRD_PHYS + isz);
++            }
++            if (machine->kernel_cmdline && machine->kernel_cmdline[0]) {
++                qemu_fdt_setprop_string(fdt, "/chosen", "bootargs",
++                                        machine->kernel_cmdline);
++            }
++            rom_add_blob_fixed("dtb", fdt, size,
++                               SATURN_DTB_PHYS);
++            saturn_boot.a0 = (int32_t)-2;
++            saturn_boot.a1 = (int32_t)(0x80000000 + SATURN_DTB_PHYS);
++            saturn_boot.have_args = true;
++        }
++    }
++
++    /* Firmware. -bios <bl33.bin> is loaded as the vendor U-Boot. */
++    if (machine->firmware) {
++        ssize_t sz = load_image_targphys(machine->firmware,
++                                         SATURN_UBOOT_PHYS,
++                                         machine->ram_size - SATURN_UBOOT_PHYS,
++                                         &error_fatal);
++        if (sz < 0) {
++            error_report("saturn-sfu: could not load firmware '%s'",
++                         machine->firmware);
++            exit(1);
++        }
++        saturn_boot.entry = SATURN_UBOOT_ENTRY;
++        saturn_boot.have_entry = true;
++
++        /*
++         * BL2 normally trains the DDR and hands its size (in MiB) to U-Boot
++         * in a word in low DDR; the vendor dram_init reads *(0x0111100c) and
++         * returns that value << 20. When U-Boot is booted here without BL2,
++         * seed that word so dram_init reports the full RAM size instead of
++         * "DRAM: *** failed ***" (dram_init only re-reads the size).
++         */
++        stl_le_p((uint8_t *)memory_region_get_ram_ptr(machine->ram) +
++                 SATURN_DDR_SIZE_WORD, machine->ram_size >> 20);
++    }
++}
++
++static char *saturn_get_bl2(Object *obj, Error **errp)
++{
++    return g_strdup(saturn_bl2_file);
++}
++
++static void saturn_set_bl2(Object *obj, const char *value, Error **errp)
++{
++    g_free(saturn_bl2_file);
++    saturn_bl2_file = g_strdup(value);
++}
++
++static void saturn_sfu_machine_init(MachineClass *mc)
++{
++    mc->desc = "Cortina Access CA8271A Saturn SFU (F-MDONU05A)";
++    mc->init = saturn_sfu_init;
++    mc->default_cpu_type = MIPS_CPU_TYPE_NAME("rlx5281");
++    mc->default_ram_id = "saturn.ddr";
++    mc->default_ram_size = 256 * MiB;
++    mc->block_default_type = IF_NONE;
++
++    object_class_property_add_str(OBJECT_CLASS(mc), "bl2",
++                                  saturn_get_bl2, saturn_set_bl2);
++    object_class_property_set_description(OBJECT_CLASS(mc), "bl2",
++        "Run this BL2 image in SRAM (entered like BL1 does) instead of -bios");
++}
++
++DEFINE_MACHINE("saturn-sfu", saturn_sfu_machine_init)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 7a071af..7d6626a 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -182,3 +182,4 @@ system_ss.add(when: 'CONFIG_AXIADO_CLK', if_true: files('axiado_clk.c'))
+ 
+ # Qualcomm Hexagon DSP subsystems
+ system_ss.add(when: 'CONFIG_QCOM_QDSP6SS_CLK', if_true: files('qcom-qdsp6ss-clk.c'))
++system_ss.add(when: 'CONFIG_SATURN_SFU', if_true: files('saturn_soc.c'))
+diff --git a/hw/misc/saturn_soc.c b/hw/misc/saturn_soc.c
+new file mode 100644
+index 0000000..1b234f4
+--- /dev/null
++++ b/hw/misc/saturn_soc.c
+@@ -0,0 +1,312 @@
++/*
++ * Cortina Access CA8271A GLOBAL block: SoC control and clocks
++ *
++ * Copyright (c) 2026 Saturn SFU Linux porting effort
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Models the GLOBAL register window at physical 0x1c100000 (kseg1
++ * 0xbc100000). Only the registers the boot firmware and the vendor kernel
++ * actually read for identification, straps, clocks and the boot-time BIST
++ * gate are given meaningful values; every other offset is backed by a plain
++ * store and any access to an offset with no modelled behaviour is logged
++ * (GUEST_ERROR) so that unmodelled firmware accesses are visible rather than
++ * silent. Writes never fault and unknown reads return the backing store,
++ * following the permissive "do not fault on unmapped probing" policy.
++ *
++ * Register offsets and values: saturn-sfu/regs/ca8271a/global.json.
++ */
++
++#include "qemu/osdep.h"
++#include "hw/core/sysbus.h"
++#include "hw/core/cpu.h"
++#include "hw/core/qdev-properties.h"
++#include "migration/vmstate.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qom/object.h"
++
++#define TYPE_SATURN_SOC "saturn-soc"
++OBJECT_DECLARE_SIMPLE_TYPE(SaturnSocState, SATURN_SOC)
++
++#define SATURN_SOC_WINDOW   0x10000
++
++/* Offsets inside the GLOBAL window (relative to 0x1c100000). */
++#define SOC_JTAG_ID     0x0000
++#define SOC_BIST_RESULT 0x0040
++#define SOC_STRAP       0x0034
++#define SOC_ONESHOT     0x00fc  /* "one-shot" / OSB boot register (0xbc1000fc) */
++#define SOC_CLOCK_CPLL  0x9008
++#define SOC_CLOCK_CDIV0 0x9010
++#define SOC_CLOCK_CDIV1 0x9014
++#define SOC_CLOCK_CPUPLL 0x9028
++
++/* Pin multiplexing and GPIO routing (logged with the guest PC so that the
++ * writes the stock firmware makes are visible). */
++#define SOC_PIN_MUX     0x0050  /* bit 24 = sflash4_enable (quad I/O) */
++#define SOC_IO_DRIVE    0x0054
++#define SOC_GPIO_MUX_0  0x0058  /* bit n gives pin n of bank 0 to the GPIO ctrl */
++#define SOC_GPIO_MUX_1  0x005c
++#define SOC_GPIO_MUX_2  0x0060
++#define SOC_GPIO_MUX_3  0x0064
++#define SOC_PIN_MUX_SFLASH4 (1u << 24)
++
++struct SaturnSocState {
++    SysBusDevice parent_obj;
++    MemoryRegion iomem;
++
++    uint32_t strap;     /* GLOBAL_STRAP, 0x8888 on the reference board */
++    uint32_t jtag_id;   /* JTAG_ID, 0x1a17c8f3 measured on the reference board */
++    uint32_t bist;      /* GLOBAL_BIST_RESULT; 0x1ff = all blocks passed */
++    uint32_t osb;       /* initial 0xbc1000fc value (one-shot/OSB), default 0 */
++
++    uint32_t store[SATURN_SOC_WINDOW / 4];
++};
++
++/*
++ * Single instance of the GLOBAL block. The GPIO and serial-flash models need
++ * to read the pin-mux / GPIO-mux routing bits, which live here; they query
++ * through the small accessors below rather than through a device link, to
++ * keep the change confined to these two call sites.
++ */
++static SaturnSocState *saturn_soc_singleton;
++
++/* Published reset values applied to the backing store (saturn-sfu/regs and the
++ * vendor header): registers the firmware or BL2 reads back without writing
++ * first must show their silicon reset value, not zero. The model does not act
++ * on block-reset bits, so BLOCK_RESET is cosmetic here; SECURITY_OVERRIDE is
++ * load-bearing (BL2 enters its monitor when it reads != 0x00f80000). */
++static const struct { uint32_t off, val; } saturn_soc_reset_defaults[] = {
++    { 0x0004, 0x00030000 }, /* EPON_CNTL */
++    { 0x0014, 0x00ff00ff }, /* OPT_MODULE_LAO_CNTL */
++    { 0x0028, 0x4f29003f }, /* BLOCK_RESET (not honoured: cosmetic read-back) */
++    { 0x004c, 0x00000001 }, /* PHY_CONTROL: cfg_xfi0_10g */
++    { SOC_PIN_MUX,  0x02000004 },
++    { SOC_IO_DRIVE, 0x00330000 },
++    { 0x00f4, 0x00000002 }, /* JTAG_TAP_CONTROL: enable_taroko_0 */
++    { 0x0158, 0x00f80000 }, /* SECURITY_OVERRIDE */
++    { 0x9004, 0x00000001 }, /* CLKGEN_PSDS_INIT_CNTL */
++};
++
++/* Cross-module accessors (consumed by hw/gpio/saturn_gpio.c and
++ * hw/block/saturn_spinand.c). */
++uint32_t saturn_soc_gpio_mux(unsigned bank);
++bool saturn_soc_sflash_quad_enabled(void);
++
++static uint32_t soc_guest_pc(void)
++{
++    CPUClass *cc;
++
++    if (!current_cpu) {
++        return 0;
++    }
++    cc = CPU_GET_CLASS(current_cpu);
++    return cc->get_pc ? (uint32_t)cc->get_pc(current_cpu) : 0;
++}
++
++/* Accessor for the GPIO model: GPIO_MUX word of a bank (0..3). */
++uint32_t saturn_soc_gpio_mux(unsigned bank)
++{
++    if (!saturn_soc_singleton || bank > 3) {
++        return 0;
++    }
++    return saturn_soc_singleton->store[(SOC_GPIO_MUX_0 + 4 * bank) / 4];
++}
++
++/* Accessor for the serial-flash model: is the quad-I/O pin group routed? */
++bool saturn_soc_sflash_quad_enabled(void)
++{
++    if (!saturn_soc_singleton) {
++        return true; /* no GLOBAL block mapped: do not get in the way */
++    }
++    return (saturn_soc_singleton->store[SOC_PIN_MUX / 4]
++            & SOC_PIN_MUX_SFLASH4) != 0;
++}
++
++static uint64_t saturn_soc_read(void *opaque, hwaddr off, unsigned size)
++{
++    SaturnSocState *s = opaque;
++
++    switch (off) {
++    case SOC_JTAG_ID:
++        return s->jtag_id;
++    case SOC_STRAP:
++        return s->strap;
++    case SOC_BIST_RESULT:
++        return s->bist;
++    case SOC_CLOCK_CPLL:
++        /* PLL_MODE | (PLL_MULT=77): F = (77 + 3) * 25 MHz = 2000 MHz. */
++        return (1u << 12) | 77;
++    case SOC_CLOCK_CPUPLL:
++        /* CPU_PLL_EN clear: CPU clock taken from STRAP.CPU_CLK_SEL alone. */
++        return 0;
++    case 0x870c:
++        /* DDR controller status polled by BL2 during DDR training; bit 0 =
++         * training/calibration complete. Report done so BL2 proceeds. */
++        return 1;
++    case 0x8220:
++        /* DDR PHY ZQ-calibration / PAD_ZCTRL status: BL2 waits for bit 31
++         * (bgez loop) and decodes TTCN/TTFN from the low bits; report "done"
++         * (bit 31) with zero calibration codes so it is not read as an error
++         * pattern. */
++        return 0x80000000;
++    case 0x190:
++        /* eFuse controller (DT efuse@bc100190, reg 0x14, the in-kernel
++         * cortina-efuse nvmem provider). Read protocol reconstructed from the
++         * vendor kernel:
++         *   writel(0x1000 | group, base+0x00);   // 0x190: strobe + group
++         *   for (i=100; i; i--) {                 // bounded poll
++         *       if (readl(base+0x04) & 1) break;  // 0x194 bit 0 = DONE
++         *       udelay-ish();                     // NEVER RETURNS under emu
++         *   }
++         *   data = readl(base+0x08);              // 0x198 = fuse data
++         *   writel(0, base+0x00);
++         * The delay routine does not return under emulation, so if
++         * DONE is not set on the very first read the whole probe hangs (only
++         * one 0x194 read ever appears in the trace). ca-ne's PHY calibration
++         * load is the first caller (reads the "param" cell, eFuse group 3). There is
++         * no fuse array here, so report DONE on the first poll and blank data:
++         *   0x190 (command) reads back 0;
++         *   0x194 (status)  reads bit 0 = 1 (operation complete);
++         *   0x198..0x1a0 (data) read 0 -> blank fuses.
++         * phy_cal_load then sees gphy_cal_cmplt=0 and skips PHY calibration
++         * gracefully instead of hanging. */
++        return 0;
++    case 0x194:
++        return 1;   /* bit 0 = read done */
++    case 0x198:
++    case 0x19c:
++    case 0x1a0:
++        return 0;   /* blank fuse data */
++    case SOC_PIN_MUX:
++    case SOC_IO_DRIVE:
++    case SOC_GPIO_MUX_0:
++    case SOC_GPIO_MUX_1:
++    case SOC_GPIO_MUX_2:
++    case SOC_GPIO_MUX_3:
++        qemu_log_mask(LOG_UNIMP,
++                      "saturn-soc: MUX read  off=0x%05" HWADDR_PRIx
++                      " -> 0x%08x (pc=0x%08x)\n",
++                      off, s->store[off / 4], soc_guest_pc());
++        return s->store[off / 4];
++    default:
++        /* Resets, pinctrl, clock dividers and the many unknown registers:
++         * backed by a plain store. Log the first class of these so that
++         * unmodelled firmware behaviour is visible. */
++        if (off >= SATURN_SOC_WINDOW) {
++            return 0;
++        }
++        qemu_log_mask(LOG_UNIMP,
++                      "saturn-soc: unmodelled read  off=0x%05" HWADDR_PRIx
++                      " size=%u -> 0x%08x\n",
++                      off, size, s->store[off / 4]);
++        return s->store[off / 4];
++    }
++}
++
++static void saturn_soc_write(void *opaque, hwaddr off, uint64_t val,
++                             unsigned size)
++{
++    SaturnSocState *s = opaque;
++
++    switch (off) {
++    case SOC_JTAG_ID:
++    case SOC_STRAP:
++    case SOC_BIST_RESULT:
++        /* Read-only identification/strap/BIST: writes ignored. */
++        return;
++    case SOC_PIN_MUX:
++    case SOC_IO_DRIVE:
++    case SOC_GPIO_MUX_0:
++    case SOC_GPIO_MUX_1:
++    case SOC_GPIO_MUX_2:
++    case SOC_GPIO_MUX_3:
++        qemu_log_mask(LOG_UNIMP,
++                      "saturn-soc: MUX write off=0x%05" HWADDR_PRIx
++                      " val=0x%08" PRIx64 " (pc=0x%08x)\n",
++                      off, val, soc_guest_pc());
++        s->store[off / 4] = val;
++        return;
++    default:
++        if (off >= SATURN_SOC_WINDOW) {
++            return;
++        }
++        qemu_log_mask(LOG_UNIMP,
++                      "saturn-soc: unmodelled write off=0x%05" HWADDR_PRIx
++                      " size=%u val=0x%08" PRIx64 "\n",
++                      off, size, val);
++        s->store[off / 4] = val;
++        return;
++    }
++}
++
++static const MemoryRegionOps saturn_soc_ops = {
++    .read = saturn_soc_read,
++    .write = saturn_soc_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 1,
++    .valid.max_access_size = 4,
++};
++
++static void saturn_soc_reset(DeviceState *dev)
++{
++    SaturnSocState *s = SATURN_SOC(dev);
++    memset(s->store, 0, sizeof(s->store));
++    s->store[SOC_ONESHOT / 4] = s->osb;
++    for (size_t i = 0; i < ARRAY_SIZE(saturn_soc_reset_defaults); i++) {
++        s->store[saturn_soc_reset_defaults[i].off / 4] =
++            saturn_soc_reset_defaults[i].val;
++    }
++}
++
++static void saturn_soc_init(Object *obj)
++{
++    SaturnSocState *s = SATURN_SOC(obj);
++
++    memory_region_init_io(&s->iomem, obj, &saturn_soc_ops, s,
++                          TYPE_SATURN_SOC, SATURN_SOC_WINDOW);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++    saturn_soc_singleton = s;
++}
++
++static const VMStateDescription vmstate_saturn_soc = {
++    .name = TYPE_SATURN_SOC,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(store, SaturnSocState, SATURN_SOC_WINDOW / 4),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
++static const Property saturn_soc_properties[] = {
++    DEFINE_PROP_UINT32("strap", SaturnSocState, strap, 0x8888),
++    DEFINE_PROP_UINT32("jtag-id", SaturnSocState, jtag_id, 0x1a17c8f3),
++    DEFINE_PROP_UINT32("bist", SaturnSocState, bist, 0x1ff),
++    DEFINE_PROP_UINT32("osb", SaturnSocState, osb, 0),
++};
++
++static void saturn_soc_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    device_class_set_legacy_reset(dc, saturn_soc_reset);
++    dc->vmsd = &vmstate_saturn_soc;
++    device_class_set_props(dc, saturn_soc_properties);
++    set_bit(DEVICE_CATEGORY_MISC, dc->categories);
++}
++
++static const TypeInfo saturn_soc_info = {
++    .name = TYPE_SATURN_SOC,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(SaturnSocState),
++    .instance_init = saturn_soc_init,
++    .class_init = saturn_soc_class_init,
++};
++
++static void saturn_soc_register_types(void)
++{
++    type_register_static(&saturn_soc_info);
++}
++
++type_init(saturn_soc_register_types)
+diff --git a/hw/net/meson.build b/hw/net/meson.build
+index ef85b85..aa0d8ac 100644
+--- a/hw/net/meson.build
++++ b/hw/net/meson.build
+@@ -73,3 +73,4 @@ endif
+ system_ss.add(when: 'CONFIG_RASPI', if_true: files('bcm2838_genet.c'))
+ 
+ subdir('can')
++system_ss.add(when: 'CONFIG_SATURN_SFU', if_true: files('saturn_ni.c'))
+diff --git a/hw/net/saturn_ni.c b/hw/net/saturn_ni.c
+new file mode 100644
+index 0000000..3f1e418
+--- /dev/null
++++ b/hw/net/saturn_ni.c
+@@ -0,0 +1,896 @@
++/*
++ * Cortina Access CA8271x network interface block, CPU packet memory path.
++ *
++ * Models what a driver of the management path needs: the reset/init-done
++ * handshake, the per-port MAC enables of gigabit port 3, the XRAM rings with
++ * their four pointers, the interrupt status/enable pair, the memory-mapped
++ * window of the built-in gigabit PHY and a stub of the MDIO master.
++ *
++ * XRAM: 8 KiB, units of eight bytes. A frame is a header unit (word 1: next
++ * unit 9:0, valid bytes 13:10, ownership 31), a unit holding the receive
++ * status word or the transmit CPU tag, then the frame with its FCS.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/core/sysbus.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "net/net.h"
++#include "net/eth.h"
++#include "qemu/log.h"
++#include "qemu/error-report.h"
++#include "qemu/module.h"
++#include "system/address-spaces.h"
++#include "qom/object.h"
++
++#define TYPE_SATURN_NI "saturn-ni"
++OBJECT_DECLARE_SIMPLE_TYPE(SaturnNiState, SATURN_NI)
++
++#define NI_SIZE         0xb00
++#define XRAM_SIZE       0x2000
++#define PHY_SIZE        0x280
++#define MDIO_SIZE       0x48
++
++#define NI_INIT_DONE    0x004
++#define NI_INT_STAT     0x35c
++#define NI_INT_EN       0x360
++#define NI_INT_RX       (1u << 29)
++#define NI_INT_TX       (1u << 30)
++#define NI_PT3          0x580
++#define PT_STATIC       0x00
++#define PT_RXMAC        0x08
++#define PT_TXMAC        0x14
++#define NI_MAC0         0x010
++#define NI_MAC1         0x014
++#define NI_MCE_ACCESS   0xac4   /* multicast-entry indirect access (bit 31 go) */
++#define XRAM_ADRCFG_RX  0xa80
++#define XRAM_ADRCFG_TX  0xa84
++#define XRAM_CFG        0xa88
++#define XRAM_RX_RD      0xa8c
++#define XRAM_RX_WR      0xa90
++#define XRAM_TX_WR      0xaa4
++#define XRAM_TX_RD      0xaa8
++
++#define GLOBAL_GPHY_RST 0x1c100068
++
++/*
++ * QM (L3QM) and DMA LSO, the CPU datapath of the vendor Linux ca-ne driver
++ * (re-ne.md part B, saturn-sfu/regs/ca8271a/ne.json). Modelled as a direct CPU
++ * port 0 path: on receive an empty buffer is popped from an EQ pool, the frame
++ * is written to guest DDR behind an 8-byte big-endian "header A", a 4-byte
++ * descriptor is pushed into the CPU-EPP FIFO of (port 0, VoQ 0) and the QM
++ * interrupt (qm_ictl bit 8) is raised; on transmit the driver's ring write
++ * pointer is read, the header block + segment descriptors are assembled and the
++ * frame is sent. The switch engine (L2FE/L2TM) is NOT modelled: frames are
++ * injected straight to/from CPU port 0, which is enough for eth0 traffic.
++ */
++#define QM_BASE_OFF     0x7000          /* NE window offset of the QM block */
++#define QM_SIZE         0x1300          /* 0x7000..0x82ff */
++#define PCS_SIZE        0x1000          /* 0x5000..0x5fff: PCS of XFI0, XFI1 */
++#define PCS_LINKSPDCTL  0x05c           /* bit 31: reset of the 1G PCS */
++#define DMA_SIZE        0x1000          /* 0xa000..0xafff */
++#define QM_R(off)       ((off) / 4)     /* index into qm[] by NE-relative off */
++
++#define EQ_CPU_CAP      768             /* buffers per CPU pool (EQ0, EQ1) */
++
++struct SaturnNiState {
++    SysBusDevice parent_obj;
++    MemoryRegion iomem, xram_mr, phy_mr, mdio_mr, qm_mr, dma_mr, pcs_mr;
++    uint32_t pcs[PCS_SIZE / 4];
++    NICState *nic;
++    NICConf conf;
++    qemu_irq irq;
++    qemu_irq qm_irq;            /* QM RX -> qm_ictl input 8 (CPU port 0) */
++    uint32_t regs[NI_SIZE / 4];
++    uint32_t int_latched;
++    uint32_t rx_wr, tx_rd;
++    uint16_t phy[32];
++    uint32_t mdio[MDIO_SIZE / 4];
++    uint64_t tx_frames, rx_frames;
++
++    /* QM / DMA LSO datapath. */
++    uint32_t qm[QM_SIZE / 4];
++    uint32_t dma[DMA_SIZE / 4];
++    uint32_t eq_paddr[2][EQ_CPU_CAP];   /* pushed empty buffers, EQ0/EQ1 */
++    unsigned eq_head[2], eq_count[2];
++    uint32_t fifo_wr[64];               /* per (port,VoQ) write ptr (bytes) */
++    uint32_t tx_ring_base[2][8];        /* DMA LSO ring base per (VP,TXQ) */
++    bool qm_rx_on;                      /* qm_irq currently asserted */
++};
++
++static uint32_t *ni_reg(SaturnNiState *s, hwaddr off)
++{
++    return &s->regs[off / 4];
++}
++
++static uint32_t *xram_word(SaturnNiState *s, unsigned word)
++{
++    uint32_t *p = memory_region_get_ram_ptr(&s->xram_mr);
++
++    return &p[word & (XRAM_SIZE / 4 - 1)];
++}
++
++static unsigned ring_next(unsigned word, unsigned base, unsigned top)
++{
++    return word == 2 * top + 1 ? 2 * base : word + 1;
++}
++
++static uint32_t ni_int_status(SaturnNiState *s)
++{
++    uint32_t st = s->int_latched;
++
++    if ((*ni_reg(s, XRAM_RX_RD) & 0x3ff) != s->rx_wr) {
++        st |= NI_INT_RX;
++    }
++    return st;
++}
++
++static void ni_update_irq(SaturnNiState *s)
++{
++    qemu_set_irq(s->irq, (ni_int_status(s) & *ni_reg(s, NI_INT_EN)) != 0);
++}
++
++static void ni_tx(SaturnNiState *s)
++{
++    unsigned base = *ni_reg(s, XRAM_ADRCFG_TX) & 0x3ff;
++    unsigned top = (*ni_reg(s, XRAM_ADRCFG_TX) >> 16) & 0x3ff;
++    unsigned wr = *ni_reg(s, XRAM_TX_WR) & 0x3ff;
++    uint8_t buf[2048 + 16];
++
++    if (*ni_reg(s, XRAM_CFG) & (1 << 9)) {
++        return;
++    }
++    while (s->tx_rd != wr) {
++        uint32_t hdr = le32_to_cpu(*xram_word(s, 2 * s->tx_rd + 1));
++        unsigned next = hdr & 0x3ff;
++        unsigned units = (next + (top - base + 1) - s->tx_rd) % (top - base + 1);
++        unsigned valid = (hdr >> 10) & 0xf;
++        unsigned len, word, i;
++
++        if (!(hdr & 0x80000000) || units < 3 || next < base || next > top) {
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "saturn-ni: bad tx header %08x at unit %x\n",
++                          hdr, s->tx_rd);
++            s->tx_rd = wr;
++            break;
++        }
++        /* Header unit, CPU tag unit, then the frame and its FCS. */
++        len = (units - 2) * 8 - (valid ? 8 - valid : 0);
++        word = ring_next(ring_next(2 * s->tx_rd + 1, base, top), base, top);
++        for (i = 0; i < len && i < sizeof(buf); i += 4) {
++            word = ring_next(word, base, top);
++            memcpy(buf + i, xram_word(s, word), 4);
++        }
++        if (len > 4 && len <= sizeof(buf) &&
++            (*ni_reg(s, NI_PT3 + PT_TXMAC) & 1)) {
++            qemu_send_packet(qemu_get_queue(s->nic), buf, len - 4);
++            s->tx_frames++;
++        }
++        s->tx_rd = next;
++        s->int_latched |= NI_INT_TX;
++    }
++    ni_update_irq(s);
++}
++
++/* ---- QM (RX) and DMA LSO (TX): the vendor Linux CPU datapath ---- */
++
++/* QM register offsets, NE-window relative (0xd0007000 block -> +0x7000). */
++#define QM_RMU0_CTRL    0x104   /* bit 31 rx_en */
++#define QM_ES_CTRL      0x108   /* bit 0 cpu_en port 0 */
++#define QM_EPP_IE_03    0x10c   /* EPP interrupt enable, ports 0-3 */
++#define QM_EPP_IE_47    0x110   /* ports 4-7 */
++#define QM_INACTIVE     0x2e4   /* +4*e: free BID count of pool e */
++#define QM_PUSH_RDY     0x324   /* +8*p: bit 31 ready */
++#define QM_PUSH         0x328   /* +8*p: push empty buffer (paddr|eqid) */
++#define QM_FIFO_STS0    0x510   /* ports 0-3, byte p, bit v = FIFO non-empty */
++#define QM_FIFO_STS1    0x514   /* ports 4-7 */
++#define QM_INIT_DONE    0x7a8   /* bit 30 */
++#define QM_WRPTR        0x1000  /* +4*i: hw write ptr (0xd0008000) */
++#define QM_RDPTR        0x1100  /* +4*i: sw read ptr  (0xd0008100) */
++#define QM_PADDR_START  0x1200  /* +4*i: FIFO base    (0xd0008200) */
++
++static bool qm_epp_enabled(SaturnNiState *s, unsigned p)
++{
++    uint32_t r = p < 4 ? s->qm[QM_R(QM_EPP_IE_03)] : s->qm[QM_R(QM_EPP_IE_47)];
++    return (r >> (8 * (p & 3))) & 0xff;
++}
++
++static void qm_update_irq(SaturnNiState *s)
++{
++    bool pend = false;
++    unsigned i;
++
++    for (i = 0; i < 64; i++) {
++        if (s->fifo_wr[i] != s->qm[QM_R(QM_RDPTR) + i] &&
++            qm_epp_enabled(s, i / 8)) {
++            pend = true;
++            break;
++        }
++    }
++    qemu_set_irq(s->qm_irq, pend);
++}
++
++static bool qm_rx_ready(SaturnNiState *s)
++{
++    return (s->qm[QM_R(QM_RMU0_CTRL)] & (1u << 31)) &&   /* rx_en */
++           (s->qm[QM_R(QM_ES_CTRL)] & 1) &&              /* cpu_en port 0 */
++           (s->eq_count[0] || s->eq_count[1]);
++}
++
++/* Deliver one frame to CPU port 0, VoQ 0 through the QM. */
++static void qm_rx(SaturnNiState *s, const uint8_t *data, size_t len)
++{
++    unsigned e = s->eq_count[0] ? 0 : 1;
++    uint32_t paddr = s->eq_paddr[e][s->eq_head[e]];
++    uint8_t buf[32 + 8 + 1536];
++    uint8_t d[4];
++    uint32_t w0, w1, desc, base, wr;
++
++    if (len > 1536) {
++        return;
++    }
++    s->eq_head[e] = (s->eq_head[e] + 1) % EQ_CPU_CAP;
++    s->eq_count[e]--;
++
++    /* 32 bytes head room, then header A (2 big-endian words), then the frame.
++     * cpu_flg = 0 (no CPU header), hdr_type 0 (unicast), ldpid = 0x10 (CPU
++     * port 0, checked by the driver), lspid = 5 (UNI XFI), pkt_size = len. */
++    memset(buf, 0, 40);
++    w0 = 0;
++    w1 = (0x10u << 3) | (5u << 9) | (((uint32_t)len & 0x3fff) << 15);
++    stl_be_p(buf + 32, w0);
++    stl_be_p(buf + 36, w1);
++    memcpy(buf + 40, data, len);
++    address_space_write(&address_space_memory, paddr, MEMTXATTRS_UNSPECIFIED,
++                        buf, 40 + len);
++
++    /* Descriptor: paddr (128-aligned) | sop | eop | eqid. */
++    desc = (paddr & 0xffffff80u) | (1u << 4) | (1u << 6) | e;
++    base = s->qm[QM_R(QM_PADDR_START)];     /* FIFO 0 (port 0, VoQ 0) */
++    wr = s->fifo_wr[0];
++    stl_le_p(d, desc);
++    address_space_write(&address_space_memory, base + wr, MEMTXATTRS_UNSPECIFIED,
++                        d, 4);
++    s->fifo_wr[0] = (wr + 4) % 512;
++    s->qm[QM_R(QM_WRPTR)] = s->fifo_wr[0];
++    if (s->rx_frames < 4) {
++        fprintf(stderr, "[saturn-ni] RX inject %zu bytes to eq%u paddr %08x\n",
++                len, e, paddr);
++    }
++    s->rx_frames++;
++    qm_update_irq(s);
++}
++
++static uint64_t qm_read(void *opaque, hwaddr off, unsigned size)
++{
++    SaturnNiState *s = opaque;
++    unsigned i;
++    static int first = 1;
++
++    if (first) {
++        first = 0;
++        fprintf(stderr, "[saturn-ni] first QM access: read off=0x%03x\n",
++                (unsigned)off);
++    }
++    if (off >= QM_SIZE) {
++        return 0;
++    }
++    if (off == QM_INIT_DONE) {
++        return 1u << 30;                    /* QM init complete */
++    }
++    if (off >= QM_PUSH_RDY && off < QM_PUSH_RDY + 8 * 8 &&
++        ((off - QM_PUSH_RDY) % 8) == 0) {
++        return 1u << 31;                    /* push always ready */
++    }
++    if (off >= QM_INACTIVE && off < QM_INACTIVE + 4 * 16) {
++        unsigned e = (off - QM_INACTIVE) / 4;
++        /* Measured on the board with pools of 256 buffers: the flag stays
++         * set while more than eight slots are free; the word then reads 8
++         * with the flag clear. The pool size is the count field of CFG1. */
++        unsigned cap = e < 2 ? (s->qm[QM_R(0x1a4 + 0x14 * e + 4)] >> 16) & 0x3fff
++                             : 0;
++        unsigned free;
++
++        if (e < 2 && (cap == 0 || cap > EQ_CPU_CAP)) {
++            cap = EQ_CPU_CAP;
++        }
++        free = cap > s->eq_count[e < 2 ? e : 0] && e < 2
++               ? cap - s->eq_count[e] : 0;
++        return free > 8 ? (1u << 31) | free : free;
++    }
++    if (off == QM_FIFO_STS0 || off == QM_FIFO_STS1) {
++        unsigned p0 = off == QM_FIFO_STS0 ? 0 : 4;
++        uint32_t sts = 0;
++        for (i = 0; i < 32; i++) {
++            unsigned idx = 8 * p0 + i;
++            if (s->fifo_wr[idx] != s->qm[QM_R(QM_RDPTR) + idx]) {
++                sts |= 1u << i;
++            }
++        }
++        return sts;
++    }
++    if (off >= QM_WRPTR && off < QM_WRPTR + 4 * 64) {
++        return s->fifo_wr[(off - QM_WRPTR) / 4];
++    }
++    return s->qm[QM_R(off)];
++}
++
++static void qm_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
++{
++    SaturnNiState *s = opaque;
++
++    if (off >= QM_SIZE) {
++        return;
++    }
++    if (off >= QM_PUSH && off < QM_PUSH + 8 * 8 && ((off - QM_PUSH) % 8) == 0) {
++        unsigned e = val & 0xf;
++        uint32_t paddr = val & 0xffffff80u;
++        if (e < 2 && s->eq_count[e] < EQ_CPU_CAP) {
++            unsigned t = (s->eq_head[e] + s->eq_count[e]) % EQ_CPU_CAP;
++            s->eq_paddr[e][t] = paddr;
++            s->eq_count[e]++;
++        }
++        return;
++    }
++    s->qm[QM_R(off)] = val;
++    if (off == QM_EPP_IE_03 || off == QM_EPP_IE_47 ||
++        (off >= QM_RDPTR && off < QM_RDPTR + 4 * 64)) {
++        qm_update_irq(s);
++    }
++    if (off == QM_RMU0_CTRL || off == QM_ES_CTRL) {
++        fprintf(stderr, "[saturn-ni] QM %s=%08x rx_en=%d cpu_en=%d "
++                "eq0=%u eq1=%u ready=%d\n",
++                off == QM_RMU0_CTRL ? "RMU0_CTRL" : "ES_CTRL", (uint32_t)val,
++                !!(s->qm[QM_R(QM_RMU0_CTRL)] & (1u << 31)),
++                s->qm[QM_R(QM_ES_CTRL)] & 1, s->eq_count[0], s->eq_count[1],
++                qm_rx_ready(s));
++        qemu_flush_queued_packets(qemu_get_queue(s->nic));
++    }
++}
++
++/*
++ * PCS of the two XFI ports: plain storage, except that the registers of the
++ * 1G PCS (+0x400 and up) do not answer while its reset (LINKSPDCTL bit 31)
++ * is set. On the board such an access never completes and the CPU stays
++ * stalled on it (measured: read of +0x404, write of +0x45c). The emulator
++ * stops instead, so that a rehearsal cannot pass with such an access.
++ */
++static void pcs_guard(SaturnNiState *s, hwaddr off, const char *what)
++{
++    unsigned x = off / 0x800;
++
++    if ((off & 0x7ff) >= 0x400 &&
++        (s->pcs[(x * 0x800 + PCS_LINKSPDCTL) / 4] & (1u << 31))) {
++        error_report("saturn-ni: %s of the 1G PCS of XFI%u (+0x%03x) while it "
++                     "is in reset: this stalls the bus on the board",
++                     what, x, (unsigned)(off & 0x7ff));
++        exit(1);
++    }
++}
++
++static uint64_t pcs_read(void *opaque, hwaddr off, unsigned size)
++{
++    SaturnNiState *s = opaque;
++
++    pcs_guard(s, off, "read");
++    return s->pcs[off / 4];
++}
++
++static void pcs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
++{
++    SaturnNiState *s = opaque;
++
++    pcs_guard(s, off, "write");
++    s->pcs[off / 4] = val;
++}
++
++static const MemoryRegionOps pcs_ops = {
++    .read = pcs_read,
++    .write = pcs_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static const MemoryRegionOps qm_ops = {
++    .read = qm_read,
++    .write = qm_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++/* DMA LSO: VP 0 at offset 0x100, VP 1 at 0x1a0 (stride 0xa0). */
++static bool dma_vp_off(hwaddr off, unsigned *vp, hwaddr *voff)
++{
++    if (off >= 0x100 && off < 0x150) {
++        *vp = 0; *voff = off - 0x100; return true;
++    }
++    if (off >= 0x1a0 && off < 0x1f0) {
++        *vp = 1; *voff = off - 0x1a0; return true;
++    }
++    return false;
++}
++
++/* Assemble and send the packets the driver queued up to write index new_wr. */
++static void dma_tx(SaturnNiState *s, unsigned vp, unsigned q, uint32_t new_wr)
++{
++    uint32_t base = s->tx_ring_base[vp][q];
++    /* Hardware read pointer: V + 0x1c + 8*q, with V = 0x100 (VP0) or 0x1a0
++     * (VP1). (Fix from linux-xfi: must not add the VP base twice.) */
++    uint32_t rd_reg = (vp ? 0x1a0 : 0x100) + 0x1c + 8 * q;
++    uint32_t idx = s->dma[rd_reg / 4] & 0x1fff;
++    uint8_t frame[1536];
++    unsigned flen = 0;
++    bool in_pkt = false;
++
++    new_wr &= 0x1fff;
++    while (idx != new_wr) {
++        uint8_t dw[8];
++        uint32_t w0, w1, seglen;
++
++        address_space_read(&address_space_memory, base + 8 * idx,
++                           MEMTXATTRS_UNSPECIFIED, dw, 8);
++        w0 = ldl_le_p(dw);
++        w1 = ldl_le_p(dw + 4);
++        idx = (idx + 1) & 0x3ff;
++
++        if (w1 & 0x40000000u) {         /* header-block descriptor: new packet */
++            in_pkt = true;
++            flen = 0;
++            continue;
++        }
++        if (!in_pkt) {
++            continue;
++        }
++        seglen = (w1 >> 8) & 0xffff;
++        if (seglen && flen + seglen <= sizeof(frame)) {
++            address_space_read(&address_space_memory, w0,
++                               MEMTXATTRS_UNSPECIFIED, frame + flen, seglen);
++            flen += seglen;
++        }
++        if (w1 & 0x20000000u) {         /* last segment: send */
++            if (flen >= 14) {
++                if (s->tx_frames < 4) {
++                    fprintf(stderr, "[saturn-ni] TX %u bytes (vp%u txq%u)\n",
++                            flen, vp, q);
++                }
++                qemu_send_packet(qemu_get_queue(s->nic), frame, flen);
++                s->tx_frames++;
++            }
++            in_pkt = false;
++        }
++    }
++    s->dma[rd_reg / 4] = new_wr;        /* all descriptors consumed */
++}
++
++static uint64_t dma_read(void *opaque, hwaddr off, unsigned size)
++{
++    SaturnNiState *s = opaque;
++
++    if (off >= DMA_SIZE) {
++        return 0;
++    }
++    return s->dma[off / 4];
++}
++
++static void dma_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
++{
++    SaturnNiState *s = opaque;
++    unsigned vp;
++    hwaddr voff;
++
++    if (off >= DMA_SIZE) {
++        return;
++    }
++    s->dma[off / 4] = val;
++
++    if (dma_vp_off(off, &vp, &voff)) {
++        if (voff == 0x04) {
++            if (val & 0x40000000u) {
++                /* Indirect base/depth write: latch the ring base for this TXQ. */
++                s->tx_ring_base[vp][val & 7] = s->dma[(off - 0x04 + 0x0c) / 4] &
++                                               0xfffffff0u;
++            }
++            /* The access completes at once: bit 31 (go/busy) reads back 0.
++             * Leaving it set makes the vendor driver spin 1e6 times per ring
++             * (16 rings = 16e6 MMIO reads, the Testbed boot slowness) and
++             * fails the project's strict 10G driver probe (linux-xfi). */
++            s->dma[off / 4] = val & ~0x80000000u;
++        } else if (voff >= 0x18 && voff < 0x58 && ((voff - 0x18) % 8) == 0) {
++            dma_tx(s, vp, (voff - 0x18) / 8, val);
++        }
++    }
++}
++
++static const MemoryRegionOps dma_ops = {
++    .read = dma_read,
++    .write = dma_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static unsigned ni_rx_free_units(SaturnNiState *s)
++{
++    unsigned base = *ni_reg(s, XRAM_ADRCFG_RX) & 0x3ff;
++    unsigned top = (*ni_reg(s, XRAM_ADRCFG_RX) >> 16) & 0x3ff;
++    unsigned size = top - base + 1;
++    unsigned rd = *ni_reg(s, XRAM_RX_RD) & 0x3ff;
++
++    return (rd + size - s->rx_wr - 1) % size;
++}
++
++static bool ni_rx_enabled(SaturnNiState *s)
++{
++    return (*ni_reg(s, NI_PT3 + PT_RXMAC) & 1) &&
++           !(*ni_reg(s, XRAM_CFG) & 1) &&
++           (*ni_reg(s, XRAM_ADRCFG_RX) >> 16);
++}
++
++static bool ni_can_receive(NetClientState *nc)
++{
++    SaturnNiState *s = qemu_get_nic_opaque(nc);
++
++    if (qm_rx_ready(s)) {
++        return true;
++    }
++    return !ni_rx_enabled(s) || ni_rx_free_units(s) >= 2 + (1518 + 7) / 8;
++}
++
++static ssize_t ni_receive(NetClientState *nc, const uint8_t *data, size_t len)
++{
++    SaturnNiState *s = qemu_get_nic_opaque(nc);
++
++    /* Vendor Linux CPU datapath (QM) takes priority when it is up. */
++    if (qm_rx_ready(s)) {
++        qm_rx(s, data, len);
++        return len;
++    }
++    unsigned base = *ni_reg(s, XRAM_ADRCFG_RX) & 0x3ff;
++    unsigned top = (*ni_reg(s, XRAM_ADRCFG_RX) >> 16) & 0x3ff;
++    unsigned promisc = (*ni_reg(s, XRAM_CFG) >> 14) & 3;
++    uint8_t frame[1536] = { 0 };
++    unsigned size, units, next, word, i;
++    uint8_t mac[6];
++    uint32_t status;
++
++    if (!ni_rx_enabled(s)) {
++        return len;
++    }
++    if (len > 1514) {
++        return len;
++    }
++    mac[0] = *ni_reg(s, NI_MAC0) >> 24;
++    mac[1] = *ni_reg(s, NI_MAC0) >> 16;
++    mac[2] = *ni_reg(s, NI_MAC0) >> 8;
++    mac[3] = *ni_reg(s, NI_MAC0);
++    mac[4] = *ni_reg(s, NI_MAC1);
++    mac[5] = *ni_reg(s, NI_PT3 + PT_STATIC) >> 24;
++    if (promisc != 3 && !is_broadcast_ether_addr(data) &&
++        memcmp(data, mac, 6)) {
++        return len;
++    }
++
++    memcpy(frame, data, len);
++    if (len < 60) {
++        len = 60;
++    }
++    size = len + 4;                     /* FCS, not computed */
++    units = 2 + (size + 7) / 8;
++    if (ni_rx_free_units(s) < units) {
++        return -1;
++    }
++    next = s->rx_wr + units;
++    if (next > top) {
++        next = base + next - (top + 1);
++    }
++
++    status = size | (1 << 19);
++    if (is_broadcast_ether_addr(data)) {
++        status |= 1u << 31;
++    } else if (is_multicast_ether_addr(data)) {
++        status |= 1 << 30;
++    }
++
++    word = 2 * s->rx_wr + 1;
++    *xram_word(s, word) = cpu_to_le32(next | ((size % 8) << 10));
++    word = ring_next(word, base, top);
++    *xram_word(s, word) = cpu_to_le32(status);
++    word = ring_next(word, base, top);
++    *xram_word(s, word) = 0;
++    for (i = 0; i < size; i += 4) {
++        word = ring_next(word, base, top);
++        memcpy(xram_word(s, word), frame + i, 4);
++    }
++    s->rx_wr = next;
++    s->rx_frames++;
++    ni_update_irq(s);
++    return len;
++}
++
++static uint64_t ni_read(void *opaque, hwaddr off, unsigned size)
++{
++    SaturnNiState *s = opaque;
++
++    switch (off) {
++    case NI_INIT_DONE:
++        return 2;
++    case NI_INT_STAT:
++        return ni_int_status(s);
++    case XRAM_RX_WR:
++        return s->rx_wr;
++    case XRAM_TX_RD:
++        return s->tx_rd;
++    default:
++        return *ni_reg(s, off);
++    }
++}
++
++static void ni_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
++{
++    SaturnNiState *s = opaque;
++    uint32_t old = *ni_reg(s, off);
++
++    switch (off) {
++    case NI_INT_STAT:
++        s->int_latched &= ~val;
++        ni_update_irq(s);
++        return;
++    case XRAM_RX_WR:
++    case XRAM_TX_RD:
++        return;
++    }
++
++    *ni_reg(s, off) = val;
++
++    switch (off) {
++    case NI_MCE_ACCESS:
++        /* MCE indirect access: the operation completes at once, so bit 31
++         * (busy/start) must read back 0. The vendor driver and the project's
++         * free 10G driver poll it (linux-xfi); leaving it set stalls the probe
++         * (and costs the vendor driver 1e6 reads). */
++        *ni_reg(s, off) = val & ~0x80000000u;
++        break;
++    case XRAM_ADRCFG_RX:
++        s->rx_wr = val & 0x3ff;
++        *ni_reg(s, XRAM_RX_RD) = val & 0x3ff;
++        break;
++    case XRAM_ADRCFG_TX:
++        s->tx_rd = val & 0x3ff;
++        *ni_reg(s, XRAM_TX_WR) = val & 0x3ff;
++        break;
++    case XRAM_CFG:
++        /* Disabling a direction resets its pointers. */
++        if ((val & 1) && !(old & 1)) {
++            s->rx_wr = *ni_reg(s, XRAM_ADRCFG_RX) & 0x3ff;
++            *ni_reg(s, XRAM_RX_RD) = s->rx_wr;
++        }
++        if ((val & (1 << 9)) && !(old & (1 << 9))) {
++            s->tx_rd = *ni_reg(s, XRAM_ADRCFG_TX) & 0x3ff;
++            *ni_reg(s, XRAM_TX_WR) = s->tx_rd;
++        }
++        break;
++    case XRAM_TX_WR:
++        ni_tx(s);
++        break;
++    case XRAM_RX_RD:
++    case NI_PT3 + PT_RXMAC:
++        qemu_flush_queued_packets(qemu_get_queue(s->nic));
++        break;
++    }
++    ni_update_irq(s);
++}
++
++static const MemoryRegionOps ni_ops = {
++    .read = ni_read,
++    .write = ni_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++/* Built-in PHYs: register r of PHY a is the word at 0x80 * a + 4 * r. */
++static bool phy_in_reset(void)
++{
++    uint32_t v = 0;
++
++    address_space_read(&address_space_memory, GLOBAL_GPHY_RST,
++                       MEMTXATTRS_UNSPECIFIED, &v, 4);
++    return !(le32_to_cpu(v) & 1);
++}
++
++static uint64_t phy_read(void *opaque, hwaddr off, unsigned size)
++{
++    SaturnNiState *s = opaque;
++    unsigned addr = off / 0x80, reg = (off % 0x80) / 4;
++
++    if (addr != 1 || reg > 31 || phy_in_reset()) {
++        return 0xffff;
++    }
++    switch (reg) {
++    case 1:
++        return 0x796d;          /* link up, negotiation complete */
++    case 2:
++        return 0x001c;
++    case 3:
++        return 0xc900;
++    case 5:
++        return 0xc1e1;
++    case 10:
++        return 0x3c00;          /* partner: 1000BASE-T full and half */
++    case 15:
++        return 0x3000;
++    default:
++        return s->phy[reg];
++    }
++}
++
++static void phy_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
++{
++    SaturnNiState *s = opaque;
++    unsigned addr = off / 0x80, reg = (off % 0x80) / 4;
++
++    if (addr == 1 && reg <= 31 && !phy_in_reset()) {
++        if (reg == 0) {
++            val &= ~0x8200;     /* reset and restart-negotiation self-clear */
++        }
++        s->phy[reg] = val;
++    }
++}
++
++static const MemoryRegionOps phy_ops = {
++    .read = phy_read,
++    .write = phy_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++/* MDIO master: nothing on the external bus, every access completes. */
++static uint64_t mdio_read(void *opaque, hwaddr off, unsigned size)
++{
++    SaturnNiState *s = opaque;
++
++    switch (off) {
++    case 0x0c:
++        return 0xffff;
++    case 0x10:
++        return s->mdio[4] & 1;
++    default:
++        return s->mdio[off / 4];
++    }
++}
++
++static void mdio_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
++{
++    SaturnNiState *s = opaque;
++
++    if (off == 0x10) {
++        if (val & 0x80) {
++            s->mdio[4] |= 1;    /* done */
++        } else if (val & 1) {
++            s->mdio[4] &= ~1;   /* acknowledged */
++        }
++        return;
++    }
++    s->mdio[off / 4] = val;
++}
++
++static const MemoryRegionOps mdio_ops = {
++    .read = mdio_read,
++    .write = mdio_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static NetClientInfo ni_net_info = {
++    .type = NET_CLIENT_DRIVER_NIC,
++    .size = sizeof(NICState),
++    .can_receive = ni_can_receive,
++    .receive = ni_receive,
++};
++
++static void ni_reset(DeviceState *dev)
++{
++    SaturnNiState *s = SATURN_NI(dev);
++
++    memset(s->regs, 0, sizeof(s->regs));
++    memset(s->phy, 0, sizeof(s->phy));
++    memset(s->mdio, 0, sizeof(s->mdio));
++    /* Published reset values of the MDIO master (saturn-sfu/regs, vendor
++     * header): CFG carries a reset prescaler of 0x1000, ADDR a reset st/op.
++     * This model ignores MDIO timing (every access completes at once), so the
++     * prescaler has no effect here; the values are seeded only so a driver
++     * that reads them back sees the silicon reset state. */
++    s->mdio[0x00 / 4] = 0x10000001; /* MDIO_CFG */
++    s->mdio[0x04 / 4] = 0x00080000; /* MDIO_ADDR */
++    /* Published reset value of the interface reset word: ports 3 and 4, and
++     * the PCS and MAC of both XFI ports, held in reset until software
++     * releases them. Not acted upon here; seeded so that a driver that relies
++     * on a released interface without releasing it reads the truth. */
++    *ni_reg(s, 0x008) = 0x000f6318;
++    s->phy[0] = 0x1140;
++    s->phy[4] = 0x01e1;
++    s->phy[9] = 0x0200;
++    s->int_latched = 0;
++    s->rx_wr = s->tx_rd = 0;
++    /* Both directions disabled until the driver sets the bounds. */
++    *ni_reg(s, XRAM_CFG) = 1 | (1 << 9);
++
++    memset(s->qm, 0, sizeof(s->qm));
++    memset(s->pcs, 0, sizeof(s->pcs));
++    s->pcs[PCS_LINKSPDCTL / 4] = 1u << 31;
++    s->pcs[(0x800 + PCS_LINKSPDCTL) / 4] = 1u << 31;
++    memset(s->dma, 0, sizeof(s->dma));
++    memset(s->fifo_wr, 0, sizeof(s->fifo_wr));
++    memset(s->tx_ring_base, 0, sizeof(s->tx_ring_base));
++    s->eq_count[0] = s->eq_count[1] = 0;
++    s->eq_head[0] = s->eq_head[1] = 0;
++    s->qm_rx_on = false;
++}
++
++static void ni_realize(DeviceState *dev, Error **errp)
++{
++    SaturnNiState *s = SATURN_NI(dev);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
++
++    memory_region_init_io(&s->iomem, OBJECT(dev), &ni_ops, s,
++                          "saturn-ni", NI_SIZE);
++    memory_region_init_ram(&s->xram_mr, OBJECT(dev), "saturn-ni.xram",
++                           XRAM_SIZE, errp);
++    memory_region_init_io(&s->phy_mr, OBJECT(dev), &phy_ops, s,
++                          "saturn-ni.gphy", PHY_SIZE);
++    memory_region_init_io(&s->mdio_mr, OBJECT(dev), &mdio_ops, s,
++                          "saturn-ni.mdio", MDIO_SIZE);
++    memory_region_init_io(&s->qm_mr, OBJECT(dev), &qm_ops, s,
++                          "saturn-ni.qm", QM_SIZE);
++    memory_region_init_io(&s->dma_mr, OBJECT(dev), &dma_ops, s,
++                          "saturn-ni.dma-lso", DMA_SIZE);
++    sysbus_init_mmio(sbd, &s->iomem);
++    sysbus_init_mmio(sbd, &s->xram_mr);
++    sysbus_init_mmio(sbd, &s->phy_mr);
++    sysbus_init_mmio(sbd, &s->mdio_mr);
++    sysbus_init_mmio(sbd, &s->qm_mr);
++    sysbus_init_mmio(sbd, &s->dma_mr);
++    memory_region_init_io(&s->pcs_mr, OBJECT(dev), &pcs_ops, s,
++                          "saturn-ni.xfi-pcs", PCS_SIZE);
++    sysbus_init_mmio(sbd, &s->pcs_mr);
++    sysbus_init_irq(sbd, &s->irq);
++    sysbus_init_irq(sbd, &s->qm_irq);
++
++    qemu_macaddr_default_if_unset(&s->conf.macaddr);
++    s->nic = qemu_new_nic(&ni_net_info, &s->conf,
++                          object_get_typename(OBJECT(dev)), dev->id,
++                          &dev->mem_reentrancy_guard, s);
++    qemu_format_nic_info_str(qemu_get_queue(s->nic), s->conf.macaddr.a);
++}
++
++static const Property ni_properties[] = {
++    DEFINE_NIC_PROPERTIES(SaturnNiState, conf),
++};
++
++static void ni_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = ni_realize;
++    device_class_set_legacy_reset(dc, ni_reset);
++    device_class_set_props(dc, ni_properties);
++    set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
++}
++
++static const TypeInfo ni_info = {
++    .name = TYPE_SATURN_NI,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(SaturnNiState),
++    .class_init = ni_class_init,
++};
++
++static void ni_register_types(void)
++{
++    type_register_static(&ni_info);
++}
++type_init(ni_register_types)
+diff --git a/include/hw/char/cortina_uart.h b/include/hw/char/cortina_uart.h
+new file mode 100644
+index 0000000..508e306
+--- /dev/null
++++ b/include/hw/char/cortina_uart.h
+@@ -0,0 +1,60 @@
++/*
++ * Cortina Access CA77xx / CA8271A UART
++ *
++ * Copyright (c) 2026 Saturn SFU Linux porting effort
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_CHAR_CORTINA_UART_H
++#define HW_CHAR_CORTINA_UART_H
++
++#include "hw/core/sysbus.h"
++#include "chardev/char-fe.h"
++#include "qom/object.h"
++
++#define TYPE_CORTINA_UART "cortina-uart"
++OBJECT_DECLARE_SIMPLE_TYPE(CortinaUartState, CORTINA_UART)
++
++/* Register file is 0x30 bytes. */
++#define CORTINA_UART_REG_CFG        0x00 /* UCFG: BAUD_COUNT<<8 | flags */
++#define CORTINA_UART_REG_FC         0x04 /* flow control */
++#define CORTINA_UART_REG_RX_SAMPLE  0x08
++#define CORTINA_UART_REG_RT_TUNE    0x0c
++#define CORTINA_UART_REG_TX_DATA    0x10 /* write-only */
++#define CORTINA_UART_REG_RX_DATA    0x14 /* read-only */
++#define CORTINA_UART_REG_INFO       0x18 /* read-only FIFO status */
++#define CORTINA_UART_REG_INT_EN0    0x1c
++#define CORTINA_UART_REG_INT_EN1    0x20
++#define CORTINA_UART_REG_INT0       0x24 /* write-1-to-clear */
++#define CORTINA_UART_REG_INT1       0x28
++#define CORTINA_UART_REG_INT_STAT   0x2c
++
++/* UINFO bits (offset 0x18). */
++#define CORTINA_UART_INFO_RX_FULL   (1u << 0)
++#define CORTINA_UART_INFO_RX_EMPTY  (1u << 1)
++#define CORTINA_UART_INFO_TX_FULL   (1u << 2)
++#define CORTINA_UART_INFO_TX_EMPTY  (1u << 3)
++
++/* UINT0 / UINT_EN0 bits (offsets 0x24 / 0x1c). */
++#define CORTINA_UART_INT_TX_EMPTY     (1u << 5)
++#define CORTINA_UART_INT_RX_NON_EMPTY (1u << 6)
++
++struct CortinaUartState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    CharFrontend chr;
++    qemu_irq irq;
++
++    uint32_t cfg;
++    uint32_t rx_sample;
++    uint32_t int_en0;
++    uint32_t int0;          /* latched causes, write 1 to clear */
++
++    /* Single received byte and a flag telling whether it is valid. */
++    uint8_t rx_byte;
++    bool rx_valid;
++};
++
++#endif /* HW_CHAR_CORTINA_UART_H */
