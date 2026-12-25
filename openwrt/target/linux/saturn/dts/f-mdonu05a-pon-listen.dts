@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Free F-MDONU05A under OpenWrt, the PON port listening with its optical
+ * module supplied. The transmitter stays gated. The board is vouched dark
+ * with the lines of the module released: on the reference unit the module
+ * then reports no bias current and a transmit power at its floor. Check it
+ * with an optical power meter before connecting a unit to a shared fibre.
+ */
+
+#include "f-mdonu05a-pon.dts"
+
+&pon {
+	cortina,pon-dark-when-released;
+};

@@ -17,45 +17,26 @@ The kernel is the one of the [kernel series](../linux) of this repository: Linux
 | `patches/` | Changes to existing OpenWrt files: the `taroko` CPU type, Rust in the kernel and in user space for `taroko` |
 | `install.sh` | Copies the above into an OpenWrt tree, puts the kernel series of `../linux/patches` in `target/linux/saturn/patches-7.4/` and the sources of `../oamd` in `package/oamd/src/`, and applies `patches/` |
 | `Dockerfile` | Build environment |
+| `build-image.sh`, `build/` | Build of the images from nothing, with the revisions and the configuration it uses |
 
 `target/linux/saturn/config-6.18`, `patches-6.18/`, `dts/ca8271a.dtsi`, `dts/ca8271a_freebox_f-mdonu05a.dts` and `image/saturn-bank.py` belong to a Linux 6.18 build of the target and are not used by the 7.4 build.
 
 ## Build
 
-OpenWrt needs a case-sensitive file system. In a Docker volume, with this repository mounted read-only (`install.sh` reads `../linux/patches`):
-
 ```sh
-docker build -t saturn-openwrt-build .
-docker volume create openwrt
-docker run --rm -it -v openwrt:/build -v "$PWD/..":/saturn:ro saturn-openwrt-build bash
-# inside the container
-git clone https://git.openwrt.org/openwrt/openwrt.git && cd openwrt
-git checkout 25d6de1d29f696e9ec58eb3a0ae4bd0982e8e95a
-sh /saturn/openwrt/install.sh .
-cat > .config <<EOF
-CONFIG_TARGET_saturn=y
-CONFIG_TARGET_saturn_generic=y
-CONFIG_TARGET_saturn_generic_DEVICE_freebox_f-mdonu05a=y
-CONFIG_TARGET_ROOTFS_INITRAMFS=y
-CONFIG_TARGET_INITRAMFS_COMPRESSION_XZ=y
-CONFIG_TARGET_ROOTFS_SQUASHFS=y
-CONFIG_KERNEL_PREEMPT_VOLUNTARY=y
-CONFIG_DEVEL=y
-CONFIG_BPF_TOOLCHAIN_HOST=y
-CONFIG_KERNEL_DEVMEM=y
-CONFIG_BUSYBOX_CUSTOM=y
-CONFIG_BUSYBOX_CONFIG_DEVMEM=y
-CONFIG_PACKAGE_luci=y
-CONFIG_PACKAGE_oamd=y
-CONFIG_PACKAGE_luci-app-pon=y
-EOF
-./scripts/feeds update packages luci
-./scripts/feeds install luci
-make defconfig
-make -j"$(nproc)"
+./build-image.sh <output directory>
 ```
 
-The revision checked out is the one the patches of `patches/` are made against. The images are in `bin/targets/saturn/generic/`:
+The script needs Docker and nothing else. It builds the image from OpenWrt, its feeds and this repository only, in a container (`Dockerfile`) and a Docker volume: OpenWrt needs a case-sensitive file system. The options are at its head.
+
+| File of `build/` | Content |
+| --- | --- |
+| `openwrt.rev` | Revision of OpenWrt, the one the patches of `patches/` are made against |
+| `feeds.conf` | Feeds, with their revisions |
+| `config.seed` | Selection of the target and of the packages |
+| `container.sh` | The steps run in the container |
+
+The output directory receives, from `bin/targets/saturn/generic/`:
 
 | Image | Use |
 | --- | --- |
@@ -64,28 +45,21 @@ The revision checked out is the one the patches of `patches/` are made against. 
 | `openwrt-saturn-generic-freebox_f-mdonu05a-kernel-fit.itb` | The kernel of the `sysupgrade` image on its own, as the boot loader reads it from the `kernel` partition |
 
 - `CONFIG_KERNEL_DEVMEM` and `CONFIG_BUSYBOX_CONFIG_DEVMEM`: the system confirms its start to the boot loader through `/dev/mem` (see [Starts counted by the boot loader](#starts-counted-by-the-boot-loader)).
-- `CONFIG_PACKAGE_luci` and the `packages` and `luci` feeds: the web interface, as in the release images of OpenWrt (`luci-base` needs `cgi-io` from the `packages` feed). Pin the feeds in `feeds.conf` (`src-git luci https://git.openwrt.org/project/luci.git^<commit>`) to rebuild the same image.
+- `CONFIG_PACKAGE_luci` and the `packages` and `luci` feeds: the web interface, as in the release images of OpenWrt (`luci-base` needs `cgi-io` from the `packages` feed).
 
 - `CONFIG_KERNEL_PREEMPT_VOLUNTARY`: Linux 7.4 no longer offers "no forced preemption" on MIPS, so the OpenWrt default ends as full preemption; the kernel series runs with voluntary preemption.
 - `CONFIG_DEVEL` and `CONFIG_BPF_TOOLCHAIN_HOST`: bindgen, which Rust in the kernel needs, takes its libclang from the LLVM of the build host (`clang`, `libclang-dev` and `llvm` in the `Dockerfile`). Without them OpenWrt builds LLVM from source for it.
 
-### Serdes settings of the user port
+### Serdes settings
 
-The serdes of the 10G user port needs analog settings, which are tuning data of the board and not part of this repository (see [the kernel series](../linux/README.md#serdes-analog-settings)). Put the firmware files in the `files/` directory of the OpenWrt tree before `make`, and they end up in the root file system, where the driver finds them at probe:
+The serdes of the user port and of the PON port need analog settings. They are in the device trees of the target, as the properties the driver reads first (see [the kernel series](../linux/README.md#serdes-analog-settings)):
 
-```
-files/lib/firmware/cortina/ca8271a-xfi0-10gbase-r.bin
-files/lib/firmware/cortina/ca8271a-xfi0-1000base-x.bin
-```
+| File | Content |
+| --- | --- |
+| `target/linux/saturn/dts/f-mdonu05a-serdes-uni.dtsi` | user port, 10GBASE-R and 1000BASE-X: the tables of the vendor network driver, a module under the GPL |
+| `target/linux/saturn/dts/f-mdonu05a-serdes-pon.dtsi` | PON port, 10G down and 1G up: the values of the vendor configuration of the board |
 
-Without them the driver says so and leaves the serdes as it finds it.
-
-That is enough for the initramfs image only. The network engine driver is built into the kernel and reads its settings when it probes, before the root file system of the flash is mounted: started from the flash, the kernel does not find files that are only in the root file system. Build them into the kernel as well, with the kernel's own mechanism for built-in drivers, by adding to `target/linux/saturn/config-7.4` of the OpenWrt tree, after `install.sh`:
-
-```
-CONFIG_EXTRA_FIRMWARE="cortina/ca8271a-xfi0-10gbase-r.bin cortina/ca8271a-xfi0-1000base-x.bin"
-CONFIG_EXTRA_FIRMWARE_DIR="<OpenWrt tree>/files/lib/firmware"
-```
+They are the same on every unit.
 
 ## Toolchain
 
@@ -206,7 +180,7 @@ bootm 0x81000000#f-mdonu05a-uni
 
 Nothing is written to the flash, unless `ubi` is blank, which UBI then formats: a `ubi` partition with other data in it is left alone. The confirmation only writes to the RAM.
 
-Started this way on the board, the system reaches the OpenWrt shell with no driver error in the kernel log: the layer-3 engine is ready, `uni` joins `br-lan` and links at 10GBASE-R over a passive cable once the serdes settings are in the image, procd feeds the watchdog, and the DHCP, DNS and SSH services and the firewall run. A host on the user port pings the unit without a loss, 1472-byte packets included, and a 100 MiB HTTP download that ends on the unit arrives intact at 129 Mbit/s.
+Started this way on the board, the system reaches the OpenWrt shell with no driver error in the kernel log: the layer-3 engine is ready, `uni` joins `br-lan` and links at 10GBASE-R over a passive cable procd feeds the watchdog, and the DHCP, DNS and SSH services and the firewall run. A host on the user port pings the unit without a loss, 1472-byte packets included, and a 100 MiB HTTP download that ends on the unit arrives intact at 129 Mbit/s.
 
 ## First installation to the flash
 
@@ -385,7 +359,7 @@ config interface 'wan'
 	option auto '0'
 ```
 
-The image of this repository listens: transmission also needs a kernel built with `CONFIG_CORTINA_SATURN_EPON_TX`, the analog settings of the PON serdes (`cortina/ca8271a-pon-epon-10g-1g.bin`, built into the kernel like those of the user port), and a device tree that carries what the board file `f-mdonu05a-pon` describes and leaves out: the permission to transmit, the station address, and the statement that the lines of the optical module rest dark. A device tree placed in `target/linux/saturn/dts/` that includes `f-mdonu05a-pon.dts` gets the OpenWrt flash layout with it.
+The image of this repository does not transmit. Its default configuration, `f-mdonu05a-uni`, has no PON port. `f-mdonu05a-pon` has one with the optical module unpowered, and `f-mdonu05a-pon-listen` supplies the module and listens. The boot loader variable `fit_conf` selects one of them. Transmission needs a kernel built with `CONFIG_CORTINA_SATURN_EPON_TX` and a device tree that carries what the board file `f-mdonu05a-pon` describes and leaves out: the permission to transmit, the station address, and the statement that the lines of the optical module rest dark. A device tree placed in `target/linux/saturn/dts/` that includes `f-mdonu05a-pon.dts` gets the OpenWrt flash layout with it.
 
 Measured on the board, without a fibre, with such a kernel and device tree: `ponctl status` and `oamd --check` answer; the port is up, its module powered, every gate closed, the laser watch sampling; in listening mode the daemon runs and the port stays dark; with `transmit '1'` the service waits for a signal, starts no daemon and arms nothing; stopped, it leaves the port dark. At the bench, with the WAN on a VLAN of the user port, the tunnel whose local end is an address of the delegated prefix comes up by itself and routes 6.6 Gbit/s up and 6.5 Gbit/s down through the hardware. With a hold file in place the daemon refuses to arm, the service stays in the state `held` through a restart of the unit, starts no daemon and leaves the port dark; `sysupgrade -l` lists the file among those it keeps; after `/etc/init.d/pon release` the service goes on to wait for a signal.
 
@@ -407,6 +381,5 @@ No package installs a program for it yet; [`heartbeat`](../tools/payloads/second
 ## What is missing
 
 - **Start confirmation without `/dev/mem`**: an interface to the start count of the boot loader.
-- **Serdes settings from the flash**: the network engine driver built as a module, or the settings read from a flash partition, in place of firmware files built into the kernel.
 - **Second copy of the boot loader**.
 - **PON line**: sustained upstream load over a long time is not measured; sessions of more than 16 hours on a line are. The pages of the web interface are exercised outside LuCI, with a stub of its API, and their data channel on the board; the traffic the hardware routes is not counted on the *Status* page. No OLT has sent the order that turns the transmitter off: the hold file is exercised by the tests of the daemon and by hand, and the unit of the duration of a timed order is not known. The station address presented on the PON is still a property of the device tree, beside the one of `/etc/config/pon`, which must match it.

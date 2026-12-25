@@ -64,8 +64,12 @@ The PON optics of this board are in a cage and the SoC also has GPON, XG-PON and
 | [`tools/`](tools/README.md) | `sfu-flash`: flash dump inspection, signature verification, firmware package re-signing, serial NAND raw dumps and clone images |
 | [`tools/payloads/`](tools/payloads/README.md) | Read-only probes for the vendor U-Boot prompt and for a root shell, host tool, simulator bench |
 | [`u-boot/`](u-boot/README.md) | U-Boot patch series against upstream: Taroko CPU, platform, serial NAND, GPIO, I2C, watchdog, checked boot of the kernel from the flash |
-| `openwrt/` | OpenWrt target |
+| [`openwrt/`](openwrt/README.md) | OpenWrt target, and the script that builds its images |
 
 ## Disclaimer
 
-This is an independent project, not affiliated with or endorsed by any vendor or operator. All trademarks belong to their respective owners. No vendor firmware, binary or source code is distributed here.
+This is an independent project, not affiliated with or endorsed by any vendor or operator. All trademarks belong to their respective owners. No vendor firmware, binary or source code is distributed here; the [serdes settings](openwrt/README.md#serdes-settings) of the board are register values taken from the vendor firmware.
+
+## Licence
+
+The `SPDX-License-Identifier` line of each source file gives its licence: version 2 of the GNU General Public License, "or later" where the line says so. The text is in [`LICENSE`](LICENSE).

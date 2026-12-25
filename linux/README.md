@@ -227,7 +227,7 @@ Changing the rate holds the MAC in reset, takes the serdes lines of the PCS unde
 
 ### Serdes analog settings
 
-The serdes needs a list of register writes for each line rate (transmit amplitude and emphasis, receive equalisation, clocking). They are tuning data of the board and are **not** part of this repository. The driver takes them, for each port and rate, from the first of:
+The serdes needs a list of register writes for each line rate (transmit amplitude and emphasis, receive equalisation, clocking). The device trees of the [OpenWrt target](../openwrt/README.md#serdes-settings) carry them for this board; those of the kernel series do not. The driver takes them, for each port and rate, from the first of:
 
 1. a property of the port node, `cortina,serdes-10gbase-r` or `cortina,serdes-1000base-x`: pairs of cells, offset in the serdes register page of the port and value;
 2. a firmware file, `cortina/ca8271a-xfi<n>-10gbase-r.bin` or `cortina/ca8271a-xfi<n>-1000base-x.bin` (`<n>` is 0 for port 5): the same pairs as little-endian 32-bit words.

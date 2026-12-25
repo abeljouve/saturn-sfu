@@ -6,3 +6,5 @@
 
 #include "cortina/f-mdonu05a-pon.dts"
 #include "f-mdonu05a-openwrt.dtsi"
+#include "f-mdonu05a-serdes-uni.dtsi"
+#include "f-mdonu05a-serdes-pon.dtsi"
