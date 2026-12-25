@@ -58,24 +58,13 @@ No GPIO drives the TX_DISABLE pin of the PON module, and the loss of signal and 
 
 ## Connectors and test points
 
-- Two SFP cages. Which one is the PON cage is not determined from the board alone.
-- Two DC barrel jacks (`J3` and a second one). The role of the second one is not determined.
+- Two SFP cages, PON and user port, marked on the enclosure.
+- Two DC barrel jacks, marked on the enclosure: the supply input, and an output that passes the supply on to the gateway.
 - One push button, `SW800`, labelled reset on the enclosure. It is the rescue input, GPIO7, and has no link to the reset input of the supervisor. **Measured**
 - Supply: 12 to 19 V DC. The board starts and runs at both ends of this range. Under OpenWrt at 19 V it draws 220 to 280 mA, with peaks near 800 mA. **Measured**
 - One unpopulated 5-pin header (`TP64` to `TP68`) next to the flash: the serial console.
-- A row of six test points next to the SoC.
-- Isolated test pads, among them `TP6`, `TP7`, `TP20` and `TP35` on the top side, and a group of four, `TP31` to `TP34`, on the bottom side.
 
-| Test point | State | Source |
-| --- | --- | --- |
-| TP64 | Ground | Measured |
-| TP65, TP66 | Not connected to any active part | Measured |
-| TP67, TP68 | Console RX, TX | Measured |
-| TP74, TP73 | Ground | Measured |
-| TP71, TP72, TP69, TP70 | Two pairs routed to the SoC, no pull resistor, 0.9 to 1.6 V fluctuating while running | Measured |
-| TP31 to TP34 | 0.66 V while running | Measured |
-| TP35 | 0 V while running | Measured |
-| TP6, TP7, TP20 | Not measured | |
+The voltages and resistances of the other test points are in [measurements.md](measurements.md#test-point-row-next-to-the-soc).
 
 ## Serial console
 
@@ -90,12 +79,6 @@ No GPIO drives the TX_DISABLE pin of the PON module, and the loss of signal and 
 | 5 | TP68 | TX (board output) |
 
 The header is not connected to the flash. The second UART of the SoC is not known to reach the board edge.
-
-## Test point row
-
-Physical order: `TP74`, `TP71`, `TP72`, `TP69`, `TP70`, `TP73`. The two outer pads are ground; the four inner pads form two pairs that run to the SoC, carry no pull resistor and sit at mid-rail. They are not a JTAG port.
-
-**Hypothesis, not confirmed:** they are two of the four MDI pairs of the integrated gigabit PHY (network engine port 3, see [network.md](network.md#ports)), which would give a 100BASE-TX link for a factory test fixture. Indications: the board has no RJ45 socket while the vendor firmware initialises this PHY, U-Boot defaults to port 3, and the factory test mode enables port 3. Whether `TP31` to `TP34` belong to the same port is not determined. Checking it needs a 10/100 link through magnetics, with the board in factory mode.
 
 ## Reset and watchdog
 
@@ -126,6 +109,3 @@ The user port speed follows the module EEPROM, see [network.md](network.md#xfi-a
 ## Open questions
 
 - Pin of GPIO6. A pad at 3.3 V through a pull-up is expected.
-- Which cage is the PON cage.
-- Function of the test-point row and of `TP31` to `TP34`.
-- Role of the second barrel jack.
