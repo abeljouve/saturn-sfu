@@ -17,20 +17,22 @@ Documentation, tooling and code. On the board: U-Boot, the kernel and the OpenWr
 | --- | --- |
 | Vendor firmware | Boot chain, on-flash structures, signatures and the bank 0 system described from a flash dump and the boot console |
 | Chain of trust | Every signature located and its coverage known; the root of trust is a digest in the OTP |
-| Running own code | A partition table defect, present in BL1 and BL2 and used on the board on a cloned flash chip, starts the second stage, the U-Boot and the kernel of this repository from the flash; factory mode and its root shell are described, not tried |
+| Running own code | A partition table defect, present in BL1 and BL2 and used on the board on a cloned flash chip, starts the BL2, the U-Boot and the kernel of this repository from the flash; factory mode and its root shell are described, not tried |
 | Registers | Machine-readable database for GLOBAL, PER, interrupts, packet engine, network engine, XFI, EPON and the board wiring |
 | Serial NAND | Chip behaviour, read modes and what a cloned chip has to reproduce; raw dump and clone tooling |
 | CPU and toolchain | Core identified as an RLX5281 derivative in R3000 mode, instruction set measured on the board in kernel and user mode; reproducible LLVM, musl and Rust toolchain with Lexra thread pointer support, tests pass under a Taroko CPU model |
 | Kernel | Mainline series: CPU, platform, console, interrupts, GPIO, serial NAND, I2C, management Ethernet, network engine, Rust. On the board it boots to a shell, reads the flash and brings the network engine up, with the user port and the PON in service |
 | Network engine | CPU paths, CPU tag, forwarding tables and XFI described from the vendor driver; driver for the 10G user port written; on the board it links at 10GBASE-R and 1000BASE-X over a passive cable, carries traffic to the CPU and routes in the layer-3 engine (flow table offload) between VLANs of the user port and between the user port and the PON; bridging between ports not written |
-| PON | EPON MAC, MPCP, encryption core and laser switches described; OAM daemon and MAC driver: the unit registers on a 10G-EPON line, is provisioned by the OLT and routes user traffic between the user port and the PON in the layer-3 engine, 4.6 Gbit/s downstream on four TCP connections; the driver watches the transmit-detect line of the optical module and trips the port on a laser held on |
+| PON | EPON MAC, MPCP, encryption core and laser switches described; OAM daemon and MAC driver: the unit registers on a 10G-EPON line, is provisioned by the OLT and routes user traffic between the user port and the PON in the layer-3 engine, 4.6 Gbit/s downstream on four TCP connections and 840 Mbit/s upstream; the driver watches the transmit-detect line of the optical module and trips the port on a laser held on |
 | Boot loader | Upstream U-Boot series: on the board it replaces the vendor U-Boot in the flash, is entered by BL2, checks a FIT image read from the serial NAND and starts the kernel with its device tree, with nothing typed, falling back on a second copy; it receives an image over the serial line and writes it to the flash |
+| OpenWrt | Target for Linux 7.4, images built by one script: on the board it runs from the flash as ONU and router, updates with `sysupgrade`, and falls back on a recovery system; the released images do not transmit on the PON |
 | Payloads | Read-only probes for the vendor U-Boot prompt and a root shell, tested in a simulator and run on the board |
 
 ## Documentation
 
 | Page | Content |
 | --- | --- |
+| [docs/building.md](docs/building.md) | **Start here to run it**: build and install a free firmware, from a stock unit, end to end |
 | [docs/hardware.md](docs/hardware.md) | Board, parts, test points, console, GPIO, watchdog |
 | [docs/measurements.md](docs/measurements.md) | Raw bench measurements |
 | [docs/serial-nand.md](docs/serial-nand.md) | The serial NAND chip, its read modes and ECC, what the boot stages expect, cloning |
@@ -57,12 +59,13 @@ The PON optics of this board are in a cage and the SoC also has GPON, XG-PON and
 | Path | Content |
 | --- | --- |
 | `docs/` | Board, SoC, CPU, boot chain, network and PON documentation, see above |
-| [`docs/building.md`](docs/building.md) | How to build and install a free firmware, from a stock unit, end to end |
+| [`build-all.sh`](docs/building.md#4-build-the-parts) | Builds every image from nothing |
+| [`bl2/`](bl2/README.md) | Second boot stage in Rust: DDR3 bring-up, serial loader, start of U-Boot |
 | [`regs/`](regs/README.md) | Machine-readable register descriptions, the single source for headers and register documentation, with a validator |
-| [`toolchain/`](toolchain/README.md) | Reproducible C and Rust toolchain for the Taroko core (Docker image), `isacheck` instruction set gate, tests |
+| [`toolchain/`](toolchain/README.md) | Reproducible C and Rust toolchain for the Taroko core (Docker image), `isacheck` instruction set gate, tests, patches of a full-system QEMU machine |
 | [`linux/`](linux/README.md) | Kernel patch series against mainline, device trees, defconfig, test initramfs, build image |
 | [`oamd/`](oamd/README.md) | OAM daemon in Rust: protocol library, ONU state machine, simulated OLT, Linux daemon |
-| [`tools/`](tools/README.md) | `sfu-flash`: flash dump inspection, signature verification, firmware package re-signing, serial NAND raw dumps and clone images |
+| [`tools/`](tools/README.md) | `sfu-flash`: flash dump inspection, signature verification, firmware package re-signing, serial NAND raw dumps and clone images, whole-flash images; `boot-sim`: the boot ROM and BL2 run on a flash image, in emulation |
 | [`tools/payloads/`](tools/payloads/README.md) | Read-only probes for the vendor U-Boot prompt and for a root shell, host tool, simulator bench |
 | [`u-boot/`](u-boot/README.md) | U-Boot patch series against upstream: Taroko CPU, platform, serial NAND, GPIO, I2C, watchdog, checked boot of the kernel from the flash |
 | [`openwrt/`](openwrt/README.md) | OpenWrt target, and the script that builds its images |

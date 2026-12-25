@@ -1,6 +1,14 @@
 # Tools
 
-A Cargo workspace. Build everything with `cargo build --release` from this directory.
+A Cargo workspace. `cargo build --release` from this directory builds `sfu-flash`; `-p boot-sim` builds the boot simulator, which needs CMake and a C compiler.
+
+| Path | Content |
+| --- | --- |
+| [`sfu-flash/`](#sfu-flash) | Flash dumps and flash images |
+| [`boot-sim/`](#boot-sim) | Runs the boot ROM and BL2 on a flash image, in emulation |
+| `flash-images.sh` | Makes the whole-flash images from the parts ([docs/building.md](../docs/building.md#5-choose-a-flash-image)) |
+| `build-part.sh` | The steps of [`../build-all.sh`](../build-all.sh) that run in the container |
+| [`payloads/`](payloads/README.md) | Bare-metal probes, with their own simulator |
 
 ## sfu-flash
 
@@ -20,15 +28,8 @@ sfu-flash nand-info    [geometry] <dump>
 sfu-flash nand-split   [geometry] <raw-dump> --data <file> --oob <file>
 sfu-flash nand-compare [geometry] [--limit <n>] <dump> <dump>
 sfu-flash nand-clone   [geometry] <source> --out <image> [options]
-sfu-flash boot-area    --bl2 <file> --uboot <file> --out <area>
+sfu-flash boot-area    --bl2 <file> [--uboot <file>] --out <area>
 sfu-flash flash-image  --out <image> <file>@<offset>...
-```
-
-`flash-images.sh` ties these together: from a BL2, a U-Boot and the OpenWrt
-images, it writes every whole-flash configuration at once (the bootloader area
-alone, with a bare Linux, with OpenWrt). See the comments at its head.
-
-```
 ```
 
 Options of `info` and `extract`:
@@ -199,3 +200,29 @@ sfu-flash nand-compare raw.bin data.bin
 sfu-flash nand-clone raw.bin --ecc-data data.bin --target blank-raw.bin --out image.bin
 snander -w image.bin -v            # data format; add -d for the raw format
 ```
+
+## boot-sim
+
+Checks that a flash image starts before it is programmed. The boot ROM of the SoC (BL1) runs on the image, from its reset entry: partition table, firmware package, certificates, signatures. The BL2 it loaded then runs from the SRAM as BL1 left it, up to the jump into U-Boot.
+
+```sh
+cargo build --release -p boot-sim
+target/release/boot-sim --rom bl1.bin flash.bin
+```
+
+It prints both consoles, then one line per check, and fails if one does:
+
+- BL1 starts BL2, and BL2 is in the SRAM as it is in the image;
+- BL1 writes nothing to the OTP controller and reaches no path that programs a fuse;
+- BL2 enters U-Boot, and U-Boot is in the DDR as it is in the image. With `--no-uboot`, for an image that has none, BL2 stops and says so;
+- BL2 leaves the OTP bits of the flash chip alone.
+
+The boot ROM is not distributed here. Read it from a unit: 128 KiB at physical `0x1fc00000`, for example with the `dump` program of the [payloads](payloads/README.md) from the U-Boot prompt. The addresses of the functions it replaces belong to one version of the ROM, `v1.3(release):957a6b2`; another one is refused.
+
+| Real | Replaced |
+| --- | --- |
+| All the code of BL1 but the functions beside; all the code of BL2 | In BL1, the console, the delays, the cache maintenance, and the set-up of the OTP driver and of the flash controller |
+| The page reads of BL1, down to the registers | The serial flash controller and a W25N01GV without a bad block |
+| | The DDR: plain memory, with the status bits the bring-up waits for |
+
+By default the fuses hold a root key digest that no certificate matches, so the image does not depend on a unit; `--otp` takes the copy read from one (0x3e0 bytes at `0x9807fc00`, once BL1 has run). It says nothing about the DDR settings, the timing or the bad blocks of a chip.

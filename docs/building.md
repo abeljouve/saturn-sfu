@@ -22,8 +22,8 @@ Hardware:
 
 Software, all from this repository:
 
-- Docker, for the build images.
-- A nightly Rust toolchain with `rust-src`, for BL2 only ([bl2/README.md](../bl2/README.md)).
+- Docker: every part is built in a container.
+- `sfu-flash` ([tools/README.md](../tools/README.md)) for the dumps: a stable Rust toolchain on the host, `cargo build --release` in `tools/`.
 
 ## 2. Read and understand the original chip
 
@@ -48,6 +48,21 @@ clone, then go on.
 
 ## 4. Build the parts
 
+```sh
+./build-all.sh <output directory>
+```
+
+builds everything from nothing: the toolchain, BL2, U-Boot, the kernel, OpenWrt, then the flash images of the next step. It needs a network access for the sources, whose digests are fixed in the scripts, and about 40 GB in Docker volumes. Parts can be named to build only those: `./build-all.sh <output directory> bl2 u-boot flash`.
+
+| Output | Content |
+| --- | --- |
+| `flash-bl2.bin`, `flash-bl2-uboot.bin`, `flash-bl2-uboot-linux.bin`, `flash-bl2-uboot-openwrt.bin` | Whole-flash images, see [step 5](#5-choose-a-flash-image) |
+| `ssb-bl2-uboot.bin` | The bootloader area alone, 4 MiB |
+| `bl2.bin`, `bl2-sram.bin`, `u-boot.bin`, `linux.fit` | The parts |
+| `openwrt/` | The OpenWrt images, with their package list and digests |
+
+Each part can also be built on its own, for work on it:
+
 | Part | How | Output |
 | --- | --- | --- |
 | Toolchain | [toolchain/README.md](../toolchain/README.md) builds the Docker image | `saturn-sfu/taroko-toolchain` |
@@ -59,36 +74,31 @@ clone, then go on.
 The OpenWrt build carries the kernel of the `linux/` series, so for an
 OpenWrt firmware only the OpenWrt build and BL2 and U-Boot are needed.
 
-## 5. Assemble the bootloader area and a flash image
+## 5. Choose a flash image
 
-The bootloader area (`ssb`) holds the partition table that starts the
-unsigned BL2, with BL2 and U-Boot inside:
+Each image fills the flash (128 MiB, data area) and starts from power-on on the free boot chain. They only differ by where they stop:
+
+| Image | What the unit runs |
+| --- | --- |
+| `flash-bl2.bin` | The boot ROM, then BL2: it brings the DDR up, reports that there is no U-Boot and stops. Its [serial loader](../bl2/README.md#serial-loader) takes programs for the SRAM |
+| `flash-bl2-uboot.bin` | The same, then U-Boot. With no system in the flash it ends at its prompt |
+| `flash-bl2-uboot-linux.bin` | The same, then the kernel of [`linux/`](../linux/README.md) with a small initramfs, to a shell on the console. Two copies: U-Boot falls back on the second |
+| `flash-bl2-uboot-openwrt.bin` | The same, then the OpenWrt recovery system, in RAM, which [installs OpenWrt](#6-first-boot) to the flash |
+
+[`tools/flash-images.sh`](../tools/flash-images.sh) makes them from the parts. By hand, and for any other combination:
 
 ```sh
-sfu-flash boot-area --bl2 bl2/out/bl2.bin --uboot u-boot.bin --out ssb.bin
-```
-
-Lay the area and the system image out in a whole-flash image, each at its
-flash offset. The offsets are those of the OpenWrt flash layout
-([openwrt/README.md](../openwrt/README.md#flash)):
-
-```sh
-# OpenWrt: the bootloader area, and the recovery system that installs the rest
+sfu-flash boot-area --bl2 bl2.bin --uboot u-boot.bin --out ssb.bin
 sfu-flash flash-image --out flash.bin \
     ssb.bin@0 \
     openwrt-saturn-generic-freebox_f-mdonu05a-initramfs-fit.itb@0x4c00000
 ```
 
-For a bare Linux instead of OpenWrt, place the FIT image of the kernel series
-at the `kernel` offset `0x3400000` and start it from the U-Boot prompt. Any
-combination is possible: the bootloader area alone, with the kernel of
-`linux/`, or with OpenWrt.
+The bootloader area (`ssb`) holds the partition table that starts the unsigned BL2, with BL2 and U-Boot inside. U-Boot looks for a system at `0x3400000`, then at `0x4c00000`: the offsets of the OpenWrt flash layout ([openwrt/README.md](../openwrt/README.md#flash)).
 
-[`tools/flash-images.sh`](../tools/flash-images.sh) does all of this at once
-from the parts built above, and writes every configuration (the bootloader
-area alone, with a bare Linux, with OpenWrt) side by side.
+[`boot-sim`](../tools/README.md#boot-sim) runs an image in emulation up to U-Boot, with the boot ROM read from a unit: use it before programming an image made from modified parts.
 
-Program the image onto the clone, refit it, and connect the console.
+Program the image onto the clone with the ECC of the chip enabled ([tools/README.md](../tools/README.md), `data` format), refit it, and connect the console. An image does not know the bad blocks of the chip: every block it fills must be good on the clone. `sfu-flash nand-info` lists the bad blocks of a raw read. The images carry no `fbxserial` and no bad block table: U-Boot and the kernel then use the markers of the chip.
 
 ## 6. First boot
 
@@ -114,6 +124,12 @@ line. Neither is a secret of the unit: they are the same on every board.
   interface ([openwrt/README.md](../openwrt/README.md#pon-line)). The identity
   the OLT expects (station address) and the addressing of the line are the
   only values proper to a subscriber; they are not in this repository.
+- **On the bare Linux**, the same daemon is driven by the service
+  `saturn-line`, configured by files added to the initramfs
+  ([linux/README.md](../linux/README.md#an-image-for-a-line)).
+- **Transmission** is not compiled in the images built here: a unit on a line
+  needs a kernel with `CONFIG_CORTINA_SATURN_EPON_TX` and a device tree that
+  allows it ([linux/README.md](../linux/README.md#transmitting)).
 
 > [!CAUTION]
 > A PON is shared. The image of this repository does not transmit by default.
