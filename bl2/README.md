@@ -47,6 +47,8 @@ A nightly Rust toolchain with `rust-src`, and `llvm-objcopy` or `rust-objcopy`:
 ./build.sh
 ```
 
+or, in the toolchain image, `../build-all.sh <output directory> bl2`.
+
 `out/bl2.bin` is the board image; `out/bl2-emu.bin` skips the DDR
 initialisation, for emulators that model the DDR as plain memory;
 `out/bl2-sram.bin` is linked at `0x98000000`, to be sent to a serial loader

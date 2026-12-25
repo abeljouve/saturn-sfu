@@ -1,9 +1,9 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Assemble the whole-flash images to program onto a cloned chip, from the
-# parts built elsewhere in this repository. Every image starts with the same
-# bootloader area (BL2 and U-Boot, laid out by `sfu-flash boot-area`); the
-# payload that follows it decides what the unit runs.
+# parts built elsewhere in this repository. The bootloader area is laid out by
+# `sfu-flash boot-area`; the payload that follows it decides what the unit
+# runs.
 #
 # Program any of these onto a CLONE, never onto the original chip. The flash
 # offsets are those of the OpenWrt layout, documented in ../openwrt/README.md.
@@ -16,12 +16,15 @@
 #   OUT      output directory      (./flash-images)
 #
 # Produces, for each payload available:
-#   ssb.bin           the bootloader area alone (program and reach the U-Boot prompt)
-#   flash-uboot.bin   a whole-flash image with the bootloader area only
-#   flash-linux.bin   the bootloader area and a bare Linux kernel
-#   flash-openwrt.bin the bootloader area and OpenWrt (recovery, and kernel when built)
-set -e
-here=$(CDPATH= cd "$(dirname "$0")" && pwd)
+#   flash-bl2.bin                BL2 alone: DDR bring-up and serial loader
+#   flash-bl2-uboot.bin          and U-Boot: its prompt
+#   flash-bl2-uboot-linux.bin    and a bare Linux, twice: the copy U-Boot
+#                                starts and the one it falls back on
+#   flash-bl2-uboot-openwrt.bin  and the OpenWrt recovery system, which U-Boot
+#                                starts and which installs the rest
+#   ssb-bl2-uboot.bin            the bootloader area alone, 4 MiB
+set -eu
+here=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 root=$(dirname "$here")
 
 BL2=${BL2:-$root/bl2/out/bl2.bin}
@@ -30,37 +33,44 @@ OPENWRT=${OPENWRT:-$root/openwrt/out}
 LINUX=${LINUX:-}
 OUT=${OUT:-$PWD/flash-images}
 
-sfu_flash=${SFU_FLASH:-$here/sfu-flash/target/release/sfu-flash}
-[ -x "$sfu_flash" ] || sfu_flash="cargo run --quiet --release --manifest-path $here/sfu-flash/Cargo.toml --"
+sfu_flash() {
+	if [ -n "${SFU_FLASH:-}" ]; then
+		"$SFU_FLASH" "$@"
+	else
+		cargo run --quiet --release --manifest-path "$here/Cargo.toml" \
+			-p sfu-flash -- "$@"
+	fi
+}
 
 KERNEL_OFF=0x3400000
 RECOVERY_OFF=0x4c00000
 
 for f in "$BL2" "$UBOOT"; do
-    [ -r "$f" ] || { echo "missing $f; build it first (see the README next to it)" >&2; exit 1; }
+	[ -r "$f" ] || { echo "missing $f; build it first (see the README next to it)" >&2; exit 1; }
 done
 mkdir -p "$OUT"
+area=$(mktemp)
+trap 'rm -f "$area"' EXIT
 
-echo "bootloader area"
-$sfu_flash boot-area --bl2 "$BL2" --uboot "$UBOOT" --out "$OUT/ssb.bin"
+sfu_flash boot-area --bl2 "$BL2" --out "$area"
+sfu_flash flash-image --out "$OUT/flash-bl2.bin" "$area@0"
 
-echo "U-Boot only"
-$sfu_flash flash-image --out "$OUT/flash-uboot.bin" "$OUT/ssb.bin@0"
+ssb=$OUT/ssb-bl2-uboot.bin
+sfu_flash boot-area --bl2 "$BL2" --uboot "$UBOOT" --out "$ssb"
+sfu_flash flash-image --out "$OUT/flash-bl2-uboot.bin" "$ssb@0"
 
-if [ -n "$LINUX" ] && [ -r "$LINUX" ]; then
-    echo "bare Linux"
-    $sfu_flash flash-image --out "$OUT/flash-linux.bin" \
-        "$OUT/ssb.bin@0" "$LINUX@$KERNEL_OFF"
+if [ -n "$LINUX" ]; then
+	sfu_flash flash-image --out "$OUT/flash-bl2-uboot-linux.bin" \
+		"$ssb@0" "$LINUX@$KERNEL_OFF" "$LINUX@$RECOVERY_OFF"
 fi
 
-recovery=$(ls "$OPENWRT"/*-initramfs-fit.itb 2>/dev/null | head -1 || true)
-kernel=$(ls "$OPENWRT"/*-kernel-fit.itb 2>/dev/null | head -1 || true)
-if [ -n "$recovery" ]; then
-    echo "OpenWrt"
-    set -- "$OUT/ssb.bin@0" "$recovery@$RECOVERY_OFF"
-    [ -n "$kernel" ] && set -- "$@" "$kernel@$KERNEL_OFF"
-    $sfu_flash flash-image --out "$OUT/flash-openwrt.bin" "$@"
-fi
+# The kernel partition stays blank: U-Boot then starts the recovery system at
+# once. A kernel there without the root file system that goes with it, which
+# only sysupgrade installs, would cost three watchdog periods first.
+for recovery in "$OPENWRT"/*-initramfs-fit.itb; do
+	[ -r "$recovery" ] || continue
+	sfu_flash flash-image --out "$OUT/flash-bl2-uboot-openwrt.bin" \
+		"$ssb@0" "$recovery@$RECOVERY_OFF"
+done
 
-echo "---"
-ls -l "$OUT"/*.bin | awk '{print $5, $NF}'
+ls -l "$OUT"

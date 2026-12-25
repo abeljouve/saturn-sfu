@@ -22,7 +22,7 @@ Usage:
                                                    rebuild a re-signed firmware image package
   sfu-flash patch-dump <dump> --fip <fip> --out <dump>
                                                    replace fip0 and fip1 in a copy of a dump
-  sfu-flash boot-area --bl2 <file> --uboot <file> --out <area>
+  sfu-flash boot-area --bl2 <file> [--uboot <file>] --out <area>
                                                    build the bootloader area from nothing, for a
                                                    BL2 and a U-Boot without the vendor signature
   sfu-flash flash-image --out <image> <file>@<offset>...
@@ -255,15 +255,15 @@ fn patch_dump_command(args: &[String]) -> Result<()> {
 
 fn boot_area_command(args: &[String]) -> Result<()> {
     let a = NandArgs::parse(args, &["--bl2", "--uboot", "--out"])?;
-    let (Some(bl2), Some(uboot), Some(out), []) = (
+    let (Some(bl2), Some(out), []) = (
         a.value("--bl2"),
-        a.value("--uboot"),
         a.value("--out"),
         a.positional.as_slice(),
     ) else {
-        bail!("boot-area needs --bl2, --uboot and --out\n\n{USAGE}");
+        bail!("boot-area needs --bl2 and --out\n\n{USAGE}");
     };
-    write_file(out, &bootarea::build(&read(bl2)?, &read(uboot)?)?)?;
+    let uboot = a.value("--uboot").map(read).transpose()?;
+    write_file(out, &bootarea::build(&read(bl2)?, uboot.as_deref())?)?;
     eprintln!("wrote {out}: program it on a cloned chip, never on the original one");
     Ok(())
 }

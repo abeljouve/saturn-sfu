@@ -179,9 +179,11 @@ fn padded(payload: &[u8]) -> Vec<u8> {
 }
 
 /// The bootloader area: partition table and two copies of the package.
-pub fn build(bl2: &[u8], uboot: &[u8]) -> Result<Vec<u8>> {
-    let (bl2, uboot) = (padded(bl2), padded(uboot));
-    if bl2.is_empty() || uboot.is_empty() {
+/// Without a U-Boot, BL2 brings the DDR up, reports that the package has none
+/// and stops; its serial loader works.
+pub fn build(bl2: &[u8], uboot: Option<&[u8]>) -> Result<Vec<u8>> {
+    let (bl2, uboot) = (padded(bl2), uboot.map(padded));
+    if bl2.is_empty() || uboot.as_ref().is_some_and(Vec::is_empty) {
         bail!("BL2 and U-Boot must not be empty");
     }
     if bl2.len() > BL2_MAX {
@@ -193,15 +195,14 @@ pub fn build(bl2: &[u8], uboot: &[u8]) -> Result<Vec<u8>> {
     let uuid =
         |stem| fip::uuid_of(stem).ok_or_else(|| Error::new(format!("no identifier for {stem}")));
     let certificate = padded(&certificate(&bl2)?);
-    let package = fip::build(
-        0x1234_5678,
-        0,
-        &[
-            (uuid("bl2")?, &bl2[..]),
-            (uuid("tb-fw-cert")?, &certificate[..]),
-            (uuid("bl33")?, &uboot[..]),
-        ],
-    );
+    let mut items = vec![
+        (uuid("bl2")?, &bl2[..]),
+        (uuid("tb-fw-cert")?, &certificate[..]),
+    ];
+    if let Some(uboot) = &uboot {
+        items.push((uuid("bl33")?, &uboot[..]));
+    }
+    let package = fip::build(0x1234_5678, 0, &items);
     let mut area = partition_table();
     area.resize(AREA_SIZE, 0xff);
     for (first, last) in [FIP0, FIP1] {
@@ -280,7 +281,7 @@ mod tests {
 
     #[test]
     fn table_only_reaches_the_unused_page_and_the_flags() {
-        let area = build(&[0xa5; 100], &[0x5a; 100]).unwrap();
+        let area = build(&[0xa5; 100], Some(&[0x5a; 100])).unwrap();
         let (counter, writes) = replay(&area);
         assert!((counter as i32) > 0);
         assert_eq!(writes.len(), 28);
@@ -296,9 +297,9 @@ mod tests {
     #[test]
     fn area_holds_both_packages() {
         let (bl2, uboot) = (vec![0xa5; 0x4321], vec![0x5a; 0x54321]);
-        let area = build(&bl2, &uboot).unwrap();
+        let area = build(&bl2, Some(&uboot)).unwrap();
         assert_eq!(area.len(), AREA_SIZE);
-        assert_eq!(area, build(&bl2, &uboot).unwrap());
+        assert_eq!(area, build(&bl2, Some(&uboot)).unwrap());
         let table = gpt::parse(&area).unwrap().unwrap();
         for name in ["fip0", "fip1"] {
             let e = table.iter().find(|e| e.name == name).unwrap();
@@ -319,9 +320,21 @@ mod tests {
 
     #[test]
     fn refuses_what_does_not_fit() {
-        assert!(build(&vec![0; BL2_MAX + 1], &[0]).is_err());
-        assert!(build(&[0], &vec![0; 0x68000]).is_err());
-        assert!(build(&[], &[0]).is_err());
+        assert!(build(&vec![0; BL2_MAX + 1], Some(&[0])).is_err());
+        assert!(build(&[0], Some(&vec![0; 0x68000])).is_err());
+        assert!(build(&[], Some(&[0])).is_err());
+        assert!(build(&[0], Some(&[])).is_err());
+    }
+
+    #[test]
+    fn area_without_a_uboot() {
+        let area = build(&[0xa5; 100], None).unwrap();
+        let table = gpt::parse(&area).unwrap().unwrap();
+        let e = table.iter().find(|e| e.name == "fip0").unwrap();
+        let package = &area[e.offset..e.offset + e.size];
+        let fip = Fip::parse(package).unwrap().unwrap();
+        assert!(fip.payload_of(package, "bl2").is_some());
+        assert!(fip.payload_of(package, "bl33").is_none());
     }
 
     #[test]

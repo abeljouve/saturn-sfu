@@ -1,10 +1,13 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Builds out/bl2.bin (board), out/bl2-emu.bin (DDR assumed present, for
-# emulators) and out/bl2-sram.bin (linked at 0x98000000, for a serial loader). Needs a nightly Rust toolchain with rust-src, and llvm-objcopy
-# or rust-objcopy.
+# emulators) and out/bl2-sram.bin (linked at 0x98000000, for a serial loader).
+# Needs a nightly Rust toolchain with rust-src, and llvm-objcopy or
+# rust-objcopy. CARGO=cargo takes the default toolchain instead, as in the
+# toolchain image, where a stable one accepts unstable options.
 set -e
 cd "$(dirname "$0")"
+cargo=${CARGO:-cargo +nightly}
 # llvm-objcopy ships with the rustup llvm-tools component, in the toolchain's
 # own bin directory, which is not on PATH; fall back to it when neither tool is.
 objcopy=$(command -v llvm-objcopy || command -v rust-objcopy || true)
@@ -17,7 +20,8 @@ fi
 }
 mkdir -p out
 build() {
-    cargo +nightly build --release -Z build-std=core -Zjson-target-spec \
+    # shellcheck disable=SC2086
+    $cargo build --release -Z build-std=core -Zjson-target-spec \
         --target mipsel-taroko-none.json --target-dir "target/$1" $2
     "$objcopy" -O binary "target/$1/mipsel-taroko-none/release/bl2" "out/$1.bin"
 }
