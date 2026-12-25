@@ -1,0 +1,33 @@
+name: Rust
+description: >-
+  The Rust release of the toolchain image, which accepts unstable options, and
+  a cache of the crates and of the build of one directory.
+
+inputs:
+  directory:
+    description: Directory of the Cargo workspace or package
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust
+      id: rust
+      shell: bash
+      run: |
+        version=$(sed -n 's/^ARG RUST_VERSION=//p' toolchain/Dockerfile)
+        rustup toolchain install "$version" --profile minimal \
+          --component clippy,rustfmt,rust-src,llvm-tools
+        rustup default "$version"
+        host=$(rustc -vV | sed -n 's/^host: //p')
+        echo "$(rustc --print sysroot)/lib/rustlib/$host/bin" >> "$GITHUB_PATH"
+        echo "RUSTC_BOOTSTRAP=1" >> "$GITHUB_ENV"
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry
+          ${{ inputs.directory }}/target
+          ${{ inputs.directory }}/*/target
+        key: rust-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ inputs.directory }}-${{ hashFiles(format('{0}/**/Cargo.lock', inputs.directory)) }}
