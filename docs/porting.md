@@ -14,7 +14,7 @@ On the board, from power-on and with nothing typed, [the U-Boot of this reposito
 | [`linux/`](../linux/README.md) | Mainline kernel series: CPU, platform, UART, interrupt controllers, pin multiplexing, GPIO, serial NAND, I2C, MDIO, management Ethernet on port 3, built-in PHY, the network engine with the user port, the PON port and the layer-3 engine (Rust), Rust for MIPS, device trees, defconfig | Runs on the board; routes in hardware on a line |
 | [`oamd/`](../oamd/README.md) | OAM daemon in Rust: clause 57 discovery, DPoE, key exchange, operator OAM, refusals of pushed updates and resets | Full dialogue against a simulated OLT; on the board, through the kernel driver, it registers the unit on a line and is provisioned by the OLT |
 | [`tools/payloads/`](../tools/payloads/README.md) | Read-only probes for the vendor U-Boot prompt (`go`) and for a root shell: instruction set, CPU registers, memory dump over the console, watchdog, flash backup over the network | Run on the board |
-| [`openwrt/`](../openwrt/README.md) | OpenWrt target: toolchain options for the core, image recipes | Boots under emulation with the management port |
+| [`openwrt/`](../openwrt/README.md) | OpenWrt target: toolchain options for the core, image recipes | Runs from the flash of the board, as ONU and router |
 | [`tools/sfu-flash`](../tools/README.md) | Flash dump inspection, signature verification, re-signing with zero counters, serial NAND raw dumps and clone images | Used on the dump of the reference unit |
 
 The project also has a full-system QEMU machine for the platform, described in [cpu.md](cpu.md#emulation), not yet published here.
@@ -35,7 +35,7 @@ The project also has a full-system QEMU machine for the platform, described in [
 | 9 | Switching between the user port and the PON | Routing in hardware by the layer-3 engine between the two ports: IPv6, IPv4 through NAT and through an IPv4-in-IPv6 tunnel ([`linux/`](../linux/README.md#routing-in-hardware)); table formats of the forwarding engine | Bridging between two front ports in hardware; the forwarding engine as a DSA switch using the CPU tag | Medium |
 | 10 | 10G-EPON link | MAC driver, part of the network engine driver ([`linux/`](../linux/README.md#pon-port)): listening, then transmission behind explicit permissions, independent gates and a laser watch; OAM frames on network devices; registration, keys, queues and traffic commands for the daemon | The classification rules and the queues the OLT provisions, applied in hardware | High |
 | 11 | Registration on the operator's network | [`oamd/`](../oamd/README.md) on the MAC driver: the unit registers, is provisioned and carries user traffic on a line ([`linux/`](../linux/README.md#on-a-line)) | The measurement of the optical silence with a power meter | Operational: your own line only |
-| 12 | OpenWrt target | [`openwrt/`](../openwrt/README.md): target, toolchain options for MIPS II without MIPS32 instructions, image recipes; boots under emulation | The network engine drivers in the target, the OAM daemon as a package, a start from the flash | Medium |
+| 12 | OpenWrt target | [`openwrt/`](../openwrt/README.md): target, toolchain options for MIPS II without MIPS32 instructions, image recipes, network engine drivers, OAM daemon and line service; runs from the flash on a registered line | Start confirmation without `/dev/mem`, serdes settings read from the flash | Medium |
 
 Steps 1 and 2 can start as soon as a prompt or a shell exists on the vendor system. Steps 3 onwards need a way to boot an unsigned kernel.
 

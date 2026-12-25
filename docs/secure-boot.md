@@ -254,7 +254,7 @@ GPIO7 read low forces bank 0 and keeps U-Boot from ever booting bank 1.
 
 From public flash dumps and boot logs of other CA8271 ONUs:
 
-- The boot ROM (BL1) is the same on devices of several vendors.
+- The boot ROM (BL1) is the same on devices of several vendors; a later revision of the chip has a newer one ([boot.md](boot.md#bl1)).
 - The flash structure is the same: MBR, GPT, two identical firmware image packages, six certificates consistent with BL2 and U-Boot. Every BL2 seen contains the `ROTPK undeployed` path.
 - The authentication code and the OTP handling of BL2 are identical between this unit and another vendor's BL2. Two devices of that vendor share a byte-identical BL2 but have different root keys: the anchoring is fixed per device by its OTP, not by the code.
 - On a related Cortina Access SoC (CA8289-based), units with a blank root digest are known to accept a fully re-signed chain.

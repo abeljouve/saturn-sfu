@@ -11,7 +11,7 @@ Open-source Linux support for the Cortina Access "Saturn SFU" PON SoC family (CA
 
 ## Status
 
-Documentation, tooling and code. On the board: the probes and the kernel of this repository run from the vendor bootloader prompt, loaded over the console; nothing is written to the flash. The rest runs under emulation.
+Documentation, tooling and code. On the board: U-Boot, the kernel and the OpenWrt image of this repository run from a cloned flash chip, and the unit registers on a line, routes in hardware and links its user port at 10G.
 
 | Area | State |
 | --- | --- |

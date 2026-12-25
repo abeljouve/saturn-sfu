@@ -2,7 +2,7 @@
 
 The F-MDONU05A stores everything in one Winbond W25N01GV serial NAND (U1800, marking `W25N01GVZEIR`, WSON-8). This page describes how the chip behaves, what the boot stages expect from it, and what a cloned chip has to reproduce. The partition layout is in [boot.md](boot.md#flash-layout), the structures in [flash-format.md](flash-format.md), the board side (supply, footprint, probing) in [hardware.md](hardware.md#reading-the-flash).
 
-Sources are marked as follows: **datasheet** (Winbond W25N01GV datasheet), **console** (boot console of an unmodified unit), **static** (analysis of the vendor bootloaders and kernel), **dump** (a full data dump of the reference unit, read twice with identical hashes). A raw read with the spare area has not been made yet: everything said here about the spare area of the reference unit is inferred.
+Sources are marked as follows: **datasheet** (Winbond W25N01GV datasheet), **console** (boot console of an unmodified unit), **static** (analysis of the vendor bootloaders and kernel), **dump** (a full data dump of the reference unit, read twice with identical hashes, and a raw read with the spare area), **bench** (measured on the board or on a programmer).
 
 > [!CAUTION]
 > - Two bits of the chip are one-time programmable: `OTP-L` locks the OTP pages, `SR1-L` freezes the protection register for good. Set with a non-zero block protection, `SR1-L` would leave the chip read-only forever. They are only set by an explicit sequence (OTP mode enabled, bit set, then a Program Execute command without page address); writing the register alone does not burn them.
@@ -48,15 +48,17 @@ The `BUF` bit of status register 2 selects how reads behave (**datasheet**):
 | 1 | Buffer read | used | readable | kept |
 | 0 | Continuous read | ignored: output starts at byte 0 and runs into the next pages | not readable | lost |
 
-Its power-on value depends on the part: 1 on the `xxxIG` parts, 0 on the `xxxIT` parts. The newer datasheet lists a buffer-read-only instruction table for the `xxxR` parts, and the vendor's product brief files the `ZEIR` with them. **Inferred, strong:** on the `W25N01GVZEIR` of this board, `BUF` is fixed at 1.
+It depends on the part (**datasheet**): 1 at power-on and writable on the `G` parts, 0 at power-on and writable on the `T` parts, fixed at 1 on the `R` parts. On the chip of the reference unit it is fixed at 1 (**bench**).
+
+The marking is not a proof: of five spare chips marked `25N01GVZEIR`, one has `BUF` fixed and four have it writable (**bench**). To test a chip on a programmer, write `0x10` to status register 2 (address `B0h`) and read it back: `0x18` means fixed, `0x10` writable. The write is volatile.
 
 What the boot stages do with it (**console, static**):
 
-- BL1 and BL2 do not recognise the chip (`chip_id Unknown`) and write `0x10` to status register 2: ECC on, `BUF` = 0. They read it back and print `OTP Status :0x18 != 0x10 ?` when it differs, then carry on. On the reference unit the line appears at every boot, in BL1 and in BL2: the write has no effect, consistent with a fixed `BUF`.
+- BL1 and BL2 do not recognise the chip (`chip_id Unknown`) and write `0x10` to status register 2: ECC on, `BUF` = 0. They read it back and print `OTP Status :0x18 != 0x10 ?` when it differs, then carry on. On the reference unit the line appears at every boot, in BL1 and in BL2: the write has no effect, as expected from a fixed `BUF`.
 - BL2 then builds a bad block table by reading two bytes at column `0x800` of page 0 of every block of the first 16 MiB, and prints `Bad block @ 0x…` for each marked block, up to 16. The console of the reference unit shows none.
 - The upstream Linux driver for these chips forces `BUF` = 1 at initialisation, so a Linux kernel reads a chip correctly whatever the bootloaders left.
 
-**Inferred, strong, not tested:** on a `W25N01GVZEIG`, the write of `0x10` succeeds and the chip switches to continuous read. The read at column `0x800` then returns the first bytes of the page instead of the spare area. On the reference unit every occupied block of the first 16 MiB starts with a byte other than `0xFF` (**dump**), so BL2 would see them as bad, fill its 16-entry table and read the firmware package from the wrong place. A clone on a `ZEIG` is expected not to boot. Use a `W25N01GVZEIR`. On a `ZEIG`, the symptom to watch is the disappearance of the `OTP Status` line followed by `Bad block @` lines; it does no harm to the clone or to the board.
+**bench:** on a chip whose `BUF` is writable, the write of `0x10` succeeds and the chip switches to continuous read. The read at column `0x800` then returns the first bytes of the page instead of the spare area, and every occupied block starts with a byte other than `0xFF`. A clone on such a chip does not boot: the `OTP Status` line is gone, BL1 reports the first 16 blocks, `0x0` to `0x1e0000`, as bad, finds no partition table and prints `Failed to load BL2 firmware.` This does no harm to the clone or to the board.
 
 ## Bad block table
 
@@ -74,15 +76,17 @@ What the boot stages do with it (**console, static**):
 | Bootloaders, image banks, serial data | Data area | yes |
 | Linux bad block table | Data area, blocks 1022 and 1023 | yes |
 | ECC parity | Spare area, bytes 8-15 | recomputed by the new chip |
-| Factory markers of the original | Spare area | no; the reference unit is believed to have none |
-| User bytes of the spare area | Spare area, bytes 2-7 | no; believed unused |
+| Factory markers of the original | Spare area | no; the reference unit has none (**dump**) |
+| User bytes of the spare area | Spare area, bytes 2-7 | no; unused on the reference unit (**dump**) |
 | Read mode behaviour | The chip itself | no: depends on the part variant |
 
 On the reference unit, blocks 0-23, 40-221, 952, 1022 and 1023 hold data (**dump**). A data image (128 MiB) written with the ECC on is enough, provided that:
 
-1. a raw read of the original confirms that its spare area holds parity only, with no factory marker and no user byte;
+1. the spare area of the original holds parity only, with no factory marker and no user byte, as on the reference unit;
 2. the new chip has no factory bad block among the occupied blocks; a bad block elsewhere has to be added to both copies of the table;
-3. the new chip is a `ZEIR`, or a `ZEIG` turns out to boot after all.
+3. `BUF` is fixed at 1 on the new chip.
+
+A clone made this way, with two factory bad blocks outside the occupied ones added to both copies of the table, boots to the login prompt (**bench**).
 
 ## Reading the original
 
@@ -111,7 +115,5 @@ Seen in the source of SNANDer, a common CH341A programmer tool (**static**, on t
 
 ## Open questions
 
-- Content of the spare area of the original: to be settled by a raw read.
-- Whether `BUF` is really fixed on the `ZEIR`, and how a `ZEIG` behaves at boot.
 - How BL1 and BL2 use their bad block table when reading the firmware package.
 - Whether U-Boot resets the chip (which would restore the power-on `BUF`) and how it skips bad blocks.

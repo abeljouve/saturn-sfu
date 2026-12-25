@@ -148,7 +148,7 @@ What the init scripts put in step 1 depends on the bank and the mode:
 | Factory mode | 10GBASE-R, forced by the factory configuration whatever the module |
 | Bank 1 | From byte 12 of the module EEPROM (nominal bit rate, units of 100 MBd): 103 or 105 selects 10GBASE-R; 13, any other value, or an unreadable EEPROM selects 1G |
 
-What forces 10G on the user port: a module or cable whose byte 12 is 103 or 105 (10GBASE-SR/LR modules and 10G direct-attach cables), the factory mode, or, with root access, running the speed change sequence again at the 10G code. The bundled direct-attach cable is a 1G one; its byte 12 has not been read. No 10G link has been measured on the board yet.
+What forces 10G on the user port: a module or cable whose byte 12 is 103 or 105 (10GBASE-SR/LR modules and 10G direct-attach cables), the factory mode, or, with root access, running the speed change sequence again at the 10G code. The bundled direct-attach cable is a 1G one: its byte 12 is 13. It still links at 10GBASE-R when the speed is forced on both sides (**measured** with the driver of [`linux/`](../linux/README.md), against an Intel 82599 and a switch).
 
 ### Cage
 
