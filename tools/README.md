@@ -20,6 +20,8 @@ sfu-flash nand-info    [geometry] <dump>
 sfu-flash nand-split   [geometry] <raw-dump> --data <file> --oob <file>
 sfu-flash nand-compare [geometry] [--limit <n>] <dump> <dump>
 sfu-flash nand-clone   [geometry] <source> --out <image> [options]
+sfu-flash boot-area    --bl2 <file> --uboot <file> --out <area>
+sfu-flash flash-image  --out <image> <file>@<offset>...
 ```
 
 Options of `info` and `extract`:
