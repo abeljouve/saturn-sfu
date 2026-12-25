@@ -13,6 +13,11 @@
 #   openwrt    the OpenWrt images
 #   flash      the whole-flash images, from the parts above
 #
+# Two more, on request, after the parts they are about: the sources a release
+# of the images comes with.
+#   sources          those of the toolchain, of U-Boot and of Linux
+#   openwrt-sources  those of OpenWrt
+#
 # Needs Docker and a network access for the sources, which are checked
 # against the digests written here and in the scripts called. The trees live
 # in the Docker volume $VOLUME and that of openwrt/build-image.sh, about
@@ -57,6 +62,16 @@ for part; do
 	openwrt)
 		rm -rf "$out/openwrt"
 		"$here/openwrt/build-image.sh" "$out/openwrt"
+		;;
+	sources)
+		rm -rf "$out/sources"
+		in_container sources
+		docker build --target sources --output "$out/sources" \
+			"$here/toolchain"
+		;;
+	openwrt-sources)
+		rm -rf "$out/openwrt-sources"
+		"$here/openwrt/build-image.sh" --sources "$out/openwrt-sources"
 		;;
 	*)
 		echo "$usage" >&2

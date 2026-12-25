@@ -13,6 +13,23 @@
 
 ARG DEBIAN_IMAGE=debian:13-slim
 
+# ------------------------------------------------------------- sources ---
+# The archives everything below is built from, on their own:
+#   docker build --target sources --output <directory> .
+FROM scratch AS sources
+ARG LLVM_VERSION=23.1.7
+ADD --checksum=sha256:dad1251bcc0b96000c6dc68097b571b7de9794cb77c30c0adbd35d297de6923c \
+    https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/llvm-project-${LLVM_VERSION}.src.tar.xz \
+    /llvm-project-${LLVM_VERSION}.src.tar.xz
+ARG QEMU_VERSION=11.1.4
+ADD --checksum=sha256:2ec793f6eb71425797906837e05f7539df2ba580810d5bcfcbb06f2dc9b07458 \
+    https://download.qemu.org/qemu-${QEMU_VERSION}.tar.xz /qemu-${QEMU_VERSION}.tar.xz
+ARG MUSL_VERSION=1.2.5
+# A mirror: musl.libc.org is not always reachable. The checksum decides.
+ARG MUSL_MIRROR=https://sources.openwrt.org
+ADD --checksum=sha256:a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4 \
+    ${MUSL_MIRROR}/musl-${MUSL_VERSION}.tar.gz /musl-${MUSL_VERSION}.tar.gz
+
 FROM ${DEBIAN_IMAGE} AS base
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
@@ -25,19 +42,14 @@ ENV TAROKO=/opt/taroko
 
 # ---------------------------------------------------------------- LLVM ---
 FROM base AS llvm
-ARG LLVM_VERSION=23.1.7
-ADD --checksum=sha256:dad1251bcc0b96000c6dc68097b571b7de9794cb77c30c0adbd35d297de6923c \
-    https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/llvm-project-${LLVM_VERSION}.src.tar.xz \
-    /src/llvm-project.tar.xz
+COPY --from=sources /llvm-project-*.tar.xz /src/llvm-project.tar.xz
 COPY patches/llvm /patches/llvm
 COPY scripts/build-llvm.sh /scripts/
 RUN /scripts/build-llvm.sh
 
 # ---------------------------------------------------------------- QEMU ---
 FROM base AS qemu
-ARG QEMU_VERSION=11.1.4
-ADD --checksum=sha256:2ec793f6eb71425797906837e05f7539df2ba580810d5bcfcbb06f2dc9b07458 \
-    https://download.qemu.org/qemu-${QEMU_VERSION}.tar.xz /src/qemu.tar.xz
+COPY --from=sources /qemu-*.tar.xz /src/qemu.tar.xz
 COPY patches/qemu /patches/qemu
 COPY scripts/build-qemu.sh /scripts/
 RUN /scripts/build-qemu.sh
@@ -67,13 +79,9 @@ RUN cd /work/isacheck && cargo build --release --locked --offline \
 
 # ------------------------------------------------------------ runtimes ---
 FROM base AS runtimes
-ARG MUSL_VERSION=1.2.5
-# A mirror: musl.libc.org is not always reachable. The checksum decides.
-ARG MUSL_MIRROR=https://sources.openwrt.org
 COPY --from=llvm /opt/taroko /opt/taroko
-COPY --from=llvm /src/llvm-project.tar.xz /src/llvm-project.tar.xz
-ADD --checksum=sha256:a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4 \
-    ${MUSL_MIRROR}/musl-${MUSL_VERSION}.tar.gz /src/musl.tar.gz
+COPY --from=sources /llvm-project-*.tar.xz /src/llvm-project.tar.xz
+COPY --from=sources /musl-*.tar.gz /src/musl.tar.gz
 COPY patches/musl /patches/musl
 COPY cc /opt/taroko/cc
 COPY scripts/build-runtimes.sh scripts/install-cc.sh /scripts/
