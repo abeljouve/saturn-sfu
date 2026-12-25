@@ -68,10 +68,12 @@ RUN cd /work/isacheck && cargo build --release --locked --offline \
 # ------------------------------------------------------------ runtimes ---
 FROM base AS runtimes
 ARG MUSL_VERSION=1.2.5
+# A mirror: musl.libc.org is not always reachable. The checksum decides.
+ARG MUSL_MIRROR=https://sources.openwrt.org
 COPY --from=llvm /opt/taroko /opt/taroko
 COPY --from=llvm /src/llvm-project.tar.xz /src/llvm-project.tar.xz
 ADD --checksum=sha256:a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4 \
-    https://musl.libc.org/releases/musl-${MUSL_VERSION}.tar.gz /src/musl.tar.gz
+    ${MUSL_MIRROR}/musl-${MUSL_VERSION}.tar.gz /src/musl.tar.gz
 COPY patches/musl /patches/musl
 COPY cc /opt/taroko/cc
 COPY scripts/build-runtimes.sh scripts/install-cc.sh /scripts/

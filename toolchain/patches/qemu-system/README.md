@@ -1,30 +1,23 @@
 <!-- SPDX-License-Identifier: GPL-2.0-or-later -->
-# QEMU patches
+# Full-system QEMU machine
 
-These apply to QEMU 11.1.93.
+Two patches on QEMU 11.2.0 that add the platform to `qemu-system-mipsel`. The user-mode emulator of the toolchain image has [its own patch](../qemu), which gives the core another name and another instruction set check: one source tree carries one or the other.
 
-| Patch | Build | What it adds |
-| --- | --- | --- |
-| `0001-target-mips-Taroko-CPU-model-and-o32-syscall-limit.patch` | user mode | The `Taroko` / `Taroko-rdhwr` CPU models and the o32 system-call limit, used by the toolchain image and `isacheck` (see [../../README.md](../../README.md#qemu)). |
-| `0002-target-mips-rlx5281-system-CPU.patch` | full system | The `rlx5281` system CPU: the Taroko core on the MIPS R3000 exception base, 64-entry TLB, `rfe`, Lexra vectored interrupts and coprocessor-0 registers. |
-| `0003-hw-mips-saturn-sfu-machine.patch` | full system | The `saturn-sfu` machine and the CA8271A device models (UART, GPIO, GLOBAL block, I2C with the PCA9544 multiplexer, serial NAND, network interface CPU path). |
+| Patch | What it adds |
+| --- | --- |
+| `0001-target-mips-rlx5281-system-CPU.patch` | The `rlx5281` CPU: the Taroko core on the MIPS R3000 exception base, 64-entry TLB, `rfe`, Lexra vectored interrupts and coprocessor 0 registers. |
+| `0002-hw-mips-saturn-sfu-machine.patch` | The `saturn-sfu` machine and the CA8271A device models (UART, GPIO, GLOBAL block, I2C with the PCA9544 multiplexer, serial NAND, network interface CPU path). |
 
-Patch 0001 is for a **user-mode** QEMU (`qemu-mipsel`); patches 0002 and 0003
-are for a **full-system** QEMU (`qemu-system-mipsel`). The two touch the MIPS
-target differently (0001 adds the user-mode `Taroko` models, 0002 renames the
-target CPU to `rlx5281`), so one source tree carries one build or the other,
-not both. Build them from two checkouts.
-
-## Build the full-system machine
+## Build
 
 ```sh
-git clone https://gitlab.com/qemu-project/qemu.git && cd qemu
-git checkout v11.1.93            # or the matching snapshot
-git apply .../0002-target-mips-rlx5281-system-CPU.patch
-git apply .../0003-hw-mips-saturn-sfu-machine.patch
-./configure --target-list=mipsel-softmmu
-ninja -C build qemu-system-mipsel
+git clone --depth 1 -b v11.2.0 https://gitlab.com/qemu-project/qemu.git && cd qemu
+git apply .../qemu-system/*.patch
+./configure --target-list=mipsel-softmmu --disable-docs --disable-tools
+make qemu-system-mipsel
 ```
+
+On macOS, add `--disable-curses` if the link fails on `_libiconv`.
 
 ## Run
 

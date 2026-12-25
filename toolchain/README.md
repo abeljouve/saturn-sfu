@@ -105,7 +105,7 @@ Inline and global assembly for MIPS need `#![feature(asm_experimental_arch)]`, a
 
 ## QEMU
 
-Three patches are in [patches/qemu](patches/qemu): a user-mode one for this image and `isacheck`, and two that build the full-system `saturn-sfu` machine ([patches/qemu/README.md](patches/qemu/README.md)). The user-mode patch adds two CPU models to `qemu-mipsel`:
+The patch of [patches/qemu](patches/qemu) is for the user-mode QEMU of this image; those of [patches/qemu-system](patches/qemu-system/README.md) build the full-system `saturn-sfu` machine, apart from the image. The user-mode patch adds two CPU models to `qemu-mipsel`:
 
 - `Taroko`: MIPS II with `movn`/`movz` and `mflxc0 $x, $8` readable in user mode (it returns the thread pointer set by `set_thread_area`). MIPS32 instructions (`mul`, `madd`, `clz`...), MIPS32r2 instructions (`ext`, `seb`, `synci`...), `pref`, the FPU and `rdhwr` raise a reserved instruction exception (`SIGILL`). A binary that runs on this model does not depend on instructions the core is known to lack. `rotr` and `rotrv` execute as `srl` and `srlv`, as on a pre-MIPS32r2 core.
 - `Taroko-rdhwr`: the same, with `rdhwr $29` executed as a kernel emulating it would.

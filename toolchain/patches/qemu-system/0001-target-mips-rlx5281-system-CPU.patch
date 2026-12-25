@@ -122,6 +122,45 @@ index d4a4fda..4d16620 100644
          !(env->CP0_Status & (1 << CP0St_ERL)) &&
          !(env->hflags & MIPS_HFLAG_DM)) {
          env->hflags |= (env->CP0_Status >> CP0St_KSU) &
+diff --git a/target/mips/system/cp0_timer.c b/target/mips/system/cp0_timer.c
+index 6aed5d3..e7bd3b6 100644
+--- a/target/mips/system/cp0_timer.c
++++ b/target/mips/system/cp0_timer.c
+@@ -23,6 +23,7 @@
+ #include "qemu/osdep.h"
+ #include "hw/core/irq.h"
+ #include "qemu/timer.h"
++#include "qemu/main-loop.h"
+ #include "internal.h"
+ 
+ /* MIPS R4K timer */
+@@ -63,6 +64,8 @@ static void cpu_mips_timer_expire(CPUMIPSState *env)
+ 
+ uint32_t cpu_mips_get_count(CPUMIPSState *env)
+ {
++    /* The timer callback runs in the main loop, under the same lock. */
++    BQL_LOCK_GUARD();
+     if (env->CP0_Cause & (1 << CP0Ca_DC)) {
+         return env->CP0_Count;
+     } else {
+@@ -81,6 +84,8 @@ uint32_t cpu_mips_get_count(CPUMIPSState *env)
+ 
+ void cpu_mips_store_count(CPUMIPSState *env, uint32_t count)
+ {
++    /* The timer callback runs in the main loop, under the same lock. */
++    BQL_LOCK_GUARD();
+     /*
+      * This gets called from cpu_state_reset(), potentially before timer init.
+      * So env->timer may be NULL, so treat timer as disabled in that case.
+@@ -99,6 +104,8 @@ void cpu_mips_store_count(CPUMIPSState *env, uint32_t count)
+ 
+ void cpu_mips_store_compare(CPUMIPSState *env, uint32_t value)
+ {
++    /* The timer callback runs in the main loop, under the same lock. */
++    BQL_LOCK_GUARD();
+     env->CP0_Compare = value;
+     if (!(env->CP0_Cause & (1 << CP0Ca_DC))) {
+         cpu_mips_timer_update(env);
 diff --git a/target/mips/tcg/system/cp0_helper.c b/target/mips/tcg/system/cp0_helper.c
 index 9c2dd17..112f045 100644
 --- a/target/mips/tcg/system/cp0_helper.c
@@ -187,10 +226,10 @@ index 9c2dd17..112f045 100644
      if (((env->CP0_Config4 >> CP0C4_IE) & 0x3) >= 2) {
          mask |= 1 << CP0EnHi_EHINV;
 diff --git a/target/mips/tcg/system/special_helper.c b/target/mips/tcg/system/special_helper.c
-index cc46542..1148ea5 100644
+index cc46542..a7220a3 100644
 --- a/target/mips/tcg/system/special_helper.c
 +++ b/target/mips/tcg/system/special_helper.c
-@@ -127,6 +127,35 @@ void HELPER(eretnc)(CPUMIPSState *env)
+@@ -127,6 +127,38 @@ void HELPER(eretnc)(CPUMIPSState *env)
      exception_return(env);
  }
  
@@ -206,6 +245,9 @@ index cc46542..1148ea5 100644
 +    env->CP0_Status = (env->CP0_Status & ~0xfu) |
 +                      ((env->CP0_Status >> 2) & 0xfu);
 +    compute_hflags(env);
++    /* A sequence of LL and SC does not outlive an exception. */
++    env->CP0_LLAddr = 1;
++    env->lladdr = 1;
 +}
 +
 +target_ulong HELPER(mflxc0)(CPUMIPSState *env, uint32_t reg)
@@ -227,7 +269,7 @@ index cc46542..1148ea5 100644
  {
      debug_pre_eret(env);
 diff --git a/target/mips/tcg/system/tlb_helper.c b/target/mips/tcg/system/tlb_helper.c
-index 976226a..53e9121 100644
+index 976226a..7fc8038 100644
 --- a/target/mips/tcg/system/tlb_helper.c
 +++ b/target/mips/tcg/system/tlb_helper.c
 @@ -468,6 +468,103 @@ static void r4k_mmu_init(CPUMIPSState *env, const mips_def_t *def)
@@ -272,14 +314,14 @@ index 976226a..53e9121 100644
 +    r4k_tlb_t *tlb = &env->tlb->mmu.r4k.tlb[idx];
 +    CPUState *cs = env_cpu(env);
 +
-+    tlb_flush_page(cs, (int32_t)tlb->VPN);
++    tlb_flush_page(cs, (uint32_t)tlb->VPN);
 +    tlb->VPN = (int32_t)(env->CP0_EntryHi & 0xfffff000);
 +    tlb->ASID = (env->CP0_EntryHi >> 6) & 0x3f;
 +    tlb->G = (env->CP0_EntryLo0 >> 8) & 1;
 +    tlb->V0 = (env->CP0_EntryLo0 >> 9) & 1;
 +    tlb->D0 = (env->CP0_EntryLo0 >> 10) & 1;
 +    tlb->PFN[0] = env->CP0_EntryLo0 & 0xfffff000;
-+    tlb_flush_page(cs, (int32_t)tlb->VPN);
++    tlb_flush_page(cs, (uint32_t)tlb->VPN);
 +}
 +
 +static void r3k_helper_tlbwi(CPUMIPSState *env)
@@ -486,7 +528,7 @@ index eaac5e2..d88cff1 100644
  
  #ifdef TARGET_MIPS64
 diff --git a/target/mips/tcg/translate.c b/target/mips/tcg/translate.c
-index bbcccbb..51a8fdd 100644
+index bbcccbb..9cd5283 100644
 --- a/target/mips/tcg/translate.c
 +++ b/target/mips/tcg/translate.c
 @@ -8708,6 +8708,19 @@ static void gen_cp0(CPUMIPSState *env, DisasContext *ctx, uint32_t opc,
@@ -509,7 +551,19 @@ index bbcccbb..51a8fdd 100644
      default:
   die:
          MIPS_INVAL(opn);
-@@ -14469,6 +14482,27 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
+@@ -11036,6 +11049,11 @@ static void gen_branch(DisasContext *ctx, int insn_bytes)
+             } else {
+                 tcg_gen_mov_tl(cpu_PC, btarget);
+             }
++            if (ctx->opcode == 0x42000010) {
++                /* rfe in the slot: interrupts may be on again, look at them. */
++                tcg_gen_exit_tb(NULL, 0);
++                break;
++            }
+             tcg_gen_lookup_and_goto_ptr();
+             break;
+         default:
+@@ -14469,6 +14487,27 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
          }
          break;
      case OPC_CP0:
@@ -537,7 +591,7 @@ index bbcccbb..51a8fdd 100644
          check_cp0_enabled(ctx);
          op1 = MASK_CP0(ctx->opcode);
          switch (op1) {
-@@ -15063,6 +15097,46 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
+@@ -15063,6 +15102,46 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
      return true;
  }
  
@@ -584,7 +638,7 @@ index bbcccbb..51a8fdd 100644
  static void decode_opc(CPUMIPSState *env, DisasContext *ctx)
  {
      /* make sure instructions are on a word boundary */
-@@ -15085,6 +15159,10 @@ static void decode_opc(CPUMIPSState *env, DisasContext *ctx)
+@@ -15085,6 +15164,10 @@ static void decode_opc(CPUMIPSState *env, DisasContext *ctx)
      ctx->opcode = translator_ldl_end(env, &ctx->base, ctx->base.pc_next,
                                       mo_endian(ctx));
  
