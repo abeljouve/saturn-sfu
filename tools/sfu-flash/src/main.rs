@@ -9,7 +9,7 @@ use sfu_flash::layout::{DEFAULT_MTDPARTS, parse_mtdparts};
 use sfu_flash::nand::{self, CloneFormat, CloneInput, Dump, Geometry, OobLayout};
 use sfu_flash::report::{self, Options};
 use sfu_flash::resign::{self, KeySet, Replacements};
-use sfu_flash::{bail, certchain, cpio, pki, ubootkey};
+use sfu_flash::{bail, bootarea, certchain, cpio, pki, ubootkey};
 
 const USAGE: &str = "\
 Usage:
@@ -22,6 +22,11 @@ Usage:
                                                    rebuild a re-signed firmware image package
   sfu-flash patch-dump <dump> --fip <fip> --out <dump>
                                                    replace fip0 and fip1 in a copy of a dump
+  sfu-flash boot-area --bl2 <file> --uboot <file> --out <area>
+                                                   build the bootloader area from nothing, for a
+                                                   BL2 and a U-Boot without the vendor signature
+  sfu-flash flash-image --out <image> <file>@<offset>...
+                                                   lay files out in an image of a whole flash
   sfu-flash nand-info    [geometry] <dump>         describe a dump page by page: layout,
                                                    bad-block markers, spare areas, bad block table
   sfu-flash nand-split   [geometry] <raw-dump> --data <file> --oob <file>
@@ -248,6 +253,44 @@ fn patch_dump_command(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn boot_area_command(args: &[String]) -> Result<()> {
+    let a = NandArgs::parse(args, &["--bl2", "--uboot", "--out"])?;
+    let (Some(bl2), Some(uboot), Some(out), []) = (
+        a.value("--bl2"),
+        a.value("--uboot"),
+        a.value("--out"),
+        a.positional.as_slice(),
+    ) else {
+        bail!("boot-area needs --bl2, --uboot and --out\n\n{USAGE}");
+    };
+    write_file(out, &bootarea::build(&read(bl2)?, &read(uboot)?)?)?;
+    eprintln!("wrote {out}: program it on a cloned chip, never on the original one");
+    Ok(())
+}
+
+fn flash_image_command(args: &[String]) -> Result<()> {
+    let a = NandArgs::parse(args, &["--out"])?;
+    let (Some(out), [_, ..]) = (a.value("--out"), a.positional.as_slice()) else {
+        bail!("flash-image needs --out and at least one <file>@<offset>\n\n{USAGE}");
+    };
+    let mut parts = Vec::new();
+    for part in &a.positional {
+        let (path, offset) = part
+            .rsplit_once('@')
+            .ok_or_else(|| Error::new(format!("{part}: expected <file>@<offset>")))?;
+        let offset = match offset.strip_prefix("0x") {
+            Some(hex) => usize::from_str_radix(hex, 16),
+            None => offset.parse(),
+        }
+        .map_err(|_| Error::new(format!("{part}: invalid offset")))?;
+        parts.push((offset, read(path)?));
+    }
+    write_file(out, &bootarea::assemble(FLASH_SIZE, &parts)?)
+}
+
+/// Data size of the W25N01GV.
+const FLASH_SIZE: usize = 128 << 20;
+
 /// Options shared by the nand-* commands.
 struct NandArgs {
     geom: Geometry,
@@ -457,6 +500,8 @@ fn run(args: &[String]) -> Result<()> {
         (Some("uboot-keys"), [blob]) => uboot_keys_command(blob),
         (Some("fip-resign"), rest) => fip_resign_command(rest),
         (Some("patch-dump"), rest) => patch_dump_command(rest),
+        (Some("boot-area"), rest) => boot_area_command(rest),
+        (Some("flash-image"), rest) => flash_image_command(rest),
         (Some(name @ ("nand-info" | "nand-split" | "nand-compare" | "nand-clone")), rest) => {
             nand_command(name, rest)
         }

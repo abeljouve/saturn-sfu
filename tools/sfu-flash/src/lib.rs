@@ -1,6 +1,7 @@
 //! Parsers for the structures found on the flash of Saturn SFU boards
 //! running the vendor firmware.
 
+pub mod bootarea;
 pub mod bytes;
 pub mod certchain;
 pub mod cpio;
