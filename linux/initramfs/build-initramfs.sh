@@ -1,9 +1,9 @@
 #!/bin/sh
 # Build a small test initramfs for the Taroko target: a static busybox, an
 # init that brings up the pseudo file systems and opens a shell on the
-# console, and the line service the init starts in mode "line"
-# (saturn-line; it needs the OAM daemon and a line configuration, which
-# this archive does not carry).
+# console, and the service that keeps the unit on its PON line
+# (saturn-line), with the OAM daemon when PROGRAMS gives it and the settings
+# of line/, which wait for those of a unit.
 #
 # Run it in the toolchain image (see ../../toolchain), whose C compiler
 # driver produces MIPS II, soft-float, static musl executables that read the
@@ -16,6 +16,8 @@
 #   KHDR      exported kernel UAPI headers, if the sysroot of the compiler has
 #             none:  make ARCH=mips INSTALL_HDR_PATH=<dir> headers_install
 #   STRIP     strip tool (default: llvm-strip)
+#   PROGRAMS  directory of oamd and ponctl (see ../README.md), copied to
+#             /usr/sbin; without it the service has nothing to run
 #   OVERLAY   directory copied over the archive: programs and configuration
 #             of an image of one's own
 #   OUT       output directory (default: ./out); the busybox sources are
@@ -70,11 +72,23 @@ while read -r link; do
 done < busybox.links
 cp "$here/init" "$ir/init"
 chmod +x "$ir/init"
-# The line service, started by the init in mode "line"; the configuration
-# of a line is not part of this archive: $ir/etc/saturn/line stays empty.
+# The line service and its settings, which the init copies to the flash.
 cp "$here/saturn-line" "$ir/sbin/saturn-line"
 chmod +x "$ir/sbin/saturn-line"
 mkdir -p "$ir/etc/saturn/line" "$ir/run" "$ir/var/log"
+cp "$here/line/line.conf" "$ir/etc/saturn/line/"
+cp "$here/line/router" "$ir/etc/saturn/line/"
+chmod +x "$ir/etc/saturn/line/router"
+# The example of the daemon, on the port of the unit and without an address.
+sed -e 's/^interface = .*/interface = "pon"/' \
+	-e 's/^mac = .*/mac = ""/' \
+	-e 's/^kind = .*/kind = "kernel"/' \
+	-e 's|^laser_hold = .*|laser_hold = "/etc/saturn/line/laser-hold"|' \
+	"$here/../../oamd/oamd.example.toml" > "$ir/etc/saturn/line/oamd.toml"
+if [ -n "${PROGRAMS:-}" ]; then
+	cp "$PROGRAMS/oamd" "$PROGRAMS/ponctl" "$ir/usr/sbin/"
+	"$STRIP" "$ir/usr/sbin/oamd" "$ir/usr/sbin/ponctl"
+fi
 [ -z "${OVERLAY:-}" ] || cp -R "$OVERLAY/." "$ir/"
 
 # Device nodes are created by devtmpfs; the archive is built without root.

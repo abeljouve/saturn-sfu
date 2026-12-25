@@ -1,0 +1,95 @@
+#!/bin/sh
+# The router of the line, called by saturn-line once the OLT has opened the
+# user traffic: router check|up|down|status.
+#
+# A plain one, to start from: the WAN on a VLAN of the PON port, IPv6 from the
+# router advertisements, IPv4 from a DHCP server when the line has one, and
+# forwarding between the WAN and the user port. The archive has no packet
+# filter and no address translation: what a line asks beyond this, a delegated
+# prefix, a tunnel, is to be written here.
+#
+# Settings: WAN_VLAN and LAN_ADDR, in line.conf next to this file.
+
+here=$(dirname "$0")
+WAN_VLAN=
+LAN_ADDR=192.168.1.1/24
+[ -r "$here/line.conf" ] && . "$here/line.conf"
+LAN=uni
+WAN=pon${WAN_VLAN:+.$WAN_VLAN}
+PIDFILE=/run/saturn-line/udhcpc.pid
+
+sysctl_set() {
+	echo "$2" > "/proc/sys/net/$1" 2> /dev/null
+}
+
+# The router advertisements after the first one come down the broadcast
+# channel, not on this device: keep the route the first one gave.
+keep_route() {
+	n=0
+	while [ $n -lt 10 ]; do
+		gw=$(ip -6 route show default dev "$WAN" | sed -n 's/^default via \([^ ]*\).*/\1/p' | head -n 1)
+		if [ -n "$gw" ]; then
+			ip -6 route replace default via "$gw" dev "$WAN" metric 512
+			return 0
+		fi
+		n=$((n + 1))
+		sleep 1
+	done
+	echo "no router advertisement on $WAN"
+}
+
+case "$1" in
+check)
+	case "$WAN_VLAN" in
+	*[!0-9]*) echo "line.conf: WAN_VLAN is not a number"; exit 1 ;;
+	esac
+	;;
+up)
+	if [ -n "$WAN_VLAN" ] && [ ! -e "/sys/class/net/$WAN" ]; then
+		ip link add link pon name "$WAN" type vlan id "$WAN_VLAN" || exit 1
+	fi
+	# 2: advertisements are accepted although the unit forwards.
+	sysctl_set "ipv6/conf/$WAN/disable_ipv6" 0
+	sysctl_set "ipv6/conf/$WAN/accept_ra" 2
+	ip link set "$WAN" up || exit 1
+	ip addr show dev "$LAN" | grep -q "inet ${LAN_ADDR%/*}/" ||
+		ip addr add "$LAN_ADDR" dev "$LAN"
+	sysctl_set ipv4/ip_forward 1
+	sysctl_set ipv6/conf/all/forwarding 1
+	keep_route
+	udhcpc -i "$WAN" -p "$PIDFILE" -s "$0" -f > /dev/null 2>&1 &
+	exit 0
+	;;
+down)
+	[ -r "$PIDFILE" ] && kill "$(cat "$PIDFILE")" 2> /dev/null
+	rm -f "$PIDFILE"
+	if [ -n "$WAN_VLAN" ]; then
+		ip link del "$WAN" 2> /dev/null
+	else
+		ip addr flush dev "$WAN"
+	fi
+	exit 0
+	;;
+status)
+	ip addr show dev "$WAN"
+	ip route
+	ip -6 route
+	;;
+# What udhcpc asks, with the lease in the environment.
+deconfig)
+	ip -4 addr flush dev "$interface"
+	;;
+bound | renew)
+	ip -4 addr flush dev "$interface"
+	ip addr add "$ip/${mask:-32}" dev "$interface"
+	for r in $router; do
+		ip route replace default via "$r" dev "$interface"
+		break
+	done
+	;;
+leasefail | nak) ;;
+*)
+	echo "usage: router check|up|down|status" >&2
+	exit 2
+	;;
+esac

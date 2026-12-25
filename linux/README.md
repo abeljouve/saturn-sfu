@@ -13,7 +13,7 @@ The Taroko core (processor ID `0x0000dc02`) keeps the R3000 exception model and 
 | `patches/` | The series, as `git format-patch` against Linux 7.4 |
 | `dts/` | Device tree sources (also in the patches) |
 | `configs/` | `cortina_saturn_defconfig` (also in the patches) |
-| `initramfs/` | Recipe for a static busybox test initramfs |
+| `initramfs/` | Recipe for an initramfs: a static busybox, the OAM daemon and the service of the PON line with its settings |
 | `Dockerfile` | Kernel build image: the [toolchain image](../toolchain) plus `bindgen` and the image tools |
 | `build-images.sh` | Builds the kernel and packages the boot images; [`../build-all.sh`](../build-all.sh) prepares the tree and calls it |
 | `build-fit.sh` | Wraps the kernel and the device trees of an output directory in one FIT image; called by `build-images.sh` |
@@ -51,7 +51,7 @@ Apply `patches/*.patch` in order onto Linux 7.4, the `v7.4` tag of mainline (`gi
 | Rust generic netlink commands | A generic netlink family that receives commands: attribute policy, handlers, replies, and a notifier of released sockets |
 | Rust GPIO output line, reboot notifier | The consumer side of one output line described in a firmware node; a callback when the machine goes down |
 | Rust network device abstractions, third part | A station address set by the driver; reads and writes of a system controller register |
-| PON port | The EPON MAC, its controllers and its serdes in the network engine driver, receive only unless built to transmit, with the control interface `saturn-epon` (see [PON port](#pon-port)) |
+| PON port | The EPON MAC, its controllers and its serdes in the network engine driver, receive only until a control session may transmit, with the control interface `saturn-epon` (see [PON port](#pon-port)) |
 | Device trees, PON | The register range of the EPON MAC, and the `f-mdonu05a-pon` board variant |
 | SFP: a passive cable | A one metre passive cable whose EEPROM declares 1.3 GBd is also known for 10GBASE-R |
 | User port: rate search | Asked for 10GBASE-R and without a link, the user port tries 1000BASE-X, and alternates until one of the two links |
@@ -112,6 +112,9 @@ Apply `patches/*.patch` in order onto Linux 7.4, the `v7.4` tag of mainline (`gi
 | Layer-3 engine: counters of a flow | With the accounting on, a flow alone on its interface reports its bytes and packets to its flow table |
 | Flow table: last report | A table that counts reads a flow once more before it removes it from the hardware |
 | Layer-3 engine: counters into a tunnel | With the parameter `tunnel_accounting`, a copy of the tunnel for each station that sends into it |
+| Station address of a device | A driver that cannot take a new address keeps the one it had |
+| PON port: station address | The link registers with the address of its network device, which can be set until a session may transmit; the one of the device tree is its first value |
+| Defconfig for a line | The transmit side of the PON port and its fault injection, VLAN devices, IPv6 and its tunnels, UBIFS, the monitoring class |
 | Layer-3 engine: whole tunnels | A tunnel whose writes did not all succeed is written again before a flow uses it |
 
 ## Build
@@ -318,7 +321,7 @@ Two switches of the forwarding engine stand between the user traffic and the PON
 
 The control state opens the switch last, when user traffic is opened on a registered index whose route is open, closes it when user traffic is closed, and closes it before the route whenever the port goes dark. Each write goes to every entry whatever happens to the others and is read back, under the lock of the layer-2 engine; closing also routes destination `0x1c` to the sink. A switch or a route that does not read back open is closed again. A switch that does not read back closed takes the whole port dark, each closing tried twice, and the port trips unless the engine then reads back closed. At every tick and in every state an audit reads back the routes of every logical PON port and of `0x1c` in the four sets of the map, the eight entries of the table and the egress entries, and compares them with the state: an entry opened outside the driver, or tables that still cannot be read when tried once more, trip a listening port, and a port that is down closes them again.
 
-These tables are reached through indirect access registers, and a read with `devmem` that lands between the data and the command of a write of the driver makes that write put the old value back, which can undo a closing. The debugfs file `saturn_ne/pon_tables` reads every entry under the lock the writes and the audit take: the routes of each LLID index and of `0x1c`, the eight entries, the egress entries, what the control state last asked, and how the audit judges them. A bench kernel (`CONFIG_CORTINA_SATURN_NE_FAULTS`, off by default) also takes `fault forward|egress|read` and `fault none` there, which make the writes to the switch or to the routes, or every read back, fail, and `stray <class>`, which opens one entry behind the back of the control state for the audit to catch. Both are refused while the PON receiver may have light, or when that cannot be told.
+These tables are reached through indirect access registers, and a read with `devmem` that lands between the data and the command of a write of the driver makes that write put the old value back, which can undo a closing. The debugfs file `saturn_ne/pon_tables` reads every entry under the lock the writes and the audit take: the routes of each LLID index and of `0x1c`, the eight entries, the egress entries, what the control state last asked, and how the audit judges them. With `CONFIG_CORTINA_SATURN_NE_FAULTS` (on in the defconfig) it also takes `fault forward|egress|read` and `fault none`, which make the writes to the switch or to the routes, or every read back, fail, and `stray <class>`, which opens one entry behind the back of the control state for the audit to catch. Both are refused while the PON receiver may have light, or when that cannot be told.
 
 ### Laser watch
 
@@ -351,15 +354,16 @@ The generic netlink family `saturn-epon` (`include/uapi/linux/saturn_epon.h`):
 
 ### Transmitting
 
-Without `CONFIG_CORTINA_SATURN_EPON_TX` (off in the defconfig, and only offered under `CONFIG_EXPERT`), the functions that open a gate are not compiled: arming registration, releasing the transmitter, opening user traffic and unlocking a session all fail with "operation not supported".
+Without `CONFIG_CORTINA_SATURN_EPON_TX` (on in the defconfig, and only offered under `CONFIG_EXPERT`), the functions that open a gate are not compiled: arming registration, releasing the transmitter, opening user traffic and unlocking a session all fail with "operation not supported".
 
 With it, they still need, all at once:
 
-1. `cortina,pon-tx-allowed` in the PON port node, with the station address of the unit in `local-mac-address`. No device tree of this repository has it;
-2. a live session that was opened with that station address as its unlock. A session whose unlock cannot be granted is not opened at all;
-3. a port that never tripped since boot;
-4. a laser watch that sampled the transmit-detect line in the last 50 ms;
-5. for arming, a synchronised receiver.
+1. `cortina,pon-tx-allowed` in the PON port node: `f-mdonu05a-pon-line` of the [OpenWrt target](../openwrt/README.md#pon-line) has it, the board files of the series do not;
+2. a station address, that of the network device of the link (`ip link set dev pon address`), whose first value is the `local-mac-address` of the PON port node when there is one. It does not change while a session may transmit;
+3. a live session that was opened with that station address as its unlock. A session whose unlock cannot be granted is not opened at all;
+4. a port that never tripped since boot;
+5. a laser watch that sampled the transmit-detect line in the last 50 ms;
+6. for arming, a synchronised receiver.
 
 Releasing the transmitter then drives the burst-enable and transmit-disable lines, with the polarity fields the driver owns, and opens the gates of the mode in use; the test modes, the continuous modes and the pattern generators have no open value.
 
@@ -446,6 +450,8 @@ The laser watch of the driver samples the transmit-detect line of the optical mo
 | `f-mdonu05a-uni-10g.dts` | Network engine with the user port forced to 10GBASE-R; cage not managed |
 | `f-mdonu05a-pon.dts` | Network engine with the user port and the PON port, listening, the optical module unpowered until the board is vouched for |
 
+The [OpenWrt target](../openwrt/README.md#kernel) builds on them: its files of the same names add its flash layout and the serdes settings, and `f-mdonu05a-pon-listen` and `f-mdonu05a-pon-line` supply the optical module, the last one with the permission to transmit. `build-images.sh` takes them with `DTS_DIR=<directory>`, and `FIT_CONFIG` names the default configuration of the FIT image. The image of [`build-all.sh`](../build-all.sh) is made that way, with `f-mdonu05a-pon-line`.
+
 The management port and the network engine use the same network interface block and reset it: a device tree enables one of the two.
 
 The device trees are linked into the kernel, and the one named by `CONFIG_CORTINA_SATURN_BUILTIN_DTB_NAME` is used when the bootloader passes none, which is the case with `go`. To use another one, pass it to the kernel (UHI), or build with it as the built-in:
@@ -460,22 +466,30 @@ docker run --rm -e BUILTIN_DTB=f-mdonu05a-uni-10g -v <kernel tree>:/linux -v <ou
 `initramfs/build-initramfs.sh` builds a static busybox with the toolchain of this repository (MIPS II, soft float, musl, thread pointer in TLPTR) and an init that opens a shell on the console. That init also confirms the start to [the U-Boot of this repository](../u-boot/README.md#starts-that-nobody-confirms): it stops the watchdog of the SoC, and clears the count of starts when the memory described to the kernel shows that the boot loader keeps one. Run it in the toolchain image; see the comments in the script.
 
 
-The init reads the mode of the start: `saturn.mode=<mode>` on the kernel command line, else the string `saturn,mode` of `/chosen` in the device tree, else `shell`. In mode `shell` nothing more is started. In mode `line` it starts `saturn-line`, a service that takes the unit onto its PON line with nobody at the console: it waits for the downstream signal, starts the OAM daemon, waits for the registration and for the OLT to open user traffic, brings a router up through a hook, watches the port every second, and after a deregistration or a loss of signal takes everything down, checks that the port is dark and tries again after a delay that doubles from 30 s to 15 minutes. A port that tripped is left alone until the next start. `saturn-line start|stop|status|log` drive it by hand.
+The init reads the mode of the start: `saturn.mode=<mode>` on the kernel command line, else the string `saturn,mode` of `/chosen` in the device tree, else `line` when the device tree has a PON port and `shell` when it has none. In mode `shell` nothing more is started. In mode `line` it starts `saturn-line`, a service that takes the unit onto its PON line with nobody at the console: it waits for the downstream signal, starts the OAM daemon, waits for the registration and for the OLT to open user traffic, brings a router up through a hook, watches the port every second, and after a deregistration or a loss of signal takes everything down, checks that the port is dark and tries again after a delay that doubles from 30 s to 15 minutes. A port that tripped is left alone until the next start. `saturn-line start|stop|status|log` drive it by hand.
 
-The service refuses to start, and says why, unless everything a line needs is there: a daemon configuration and a router hook in `/etc/saturn/line` (which this archive leaves empty: the identity presented to an OLT and the addressing of a line belong to an image built for one unit), a kernel and a device tree that allow transmission, and a laser watch of the driver that is sampling the transmit-detect line of the optical module (`saturn_ne/pon_laser` in debugfs). An image adds its own steps to the start with `/etc/saturn/rc`.
+The service refuses to start, and says why, unless everything a line needs is there: the daemon and its control tool, the [settings of a line](#settings-of-a-line) in `/etc/saturn/line` with the address of the unit, a kernel and a device tree that allow transmission, and a laser watch of the driver that is sampling the transmit-detect line of the optical module (`saturn_ne/pon_laser` in debugfs). An image adds its own steps to the start with `/etc/saturn/rc`.
 
-### An image for a line
+### Settings of a line
 
-The archive has neither the OAM daemon nor the settings of a line. `OVERLAY=<directory>` adds them: `build-initramfs.sh` copies that directory over the archive.
+The service reads three files of `/etc/saturn/line`:
 
-| File of the overlay | Content |
+| File | Content |
 | --- | --- |
-| `usr/sbin/oamd`, `usr/sbin/ponctl` | The [OAM daemon](../oamd/README.md) and its control tool, built with the command below |
-| `etc/saturn/line/oamd.toml` | The configuration of the daemon, from [`oamd.example.toml`](../oamd/oamd.example.toml): `[identity] mac` is the address the unit registers with, `[safety] laser_permit` a file under `/run` |
-| `etc/saturn/line/router` | An executable called with `check`, `up`, `down` or `status`: it sets the addresses, the routes and the filter of the line, and undoes them |
-| `etc/saturn/line/line.conf` | Optional: shell assignments over the settings at the head of `saturn-line` (time limits, delays, `CPU_PORT`) |
+| `oamd.toml` | The configuration of the daemon, from [`oamd.example.toml`](../oamd/oamd.example.toml), without an address. `[identity] mac` is the address the unit registers with, which is on its label; the attributes the OLT reads are placeholders |
+| `router` | An executable called with `check`, `up`, `down` or `status`: it sets the addresses and the routes of the line, and undoes them. The one of the archive puts the WAN on a VLAN of the PON port, with IPv6 from the router advertisements and IPv4 from a DHCP server, and forwards between it and the user port; a delegated prefix, a tunnel or a filter is to be added |
+| `line.conf` | Shell assignments: `WAN_VLAN`, `LAN_ADDR`, and the settings at the head of `saturn-line` (time limits, delays, `CPU_PORT`) |
 
-In `oamd/`, the two programs, static, in `target/mipsel-taroko-linux-musl/release/` and its `examples/`:
+Until the address is given the service refuses to start and says so:
+
+```sh
+vi /etc/saturn/line/oamd.toml       # [identity] mac = "..."
+saturn-line start
+```
+
+The next starts of the unit need nothing more. `/etc/saturn` is a UBIFS volume, `saturn`, that the init creates in the `ubi` partition of the flash at the first start and fills with the files above; what is there is never written over. When the flash has no such partition, or no room for the volume, the files are in RAM: the banner of the start says which.
+
+`PROGRAMS=<directory>` gives `oamd` and `ponctl` to `build-initramfs.sh`. In `oamd/`, the two programs, static, in `target/mipsel-taroko-linux-musl/release/` and its `examples/`:
 
 ```sh
 ../toolchain/run.sh cargo build --release -p oamd --bins --example ponctl \
@@ -483,7 +497,7 @@ In `oamd/`, the two programs, static, in `target/mipsel-taroko-linux-musl/releas
     -Zbuild-std=std,panic_abort -Zjson-target-spec
 ```
 
-Such an image also needs a kernel built with `CONFIG_CORTINA_SATURN_EPON_TX` (`CONFIG_FRAGMENT` of `build-images.sh`) and a device tree that allows transmission ([Transmitting](#transmitting)), then `saturn.mode=line` on the command line or in the device tree. It holds the identity of a unit: keep it private.
+`OVERLAY=<directory>` copies a directory over the archive: other programs, or files of `/etc/saturn` for a unit, which then hold its identity.
 
 ## Booting
 

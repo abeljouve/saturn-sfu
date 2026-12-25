@@ -25,7 +25,7 @@ Documentation, tooling and code. On the board: U-Boot, the kernel and the OpenWr
 | Network engine | CPU paths, CPU tag, forwarding tables and XFI described from the vendor driver; driver for the 10G user port written; on the board it links at 10GBASE-R and 1000BASE-X over a passive cable, carries traffic to the CPU and routes in the layer-3 engine (flow table offload) between VLANs of the user port and between the user port and the PON; bridging between ports not written |
 | PON | EPON MAC, MPCP, encryption core and laser switches described; OAM daemon and MAC driver: the unit registers on a 10G-EPON line, is provisioned by the OLT and routes user traffic between the user port and the PON in the layer-3 engine, 4.6 Gbit/s downstream on four TCP connections and 840 Mbit/s upstream; the driver watches the transmit-detect line of the optical module and trips the port on a laser held on |
 | Boot loader | Upstream U-Boot series: on the board it replaces the vendor U-Boot in the flash, is entered by BL2, checks a FIT image read from the serial NAND and starts the kernel with its device tree, with nothing typed, falling back on a second copy; it receives an image over the serial line and writes it to the flash |
-| OpenWrt | Target for Linux 7.4, images built by one script: on the board it runs from the flash as ONU and router, updates with `sysupgrade`, and falls back on a recovery system; the released images do not transmit on the PON |
+| OpenWrt | Target for Linux 7.4, images built by one script: on the board it runs from the flash as ONU and router, updates with `sysupgrade`, falls back on a recovery system, and registers on the PON with the address given in its web interface |
 | Payloads | Read-only probes for the vendor U-Boot prompt and a root shell, tested in a simulator and run on the board |
 
 ## Documentation
@@ -63,7 +63,7 @@ The PON optics of this board are in a cage and the SoC also has GPON, XG-PON and
 | [`bl2/`](bl2/README.md) | Second boot stage in Rust: DDR3 bring-up, serial loader, start of U-Boot |
 | [`regs/`](regs/README.md) | Machine-readable register descriptions, the single source for headers and register documentation, with a validator |
 | [`toolchain/`](toolchain/README.md) | Reproducible C and Rust toolchain for the Taroko core (Docker image), `isacheck` instruction set gate, tests, patches of a full-system QEMU machine |
-| [`linux/`](linux/README.md) | Kernel patch series against mainline, device trees, defconfig, test initramfs, build image |
+| [`linux/`](linux/README.md) | Kernel patch series against mainline, device trees, defconfig, initramfs with the service of the PON line, build image |
 | [`oamd/`](oamd/README.md) | OAM daemon in Rust: protocol library, ONU state machine, simulated OLT, Linux daemon |
 | [`tools/`](tools/README.md) | `sfu-flash`: flash dump inspection, signature verification, firmware package re-signing, serial NAND raw dumps and clone images, whole-flash images; `boot-sim`: the boot ROM and BL2 run on a flash image, in emulation |
 | [`tools/payloads/`](tools/payloads/README.md) | Read-only probes for the vendor U-Boot prompt and for a root shell, host tool, simulator bench |

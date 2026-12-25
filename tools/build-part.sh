@@ -67,10 +67,27 @@ linux)
 	patched /build/linux /build/dl/linux-7.4.tar.xz /saturn/linux/patches
 	make -C /build/linux -s ARCH=mips INSTALL_HDR_PATH=/build/headers \
 		headers_install
-	KHDR=/build/headers OUT=/build/initramfs \
+	# The OAM daemon and its control tool, as linux/README.md builds them.
+	rm -rf /build/oamd
+	mkdir /build/oamd
+	tar -C /saturn/oamd --exclude=./target -cf - . | tar -C /build/oamd -xf -
+	target=mipsel-taroko-linux-musl
+	(cd /build/oamd && CARGO_TARGET_DIR=/build/oamd-target \
+		cargo build --release --locked -p oamd --bins --example ponctl \
+		--target /opt/taroko/rust/targets/$target.json \
+		-Zbuild-std=std,panic_abort -Zjson-target-spec)
+	rm -rf /build/programs
+	mkdir /build/programs
+	cp /build/oamd-target/$target/release/oamd \
+		/build/oamd-target/$target/release/examples/ponctl /build/programs/
+	KHDR=/build/headers OUT=/build/initramfs PROGRAMS=/build/programs \
 		/saturn/linux/initramfs/build-initramfs.sh
 	rm -rf /build/linux-out
-	/saturn/linux/build-images.sh /build/linux /build/linux-out \
+	# The board files of the OpenWrt target: its flash layout, which U-Boot
+	# reads, and the serdes settings of the fast ports.
+	DTS_DIR=/saturn/openwrt/target/linux/saturn/dts \
+		FIT_CONFIG=f-mdonu05a-pon-line \
+		/saturn/linux/build-images.sh /build/linux /build/linux-out \
 		/build/initramfs/initramfs.cpio.gz
 	cp /build/linux-out/image.fit "$result/linux.fit"
 	;;

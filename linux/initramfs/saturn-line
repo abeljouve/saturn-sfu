@@ -9,9 +9,10 @@
 #   saturn-line log      the whole log
 #   saturn-line run      the service in the foreground
 #
-# The init starts it when the mode of the start is "line" (saturn.mode=line
-# on the kernel command line, or the "saturn,mode" string of /chosen in the
-# device tree). In any other mode nothing of this runs.
+# The init starts it when the mode of the start is "line": the default with
+# a device tree that has a PON port, else saturn.mode=line on the kernel
+# command line or the "saturn,mode" string of /chosen in the device tree. In
+# any other mode nothing of this runs.
 #
 # A session: the OAM daemon is started with transmission allowed, the MAC
 # registers, the OLT provisions the link and opens its user traffic, then
@@ -28,17 +29,20 @@
 # the optical module; the service also checks it before every session, and
 # refuses to start without it.
 #
-# What a unit presents to its OLT and the addressing of its line are not
-# part of this image. They are read from $LINE_DIR (/etc/saturn/line):
+# What a unit presents to its OLT and the addressing of its line are read
+# from $LINE_DIR (/etc/saturn/line), which the init keeps in the flash:
 #
 #   oamd.toml    configuration of the OAM daemon (identity, policy); its
 #                [safety] laser_permit file is written at every session
-#                from its [identity] mac, and removed after it
+#                from its [identity] mac, and removed after it. The link
+#                registers with that address; while it is empty the service
+#                does not start
 #   router       executable: "router check|up|down|status", the router of
 #                the line; "check" validates its own files
 #   line.conf    optional, shell assignments overriding the settings below
 #
-# Without oamd.toml and router, the service refuses to start and says why.
+# Without oamd.toml, an address in it and router, the service refuses to
+# start and says why.
 #
 # Log: /var/log/saturn-line/line.log (the service) and oamd.log (the daemon),
 # each kept under LOG_MAX bytes with one older copy; the events of a session
@@ -61,6 +65,7 @@ BACKOFF_MAX=900
 STABLE=600              # s in service after which the delay is reset
 POLL=1                  # s between two looks at the port
 CPU_PORT=uni            # the PON receives only while this port is up
+PON_DEV=pon
 PON_DEVS="pon pon-bc"
 OAMD=oamd               # the OAM daemon
 OAMD_ARGS=
@@ -138,6 +143,16 @@ conf_value() {
 		"$LINE_DIR/oamd.toml" | head -n 1
 }
 
+# The driver registers with the address of the device of the link, and takes
+# another one only while no session may transmit.
+station() {
+	want=$(echo "$MAC" | tr 'A-F' 'a-f')
+	[ "$want" = "$(cat "/sys/class/net/$PON_DEV/address" 2> /dev/null)" ] && return 0
+	ip link set dev "$PON_DEV" down &&
+		ip link set dev "$PON_DEV" address "$want" &&
+		ip link set dev "$PON_DEV" up
+}
+
 # --- What the line needs ---------------------------------------------------
 refuse() {
 	say -k "REFUSED: $*"
@@ -156,7 +171,8 @@ check() {
 	done
 	MAC=$(conf_value mac)
 	PERMIT=$(conf_value laser_permit)
-	[ -n "$MAC" ] || refuse "oamd.toml: no [identity] mac"
+	[ -n "$MAC" ] ||
+		refuse "no address yet: set [identity] mac in $LINE_DIR/oamd.toml, then saturn-line start"
 	[ -n "$PERMIT" ] || refuse "oamd.toml: no [safety] laser_permit"
 	case "$PERMIT" in
 	/run/* | /tmp/*) ;;
@@ -176,6 +192,7 @@ check() {
 		refuse "this kernel or device tree does not allow transmission: $(echo "$ST" | grep '^transmit support')"
 	port_tripped && refuse "the port tripped at start: transmission is locked until the next boot"
 	port_has "port: DOWN" && refuse "the PON port is down: $(dmesg | grep 'pon:' | tail -n 1)"
+	station || refuse "$PON_DEV does not take the address $MAC"
 }
 
 # --- A session -------------------------------------------------------------

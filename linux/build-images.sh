@@ -13,6 +13,10 @@
 # -e BUILTIN_DTB=f-mdonu05a-uni-10g): it is the one used when the kernel is
 # entered with "go".
 # CONFIG_FRAGMENT names a configuration fragment merged over the defconfig.
+# DTS_DIR names a directory of board files f-mdonu05a*.dts that take the place
+# of those of the series in the output, such as those of the OpenWrt target,
+# with its flash layout and its serdes settings; FIT_CONFIG then names the
+# default configuration of the FIT image.
 #
 # Output, in the output directory:
 #   vmlinux             ELF kernel, for an emulator or a debugger
@@ -20,7 +24,8 @@
 #   uImage              the same in a legacy U-Boot image, not signed
 #   image.fit           the kernel, compressed, and the device trees in one
 #                       FIT image with checksums (see build-fit.sh); its
-#                       default configuration follows BUILTIN_DTB
+#                       default configuration is FIT_CONFIG, else
+#                       BUILTIN_DTB
 #   f-mdonu05a.dtb      device tree of the board, management path
 #   f-mdonu05a-uni.dtb  the same with the 10G user port and its SFP cage
 #   f-mdonu05a-uni-10g.dtb  the user port forced to 10GBASE-R
@@ -52,7 +57,18 @@ make -j"$(nproc)" vmlinux dtbs
 
 mkdir -p "$out"
 cp vmlinux "$out/vmlinux"
-cp arch/mips/boot/dts/cortina/f-mdonu05a*.dtb "$out/"
+if [ -n "${DTS_DIR:-}" ]; then
+	for dts in "$DTS_DIR"/f-mdonu05a*.dts; do
+		${CROSS_COMPILE}cpp -nostdinc -undef -D__DTS__ \
+			-x assembler-with-cpp -I "$DTS_DIR" \
+			-I arch/mips/boot/dts -I scripts/dtc/include-prefixes \
+			"$dts" |
+			scripts/dtc/dtc -q -I dts -O dtb \
+				-o "$out/$(basename "$dts" .dts).dtb" -
+	done
+else
+	cp arch/mips/boot/dts/cortina/f-mdonu05a*.dtb "$out/"
+fi
 ${CROSS_COMPILE}objcopy -O binary -R .note -R .comment -S vmlinux \
 	"$out/vmlinux.bin"
 
@@ -60,7 +76,8 @@ entry=$(${CROSS_COMPILE}readelf -h vmlinux | awk '/Entry point/ { print $4 }')
 mkimage -A mips -O linux -T kernel -C none -a $LOADADDR -e "$entry" \
 	-n "Linux $(make -s kernelrelease)" -d "$out/vmlinux.bin" "$out/uImage"
 
-"$(dirname "$0")/build-fit.sh" "$out" "${BUILTIN_DTB:-f-mdonu05a}"
+"$(dirname "$0")/build-fit.sh" "$out" \
+	"${FIT_CONFIG:-${BUILTIN_DTB:-f-mdonu05a}}"
 
 # The kernel must stay within the instructions the core is known to run, and
 # without "sync". The report lists what is left: "wait", which the vendor

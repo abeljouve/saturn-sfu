@@ -82,8 +82,8 @@ Each image fills the flash (128 MiB, data area) and starts from power-on on the 
 | --- | --- |
 | `flash-bl2.bin` | The boot ROM, then BL2: it brings the DDR up, reports that there is no U-Boot and stops. Its [serial loader](../bl2/README.md#serial-loader) takes programs for the SRAM |
 | `flash-bl2-uboot.bin` | The same, then U-Boot. With no system in the flash it ends at its prompt |
-| `flash-bl2-uboot-linux.bin` | The same, then the kernel of [`linux/`](../linux/README.md) with a small initramfs, to a shell on the console. Two copies: U-Boot falls back on the second |
-| `flash-bl2-uboot-openwrt.bin` | The same, then the OpenWrt recovery system, in RAM, which [installs OpenWrt](#6-first-boot) to the flash |
+| `flash-bl2-uboot-linux.bin` | The same, then the kernel of [`linux/`](../linux/README.md) with a small system in RAM: a shell on the console, the OAM daemon and the service of the PON line, whose settings are kept in the flash. Two copies: U-Boot falls back on the second |
+| `flash-bl2-uboot-openwrt.bin` | The same, then OpenWrt, installed: the web interface, the PON line, the packages of this repository, and the recovery system that U-Boot falls back on |
 
 [`tools/flash-images.sh`](../tools/flash-images.sh) makes them from the parts. By hand, and for any other combination:
 
@@ -91,6 +91,8 @@ Each image fills the flash (128 MiB, data area) and starts from power-on on the 
 sfu-flash boot-area --bl2 bl2.bin --uboot u-boot.bin --out ssb.bin
 sfu-flash flash-image --out flash.bin \
     ssb.bin@0 \
+    openwrt-saturn-generic-freebox_f-mdonu05a-squashfs-factory.ubi@0x500000 \
+    openwrt-saturn-generic-freebox_f-mdonu05a-kernel-fit.itb@0x3400000 \
     openwrt-saturn-generic-freebox_f-mdonu05a-initramfs-fit.itb@0x4c00000
 ```
 
@@ -105,12 +107,13 @@ Program the image onto the clone with the ECC of the chip enabled ([tools/README
 - From the U-Boot prompt (`saturn# `, the countdown stops on the word
   `saturn`), a kernel can be loaded over the serial line and started, without
   writing the flash ([u-boot/README.md](../u-boot/README.md#updating-the-kernel-over-the-serial-line)).
-- For OpenWrt, the recovery system started from RAM installs the rest to the
-  flash ([openwrt/README.md](../openwrt/README.md#first-installation-to-the-flash)).
-  With `flash-bl2-uboot-openwrt.bin` the recovery image is written and the other
-  partitions are blank: fetch the `sysupgrade` image, format `ubi` (step 3) and
-  install (step 5). OpenWrt answers at `192.168.1.1` on the user port, without a
-  password: set one before connecting the unit to a network.
+- `flash-bl2-uboot-openwrt.bin` starts OpenWrt from the flash. The first boot
+  formats the overlay: leave it the time to finish. The unit answers at
+  `192.168.1.1` on the user port, over HTTP and HTTPS, without a password: set
+  one before connecting it to a network.
+- On a unit that already runs another system of this repository, OpenWrt can
+  also be installed from its recovery system started in RAM
+  ([openwrt/README.md](../openwrt/README.md#first-installation-to-the-flash)).
 - U-Boot starts a recovery system after three unconfirmed starts or when
   `SW800` is held at power-on, so a bad image never leaves the unit dead.
 
@@ -124,17 +127,30 @@ line. Neither is a secret of the unit: they are the same on every board.
   ([openwrt/README.md](../openwrt/README.md#serdes-settings)). Without them the
   10G port and the PON port have no signal.
 - **The PON line** (registration, the WAN, the router) is driven by the OAM
-  daemon and its service, configured through `/etc/config/pon` and the web
-  interface ([openwrt/README.md](../openwrt/README.md#pon-line)). The identity
-  the OLT expects (station address) and the addressing of the line are the
-  only values proper to a subscriber; they are not in this repository.
-- **On the bare Linux**, the same daemon is driven by the service
-  `saturn-line`, configured by files added to the initramfs
-  ([linux/README.md](../linux/README.md#an-image-for-a-line)).
-- **Transmission** is not compiled in the images built here: a unit on a line
-  needs a kernel with `CONFIG_CORTINA_SATURN_EPON_TX` and a device tree that
-  allows it ([linux/README.md](../linux/README.md#transmitting)).
+  daemon and its service. Both images transmit once they have the address of
+  the unit, and only then: it is the one value the service waits for. The
+  identity the OLT expects and the addressing of the line are proper to a
+  subscriber, and are not in this repository.
 
-> [!CAUTION]
-> A PON is shared. The image of this repository does not transmit by default.
-> Before a unit transmits on a live fibre, read [the PON line](../openwrt/README.md#pon-line) and check with an optical power meter that the module stays dark until the daemon arms it.
+On OpenWrt, everything is in the web interface:
+
+1. *Network → PON line → Settings*: the MAC address of the unit, which is on
+   its label, then the attributes the OLT reads (serial number, model,
+   versions), whose shipped values are placeholders. *Save & Apply* starts the
+   registration;
+2. *Network → Interfaces*: `wan6` is there already, DHCPv6 on the VLAN 836 of
+   the PON port, brought up by the service. What the line needs for IPv4 is
+   added next to it ([openwrt/README.md](../openwrt/README.md#pon-line));
+3. *Network → PON line → Status* shows the registration, the light received
+   and sent, and the state of the WAN.
+
+On the bare Linux, the same settings are files of `/etc/saturn/line`, kept in
+the flash ([linux/README.md](../linux/README.md#settings-of-a-line)): set the
+address in `oamd.toml`, then `saturn-line start`.
+
+A PON is shared with other subscribers. Register only the unit of your own
+line, with no other equipment answering with the same identity, and read
+[how the driver keeps the transmitter in its grants](../linux/README.md#pon-port).
+The restraint on the optical module when nothing drives it was measured on one
+unit ([Before a fibre](../linux/README.md#before-a-fibre)): check it on yours
+with an optical power meter.

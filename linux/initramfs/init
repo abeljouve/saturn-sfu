@@ -27,11 +27,43 @@ esac
 # environment, the built-in default of the shell is not inherited.
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
+# The settings of the unit live in the flash: a volume "saturn" of the UBI
+# device, made at the first start, on /etc/saturn. What this archive has there
+# is copied to it when it is missing, and never over what is there. Without a
+# UBI device, or with no room left on it, the settings are in RAM.
+settings() {
+	local v vol=
+
+	[ -e /dev/ubi0 ] || return 1
+	for v in /sys/class/ubi/ubi0_*; do
+		[ "$(cat "$v/name" 2>/dev/null)" = saturn ] && vol=$v
+	done
+	[ -n "$vol" ] || ubimkvol /dev/ubi0 -N saturn -s 8MiB >/dev/null || return 1
+	cp -a /etc/saturn /tmp/saturn
+	mount -t ubifs ubi0:saturn /etc/saturn || return 1
+	(
+		cd /tmp/saturn
+		find . -type d | while read -r f; do mkdir -p "/etc/saturn/$f"; done
+		find . -type f | while read -r f; do
+			[ -e "/etc/saturn/$f" ] || cp -p "$f" "/etc/saturn/$f"
+		done
+	)
+	rm -rf /tmp/saturn
+	sync
+}
+if settings; then
+	settings="in the flash (/etc/saturn)"
+else
+	settings="in RAM, lost at the next start (/etc/saturn)"
+fi
+
 # The mode of this start: "saturn.mode=<mode>" on the kernel command line,
-# else the "saturn,mode" string of /chosen in the device tree, else "shell".
-# A device tree chooses the mode of every start made with it; the command
-# line overrides it, "saturn.mode=shell" included.
+# else the "saturn,mode" string of /chosen in the device tree, else "line"
+# when the device tree has a PON port, "shell" when it has none. A device
+# tree chooses the mode of every start made with it; the command line
+# overrides it, "saturn.mode=shell" included.
 mode=shell
+[ -e /sys/class/net/pon ] && mode=line
 if [ -r /proc/device-tree/chosen/saturn,mode ]; then
 	mode=$(tr -d '\0' < /proc/device-tree/chosen/saturn,mode)
 fi
@@ -47,6 +79,7 @@ echo "========================================"
 echo " Saturn SFU: user space reached."
 echo " $(uname -a)"
 echo " mode: $mode"
+echo " settings: $settings"
 echo "========================================"
 echo
 

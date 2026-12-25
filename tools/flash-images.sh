@@ -20,8 +20,8 @@
 #   flash-bl2-uboot.bin          and U-Boot: its prompt
 #   flash-bl2-uboot-linux.bin    and a bare Linux, twice: the copy U-Boot
 #                                starts and the one it falls back on
-#   flash-bl2-uboot-openwrt.bin  and the OpenWrt recovery system, which U-Boot
-#                                starts and which installs the rest
+#   flash-bl2-uboot-openwrt.bin  and OpenWrt, installed, with its recovery
+#                                system
 #   ssb-bl2-uboot.bin            the bootloader area alone, 4 MiB
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd)
@@ -42,6 +42,7 @@ sfu_flash() {
 	fi
 }
 
+UBI_OFF=0x500000
 KERNEL_OFF=0x3400000
 RECOVERY_OFF=0x4c00000
 
@@ -64,13 +65,12 @@ if [ -n "$LINUX" ]; then
 		"$ssb@0" "$LINUX@$KERNEL_OFF" "$LINUX@$RECOVERY_OFF"
 fi
 
-# The kernel partition stays blank: U-Boot then starts the recovery system at
-# once. A kernel there without the root file system that goes with it, which
-# only sysupgrade installs, would cost three watchdog periods first.
-for recovery in "$OPENWRT"/*-initramfs-fit.itb; do
-	[ -r "$recovery" ] || continue
+for ubi in "$OPENWRT"/*-factory.ubi; do
+	[ -r "$ubi" ] || continue
+	name=${ubi%-squashfs-factory.ubi}
 	sfu_flash flash-image --out "$OUT/flash-bl2-uboot-openwrt.bin" \
-		"$ssb@0" "$recovery@$RECOVERY_OFF"
+		"$ssb@0" "$ubi@$UBI_OFF" "$name-kernel-fit.itb@$KERNEL_OFF" \
+		"$name-initramfs-fit.itb@$RECOVERY_OFF"
 done
 
 ls -l "$OUT"
