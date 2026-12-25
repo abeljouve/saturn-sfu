@@ -17,7 +17,7 @@ The kernel is the one of the [kernel series](../linux) of this repository: Linux
 | `patches/` | Changes to existing OpenWrt files: the `taroko` CPU type, Rust in the kernel and in user space for `taroko` |
 | `install.sh` | Copies the above into an OpenWrt tree, puts the kernel series of `../linux/patches` in `target/linux/saturn/patches-7.4/` and the sources of `../oamd` in `package/oamd/src/`, and applies `patches/` |
 | `Dockerfile` | Build environment |
-| `build-image.sh`, `build/` | Build of the images from nothing, with the revisions and the configuration it uses |
+| `build-image.sh`, `recipe/` | Build of the images from nothing, with the revisions and the configuration it uses |
 
 `target/linux/saturn/config-6.18`, `patches-6.18/`, `dts/ca8271a.dtsi`, `dts/ca8271a_freebox_f-mdonu05a.dts` and `image/saturn-bank.py` belong to a Linux 6.18 build of the target and are not used by the 7.4 build.
 
@@ -29,7 +29,7 @@ The kernel is the one of the [kernel series](../linux) of this repository: Linux
 
 The script needs Docker and nothing else. It builds the image from OpenWrt, its feeds and this repository only, in a container (`Dockerfile`) and a Docker volume: OpenWrt needs a case-sensitive file system. The options are at its head.
 
-| File of `build/` | Content |
+| File of `recipe/` | Content |
 | --- | --- |
 | `openwrt.rev` | Revision of OpenWrt, the one the patches of `patches/` are made against |
 | `feeds.conf` | Feeds, with their revisions |

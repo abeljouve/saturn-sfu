@@ -9,7 +9,7 @@
 # sources of OpenWrt. The tree lives in the Docker volume $VOLUME, so a
 # second run builds only what changed. The versions of the sources are
 # fixed: openwrt.rev for OpenWrt, feeds.conf for its feeds, config.seed for
-# the selection of packages, all in build/.
+# the selection of packages, all in recipe/.
 #
 #   VOLUME=name    Docker volume of the tree (saturn-openwrt)
 #   IMAGE=name     Docker image of the build host (saturn-openwrt-build)
@@ -36,7 +36,7 @@ fi
 docker run --rm ${OFFLINE:+--network none} -e JOBS="${JOBS:-}" \
 	-e OFFLINE="${OFFLINE:-}" -v "$volume":/build \
 	-v "$(dirname "$here")":/saturn:ro "$image" \
-	sh /saturn/openwrt/build/container.sh
+	sh /saturn/openwrt/recipe/container.sh
 docker run --rm --network none -v "$volume":/build:ro "$image" \
 	tar -C /build/openwrt/bin/targets/saturn/generic -cf - . |
 	tar -C "$out" -xf -
