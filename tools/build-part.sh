@@ -98,6 +98,19 @@ flash)
 		UBOOT=/out/u-boot.bin LINUX=/out/linux.fit OPENWRT=/out/openwrt \
 		OUT="$result" /saturn/tools/flash-images.sh
 	;;
+sources)
+	# What the parts above took from the network, for the release of the
+	# images: the archives, the crates, and the library of Rust, which
+	# rustup installs as sources.
+	mkdir -p "$result/sources/crates"
+	cp /build/dl/* /build/initramfs/busybox-*.tar.bz2 "$result/sources/"
+	cargo fetch --locked --manifest-path /saturn/oamd/Cargo.toml
+	cp "$CARGO_HOME"/registry/cache/*/*.crate "$result/sources/crates/"
+	rust=$(rustc --version | cut -d' ' -f2)
+	tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 \
+		--numeric-owner -C "$(rustc --print sysroot)/lib/rustlib/src/rust" \
+		-cJf "$result/sources/rust-library-$rust.tar.xz" library
+	;;
 *)
 	echo "unknown part: $part" >&2
 	exit 2

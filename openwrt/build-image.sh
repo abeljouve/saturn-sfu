@@ -3,7 +3,10 @@
 #
 # Build the OpenWrt images of the F-MDONU05A from this repository.
 #
-# usage: build-image.sh <output directory>
+# usage: build-image.sh [--sources] <output directory>
+#
+# With --sources, after a build: the sources it was made from, OpenWrt and its
+# feeds at their revisions and the archives they downloaded.
 #
 # Needs Docker, about 25 GB in the volume and a network access for the
 # sources of OpenWrt. The tree lives in the Docker volume $VOLUME, so a
@@ -18,7 +21,12 @@
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
-out=${1:?usage: build-image.sh <output directory>}
+sources=
+if [ "${1:-}" = --sources ]; then
+	sources=1
+	shift
+fi
+out=${1:?usage: build-image.sh [--sources] <output directory>}
 volume=${VOLUME:-saturn-openwrt}
 image=${IMAGE:-saturn-openwrt-build}
 mkdir -p "$out"
@@ -30,6 +38,22 @@ if ! docker volume inspect "$volume" > /dev/null 2>&1; then
 	docker volume create "$volume" > /dev/null
 	docker run --rm --user root -v "$volume":/build "$image" \
 		chown builder: /build
+fi
+if [ -n "$sources" ]; then
+	docker run --rm --network none -v "$volume":/build:ro "$image" sh -euc '
+		mkdir /tmp/sources
+		cd /build/openwrt
+		for tree in . feeds/packages feeds/luci; do
+			name=feed-$(basename "$tree")
+			[ "$tree" != . ] || name=openwrt
+			rev=$(git -C "$tree" rev-parse HEAD)
+			git -C "$tree" archive --format=tar.gz --prefix="$name-$rev/" \
+				-o "/tmp/sources/$name-$rev.tar.gz" HEAD
+		done
+		tar -cf - -C /tmp/sources . -C /build/openwrt dl' |
+		tar -C "$out" -xf -
+	ls -l "$out"
+	exit
 fi
 # The sources are read-only for the container; the images come out through a
 # pipe, whatever the user of the container is on this host.
