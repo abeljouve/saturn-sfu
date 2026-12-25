@@ -1,0 +1,104 @@
+# Builds and tests what is quick: the Rust code that runs on the host, the
+# second boot stage, the probes in their simulator, and the scripts. The
+# images are built by images.yml.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  rust:
+    name: ${{ matrix.directory }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - directory: oamd
+            lint: true
+          - directory: tools
+          - directory: regs/check
+          - directory: toolchain/isacheck
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust
+        with:
+          directory: ${{ matrix.directory }}
+      - name: Test
+        working-directory: ${{ matrix.directory }}
+        run: cargo test --workspace --locked
+      - name: Format and lints
+        if: matrix.lint
+        working-directory: ${{ matrix.directory }}
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Validate the register descriptions
+        if: matrix.directory == 'regs/check'
+        run: cargo run --locked --manifest-path regs/check/Cargo.toml -- regs
+
+  bl2:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust
+        with:
+          directory: bl2
+      - name: Build
+        run: CARGO=cargo bl2/build.sh
+
+  payloads:
+    name: tools/payloads
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust
+        with:
+          directory: tools/payloads
+      - name: Build, check the instruction set, run in the simulator
+        run: CARGO=cargo tools/payloads/build.sh
+
+  scripts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The shell of the board and of the build has "local", as dash. Unused
+      # and unassigned variables are those of the init scripts of OpenWrt and
+      # of udhcpc.
+      - name: Shell
+        run: |
+          git ls-files -z | xargs -0 grep -lIE -m1 '^#!.*/(sh|dash)( |$)' |
+            xargs -t shellcheck -s dash -S warning -e SC2034,SC2154,SC2164
+      - name: Python
+        run: git ls-files -z '*.py' | xargs -0 python3 -m py_compile
+      # The files of LuCI are function bodies.
+      - name: JSON and JavaScript
+        run: |
+          git ls-files -z '*.json' | xargs -0 -n 1 jq empty
+          git ls-files -z '*.js' | xargs -0 node -e '
+            const fs = require("fs");
+            for (const file of process.argv.slice(1)) {
+              console.log(file);
+              new Function(fs.readFileSync(file, "utf8"));
+            }'
