@@ -134,10 +134,11 @@ line. Neither is a secret of the unit: they are the same on every board.
 
 On OpenWrt, everything is in the web interface:
 
-1. *Network → PON line → Settings*: the MAC address of the unit, which is on
-   its label, then the attributes the OLT reads (serial number, model,
-   versions), whose shipped values are placeholders. *Save & Apply* starts the
-   registration;
+1. *Network → PON line → Settings*: the MAC address the line knows, then the
+   attributes the OLT reads (serial number, model, versions), whose shipped
+   values are placeholders. *Save & Apply* starts the registration. On a line
+   of Free these are the values of the Freebox: [free-line.md](free-line.md)
+   gives them one by one;
 2. *Network → Interfaces*: `wan6` is there already, DHCPv6 on the VLAN 836 of
    the PON port, brought up by the service. What the line needs for IPv4 is
    added next to it ([openwrt/README.md](../openwrt/README.md#pon-line));

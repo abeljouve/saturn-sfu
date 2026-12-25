@@ -476,7 +476,7 @@ The service reads three files of `/etc/saturn/line`:
 
 | File | Content |
 | --- | --- |
-| `oamd.toml` | The configuration of the daemon, from [`oamd.example.toml`](../oamd/oamd.example.toml), without an address. `[identity] mac` is the address the unit registers with, which is on its label; the attributes the OLT reads are placeholders |
+| `oamd.toml` | The configuration of the daemon, from [`oamd.example.toml`](../oamd/oamd.example.toml), without an address. `[identity] mac` is the address the unit registers with, the one the line knows ([docs/free-line.md](../docs/free-line.md)); the attributes the OLT reads are placeholders |
 | `router` | An executable called with `check`, `up`, `down` or `status`: it sets the addresses and the routes of the line, and undoes them. The one of the archive puts the WAN on a VLAN of the PON port, with IPv6 from the router advertisements and IPv4 from a DHCP server, and forwards between it and the user port; a delegated prefix, a tunnel or a filter is to be added |
 | `line.conf` | Shell assignments: `WAN_VLAN`, `LAN_ADDR`, and the settings at the head of `saturn-line` (time limits, delays, `CPU_PORT`) |
 

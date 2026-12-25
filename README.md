@@ -33,6 +33,7 @@ Documentation, tooling and code. On the board: U-Boot, the kernel and the OpenWr
 | Page | Content |
 | --- | --- |
 | [docs/building.md](docs/building.md) | **Start here to run it**: build and install a free firmware, from a stock unit, end to end |
+| [docs/free-line.md](docs/free-line.md) | **On a Free line**: which values to set, and where to find them |
 | [docs/hardware.md](docs/hardware.md) | Board, parts, test points, console, GPIO, watchdog |
 | [docs/measurements.md](docs/measurements.md) | Raw bench measurements |
 | [docs/serial-nand.md](docs/serial-nand.md) | The serial NAND chip, its read modes and ECC, what the boot stages expect, cloning |

@@ -279,7 +279,7 @@ The `map` package also brings `kmod-nat46`, an out-of-tree module that only its 
 
 ## PON line
 
-The `oamd` package holds the [OAM daemon](../oamd/README.md), `ponctl`, and the service that keeps the unit on its line: `/etc/init.d/pon`, which runs `/usr/sbin/pon-line` under procd. The service runs from the first boot, with transmission allowed, and waits in the state `unconfigured` for the one value it cannot do without: the MAC address of the unit, `option mac` of the section `identity`, which is on the label of the unit. Nothing is transmitted before.
+The `oamd` package holds the [OAM daemon](../oamd/README.md), `ponctl`, and the service that keeps the unit on its line: `/etc/init.d/pon`, which runs `/usr/sbin/pon-line` under procd. The service runs from the first boot, with transmission allowed, and waits in the state `unconfigured` for the one value it cannot do without: the MAC address of the unit, `option mac` of the section `identity`, the one the line knows. Nothing is transmitted before. The values for a line of Free are in [docs/free-line.md](../docs/free-line.md).
 
 Everything it needs is in `/etc/config/pon`, kept by `sysupgrade`. The shipped file has no address, and placeholders for the other values that identify a unit.
 
