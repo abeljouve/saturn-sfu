@@ -275,6 +275,8 @@ In `/etc/config/firewall`, the default zones, plus `option flow_offloading '1'` 
 
 Measured on the board this way, with a host on each VLAN of the user port: IPv6 routed at 6.6 Gbit/s of TCP each way, IPv4 through the NAT and the tunnel at 6.6 Gbit/s up and 6.5 Gbit/s down, with no frame dropped by the engine; a 1432-byte ping fills the tunnel; the LAN host takes its address from the router advertisements.
 
+The LAN may also be untagged, `uni` itself in `br-lan` as in the configuration the image starts with, and the WAN on a VLAN, of `uni` or of `pon`: the driver takes these flows as well, both ways. That the engine adds the tag of the WAN to a frame and removes it is not measured on the board ([Routing in hardware](../linux/README.md#routing-in-hardware)). If the connections of an untagged LAN stall after their first packets, set `flow_offloading_hw` back to `0` and run `fw4 reload`: the CPU routes them.
+
 The `map` package also brings `kmod-nat46`, an out-of-tree module that only its MAP-T mode uses; both are built from the stock OpenWrt package definitions.
 
 ## PON line

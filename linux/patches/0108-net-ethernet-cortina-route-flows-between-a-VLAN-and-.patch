@@ -1,0 +1,335 @@
+From 9f8ea0568595cbcbb717f863be59fad7eb0f49a8 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Fri, 25 Dec 2026 23:19:07 +0100
+Subject: [PATCH 108/108] net: ethernet: cortina: route flows between a VLAN
+ and an untagged network
+
+The egress interface of the layer-3 engine does not edit the tags of a
+frame: with its VLAN fields valid it gives the number of tags the frame
+leaves with, zero to two, and each of them, as the VLAN group of an
+action of the exact match table does. One tag replaces the tag a frame
+came with; the same interface is expected to give it to a frame that
+came without one, and a count of zero to take the tag away.
+
+The driver took only flows that keep their tag or have it replaced, so a
+router whose LAN is untagged and whose WAN is a VLAN device left every
+flow to the stack: upstream the rule pushes the tag of the WAN onto an
+untagged frame, downstream it pops it and pushes none.
+
+Take both. A flow that pops a tag and pushes none leaves untagged, from
+an egress interface with the VLAN fields valid and no tag; one that
+pushes a tag leaves with it, whether it popped one or not. A tunnel
+without a VLAN keeps the tag a frame came with: a flow that would enter
+it from a VLAN is still refused. The accounting by station takes the four
+bytes of a tag off the frames that leave with one only. In debugfs, "vlan
+none" sends the frames of a flow without a tag.
+
+Adding a tag to an untagged frame and removing one have not been seen
+on hardware.
+---
+ .../net/ethernet/cortina/saturn_ne/l3fe.rs    | 34 ++++++++-----
+ .../ethernet/cortina/saturn_ne/l3fe_core.rs   | 49 ++++++++++++++-----
+ .../cortina/saturn_ne/l3fe_core_test.rs       | 19 +++++--
+ .../ethernet/cortina/saturn_ne/l3fe_ctl.rs    | 20 +++++---
+ .../net/ethernet/cortina/saturn_ne/offload.rs | 19 ++++---
+ 5 files changed, 99 insertions(+), 42 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+index b93eda7..6f781ae 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+@@ -141,8 +141,11 @@ const PROFILES: [PortProfile; PORT_PROFILES] = [
+ pub(crate) enum Out {
+     /// The one it came with, if any.
+     Unchanged,
+-    /// This VLAN, in place of the tag it came with.
++    /// This VLAN, in place of the tag it came with or added to a frame
++    /// that came without one.
+     Vlan(u16),
++    /// No tag, whether it came with one or not.
++    Untagged,
+     /// Inside this tunnel.
+     Tunnel(u32),
+ }
+@@ -257,18 +260,18 @@ struct Flow {
+ /// What an egress interface of the driver does.
+ #[derive(Clone, Copy, PartialEq, Eq)]
+ struct Interface {
+-    vid: Option<u16>,
++    tag: Tag,
+     ldpid: Option<u32>,
+ }
+ 
+ impl Interface {
+     fn words(&self) -> [u32; EGRESS_IF_WORDS] {
+-        egress_if(self.vid.map(u32::from), self.ldpid)
++        egress_if(self.tag, self.ldpid)
+     }
+ 
+     /// Bytes the engine counts in front of the IP packet.
+     fn overhead(&self) -> u32 {
+-        ETH_BYTES + if self.vid.is_some() { TAG_BYTES } else { 0 }
++        ETH_BYTES + if matches!(self.tag, Tag::Vlan(_)) { TAG_BYTES } else { 0 }
+     }
+ }
+ 
+@@ -353,7 +356,7 @@ impl State {
+             wide: true,
+             ways: [0; BUCKETS],
+             flows: KVec::new(),
+-            interfaces: [Interface { vid: None, ldpid: None }; EGRESS_IFS as usize],
++            interfaces: [Interface { tag: Tag::Kept, ldpid: None }; EGRESS_IFS as usize],
+             if_refs: [0; EGRESS_IFS as usize],
+             tunnels: [None; TUNNELS as usize],
+             tunnel_whole: [false; TUNNELS as usize],
+@@ -751,7 +754,10 @@ impl Engine {
+         let words = match &st.tunnels[n as usize] {
+             None => [0; EGRESS_IF_WORDS],
+             Some(t) => Interface {
+-                vid: t.vid,
++                tag: match t.vid {
++                    Some(vid) => Tag::Vlan(vid.into()),
++                    None => Tag::Kept,
++                },
+                 ldpid: match st.action_has_destination() {
+                     true => None,
+                     false => Some(dest(t.port)?),
+@@ -1365,13 +1371,14 @@ impl Engine {
+             Out::Vlan(vid) if vid == 0 || vid > 4094 => return Err(EINVAL),
+             out => {
+                 let what = Interface {
+-                    vid: match out {
+-                        Out::Vlan(vid) => Some(vid),
+-                        _ => None,
++                    tag: match out {
++                        Out::Vlan(vid) => Tag::Vlan(vid.into()),
++                        Out::Untagged => Tag::Untagged,
++                        _ => Tag::Kept,
+                     },
+                     ldpid: by_interface,
+                 };
+-                if what.vid.is_none() && what.ldpid.is_none() {
++                if what.tag == Tag::Kept && what.ldpid.is_none() {
+                     None
+                 } else {
+                     let (i, choice) = st.interface(&what, party)?;
+@@ -1659,8 +1666,10 @@ impl Engine {
+         for i in IF_FIRST..EGRESS_IFS as usize {
+             if st.if_refs[i] != 0 {
+                 write!(f, "interface {}", i)?;
+-                if let Some(vid) = st.interfaces[i].vid {
+-                    write!(f, " vlan {}", vid)?;
++                match st.interfaces[i].tag {
++                    Tag::Kept => {}
++                    Tag::Untagged => write!(f, " vlan none")?,
++                    Tag::Vlan(vid) => write!(f, " vlan {}", vid)?,
+                 }
+                 match st.interfaces[i].ldpid {
+                     Some(PORT_PON_FWD) => write!(f, " port pon")?,
+@@ -1702,6 +1711,7 @@ impl Engine {
+             match flow.spec.out {
+                 Out::Unchanged => {}
+                 Out::Vlan(vid) => write!(f, " vlan {}", vid)?,
++                Out::Untagged => write!(f, " vlan none")?,
+                 Out::Tunnel(n) => write!(f, " tunnel {}", n)?,
+             }
+             if let (Some(n), false) = (flow.tunnel, matches!(flow.spec.out, Out::Tunnel(_))) {
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe_core.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe_core.rs
+index 59f1f31..63e72ea 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe_core.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe_core.rs
+@@ -851,20 +851,43 @@ pub(crate) const EGRESS_IF_WORDS: usize = 3;
+ pub(crate) const EGRESS_IFS: u32 = 48;
+ pub(crate) const TUNNELS: u32 = 16;
+ 
+-/// An egress interface. With `vid`, the frame leaves with that one VLAN
+-/// tag, of the first tag protocol of the engine (0x8100), in place of the
+-/// tag it came with. With `ldpid`, it leaves through that port. An
+-/// interface that only names a port is unverified.
+-pub(crate) const fn egress_if(vid: Option<u32>, ldpid: Option<u32>) -> [u32; EGRESS_IF_WORDS] {
++/// The VLAN tags an egress interface gives a frame.
++///
++/// With its VLAN fields valid, an interface does not edit the tags a frame
++/// came with: it gives the number of tags the frame leaves with, zero to
++/// two, and each of them, which is the way the action of the exact match
++/// table describes a tag as well.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(crate) enum Tag {
++    /// VLAN fields not valid: the tags the frame came with, if any.
++    Kept,
++    /// No tag. Unverified: no frame was seen to lose its tag this way.
++    Untagged,
++    /// This one VLAN, of the first tag protocol of the engine (0x8100).
++    /// Seen to replace the tag of a frame; given to a frame that came
++    /// without one, unverified.
++    Vlan(u32),
++}
++
++/// An egress interface: the tags of the frame, and with `ldpid` the port
++/// it leaves through. An interface that only names a port is unverified.
++pub(crate) const fn egress_if(tag: Tag, ldpid: Option<u32>) -> [u32; EGRESS_IF_WORDS] {
+     let mut b = Bits::<EGRESS_IF_WORDS>::new();
+-    if let Some(vid) = vid {
+-        // VLAN fields valid.
+-        b.set(16, 1, 1);
+-        // Top tag: identifier, protocol code.
+-        b.set(38, 12, vid);
+-        b.set(50, 3, 0);
+-        // One tag.
+-        b.set(53, 2, 1);
++    match tag {
++        Tag::Kept => {}
++        Tag::Untagged => {
++            // VLAN fields valid, no tag.
++            b.set(16, 1, 1);
++            b.set(53, 2, 0);
++        }
++        Tag::Vlan(vid) => {
++            b.set(16, 1, 1);
++            // Top tag: identifier, protocol code.
++            b.set(38, 12, vid);
++            b.set(50, 3, 0);
++            // One tag.
++            b.set(53, 2, 1);
++        }
+     }
+     if let Some(port) = ldpid {
+         b.set(85, 1, 1);
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe_core_test.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe_core_test.rs
+index 8aa9df6..96daa32 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe_core_test.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe_core_test.rs
+@@ -229,10 +229,19 @@ fn first_stage() {
+ 
+ #[test]
+ fn egress() {
+-    assert_eq!(egress_if(Some(836), None), IF_836);
+-    assert_eq!(egress_if(Some(101), None), IF_101);
+-    assert_eq!(egress_if(Some(836), Some(5)), IF_836_PORT5);
+-    assert_eq!(egress_if(None, None), [0; 3]);
++    assert_eq!(egress_if(Tag::Vlan(836), None), IF_836);
++    assert_eq!(egress_if(Tag::Vlan(101), None), IF_101);
++    assert_eq!(egress_if(Tag::Vlan(836), Some(5)), IF_836_PORT5);
++    assert_eq!(egress_if(Tag::Kept, None), [0; 3]);
++    // No tag: the VLAN fields valid, a count of zero, no identifier.
++    let e = Bits::<EGRESS_IF_WORDS>(egress_if(Tag::Untagged, Some(5)));
++    assert_eq!(e.get(16), 1);
++    assert_eq!((0..2).fold(0, |v, i| v | e.get(53 + i) << i), 0);
++    assert_eq!((0..12).fold(0, |v, i| v | e.get(38 + i) << i), 0);
++    assert_eq!(egress_if(Tag::Untagged, Some(5)), [0x0001_0000, 0, 0x0160_0000]);
++    // A tag and no tag differ only in the count and the identifier.
++    let (a, b) = (egress_if(Tag::Vlan(836), Some(5)), egress_if(Tag::Untagged, Some(5)));
++    assert_eq!([a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2]], [0, IF_836[1], 0]);
+     let local = [0x20, 0x01, 0x0d, 0xb8, 0x08, 0x36, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+     let remote = [0x20, 0x01, 0x0d, 0xb8, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+     assert_eq!(tunnel(&local, &remote, 64), TUNNEL_REF);
+@@ -257,7 +266,7 @@ fn nothing_routed_names_the_pon_but_through_the_switch_of_the_layer_2_engine() {
+         }
+         // In an egress interface.
+         if let Some(d) = destination(port) {
+-            let e = Bits::<EGRESS_IF_WORDS>(egress_if(None, Some(d)));
++            let e = Bits::<EGRESS_IF_WORDS>(egress_if(Tag::Kept, Some(d)));
+             let ldpid = (0..6).fold(0, |v, i| v | e.get(86 + i) << i);
+             assert!(!forbidden(ldpid), "port {port:#x}: interface names {ldpid:#x}");
+         }
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
+index c9e80f4..f8b1aa9 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
+@@ -13,7 +13,7 @@
+ //!     [over port|pon]
+ //! tunnel <n> off
+ //! add dst <address> [src <address> proto tcp|udp|<n> [sport <n> dport <n>]]
+-//!     [nh <mac>] [sa <mac>] [vlan <vid> | tunnel <n>]
++//!     [nh <mac>] [sa <mac>] [vlan <vid>|none | tunnel <n>]
+ //!     [snat <address>] [snat-port <n>] [dnat <address>] [dnat-port <n>]
+ //!     [from port|pon] [to port|pon|cpu] [age <n>]
+ //! del dst <address> [src <address> proto tcp|udp|<n> [sport <n> dport <n>]]
+@@ -28,10 +28,13 @@
+ //! it, the frames of one connection that come in through the front port, or
+ //! through any port with `from pon`, and not the segments that open or end
+ //! a TCP connection. `nh` is the station the frames are
+-//! sent to and `sa` the address they are sent from. They leave through the
+-//! front port unless `to cpu` sends them, rewritten, to the CPU port, which
+-//! shows what the hardware did to them and takes a layout with a
+-//! destination, or `to pon` sends them to the first LLID index of the PON.
++//! sent to and `sa` the address they are sent from. `vlan <vid>` gives them
++//! that one tag, whether they came with one or not, and `vlan none` sends
++//! them without a tag; without either they keep the tags they came with.
++//! They leave through the front port unless `to cpu` sends them, rewritten,
++//! to the CPU port, which shows what the hardware did to them and takes a
++//! layout with a destination, or `to pon` sends them to the first LLID index
++//! of the PON.
+ //! A flow to the PON carries frames only while the PON has its user traffic
+ //! open: until then they are discarded. `pon-queue` chooses, among the
+ //! upstream queues 0 to 6 of the index, the one these frames are given;
+@@ -151,7 +154,12 @@ fn flow(ne: &Engine, mut words: Words<'_>) -> Result<FlowSpec> {
+             "dport" => tuple.dport = port(value)?,
+             "nh" => rewrite.mac_da = Some(mac(value)?),
+             "sa" => rewrite.mac_sa = Some(mac(value)?),
+-            "vlan" => out = Out::Vlan(port(value)?),
++            "vlan" => {
++                out = match value {
++                    Some("none") => Out::Untagged,
++                    _ => Out::Vlan(port(value)?),
++                }
++            }
+             "tunnel" => out = Out::Tunnel(number(value)?),
+             "snat" => match address(value)? {
+                 (a, v6) => {
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/offload.rs b/drivers/net/ethernet/cortina/saturn_ne/offload.rs
+index d995a9f..f499aa0 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/offload.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/offload.rs
+@@ -12,7 +12,10 @@
+ //! What is carried: TCP and UDP over IPv4 and IPv6, between VLANs of the
+ //! front port or between its untagged networks, or between the front port
+ //! and the PON, with both addresses of the frame rewritten and, for IPv4,
+-//! the addresses and ports a NAT changes.
++//! the addresses and ports a NAT changes. A frame may come with one VLAN
++//! tag or none and leave with one or none: the egress interface of a flow
++//! gives the frame the tag it leaves with, or no tag, and does not depend
++//! on the tag it came with.
+ //!
+ //! The engine recognises an entry by a signature of its key and not by the
+ //! key itself, and a signature can be met by a frame of other addresses and
+@@ -197,8 +200,6 @@ pub(crate) fn spec(
+             _ => return Err(EOPNOTSUPP),
+         }
+     }
+-    // An egress interface replaces the tag of a frame: it is not known to
+-    // add one to a frame without, nor to remove one.
+     let exit = exit.ok_or(EOPNOTSUPP)?;
+     // The key of an entry does not hold the port a frame comes in through:
+     // a flow from the PON back to the PON would send back to it whatever
+@@ -206,8 +207,11 @@ pub(crate) fn spec(
+     if is_pon(front) && is_pon(exit) {
+         return Err(EOPNOTSUPP);
+     }
+-    if pop != (out != Out::Unchanged) {
+-        return Err(EOPNOTSUPP);
++    // The tag the frame leaves with: the one the rule pushes, whether it
++    // pops the tag the frame came with or the frame came without one; no
++    // tag when the rule pops one and pushes none.
++    if pop && out == Out::Unchanged {
++        out = Out::Untagged;
+     }
+ 
+     // The only tunnel is IPv4 in IPv6, without a key, entered or left.
+@@ -217,9 +221,12 @@ pub(crate) fn spec(
+     let via = match (encap, decap, rule.enc_ipv6_addrs()) {
+         (None, false, None) => None,
+         (Some(header), false, None) if !v6 && header.v6 && header.plain => {
+-            // The tag the rule adds is the one of the outer frame.
++            // The tag the rule adds is the one of the outer frame. A tunnel
++            // without one keeps the tag a frame came with: a frame that
++            // comes with one cannot enter it.
+             let vid = match out {
+                 Out::Vlan(vid) => Some(vid),
++                Out::Untagged => return Err(EOPNOTSUPP),
+                 _ => None,
+             };
+             out = Out::Unchanged;
+-- 
+2.54.0 (Apple Git-157)
+
