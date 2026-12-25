@@ -25,7 +25,7 @@ if [ -n "${OFFLINE:-}" ]; then
 else
 	./scripts/feeds update packages luci
 fi
-./scripts/feeds install luci
+./scripts/feeds install luci fping collectd rrdtool1 luci-app-statistics
 cp "$conf/config.seed" .config
 make defconfig
 rm -rf bin/targets

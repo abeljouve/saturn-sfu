@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Free F-MDONU05A under OpenWrt, on a PON line: the user port and the PON
+ * port, with its optical module supplied and the permission to transmit.
+ *
+ * The transmitter stays gated until a control session opens it. The station
+ * address is not here: the link registers with the address its network
+ * device is given, and nothing is transmitted before.
+ */
+
+#include "f-mdonu05a-pon-listen.dts"
+
+&pon {
+	cortina,pon-tx-allowed;
+};

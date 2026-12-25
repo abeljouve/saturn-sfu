@@ -62,6 +62,8 @@ endef
 
 define Package/oamd/install
 	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/init.d $(1)/etc/config $(1)/lib/upgrade/keep.d
+	$(INSTALL_DIR) $(1)/etc/uci-defaults
+	$(INSTALL_DATA) ./files/pon.defaults $(1)/etc/uci-defaults/50-pon
 	$(INSTALL_BIN) $(PKG_INSTALL_DIR)/bin/oamd $(1)/usr/sbin/
 	$(INSTALL_BIN) $(PKG_INSTALL_DIR)/bin/ponctl $(1)/usr/sbin/
 	$(INSTALL_BIN) ./files/pon-line $(1)/usr/sbin/

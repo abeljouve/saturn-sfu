@@ -18,12 +18,12 @@ info_vendor = 0x00000000
 # An ONU is passive: it speaks once the OLT has been heard.
 mode = "passive"
 # Largest OAMPDU accepted, in bytes.
-max_pdu = 1518
+max_pdu = 1536
 
 # Organization specific TLVs added to every Information OAMPDU, one per
 # line: "<OUI>:<hex value>". The key is only a label.
 [information]
-# dpoe-oam-version = "00-10-00:00 20"
+dpoe-oam-version = "00-10-00:00 20"
 
 # The operator's private OAM. Without an OUI it is not handled at all.
 [operator]
@@ -71,8 +71,10 @@ acknowledge_unapplied = false
 # Answer success to a classification rule that is valid but that the
 # platform cannot enforce, having no classifier: the rule is checked,
 # translated, kept and read back, and frames are not classified by it.
-# Every other Set is still answered from what the hardware did.
-accept_unenforced_rules = false
+# Every other Set is still answered from what the hardware did. The kernel
+# platform has no classifier, and an OLT that is refused a rule ends the
+# registration.
+accept_unenforced_rules = true
 # Answer zero for a counter or an optical measurement the platform does not
 # provide. An OLT reads both from a link in service and drops a link that
 # answers them "unsupported".

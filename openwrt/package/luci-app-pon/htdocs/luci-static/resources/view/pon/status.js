@@ -17,6 +17,7 @@ const states = {
 	'service':      [ _('In service'), 'success' ],
 	'registering':  [ _('Registering'), 'notice' ],
 	'provisioning': [ _('Registered, waiting for the OLT to open the traffic'), 'notice' ],
+	'unconfigured': [ _('Waiting for the settings of the line'), 'warning' ],
 	'waiting':      [ _('Waiting'), 'warning' ],
 	'backoff':      [ _('Waiting before the next session'), 'warning' ],
 	'listening':    [ _('Listening only'), 'notice' ],

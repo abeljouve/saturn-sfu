@@ -33,6 +33,10 @@
 # the optical module; the service also checks it before every session, and
 # refuses to start without it.
 #
+# The unit registers with the address of the section "identity", which the
+# service gives to the device of the link: that of the unit is on its label.
+# Without one the service waits, in the state "unconfigured".
+#
 # With "option transmit '0'" the daemon only listens: nothing is armed, no
 # session is run and the WAN interfaces are left alone.
 #
@@ -144,6 +148,7 @@ load() {
 	config_get_bool TRANSMIT line transmit 0
 	config_get_bool LED line led 1
 	config_get IFACE line interface pon
+	config_get PLATFORM line platform kernel
 	config_get WAN_IFACES line wan
 	config_get BC_VLAN line broadcast_vlan
 	config_get USER_PORT line user_port uni
@@ -212,7 +217,7 @@ generate() {
 	t_int info_vendor identity info_vendor
 	echo "[discovery]"
 	t_str mode discovery mode passive
-	t_int max_pdu discovery max_pdu 1518
+	t_int max_pdu discovery max_pdu 1536
 	echo "[information]"
 	config_list_foreach information tlv t_pair
 	config_get oui operator oui
@@ -232,7 +237,7 @@ generate() {
 	t_int file_transfer_code policy file_transfer_code 3
 	t_str unhandled_set policy unhandled_set acknowledge
 	t_bool acknowledge_unapplied policy acknowledge_unapplied 0
-	t_bool accept_unenforced_rules policy accept_unenforced_rules 0
+	t_bool accept_unenforced_rules policy accept_unenforced_rules 1
 	t_bool zero_missing_counters policy zero_missing_counters 1
 	t_str zero_width policy zero_width 128
 	echo "[safety]"
@@ -287,6 +292,32 @@ held() {
 	[ -e "$HOLD" ] || [ -L "$HOLD" ]
 }
 
+# --- The address of the unit -----------------------------------------------
+# The driver registers with the address of the device of the link, and takes
+# another one only while no session may transmit.
+station() {
+	local want have
+
+	[ "$PLATFORM" = kernel ] || return 0
+	want=$(echo "$MAC" | tr 'A-F' 'a-f')
+	have=$(cat "/sys/class/net/$IFACE/address" 2> /dev/null)
+	[ "$want" = "$have" ] && return 0
+	ip link set dev "$IFACE" down &&
+		ip link set dev "$IFACE" address "$want" &&
+		ip link set dev "$IFACE" up &&
+		say "$IFACE has the address of the unit"
+}
+
+# No address yet: the settings start the service again when they change.
+unconfigured() {
+	trap 'state stopped; exit 0' TERM INT HUP
+	say "no address in /etc/config/pon (identity.mac): waiting for the settings of the line"
+	state unconfigured "enter the MAC address of the unit in the settings of the line"
+	while :; do
+		pause 3600
+	done
+}
+
 # --- What the line needs ---------------------------------------------------
 refuse() {
 	say "REFUSED: $*"
@@ -301,13 +332,13 @@ check() {
 	for p in oamd ponctl; do
 		command -v "$p" > /dev/null || refuse "no $p in this image"
 	done
-	[ -n "$MAC" ] || refuse "/etc/config/pon: no identity.mac"
 	write_conf || refuse "/etc/config/pon: $BAD"
 	oamd -c "$CONF" --check > "$RUN/oamd-check.txt" 2>&1 ||
 		refuse "the OAM daemon rejects its configuration (see $RUN/oamd-check.txt)"
 	read_port || refuse "the PON port does not answer: $ST"
 	port_tripped && refuse "the port tripped at start: transmission is locked until the next boot"
 	port_has "port: DOWN" && refuse "the PON port is down: $(dmesg | grep 'pon:' | tail -n 1)"
+	station || refuse "$IFACE does not take the address $MAC"
 	[ "$TRANSMIT" = 1 ] || return 0
 	[ -r "$LASER_WATCH" ] ||
 		refuse "the kernel has no laser watch ($LASER_WATCH)"
@@ -333,6 +364,10 @@ bc_to_wan() {
 		say "the broadcast channel is not handed to the WAN"
 }
 
+iface_known() {
+	ubus -S list "network.interface.$1" > /dev/null 2>&1
+}
+
 iface_up() {
 	network_flush_cache
 	network_is_up "$1"
@@ -343,6 +378,7 @@ wan_up() {
 	local i n
 	bc_to_wan
 	for i in $WAN_IFACES; do
+		iface_known "$i" || continue
 		ifup "$i"
 		n=0
 		until iface_up "$i"; do
@@ -362,7 +398,7 @@ wan_down() {
 		rev="$i $rev"
 	done
 	for i in $rev; do
-		ifdown "$i"
+		iface_known "$i" && ifdown "$i"
 	done
 	tc qdisc del dev "$BC_DEV" clsact 2> /dev/null
 }
@@ -808,6 +844,7 @@ json)
 	;;
 run)
 	load
+	[ -n "$MAC" ] || unconfigured
 	check
 	service
 	;;

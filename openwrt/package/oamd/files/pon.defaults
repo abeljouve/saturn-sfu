@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# The WAN on the PON port, at the first boot: a VLAN of "pon", DHCPv6 with a
+# delegated prefix, brought up by the service of the line. A configuration
+# that has a WAN already is left as it is.
+
+[ -e /sys/class/net/pon ] || exit 0
+uci -q get network.wan6 > /dev/null && exit 0
+uci -q get network.wan > /dev/null && exit 0
+
+vlan=$(uci -q get pon.line.broadcast_vlan)
+dev=pon${vlan:+.$vlan}
+
+uci -q batch <<EOF
+set network.pon_dev=device
+set network.pon_dev.name='pon'
+set network.pon_dev.mtu='1540'
+set network.pon_dev.ipv6='0'
+set network.ponbc_dev=device
+set network.ponbc_dev.name='pon-bc'
+set network.ponbc_dev.ipv6='0'
+set network.pon=interface
+set network.pon.device='pon'
+set network.pon.proto='none'
+set network.ponbc=interface
+set network.ponbc.device='pon-bc'
+set network.ponbc.proto='none'
+set network.wan6=interface
+set network.wan6.device='$dev'
+set network.wan6.proto='dhcpv6'
+set network.wan6.reqaddress='try'
+set network.wan6.reqprefix='60'
+set network.wan6.auto='0'
+EOF
+if [ -n "$vlan" ]; then
+	uci -q batch <<EOF
+set network.wan_dev=device
+set network.wan_dev.type='8021q'
+set network.wan_dev.ifname='pon'
+set network.wan_dev.vid='$vlan'
+set network.wan_dev.name='$dev'
+set network.wan_dev.mtu='1540'
+EOF
+fi
+uci commit network
+exit 0

@@ -90,25 +90,28 @@ define Device/freebox_f-mdonu05a
   # Configuration names as the boot loader of the board knows them:
   # management port, user port following its SFP cage, user port forced
   # to 10GBASE-R, user port and PON port with its module unpowered, the
-  # same with the module supplied, listening.
+  # same with the module supplied, listening, the same allowed to transmit.
   DEVICE_DTS := f-mdonu05a f-mdonu05a-uni f-mdonu05a-uni-10g f-mdonu05a-pon \
-	f-mdonu05a-pon-listen
+	f-mdonu05a-pon-listen f-mdonu05a-pon-line
   DEVICE_PACKAGES := kmod-ip6-tunnel kmod-nft-offload map oamd
   # The boot loader reads the kernel at the start of the "kernel" partition
   # and, when that one cannot start, the initramfs image at the start of the
   # "recovery" partition. Default configuration: the user port, which
-  # carries the LAN.
+  # carries the LAN, and the PON port on its line.
   KERNEL_SIZE := 24576k
-  KERNEL := kernel-bin | saturn-fit f-mdonu05a-uni $(KDIR)/vmlinux.elf | \
+  KERNEL := kernel-bin | saturn-fit f-mdonu05a-pon-line $(KDIR)/vmlinux.elf | \
 	check-size $$(KERNEL_SIZE)
   KERNEL_INSTALL := 1
   KERNEL_INITRAMFS := kernel-bin | \
-	saturn-fit f-mdonu05a-uni $(KDIR)/vmlinux-initramfs.elf | \
+	saturn-fit f-mdonu05a-pon-line $(KDIR)/vmlinux-initramfs.elf | \
 	check-size 23552k
   # The kernel for the "kernel" partition and the root file system for the
   # "rootfs" volume of the "ubi" partition, written by nand_do_upgrade.
-  IMAGES := sysupgrade.bin
+  # factory.ubi: content of the "ubi" partition, the root file system and an
+  # empty overlay, for an image of the whole flash.
+  IMAGES := sysupgrade.bin factory.ubi
   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
+  IMAGE/factory.ubi := append-ubi
 endef
 TARGET_DEVICES += freebox_f-mdonu05a
 

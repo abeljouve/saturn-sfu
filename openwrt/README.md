@@ -43,10 +43,13 @@ The output directory receives, from `bin/targets/saturn/generic/`:
 | --- | --- |
 | `openwrt-saturn-generic-freebox_f-mdonu05a-initramfs-fit.itb` | The system in RAM, started from the boot loader prompt; also the content of the `recovery` partition |
 | `openwrt-saturn-generic-freebox_f-mdonu05a-squashfs-sysupgrade.bin` | `sysupgrade` image: the kernel for the `kernel` partition and the root file system for the `ubi` partition |
+| `openwrt-saturn-generic-freebox_f-mdonu05a-squashfs-factory.ubi` | The content of the `ubi` partition, root file system and empty overlay, for an image of the whole flash ([`tools/flash-images.sh`](../tools/flash-images.sh)) |
 | `openwrt-saturn-generic-freebox_f-mdonu05a-kernel-fit.itb` | The kernel of the `sysupgrade` image on its own, as the boot loader reads it from the `kernel` partition |
 
 - `CONFIG_KERNEL_DEVMEM` and `CONFIG_BUSYBOX_CONFIG_DEVMEM`: the system confirms its start to the boot loader through `/dev/mem` (see [Starts counted by the boot loader](#starts-counted-by-the-boot-loader)).
 - `CONFIG_PACKAGE_luci` and the `packages` and `luci` feeds: the web interface, as in the release images of OpenWrt (`luci-base` needs `cgi-io` from the `packages` feed).
+- `CONFIG_PACKAGE_oamd`, `CONFIG_PACKAGE_luci-app-pon` and `CONFIG_PACKAGE_latency`: the packages of this repository. `latency` takes `fping`, `collectd`, `rrdtool1` and `luci-app-statistics` from the feeds.
+- `CONFIG_PACKAGE_px5g-mbedtls`: the certificate of the web interface.
 
 - `CONFIG_KERNEL_PREEMPT_VOLUNTARY`: Linux 7.4 no longer offers "no forced preemption" on MIPS, so the OpenWrt default ends as full preemption; the kernel series runs with voluntary preemption.
 - `CONFIG_DEVEL` and `CONFIG_BPF_TOOLCHAIN_HOST`: bindgen, which Rust in the kernel needs, takes its libclang from the LLVM of the build host (`clang`, `libclang-dev` and `llvm` in the `Dockerfile`). Without them OpenWrt builds LLVM from source for it.
@@ -121,29 +124,31 @@ The standard library is shared between the packages (`libstd-rust`, about 1 MiB)
 
 The other generic OpenWrt patches are not applied: most are backports already in 7.4 or support hardware this board does not have. The UBI auto-attach patch takes the extra argument of `ubi_attach_mtd_dev()` in 7.4.
 
-The device trees are the board files of the series, `f-mdonu05a`, `f-mdonu05a-uni`, `f-mdonu05a-uni-10g`, `f-mdonu05a-pon`, each included by a file of the same name in `target/linux/saturn/dts/` that adds `f-mdonu05a-openwrt.dtsi`: the flash layout below and the push button.
+The device trees are the board files of the series, `f-mdonu05a`, `f-mdonu05a-uni`, `f-mdonu05a-uni-10g`, `f-mdonu05a-pon`, each included by a file of the same name in `target/linux/saturn/dts/` that adds `f-mdonu05a-openwrt.dtsi`: the flash layout below and the push button. Two more build on the last one: `f-mdonu05a-pon-listen` supplies the optical module and listens, `f-mdonu05a-pon-line`, the default, also allows transmission.
 
 ## Board support
 
 | Item | State |
 | --- | --- |
 | Console | UART0, 115200 8N1 |
-| Network | `lan` bridge on `uni`, the 10G user port, static 192.168.1.1, with the network engine device trees; on `eth0` with `f-mdonu05a`. The PON ports (`pon`, `pon-bc`) are not configured |
+| Network | `lan` bridge on `uni`, the 10G user port, static 192.168.1.1, with the network engine device trees; on `eth0` with `f-mdonu05a`. At the first boot the `oamd` package adds the WAN of the PON port, `wan6`, DHCPv6 on the VLAN 836 of `pon` (see [PON line](#pon-line)) |
 | Station address | The board has none of its own. At the first boot `02_network` draws a locally administered one from the identifier of the chip, read in the fuses of the nvmem device `ca8271-efuse` and hashed, as other targets draw one from the identifier of their SD card (`macaddr_generate_from_mmc_cid`): a reset to the factory state gives the same address again. When the fuses cannot be read, it draws a random one (`macaddr_random`). The first `config_generate` writes it to `/etc/config/network`, for the `uni` device and the `lan` bridge: it then stays, across reboots and `sysupgrade` |
 | Flash | OpenWrt layout, see [Flash](#flash) |
 | Button | `SW800` on GPIO 7, polled: `KEY_RESTART`, the OpenWrt reset button (a press reboots, a press of five seconds and more resets the configuration, a press during the start enters the failsafe mode). Held at power-on it also makes the boot loader start the recovery image |
 | Watchdog | The watchdog of the SoC, `/dev/watchdog`: armed by the boot loader, kept running by its driver and fed by procd (30 seconds), it restarts the board when the system stops feeding it. The external watchdog on GPIO3, `/dev/watchdog1`, is kicked by `gpio_wdt` from early boot (see [Starts counted by the boot loader](#starts-counted-by-the-boot-loader)) |
-| Web interface | LuCI, served by `uhttpd` over HTTP on port 80; the image has no certificate generator, so no HTTPS. With `CONFIG_PACKAGE_px5g-mbedtls`, `uhttpd` creates a self-signed certificate at its first start, which `sysupgrade` keeps, and answers on port 443 too. `uhttpd` and the SSH server listen on every address, and the default firewall zones keep them out of reach from the WAN side |
-| PON | Listening only with `f-mdonu05a-pon`; the kernel is not built to transmit. See [PON line](#pon-line) |
+| Web interface | LuCI, served by `uhttpd` over HTTP on port 80 and HTTPS on port 443, with a self-signed certificate that it creates at its first start (`px5g-mbedtls`) and that `sysupgrade` keeps. `uhttpd` and the SSH server listen on every address, and the default firewall zones keep them out of reach from the WAN side |
+| PON | Registers and carries the WAN as soon as the settings have the address of the unit. See [PON line](#pon-line) |
 | LEDs | ST LED1202, upstream `leds-st1202`. The green LED of the cage of the user port follows the link of `uni`, an LED of `/etc/config/system` (LuCI: *System*, *LED Configuration*). The LEDs of the PON cage show the state of the line, driven by the PON service: see [PON line](#pon-line) |
 
 ## Image
 
-`*-initramfs-fit.itb` and `*-kernel-fit.itb` are FIT images with the same layout as `build-fit.sh` of the kernel series: the kernel, gzip-compressed, with its initramfs in the first one and without in the second, and the four device trees, each with a CRC32 and a SHA-256, one configuration per device tree, named after it; the default one is `f-mdonu05a-uni`. They are padded to a flash page.
+`*-initramfs-fit.itb` and `*-kernel-fit.itb` are FIT images with the same layout as `build-fit.sh` of the kernel series: the kernel, gzip-compressed, with its initramfs in the first one and without in the second, and the six device trees, each with a CRC32 and a SHA-256, one configuration per device tree, named after it; the default one is `f-mdonu05a-pon-line`. They are padded to a flash page.
 
 The kernel is uncompressed at `0x80010000`, below the image: the image build fails if the raw kernel does not end below `0x81000000`, if the kernel image does not fit the `kernel` partition, or if the initramfs image does not fit the `recovery` partition.
 
 `*-squashfs-sysupgrade.bin` is the standard OpenWrt NAND image: a tar archive with the kernel image as `kernel` and the SquashFS root file system as `root`, with the metadata that `sysupgrade` checks (board `freebox,f-mdonu05a`).
+
+`*-squashfs-factory.ubi` holds the same root file system as a UBI image, with an overlay volume that takes the rest of the partition at the first boot. With the kernel image and the initramfs image at their offsets it makes a flash where OpenWrt is installed.
 
 ## Flash
 
@@ -184,6 +189,8 @@ Nothing is written to the flash, unless `ubi` is blank, which UBI then formats: 
 Started this way on the board, the system reaches the OpenWrt shell with no driver error in the kernel log: the layer-3 engine is ready, `uni` joins `br-lan` and links at 10GBASE-R over a passive cable procd feeds the watchdog, and the DHCP, DNS and SSH services and the firewall run. A host on the user port pings the unit without a loss, 1472-byte packets included, and a 100 MiB HTTP download that ends on the unit arrives intact at 129 Mbit/s.
 
 ## First installation to the flash
+
+The whole-flash image `flash-bl2-uboot-openwrt.bin` ([building](../docs/building.md#5-choose-a-flash-image)) has OpenWrt installed. This section installs it on a unit whose flash holds something else.
 
 From the initramfs image started as above, with a host on the user port at 192.168.1.2 that serves the images over HTTP. Everything but `ssb` and `u-boot-env` is rewritten: the content of `image0`, `image1`, `userdata` and `fbxserial` of the vendor layout is lost.
 
@@ -272,14 +279,14 @@ The `map` package also brings `kmod-nat46`, an out-of-tree module that only its 
 
 ## PON line
 
-The `oamd` package holds the [OAM daemon](../oamd/README.md), `ponctl`, and the service that keeps the unit on its line: `/etc/init.d/pon`, which runs `/usr/sbin/pon-line` under procd. The service is off until `option enabled '1'`.
+The `oamd` package holds the [OAM daemon](../oamd/README.md), `ponctl`, and the service that keeps the unit on its line: `/etc/init.d/pon`, which runs `/usr/sbin/pon-line` under procd. The service runs from the first boot, with transmission allowed, and waits in the state `unconfigured` for the one value it cannot do without: the MAC address of the unit, `option mac` of the section `identity`, which is on the label of the unit. Nothing is transmitted before.
 
-Everything it needs is in `/etc/config/pon`, kept by `sysupgrade`. The shipped file holds placeholders only.
+Everything it needs is in `/etc/config/pon`, kept by `sysupgrade`. The shipped file has no address, and placeholders for the other values that identify a unit.
 
 | Section | Content |
 | --- | --- |
-| `line` | `enabled`; `transmit` (0: the daemon only listens); `interface`, the device of the OAM channel; `platform`; `wan`, the interfaces of `/etc/config/network` to bring up once the OLT has opened the user traffic; `broadcast_vlan`; `log_level`, `log_frames`; `led`, the LED of the PON cage (0: off); the timeouts of a session |
-| `identity` | The MAC address the unit registers with, the OUI and vendor word of its Local Information TLV |
+| `line` | `enabled`; `transmit` (1, the default: the unit registers; 0: the daemon only listens); `interface`, the device of the OAM channel; `platform`; `wan`, the interfaces of `/etc/config/network` to bring up once the OLT has opened the user traffic (one that does not exist is skipped); `broadcast_vlan`; `log_level`, `log_frames`; `led`, the LED of the PON cage (0: off); the timeouts of a session |
+| `identity` | The MAC address the unit registers with, which the service gives to the network device of the link, the OUI and vendor word of its Local Information TLV |
 | `discovery`, `information`, `operator`, `attributes`, `policy` | The sections of the same names of [the daemon configuration](../oamd/oamd.example.toml); its tables are lists of `key=value` entries |
 
 `pon-line` generates the configuration of the daemon from it at every start, in `/var/run/pon`, and has the daemon check it (`pon-line config` prints it). The laser permit of the daemon is written there at every session and removed after it: a restart always comes back with the transmitter off.
@@ -310,7 +317,7 @@ The package `luci-app-pon` (`CONFIG_PACKAGE_luci-app-pon`) adds *Network → PON
 
 The pages read one JSON document, `pon-line json`, through the `file` object of rpcd; the access list of the package allows that command, the three actions of `/etc/init.d/pon` and the `pon` configuration.
 
-The router of the line is netifd configuration, like [the router of the bench](#router). The WAN is a VLAN of `pon`, DHCPv6 with a delegated prefix; the IPv4 tunnel is the `map` protocol in `lw4o6` mode, whose local end may be an address of the delegated prefix: given as a `/128` rule, `map` finds it in the prefix and puts it on the WAN device. Both interfaces have `auto '0'`: the service brings them up.
+The router of the line is netifd configuration, like [the router of the bench](#router). The WAN is a VLAN of `pon`, DHCPv6 with a delegated prefix; the IPv4 tunnel is the `map` protocol in `lw4o6` mode, whose local end may be an address of the delegated prefix: given as a `/128` rule, `map` finds it in the prefix and puts it on the WAN device. Both interfaces have `auto '0'`: the service brings them up. At the first boot the package adds the part that is the same on every line, all of the example below but `wan`, when the configuration has no WAN; the IPv4 tunnel takes the addresses of the subscriber.
 
 ```
 config device
@@ -360,9 +367,11 @@ config interface 'wan'
 	option auto '0'
 ```
 
-The image of this repository does not transmit. Its default configuration, `f-mdonu05a-uni`, has no PON port. `f-mdonu05a-pon` has one with the optical module unpowered, and `f-mdonu05a-pon-listen` supplies the module and listens. The boot loader variable `fit_conf` selects one of them. Transmission needs a kernel built with `CONFIG_CORTINA_SATURN_EPON_TX` and a device tree that carries what the board file `f-mdonu05a-pon` describes and leaves out: the permission to transmit, the station address, and the statement that the lines of the optical module rest dark. A device tree placed in `target/linux/saturn/dts/` that includes `f-mdonu05a-pon.dts` gets the OpenWrt flash layout with it.
+The default configuration of the image is `f-mdonu05a-pon-line`: the user port, the PON port with its optical module supplied, and the permission to transmit. The others are for work on the board: `f-mdonu05a-pon-listen` only listens, `f-mdonu05a-pon` leaves the module unpowered, `f-mdonu05a-uni`, `f-mdonu05a-uni-10g` and `f-mdonu05a` have no PON port. The boot loader variable `fit_conf` selects one of them. The device trees state that the lines of the optical module rest dark, from a measurement on one unit.
 
-Measured on the board, without a fibre, with such a kernel and device tree: `ponctl status` and `oamd --check` answer; the port is up, its module powered, every gate closed, the laser watch sampling; in listening mode the daemon runs and the port stays dark; with `transmit '1'` the service waits for a signal, starts no daemon and arms nothing; stopped, it leaves the port dark. At the bench, with the WAN on a VLAN of the user port, the tunnel whose local end is an address of the delegated prefix comes up by itself and routes 6.6 Gbit/s up and 6.5 Gbit/s down through the hardware. With a hold file in place the daemon refuses to arm, the service stays in the state `held` through a restart of the unit, starts no daemon and leaves the port dark; `sysupgrade -l` lists the file among those it keeps; after `/etc/init.d/pon release` the service goes on to wait for a signal.
+The address of the link is a setting, not a property of the image: `pon-line` gives the address of `/etc/config/pon` to the device `pon` before it starts the daemon, the driver registers with the address of that device, and a session has to name it to be allowed to transmit. A device tree may still carry one in `local-mac-address`, the first value of the device.
+
+Measured on the board, without a fibre: `ponctl status` and `oamd --check` answer; the port is up, its module powered, every gate closed, the laser watch sampling; in listening mode the daemon runs and the port stays dark; with `transmit '1'` the service waits for a signal, starts no daemon and arms nothing; stopped, it leaves the port dark. At the bench, with the WAN on a VLAN of the user port, the tunnel whose local end is an address of the delegated prefix comes up by itself and routes 6.6 Gbit/s up and 6.5 Gbit/s down through the hardware. With a hold file in place the daemon refuses to arm, the service stays in the state `held` through a restart of the unit, starts no daemon and leaves the port dark; `sysupgrade -l` lists the file among those it keeps; after `/etc/init.d/pon release` the service goes on to wait for a signal.
 
 Measured on a registered line, with the image in the flash: started cold, the unit registers and provisions without a command (registered one to two seconds after the daemon starts, user traffic open four to five seconds later), the service brings `wan6` then `wan` up (about twenty seconds after its start, most of it the DHCPv6 exchange), a prefix is delegated, a host of the LAN reaches the Internet over IPv6 and over IPv4, and downloads through the unit run at 3.0 Gbit/s for both, in hardware, the CPU idle; `/etc/init.d/pon stop` takes the WAN down and leaves the port dark. The laser watch stays far under its limit all along.
 
@@ -370,7 +379,7 @@ Two things seen there. The firewall takes the device of the WAN from the configu
 
 ## Round-trip times
 
-The package `latency` (`CONFIG_PACKAGE_latency`, after `./scripts/feeds install fping collectd rrdtool1 luci-app-statistics`) records how long a packet takes to come back from a few targets: the access point, the first router of the operator, a host of the Internet. It is made of packages of the OpenWrt feeds: [fping](https://fping.org) sends one packet a second to each target, collectd stores the minimum, the mean, the maximum and the losses of every ten seconds in RRD files under `/tmp`, and `luci-app-statistics` draws them (*Statistics → Graphs → Ping*).
+The package `latency` records how long a packet takes to come back from a few targets: the access point, the first router of the operator, a host of the Internet. It is made of packages of the OpenWrt feeds: [fping](https://fping.org) sends one packet a second to each target, collectd stores the minimum, the mean, the maximum and the losses of every ten seconds in RRD files under `/tmp`, and `luci-app-statistics` draws them (*Statistics → Graphs → Ping*).
 
 The targets are the sections of `/etc/config/latency`:
 
@@ -413,4 +422,4 @@ No package installs a program for it yet; [`heartbeat`](../tools/payloads/second
 
 - **Start confirmation without `/dev/mem`**: an interface to the start count of the boot loader.
 - **Second copy of the boot loader**.
-- **PON line**: sustained upstream load over a long time is not measured; sessions of more than 16 hours on a line are. The pages of the web interface are exercised outside LuCI, with a stub of its API, and their data channel on the board; the traffic the hardware routes is not counted on the *Status* page. No OLT has sent the order that turns the transmitter off: the hold file is exercised by the tests of the daemon and by hand, and the unit of the duration of a timed order is not known. The station address presented on the PON is still a property of the device tree, beside the one of `/etc/config/pon`, which must match it.
+- **PON line**: sustained upstream load over a long time is not measured; sessions of more than 16 hours on a line are. The pages of the web interface are exercised outside LuCI, with a stub of its API, and their data channel on the board; the traffic the hardware routes is not counted on the *Status* page. No OLT has sent the order that turns the transmitter off: the hold file is exercised by the tests of the daemon and by hand, and the unit of the duration of a timed order is not known.

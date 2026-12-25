@@ -70,11 +70,12 @@ return view.extend({
 		o.rmempty = true;
 
 		s = m.section(form.NamedSection, 'identity', 'identity', _('Identity'),
-			_('What the unit presents to the OLT. The station address must match the one the device tree gives the PON port.'));
+			_('What the unit presents to the OLT. The unit registers with this MAC address, which is on its label; until one is given, the service waits and nothing is transmitted.'));
 
 		o = s.option(form.Value, 'mac', _('MAC address'));
 		o.datatype = 'macaddr';
-		o.rmempty = false;
+		o.placeholder = '00:00:5E:00:53:01';
+		o.rmempty = true;
 
 		o = s.option(form.Value, 'info_oui', _('OUI of the Local Information TLV'));
 		o.placeholder = '00-00-5E';
@@ -89,8 +90,8 @@ return view.extend({
 		o.value('active', _('Active'));
 
 		o = s.option(form.Value, 'max_pdu', _('Largest OAMPDU'));
-		o.datatype = 'range(64,1518)';
-		o.placeholder = '1518';
+		o.datatype = 'range(64,2047)';
+		o.placeholder = '1536';
 
 		s = m.section(form.NamedSection, 'information', 'information', _('Information TLVs'));
 
@@ -136,7 +137,11 @@ return view.extend({
 
 		o = s.option(form.Flag, 'acknowledge_unapplied', _('Acknowledge what the hardware did not apply'));
 		o = s.option(form.Flag, 'accept_unenforced_rules', _('Accept rules the hardware does not enforce'));
+		o.default = '1';
+		o.rmempty = false;
 		o = s.option(form.Flag, 'zero_missing_counters', _('Answer zero for counters the hardware does not have'));
+		o.default = '1';
+		o.rmempty = false;
 
 		o = s.option(form.ListValue, 'zero_width', _('Meaning of a container width of zero'));
 		o.value('128', _('128 bytes'));

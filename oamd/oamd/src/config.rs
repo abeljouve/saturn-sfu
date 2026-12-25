@@ -635,9 +635,13 @@ frames = true
     #[test]
     fn the_example_file_is_valid_and_complete() {
         let s = Settings::from_text(include_str!("../../oamd.example.toml")).unwrap();
-        assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+        // The kernel platform enforces no rule, and an OLT wants them all:
+        // the example says so, and the daemon tells.
+        assert_eq!(s.warnings.len(), 1, "{:?}", s.warnings);
+        assert!(s.warnings[0].contains("accept_unenforced_rules"));
         assert_eq!(s.platform, PlatformKind::None);
-        assert_eq!(s.onu.policy, onu_oam::Policy::default());
+        let policy = onu_oam::Policy { accept_unenforced_rules: true, ..Default::default() };
+        assert_eq!(s.onu.policy, policy);
         assert_eq!(s.onu.operator_answers, AnswerTable::observed());
         assert_eq!(s.onu.dialect, dpoe_oam::dpoe::Dialect::default());
         // Placeholders only.
