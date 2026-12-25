@@ -57,6 +57,7 @@ The PON optics of this board are in a cage and the SoC also has GPON, XG-PON and
 | Path | Content |
 | --- | --- |
 | `docs/` | Board, SoC, CPU, boot chain, network and PON documentation, see above |
+| [`docs/building.md`](docs/building.md) | How to build and install a free firmware, from a stock unit, end to end |
 | [`regs/`](regs/README.md) | Machine-readable register descriptions, the single source for headers and register documentation, with a validator |
 | [`toolchain/`](toolchain/README.md) | Reproducible C and Rust toolchain for the Taroko core (Docker image), `isacheck` instruction set gate, tests |
 | [`linux/`](linux/README.md) | Kernel patch series against mainline, device trees, defconfig, test initramfs, build image |
