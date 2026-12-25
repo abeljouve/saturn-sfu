@@ -61,7 +61,7 @@ No GPIO drives the TX_DISABLE pin of the PON module, and the loss of signal and 
 - Two SFP cages. Which one is the PON cage is not determined from the board alone.
 - Two DC barrel jacks (`J3` and a second one). The role of the second one is not determined.
 - One push button, `SW800`, labelled reset on the enclosure. It is the rescue input, GPIO7, and has no link to the reset input of the supervisor. **Measured**
-- Supply: the board starts and runs from 12 V and from 19 V. Under OpenWrt at 19 V it draws 220 to 280 mA, with peaks near 800 mA. **Measured**
+- Supply: 12 to 19 V DC. The board starts and runs at both ends of this range. Under OpenWrt at 19 V it draws 220 to 280 mA, with peaks near 800 mA. **Measured**
 - One unpopulated 5-pin header (`TP64` to `TP68`) next to the flash: the serial console.
 - A row of six test points next to the SoC.
 - Isolated test pads, among them `TP6`, `TP7`, `TP20` and `TP35` on the top side, and a group of four, `TP31` to `TP34`, on the bottom side.
