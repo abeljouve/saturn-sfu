@@ -41,7 +41,7 @@ Documentation, tooling and code. On the board: the probes and the kernel of this
 | [docs/flash-format.md](docs/flash-format.md) | Firmware image package, image tag, serial data |
 | [docs/firmware.md](docs/firmware.md) | The vendor system booted from bank 0, factory mode |
 | [docs/network.md](docs/network.md) | Network engine, ports, CPU paths and tag, forwarding engine, XFI, EPON MAC |
-| [docs/pon.md](docs/pon.md) | Registration, DPoE and operator OAM, what the OLT expects, encryption, pushed updates, laser safety |
+| [docs/pon.md](docs/pon.md) | Registration, DPoE and operator OAM, what the OLT expects, encryption, pushed updates, laser safety, other PON standards |
 | [docs/porting.md](docs/porting.md) | What exists, roadmap for the kernel, the drivers and the bootloader |
 
 ## Target hardware
@@ -49,6 +49,8 @@ Documentation, tooling and code. On the board: the probes and the kernel of this
 | Device | SoC | Notes |
 | --- | --- | --- |
 | Free F-MDONU05A | CA8271A | Reference board, see [docs/hardware.md](docs/hardware.md) |
+
+The PON optics of this board are in a cage and the SoC also has GPON, XG-PON and XGS-PON modes, so another module could make it usable on other networks. Only 10G/1G-EPON is supported today: see [docs/pon.md](docs/pon.md#other-pon-standards-and-other-modules).
 
 ## Layout
 

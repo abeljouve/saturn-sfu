@@ -165,7 +165,7 @@ What forces 10G on the user port: a module or cable whose byte 12 is 103 or 105 
 | 0 | 1G / 1G | |
 | 1 | 10G / 1G (`EPON-D10G`, SerDes `XGEPON_ASYM`) | Default, and the bundled module |
 | 2 | 10G / 10G | Selected for another operator module |
-| 3 to 6 | GPON, XG-PON, XGS-PON, NG-PON2 | Not used |
+| 3 to 6 | GPON, XG-PON, XGS-PON, NG-PON2 | Not used; see [pon.md](pon.md#other-pon-standards-and-other-modules) |
 | 7 | Active Ethernet on the PON SerDes | Not used |
 
 The init scripts select the mode from the vendor field of the PON module EEPROM. **static**; mode 1 seen on the console.

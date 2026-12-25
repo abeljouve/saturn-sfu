@@ -237,6 +237,34 @@ The vendor firmware builds the frame once, at the end of the first OAM discovery
 
 Here the OAM daemon builds the frame with the current flags of the discovery and hands it to the driver once the link is registered, the discovery complete and transmission allowed, again when its bytes change, and clears it when the provisioning is dropped. The driver keeps it for the session that sent it, refuses anything but an OAMPDU of at most 64 bytes, and on the falling edge of GPIO 1 queues three copies on the OAM path of the link, only while that LLID index may transmit; the console then shows `supply lost, N dying gasp frames queued`. The frames still leave only in a grant of the OLT. **Not measured on a line**: whether the OLT receives and records it.
 
+## Other PON standards and other modules
+
+The SoC is not limited to EPON, and the PON optics sit in a cage, so the board is not tied to one operator by its hardware. **Only 10G/1G-EPON is supported by the code of this repository and has been tried.** The rest of this section says what the hardware appears to allow, not what works.
+
+**static**: the vendor driver has a mode for each of the standards below, with the register blocks to match ([network.md](network.md#modes)), and the vendor firmware ships a PON SerDes profile for each family of line rates. The same SoC is used in XGS-PON units of other vendors, such as the Nokia XS-010X-Q ONT.
+
+| Standard | Downstream / upstream of the SerDes profiles (Gbit/s) | State here |
+| --- | --- | --- |
+| 10G/1G-EPON | 10.3125 / 1.25 | In service |
+| 10G/10G-EPON | 10.3125 / 10.3125 | Not tried |
+| 1G-EPON | 1.25 / 1.25 | Not tried |
+| XGS-PON | 9.95328 / 9.95328 | No driver |
+| XG-PON | 9.95328 / 2.48832 | No driver |
+| GPON | 2.48832 / 1.24416 | No driver |
+| Ethernet, no PON MAC | 10.3125 / 10.3125 | No driver |
+
+There are two ways to use them, depending on what the module contains.
+
+**A bare optical transceiver**, like the bundled one. The SoC is the ONU: the transceiver has to match the wavelengths, the rates and the burst timing of the standard, and the SoC MAC has to speak it. For the GPON family this means a driver for the XG-PON and GPON blocks, then PLOAM activation and an OMCI daemon in place of the MPCP and OAM ones. None of it is written.
+
+**An ONU stick**, a module that contains its own PON MAC and presents Ethernet to its host. The stick deals with the standard and the operator, and this board is only the router behind it. No PON protocol has to be written, but the cage of the PON side is wired to the PON SerDes, which then has to run in its Ethernet mode (mode 7). The driver of this repository does not implement that mode and keeps it closed, since with a bare transceiver it means continuous light. Putting the stick in the user port cage, which already carries Ethernet, only moves the question: the LAN then needs the other cage.
+
+Not determined for either way:
+
+- whether the Ethernet mode of the PON SerDes works on this board;
+- whether the supply and the cooling of the cage suit a stick, which draws more than a transceiver;
+- how a stick interprets the pins of the cage that carry the burst signals of the SoC. A stick also drives its own laser, so none of the switches described [above](#what-can-make-the-onu-transmit) holds it dark, except the module supply.
+
 ## Open questions
 
 - Which operator OAM behaviour (gateway or module identity) the OLT applies to the identity this firmware presents.
