@@ -8,7 +8,11 @@ name: Images
 on:
   push:
     tags: ['v*']
+    branches: [ci]
   workflow_dispatch:
+
+env:
+  SOURCE_DATE_EPOCH: 1798232928
 
 permissions:
   contents: read
