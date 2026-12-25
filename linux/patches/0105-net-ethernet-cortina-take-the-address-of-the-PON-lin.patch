@@ -1,0 +1,302 @@
+From de80b6f47f23df3932156fc05291497bc4cc70fb Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Fri, 25 Dec 2026 21:49:07 +0100
+Subject: [PATCH 105/107] net: ethernet: cortina: take the address of the PON
+ link from its device
+
+The station address the MPCP engine registers with came from the device tree
+alone, and a port allowed to transmit was refused without one. An image is
+then tied to one unit, whatever its settings say.
+
+Setting the address of the network device of the link now gives it to the
+engine, and the address in the device tree is only its first value. Without
+either the port listens and every session that asks to transmit is refused.
+The address does not change while a session may transmit: the OLT knows the
+link by it, and the session was unlocked for the former one.
+---
+ .../ethernet/cortina/saturn_ne/epon_core.rs   | 61 +++++++++++++-----
+ .../cortina/saturn_ne/epon_core_test.rs       | 62 ++++++++++++++++++-
+ drivers/net/ethernet/cortina/saturn_ne/pon.rs |  8 +++
+ .../net/ethernet/cortina/saturn_ne/port.rs    |  4 +-
+ .../ethernet/cortina/saturn_ne/saturn_ne.rs   | 24 +++----
+ 5 files changed, 131 insertions(+), 28 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+index 4ad8066..78491ec 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+@@ -970,6 +970,20 @@ fn wait_clear(hw: &mut impl Hw, reg: Reg, busy: u32) -> Result<(), Error> {
+     Err(Error::Timeout(reg))
+ }
+ 
++/// The station address the MPCP engine puts in its frames.
++fn station_write(hw: &mut impl Hw, m: &[u8; 6]) {
++    rmw(
++        hw,
++        Epon(GLB_ONU_MAC_HI),
++        mask(15, 0),
++        (m[0] as u32) << 8 | m[1] as u32,
++    );
++    hw.wr(
++        Epon(GLB_ONU_MAC_LO),
++        u32::from_be_bytes([m[2], m[3], m[4], m[5]]),
++    );
++}
++
+ /// Takes the upstream controller through its reset: its queues are emptied
+ /// and its registers go back to their reset values, in which no queue of
+ /// any LLID index is valid.
+@@ -1252,7 +1266,7 @@ pub(crate) enum Denied {
+     NotOwner,
+     /// The session did not unlock transmission.
+     Locked,
+-    /// The unlock did not name this unit.
++    /// The unlock did not name this unit, or the unit has no address yet.
+     WrongUnit,
+     /// A gate was found open without cause; transmission stays locked until
+     /// the driver is bound again.
+@@ -1291,10 +1305,15 @@ pub(crate) enum Mode {
+     Sym10,
+ }
+ 
++/// What the MPCP engine holds while the unit has no station address: an
++/// address for documentation, enough to listen.
++pub(crate) const NO_STATION: [u8; 6] = [0x00, 0x00, 0x5e, 0x00, 0x53, 0x01];
++
+ pub(crate) struct Config {
+     pub(crate) mode: Mode,
+-    /// Station address of the ONU, used by the MPCP engine.
+-    pub(crate) mac: [u8; 6],
++    /// Station address of the ONU, used by the MPCP engine. Until one is
++    /// given, here or by [`Pon::set_station`], nothing can be transmitted.
++    pub(crate) mac: Option<[u8; 6]>,
+     /// Polarity select of the burst-enable output of the serdes, 0 to 3:
+     /// board wiring.
+     pub(crate) burst_select: u8,
+@@ -1976,17 +1995,7 @@ impl Pon {
+     /// The MPCP engine: station address, timers, single LLID. Registration
+     /// stays forbidden.
+     fn mpcp_init(&self, hw: &mut impl Hw) {
+-        let m = &self.cfg.mac;
+-        rmw(
+-            hw,
+-            Epon(GLB_ONU_MAC_HI),
+-            mask(15, 0),
+-            (m[0] as u32) << 8 | m[1] as u32,
+-        );
+-        hw.wr(
+-            Epon(GLB_ONU_MAC_LO),
+-            u32::from_be_bytes([m[2], m[3], m[4], m[5]]),
+-        );
++        station_write(hw, &self.cfg.mac.unwrap_or(NO_STATION));
+         // Four pending grants, grant FIFO cleared on deregistration, drift
+         // threshold of 8, single LLID, first report format.
+         rmw(
+@@ -2244,6 +2253,28 @@ impl Pon {
+         Ok(s)
+     }
+ 
++    /// Gives the unit its station address, which the MPCP engine registers
++    /// with. Refused while a session may transmit: the OLT knows the link
++    /// by its address, and the session was unlocked for the former one.
++    pub(crate) fn set_station(&mut self, hw: &mut impl Hw, mac: &[u8; 6]) -> Result<(), Error> {
++        if mac[0] & 1 != 0 || *mac == [0; 6] {
++            return Err(Error::Invalid);
++        }
++        if self.cfg.mac == Some(*mac) {
++            return Ok(());
++        }
++        if self.armed.is_some() || self.session.is_some_and(|s| s.unlocked) {
++            return Err(Error::Busy);
++        }
++        // The registers only answer once the port was brought up; the
++        // address is kept for the unlock in any case.
++        if self.phase == Phase::Listening {
++            station_write(hw, mac);
++        }
++        self.cfg.mac = Some(*mac);
++        Ok(())
++    }
++
+     /// Opens the control session of `owner`. `unlock`, when given, is the
+     /// station address of the unit the owner believes it is driving: it must
+     /// be this one for the session to be allowed to transmit, and a refusal
+@@ -2297,7 +2328,7 @@ impl Pon {
+         if self.tripped != 0 {
+             return Err(Error::Denied(Denied::Tripped));
+         }
+-        if *mac != self.cfg.mac {
++        if Some(*mac) != self.cfg.mac {
+             return Err(Error::Denied(Denied::WrongUnit));
+         }
+         Ok(())
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+index 24fd416..96d4b85 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+@@ -950,7 +950,7 @@ impl Sim {
+ fn config(tx_allowed: bool) -> Config {
+     Config {
+         mode: Mode::Down10Up1,
+-        mac: MAC,
++        mac: Some(MAC),
+         burst_select: SELECT,
+         dark_when_released: true,
+         detector: true,
+@@ -2501,6 +2501,66 @@ mod transmit {
+         (pon, hw)
+     }
+ 
++    #[test]
++    fn a_unit_without_an_address_transmits_once_it_is_given_one() {
++        const UNIT: [u8; 6] = [0x00, 0x00, 0x5e, 0x00, 0x53, 0x42];
++        let wrong = Err(Error::Denied(Denied::WrongUnit));
++        let mut hw = Sim::new();
++        hw.link_down();
++        let mut pon = Pon::new(Config {
++            mac: None,
++            ..config(true)
++        });
++        pon.bring_up(&mut hw, &PROFILE).unwrap();
++        hw.link_up();
++        let mut ev = Events::new();
++        pon.tick(&mut hw, 0, &mut ev);
++
++        // What the engine holds meanwhile is no address of a unit.
++        assert_eq!(hw.e(GLB_ONU_MAC_LO), 0x5e00_5301);
++        assert_eq!(pon.open(OWNER, 1000, Some(&NO_STATION), 0), wrong);
++        assert_eq!(pon.open(OWNER, 1000, Some(&UNIT), 0), wrong);
++
++        assert_eq!(pon.set_station(&mut hw, &[0; 6]), Err(Error::Invalid));
++        assert_eq!(
++            pon.set_station(&mut hw, &[0x01, 0, 0x5e, 0, 0x53, 0x42]),
++            Err(Error::Invalid)
++        );
++        assert_eq!(pon.open(OWNER, 1000, Some(&UNIT), 0), wrong);
++
++        // A session that only listens does not hold the address.
++        assert_eq!(pon.open(OWNER, 1000, None, 0), Ok(false));
++        assert_eq!(pon.set_station(&mut hw, &UNIT), Ok(()));
++        assert_eq!(hw.e(GLB_ONU_MAC_HI) & 0xffff, 0x0000);
++        assert_eq!(hw.e(GLB_ONU_MAC_LO), 0x5e00_5342);
++        assert!(hw.dark() && !hw.lit);
++
++        // One that may transmit does, from its opening to its end.
++        assert_eq!(pon.open(OWNER, 1000, Some(&UNIT), 0), Ok(true));
++        assert_eq!(pon.set_station(&mut hw, &MAC), Err(Error::Busy));
++        assert_eq!(pon.set_station(&mut hw, &UNIT), Ok(()));
++        assert_eq!(pon.arm(&mut hw, OWNER, 0, 0, &mut ev), Ok(()));
++        assert_eq!(pon.set_station(&mut hw, &MAC), Err(Error::Busy));
++        assert_eq!(hw.e(GLB_ONU_MAC_LO), 0x5e00_5342);
++        pon.close(&mut hw, OWNER, &mut ev).unwrap();
++        assert_eq!(pon.set_station(&mut hw, &MAC), Ok(()));
++        assert_eq!(pon.open(OWNER, 1000, Some(&UNIT), 0), wrong);
++        assert_eq!(pon.open(OWNER, 1000, Some(&MAC), 0), Ok(true));
++    }
++
++    #[test]
++    fn an_address_given_to_a_port_that_is_down_touches_no_register() {
++        let mut hw = Sim::new();
++        let mut pon = Pon::new(Config {
++            mac: None,
++            ..config(true)
++        });
++        assert_eq!(pon.set_station(&mut hw, &OLT), Ok(()));
++        hw.link_down();
++        pon.bring_up(&mut hw, &PROFILE).unwrap();
++        assert_eq!(hw.e(GLB_ONU_MAC_LO), 0x5e00_53fe);
++    }
++
+     #[test]
+     fn arming_needs_every_condition_at_once() {
+         let mut ev = Events::new();
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/pon.rs b/drivers/net/ethernet/cortina/saturn_ne/pon.rs
+index a6c54f4..8050cf3 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/pon.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/pon.rs
+@@ -653,6 +653,14 @@ impl Ctl {
+         g.len
+     }
+ 
++    /// Gives the unit its station address, that of the network device of
++    /// the link.
++    pub(crate) fn set_station(&self, mac: &[u8; 6]) -> Result {
++        let mut g = self.inner.lock();
++        let Inner { pon, hw } = &mut *g;
++        pon.set_station(hw, mac).map_err(errno)
++    }
++
+     /// The LLID index whose frames may be transmitted, if any.
+     pub(crate) fn tx_index(&self) -> Option<u32> {
+         match self.tx_index.load(Relaxed) {
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/port.rs b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+index 4a8a090..3652aa5 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/port.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+@@ -938,7 +938,9 @@ impl dev::Driver for Port {
+     fn set_mac_address(dev: &Device, data: &Self::Data) -> Result {
+         match &data.kind {
+             Kind::Xfi(x) => xfi::mac_set_addr(&data.ne, *x, &dev.dev_addr()),
+-            // The MPCP engine keeps the address it was brought up with.
++            // The link registers with the address of its device; the
++            // broadcast channel only receives.
++            Kind::Pon { index: 0, ctl } => ctl.set_station(&dev.dev_addr()),
+             Kind::Pon { .. } => Ok(()),
+         }
+     }
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+index 3d2cd28..270991a 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+@@ -67,7 +67,7 @@ mod stations;
+ mod xfi;
+ 
+ use engine::Engine;
+-use epon_core::{Config, Mode, EPON_SIZE};
++use epon_core::{Config, Mode, EPON_SIZE, NO_STATION};
+ use laser::LaserSampler;
+ use pon::{Ctl, PonControl, PonHw};
+ use port::{Kind, Port, PortConfig};
+@@ -352,19 +352,21 @@ fn pon_config(dev: &device::Device, node: &FwNode) -> Result<Config> {
+             let a = node
+                 .property_read_array_vec::<u8>(c"local-mac-address", 6)?
+                 .required_by(dev)?;
+-            [a[0], a[1], a[2], a[3], a[4], a[5]]
++            Some([a[0], a[1], a[2], a[3], a[4], a[5]])
+         }
+-        // A unit that may transmit must say who it is.
+-        _ if tx_allowed => {
+-            dev_err!(dev, "pon: cortina,pon-tx-allowed needs local-mac-address\n");
+-            return Err(EINVAL);
+-        }
+-        // Documentation address: enough to listen.
+-        _ => [0x00, 0x00, 0x5e, 0x00, 0x53, 0x01],
++        // Enough to listen. Nothing is transmitted before the device of the
++        // link is given the address of the unit.
++        _ => None,
+     };
+-    if mac[0] & 1 != 0 || mac == [0; 6] {
++    if mac.is_some_and(|m| m[0] & 1 != 0 || m == [0; 6]) {
+         return Err(EINVAL);
+     }
++    if tx_allowed && mac.is_none() {
++        dev_info!(
++            dev,
++            "pon: no station address in the device tree: the link registers with the one its network device is given\n"
++        );
++    }
+     Ok(Config {
+         mode,
+         mac,
+@@ -466,7 +468,7 @@ fn pon_probe(
+                 ctl: control.ctl().clone(),
+             },
+             name: Some(kernel::str::CString::try_from_fmt(fmt!("{}{}", label, suffix))?),
+-            addr: Some(mac),
++            addr: Some(mac.unwrap_or(NO_STATION)),
+             port: PORT_PON_LLID0 + index,
+             cpu,
+         };
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,28 @@
+From 3a0efe1d05427c422cba019f3580a39f8a361e8d Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Fri, 25 Dec 2026 21:49:07 +0100
+Subject: [PATCH 106/107] MIPS: dts: cortina: say where the address of the PON
+ link comes from
+
+The address of its network device wins over the one of the device tree.
+---
+ arch/mips/boot/dts/cortina/f-mdonu05a-pon.dts | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/arch/mips/boot/dts/cortina/f-mdonu05a-pon.dts b/arch/mips/boot/dts/cortina/f-mdonu05a-pon.dts
+index 82b0d06..55fb05e 100644
+--- a/arch/mips/boot/dts/cortina/f-mdonu05a-pon.dts
++++ b/arch/mips/boot/dts/cortina/f-mdonu05a-pon.dts
+@@ -118,7 +118,8 @@
+ 			 *
+ 			 *	tx-disable-gpios = <&gpio N GPIO_ACTIVE_HIGH>;
+ 			 *
+-			 * Station address of the ONU, as the OLT knows it:
++			 * Station address of the ONU, as the OLT knows it, when
++			 * the network device of the link is not given one:
+ 			 *
+ 			 *	local-mac-address = [00 00 5e 00 53 01];
+ 			 *
+-- 
+2.54.0 (Apple Git-157)
+

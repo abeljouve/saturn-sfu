@@ -1,0 +1,48 @@
+From ef46ec384aa93cfd2878b976724354435e73be56 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Fri, 25 Dec 2026 21:49:07 +0100
+Subject: [PATCH 104/107] rust: net: put the station address back when a driver
+ refuses it
+
+The callback stores the new address in the device before it hands it to the
+driver, which then has no way to refuse: on an error the device shows an
+address the hardware does not have. Keep the former one and restore it.
+---
+ rust/kernel/net/dev.rs | 11 +++++++----
+ 1 file changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/rust/kernel/net/dev.rs b/rust/kernel/net/dev.rs
+index 1e30122..88753bb 100644
+--- a/rust/kernel/net/dev.rs
++++ b/rust/kernel/net/dev.rs
+@@ -576,7 +576,8 @@ pub trait Driver: Sized {
+     /// Applies the receive-filter mode.
+     fn set_rx_mode(dev: &Device, data: &Self::Data);
+ 
+-    /// Applies a station address already written to the device by the core.
++    /// Applies a station address already written to the device by the core,
++    /// which puts the former one back when this fails.
+     fn set_mac_address(dev: &Device, data: &Self::Data) -> Result;
+ 
+     /// Handles a transmit timeout.
+@@ -697,12 +698,14 @@ impl<T: Driver> Adapter<T> {
+         addr: *mut c_void,
+     ) -> c_int {
+         from_result(|| {
++            // SAFETY: as above.
++            let (dev, data) = unsafe { (Device::from_raw(ndev), Self::data(ndev)) };
++            let old = dev.dev_addr();
+             // Let the core validate and store the address first.
+             // SAFETY: valid device and sockaddr pointer from the core.
+             to_result(unsafe { bindings::eth_mac_addr(ndev, addr) })?;
+-            // SAFETY: as above.
+-            let (dev, data) = unsafe { (Device::from_raw(ndev), Self::data(ndev)) };
+-            T::set_mac_address(dev, data)?;
++            // A device that cannot take the address keeps the one it had.
++            T::set_mac_address(dev, data).inspect_err(|_| dev.set_addr(&old))?;
+             Ok(0)
+         })
+     }
+-- 
+2.54.0 (Apple Git-157)
+

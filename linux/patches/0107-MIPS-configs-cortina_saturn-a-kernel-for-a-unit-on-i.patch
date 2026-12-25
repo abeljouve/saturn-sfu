@@ -1,0 +1,58 @@
+From 76a8f588384d259d09b08f69d06d90fbeca5a343 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Fri, 25 Dec 2026 21:49:07 +0100
+Subject: [PATCH 107/107] MIPS: configs: cortina_saturn: a kernel for a unit on
+ its line
+
+Build the transmit side of the PON port, which the device tree and a control
+session still have to allow, and its fault injection, which the driver
+refuses while the receiver may have light. Add what a unit needs around it:
+VLAN devices and IPv6 with its tunnels, UBIFS to keep settings in the flash,
+and the monitoring class for the temperature of the die.
+---
+ arch/mips/configs/cortina_saturn_defconfig | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/arch/mips/configs/cortina_saturn_defconfig b/arch/mips/configs/cortina_saturn_defconfig
+index a560e22..3fb01ff 100644
+--- a/arch/mips/configs/cortina_saturn_defconfig
++++ b/arch/mips/configs/cortina_saturn_defconfig
+@@ -14,7 +14,8 @@ CONFIG_NET=y
+ CONFIG_PACKET=y
+ CONFIG_UNIX=y
+ CONFIG_INET=y
+-# CONFIG_IPV6 is not set
++CONFIG_IPV6_TUNNEL=y
++CONFIG_VLAN_8021Q=y
+ # CONFIG_WIRELESS is not set
+ CONFIG_DEVTMPFS=y
+ CONFIG_DEVTMPFS_MOUNT=y
+@@ -26,6 +27,8 @@ CONFIG_NETDEVICES=y
+ CONFIG_CORTINA_SATURN_NI=y
+ CONFIG_CORTINA_SATURN_NI_RUST=y
+ CONFIG_CORTINA_SATURN_NE=y
++CONFIG_CORTINA_SATURN_EPON_TX=y
++CONFIG_CORTINA_SATURN_NE_FAULTS=y
+ CONFIG_SFP=y
+ CONFIG_MDIO_CORTINA=y
+ CONFIG_CA8271_GPHY=y
+@@ -51,6 +54,7 @@ CONFIG_SOC_CORTINA_SATURN_RUST=y
+ CONFIG_CORTINA_SATURN_ICTL=y
+ CONFIG_SOC_CORTINA_SATURN=y
+ CONFIG_GPIO_CORTINA_SATURN=y
++CONFIG_HWMON=y
+ CONFIG_WATCHDOG=y
+ CONFIG_WATCHDOG_NOWAYOUT=y
+ CONFIG_GPIO_WATCHDOG=y
+@@ -68,7 +72,7 @@ CONFIG_SATURN_REMOTEPROC=y
+ # CONFIG_VGA_CONSOLE is not set
+ CONFIG_TMPFS=y
+ CONFIG_PROC_KCORE=y
+-# CONFIG_MISC_FILESYSTEMS is not set
++CONFIG_UBIFS_FS=y
+ CONFIG_PRINTK_TIME=y
+ CONFIG_DEBUG_FS=y
+ # CONFIG_EARLY_PRINTK is not set
+-- 
+2.54.0 (Apple Git-157)
+
