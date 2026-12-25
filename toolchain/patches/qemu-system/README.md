@@ -31,6 +31,10 @@ is entered with `-bios`.
 qemu-system-mipsel -M saturn-sfu -serial stdio -display none -no-reboot \
     -global saturn-spinand.dump=flash-data.bin -bios bl33.bin
 
+# An image of ../../../build-all.sh, from its U-Boot on
+qemu-system-mipsel -M saturn-sfu -serial stdio -display none \
+    -global saturn-spinand.dump=flash-bl2-uboot-openwrt.bin -bios u-boot.bin
+
 # The kernel of ../../../linux to a shell with networking
 qemu-system-mipsel -M saturn-sfu -serial stdio -display none -no-reboot \
     -bios bl33.bin -kernel image.fit -nic user
@@ -51,5 +55,7 @@ Options:
 The machine reaches the vendor U-Boot prompt and the vendor kernel login, and
 runs the kernel of [`../../../linux`](../../../linux/README.md) to a shell with
 the network up. It is a model checked against the current understanding of the
-hardware, not the hardware itself; it does not model the PON datapath or the
-DDR PHY.
+hardware, not the hardware itself; it does not model the PON datapath, the
+link of the 10G user port (OpenWrt starts, without a network) or the DDR PHY.
+What a system writes to the flash stays in the memory of QEMU: it survives
+`system_reset` in the monitor, and is lost at the end.

@@ -107,6 +107,10 @@ Program the image onto the clone with the ECC of the chip enabled ([tools/README
   writing the flash ([u-boot/README.md](../u-boot/README.md#updating-the-kernel-over-the-serial-line)).
 - For OpenWrt, the recovery system started from RAM installs the rest to the
   flash ([openwrt/README.md](../openwrt/README.md#first-installation-to-the-flash)).
+  With `flash-bl2-uboot-openwrt.bin` the recovery image is written and the other
+  partitions are blank: fetch the `sysupgrade` image, format `ubi` (step 3) and
+  install (step 5). OpenWrt answers at `192.168.1.1` on the user port, without a
+  password: set one before connecting the unit to a network.
 - U-Boot starts a recovery system after three unconfirmed starts or when
   `SW800` is held at power-on, so a bad image never leaves the unit dead.
 
