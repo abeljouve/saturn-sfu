@@ -294,16 +294,24 @@ held() {
 
 # --- The address of the unit -----------------------------------------------
 # The driver registers with the address of the device of the link, and takes
-# another one only while no session may transmit.
+# another one only while no session may transmit. Until it is given one, the
+# device shows an address of its own, UNSET, which the driver does not
+# register with.
+UNSET=00:00:5e:00:53:01
+
 station() {
 	local want have
 
 	[ "$PLATFORM" = kernel ] || return 0
 	want=$(echo "$MAC" | tr 'A-F' 'a-f')
 	have=$(cat "/sys/class/net/$IFACE/address" 2> /dev/null)
-	[ "$want" = "$have" ] && return 0
-	ip link set dev "$IFACE" down &&
-		ip link set dev "$IFACE" address "$want" &&
+	[ "$want" = "$have" ] && [ "$want" != "$UNSET" ] && return 0
+	ip link set dev "$IFACE" down || return
+	# The kernel hands the driver an address only when it is another one.
+	if [ "$want" = "$have" ]; then
+		ip link set dev "$IFACE" address 00:00:5e:00:53:02 || return
+	fi
+	ip link set dev "$IFACE" address "$want" &&
 		ip link set dev "$IFACE" up &&
 		say "$IFACE has the address of the unit"
 }
