@@ -17,7 +17,7 @@ Documentation, tooling and code. On the board: U-Boot, the kernel and the OpenWr
 | --- | --- |
 | Vendor firmware | Boot chain, on-flash structures, signatures and the bank 0 system described from a flash dump and the boot console |
 | Chain of trust | Every signature located and its coverage known; the root of trust is a digest in the OTP |
-| Running own code | A BL2 partition table defect, used on the board on a cloned flash chip, leads to the BL2 monitor and from there to the vendor U-Boot prompt, where programs and a kernel are loaded and started; factory mode and its root shell are described, not tried |
+| Running own code | A partition table defect, present in BL1 and BL2 and used on the board on a cloned flash chip, starts the second stage, the U-Boot and the kernel of this repository from the flash; factory mode and its root shell are described, not tried |
 | Registers | Machine-readable database for GLOBAL, PER, interrupts, packet engine, network engine, XFI, EPON and the board wiring |
 | Serial NAND | Chip behaviour, read modes and what a cloned chip has to reproduce; raw dump and clone tooling |
 | CPU and toolchain | Core identified as an RLX5281 derivative in R3000 mode, instruction set measured on the board in kernel and user mode; reproducible LLVM, musl and Rust toolchain with Lexra thread pointer support, tests pass under a Taroko CPU model |
