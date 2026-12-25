@@ -1,0 +1,305 @@
+From 2751b89e513a65f35cb85a1313478a148cf62777 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Thu, 24 Dec 2026 23:31:37 +0100
+Subject: [PATCH 099/103] net: ethernet: cortina: let user space read the
+ accounting by station
+
+The totals of the stations are only in a file of debugfs, which is no
+interface to build on. Add the generic netlink family saturn-flow, whose
+one command answers with the bytes and the packets routed for each station,
+both ways, and with what could be counted for none.
+
+The statistics of ethtool have names that are fixed for a device, which
+does not suit stations that come and go. The counters of connection
+tracking belong to one connection and go with it, and an entry of the
+engine has none. The driver already speaks generic netlink for its PON.
+
+The family has no command that changes anything. Reading takes
+CAP_NET_ADMIN, as the answer names the stations of the network. One message
+carries them all, and costs at most 64 reads of a counter memory.
+---
+ .../ethernet/cortina/saturn_ne/flow_ctl.rs    | 101 ++++++++++++++++++
+ .../net/ethernet/cortina/saturn_ne/l3fe.rs    |   7 ++
+ .../ethernet/cortina/saturn_ne/saturn_ne.rs   |  11 +-
+ include/uapi/linux/saturn_flow.h              |  82 ++++++++++++++
+ 4 files changed, 200 insertions(+), 1 deletion(-)
+ create mode 100644 drivers/net/ethernet/cortina/saturn_ne/flow_ctl.rs
+ create mode 100644 include/uapi/linux/saturn_flow.h
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/flow_ctl.rs b/drivers/net/ethernet/cortina/saturn_ne/flow_ctl.rs
+new file mode 100644
+index 000000000..7486f3fb6
+--- /dev/null
++++ b/drivers/net/ethernet/cortina/saturn_ne/flow_ctl.rs
+@@ -0,0 +1,101 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! What the layer-3 engine routed for each station of the local network,
++//! for user space: the generic netlink family `saturn-flow`
++//! (`include/uapi/linux/saturn_flow.h`).
++//!
++//! The family has one command, which reads. Nothing can be set through it.
++//! It takes `CAP_NET_ADMIN`, as listing the connections of the system does:
++//! the answer names the stations of the network.
++//!
++//! The answer brings the totals up to date by reading the counters of the
++//! interfaces in use, 64 at most, and is meant to be asked for every few
++//! seconds.
++
++use kernel::net::netlink::{self, Command, Family, MulticastGroup, Policy, Request};
++use kernel::prelude::*;
++use kernel::sync::{Arc, SetOnce};
++use kernel::ModuleMetadata;
++
++use crate::engine::Engine;
++use crate::stations::{Counts, Station, Way, STATIONS};
++
++const CMD_GET_STATIONS: u8 = 1;
++
++const A_ENABLED: u16 = 1;
++const A_STATION: u16 = 2;
++const A_UNATTRIBUTED: u16 = 3;
++
++/// Bytes of `struct saturn_flow_counts` and `struct saturn_flow_station`.
++const COUNTS_SIZE: usize = 32;
++const STATION_SIZE: usize = 48;
++
++/// Room for the header, the attributes of every station and the others.
++const ANSWER_SIZE: usize = 128 + (STATIONS + 1) * (4 + STATION_SIZE);
++
++static POLICY: [Policy; 1] = [Policy::unused()];
++static COMMANDS: [Command; 1] = [Command::new::<Reader>(CMD_GET_STATIONS, true)];
++static GROUPS: [MulticastGroup; 0] = [];
++
++static FAMILY: Family = Family::const_new_with_commands(
++    &<crate::LocalModule as ModuleMetadata>::THIS_MODULE,
++    b"saturn-flow\0",
++    1,
++    &GROUPS,
++    &COMMANDS,
++    &POLICY,
++);
++
++/// The engine of the SoC, which has one.
++static ENGINE: SetOnce<Arc<Engine>> = SetOnce::new();
++
++/// `struct saturn_flow_counts`.
++fn counts(total: &[Counts; 2]) -> [u8; COUNTS_SIZE] {
++    let (down, up) = (&total[Way::Down as usize], &total[Way::Up as usize]);
++    let mut b = [0; COUNTS_SIZE];
++    let words = [down.bytes, down.packets, up.bytes, up.packets];
++    for (i, w) in words.iter().enumerate() {
++        b[8 * i..][..8].copy_from_slice(&w.to_ne_bytes());
++    }
++    b
++}
++
++/// `struct saturn_flow_station`.
++fn station(s: &Station) -> [u8; STATION_SIZE] {
++    let mut b = [0; STATION_SIZE];
++    b[..COUNTS_SIZE].copy_from_slice(&counts(&s.total));
++    b[32..36].copy_from_slice(&s.flows.to_ne_bytes());
++    b[36..42].copy_from_slice(&s.mac);
++    b[42] = u8::from(s.partial[Way::Down as usize]) | u8::from(s.partial[Way::Up as usize]) << 1;
++    b
++}
++
++struct Reader;
++
++impl netlink::Handler for Reader {
++    fn doit(req: &Request<'_>) -> Result {
++        let engine = ENGINE.as_ref().ok_or(ENODEV)?;
++        let mut msg = req.answer(&FAMILY, ANSWER_SIZE)?;
++        engine.l3_accounts(|accounts| -> Result {
++            msg.put_u8(A_ENABLED.into(), accounts.is_some().into())?;
++            let Some(accounts) = accounts else {
++                return Ok(());
++            };
++            msg.put_bytes(A_UNATTRIBUTED.into(), &counts(&accounts.unattributed))?;
++            for s in accounts.stations.iter().filter(|s| s.known) {
++                msg.put_bytes(A_STATION.into(), &station(s))?;
++            }
++            Ok(())
++        })?;
++        msg.reply(req)
++    }
++}
++
++/// Lets user space read the accounting of `engine`, for as long as what is
++/// returned is kept.
++pub(crate) fn register(engine: &Arc<Engine>) -> Result<netlink::Registration> {
++    if !ENGINE.populate(engine.clone()) {
++        return Err(EBUSY);
++    }
++    FAMILY.register()
++}
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+index 69adebd39..5a05c0b7c 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+@@ -994,6 +994,13 @@ pub(crate) fn l3_set_accounting(&self, on: bool) -> Result {
+         Ok(())
+     }
+ 
++    /// Hands the accounting to `f`, up to date; None when it is off.
++    pub(crate) fn l3_accounts<R>(&self, f: impl FnOnce(Option<&Accounts>) -> R) -> R {
++        let mut st = self.l3.lock();
++        self.l3_count_all(&mut st);
++        f(st.accounts.as_ref())
++    }
++
+     /// Makes flow `pos` use egress interface `to`, which gives its frames
+     /// what the one it has gives them. Its entry is not valid while it is
+     /// rewritten: the frames that come then go through the CPU.
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+index fe1b850df..a8b449fe2 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+@@ -32,7 +32,7 @@
+ //! line of the kernel, or the `l3fe` file of the driver in debugfs, does so
+ //! for whoever routes by hand. With `flow_accounting=1` the driver counts
+ //! what the engine routes by station of the local network: see
+-//! `stations.rs`.
++//! `stations.rs`, and `flow_ctl.rs` for how user space reads it.
+ //!
+ //! The register descriptions this driver follows are those of the open
+ //! CA8271A register map; the frame formats on the CPU side (receive
+@@ -43,6 +43,7 @@
+ use kernel::device::property::FwNode;
+ use kernel::io::mem::DevresIoMem;
+ use kernel::net::dev::{Registration, Syscon};
++use kernel::net::netlink;
+ use kernel::prelude::*;
+ use kernel::reset::Reset;
+ use kernel::sync::aref::ARef;
+@@ -53,6 +54,7 @@
+ 
+ mod engine;
+ mod epon_core;
++mod flow_ctl;
+ mod l3fe;
+ mod l3fe_core;
+ mod l3fe_ctl;
+@@ -216,6 +218,7 @@ fn new(engine: &Arc<Engine>, laser: Option<&Arc<LaserSampler>>) -> Result<Self>
+ /// which closes it.
+ struct SaturnNe {
+     _debug: Debug,
++    _flows: Option<netlink::Registration>,
+     _ports: KVec<Registration<Port>>,
+     _pon: Option<PonControl>,
+     _engine: Arc<Engine>,
+@@ -520,6 +523,10 @@ fn probe(pdev: &platform::Device<device::Core<'_>>) -> Result<SaturnNe> {
+         }
+     }
+ 
++    let flows = flow_ctl::register(&engine)
++        .inspect_err(|e| dev_warn!(dev, "no interface to the accounting ({:?})\n", e))
++        .ok();
++
+     let mut ports = KVec::new();
+     let mut pon = None;
+     let root = dev.fwnode().ok_or(ENODEV)?;
+@@ -527,6 +534,7 @@ fn probe(pdev: &platform::Device<device::Core<'_>>) -> Result<SaturnNe> {
+         dev_warn!(dev, "no port described\n");
+         return Ok(SaturnNe {
+             _debug: Debug::new(&engine, None)?,
++            _flows: flows,
+             _ports: ports,
+             _pon: pon,
+             _engine: engine,
+@@ -580,6 +588,7 @@ fn probe(pdev: &platform::Device<device::Core<'_>>) -> Result<SaturnNe> {
+ 
+     Ok(SaturnNe {
+         _debug: Debug::new(&engine, pon.as_ref().and_then(|p| p.laser()))?,
++        _flows: flows,
+         _ports: ports,
+         _pon: pon,
+         _engine: engine,
+diff --git a/include/uapi/linux/saturn_flow.h b/include/uapi/linux/saturn_flow.h
+new file mode 100644
+index 000000000..602d00ef8
+--- /dev/null
++++ b/include/uapi/linux/saturn_flow.h
+@@ -0,0 +1,82 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later WITH Linux-syscall-note */
++/*
++ * What the layer-3 engine of the Cortina Access CA8271x routed for each
++ * station of the local network: generic netlink family "saturn-flow".
++ *
++ * Only the frames the engine routed are counted. What the CPU forwards is
++ * not: the first packets of every connection, those the engine does not
++ * take, and what the device itself sends or receives.
++ *
++ * Bytes are those of the IP packets, headers included. The Ethernet header,
++ * a tag, and the outer header of an IPv4-in-IPv6 tunnel are taken out.
++ *
++ * A station is the Ethernet address a flow is sent to in the local network.
++ * What is behind another router counts for that router. The first 128
++ * stations that have flows are told apart. A station without flows keeps
++ * its totals until its place is needed for another: they are then added to
++ * those of no station, and start from zero when it comes back. Totals also
++ * start from zero with the accounting.
++ *
++ * There is no way to change anything through this family. Reading needs
++ * CAP_NET_ADMIN, for the answer names the stations of the network.
++ */
++#ifndef _UAPI_LINUX_SATURN_FLOW_H
++#define _UAPI_LINUX_SATURN_FLOW_H
++
++#include <linux/types.h>
++
++#define SATURN_FLOW_FAMILY	"saturn-flow"
++#define SATURN_FLOW_VERSION	1
++
++enum {
++	SATURN_FLOW_CMD_UNSPEC,
++	/*
++	 * No attribute. Reply: ENABLED, then with the accounting on
++	 * UNATTRIBUTED and one STATION per station, in no order. One message
++	 * carries all of them, of 8 KiB at most.
++	 */
++	SATURN_FLOW_CMD_GET_STATIONS,
++};
++
++enum {
++	SATURN_FLOW_A_UNSPEC,
++	SATURN_FLOW_A_ENABLED,		/* u8: the accounting is on */
++	SATURN_FLOW_A_STATION,		/* struct saturn_flow_station */
++	/*
++	 * struct saturn_flow_counts: what was routed for flows that share an
++	 * egress interface, those that enter a tunnel among them unless the
++	 * driver may copy tunnels, for stations beyond the 128 and for those
++	 * that lost their place. What comes from an address whose station is
++	 * not known yet is told once it is, or here once its flows are gone.
++	 */
++	SATURN_FLOW_A_UNATTRIBUTED,
++
++	__SATURN_FLOW_A_MAX,
++};
++
++#define SATURN_FLOW_A_MAX (__SATURN_FLOW_A_MAX - 1)
++
++/*
++ * Attributes are aligned on four bytes: copy these structures out before
++ * reading their fields.
++ */
++struct saturn_flow_counts {
++	__u64 down_bytes;	/* to the local network */
++	__u64 down_packets;
++	__u64 up_bytes;		/* from it */
++	__u64 up_packets;
++};
++
++/* Some flows of the station were counted in UNATTRIBUTED, by way. */
++#define SATURN_FLOW_DOWN_INCOMPLETE	(1 << 0)
++#define SATURN_FLOW_UP_INCOMPLETE	(1 << 1)
++
++struct saturn_flow_station {
++	struct saturn_flow_counts counts;
++	__u32 flows;		/* flows the engine has now, both ways */
++	__u8 mac[6];
++	__u8 incomplete;	/* SATURN_FLOW_*_INCOMPLETE */
++	__u8 reserved[5];
++};
++
++#endif /* _UAPI_LINUX_SATURN_FLOW_H */

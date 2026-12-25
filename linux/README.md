@@ -15,7 +15,7 @@ The Taroko core (processor ID `0x0000dc02`) keeps the R3000 exception model and 
 | `configs/` | `cortina_saturn_defconfig` (also in the patches) |
 | `initramfs/` | Recipe for a static busybox test initramfs |
 | `Dockerfile` | Kernel build image: the [toolchain image](../toolchain) plus `bindgen` and the image tools |
-| `build-images.sh` | Builds the kernel and packages the boot images |
+| `build-images.sh` | Builds the kernel and packages the boot images; [`../build-all.sh`](../build-all.sh) prepares the tree and calls it |
 | `build-fit.sh` | Wraps the kernel and the device trees of an output directory in one FIT image; called by `build-images.sh` |
 
 ## The series
@@ -106,6 +106,13 @@ Apply `patches/*.patch` in order onto Linux 7.4, the `v7.4` tag of mainline (`gi
 | Second core held at restart | The restart code sets the reset bits of the second core, which survive the restart while its address translation does not |
 | Memory of the second core | 2 MiB at `0x02000000` reserved for the second core in the board device tree; remoteproc and its driver in the defconfig |
 | LEDs of the board | The ST LED1202 behind the multiplexer and its four LEDs, for the upstream `leds-st1202` driver, each limited to the average current of the vendor settings; the LED class and the timer and netdev triggers in the defconfig |
+| Layer-3 engine: end of an interface | A flow is removed even when its egress interface cannot be cleared; the error is reported |
+| Layer-3 engine: counters by station | With the parameter `flow_accounting`, each station of the local network has egress interfaces of its own, whose counters give what it receives and sends (see [Traffic counters of the stations](#traffic-counters-of-the-stations)) |
+| Counters for user space | The generic netlink family `saturn-flow`, read-only, described in `include/uapi/linux/saturn_flow.h` |
+| Layer-3 engine: counters of a flow | With the accounting on, a flow alone on its interface reports its bytes and packets to its flow table |
+| Flow table: last report | A table that counts reads a flow once more before it removes it from the hardware |
+| Layer-3 engine: counters into a tunnel | With the parameter `tunnel_accounting`, a copy of the tunnel for each station that sends into it |
+| Layer-3 engine: whole tunnels | A tunnel whose writes did not all succeed is written again before a flow uses it |
 
 ## Build
 
@@ -372,7 +379,21 @@ The key of every flow of a flow table holds the port its frames come in through:
 
 Frames from the PON already go through the layer-3 engine with the WAN profile. Towards the PON a flow, an egress interface or a tunnel names destination `0x1c` and never a port of the PON: the table formats refuse every other port of the PON, so that no entry reaches the PON MAC past the switch of the layer-2 engine (see [Switches towards the PON](#switches-towards-the-pon)). A flow can therefore be given at any time; it carries frames only while the PON has its user traffic open, and until then they are discarded at the closed switch. Routed frames take the lowest upstream queue of the index unless `pon-queue <n>` chooses another; queue 7 is refused, because the CPU sends every frame of the PON there, the OAM of the link among them, and a routed flow in it could hold the OAM back until the OLT takes the registration back.
 
-The key of an entry of the layer-3 engine does not hold the port a frame comes in through. A flow that comes in through the PON and is redirected back to it is refused and stays with the stack, whose firewall it would otherwise bypass. A flow from the user port to the PON still matches a frame of the PON with the same addresses and ports.
+A flow that comes in through the PON and is redirected back to it is refused and stays with the stack, whose firewall it would otherwise bypass.
+
+### Traffic counters of the stations
+
+The engine counts nothing for an entry of its exact match table, but it counts the frames and bytes of each egress interface. With the accounting on, the driver gives each station of the local network interfaces of its own instead of a shared one, and keeps 64-bit totals of the IP packets routed to and from it. Stations are told by the Ethernet address the flows are sent to; the first 128 are told apart, and a station that had to share an interface is marked incomplete. No flow is refused because of the accounting.
+
+| Control | Effect |
+| --- | --- |
+| `saturn_ne.flow_accounting=1` | Accounting on from the start |
+| `saturn_ne.tunnel_accounting=1` | With the first, a copy of the tunnel for each station that sends IPv4 into it; without, these flows count for no station |
+| `echo "accounting on" > saturn_ne/l3fe` (debugfs) | The same at run time; `accounting tunnels on` for the second |
+| `saturn_ne/l3fe_counters` (debugfs) | The totals |
+| Generic netlink family `saturn-flow` | The totals for a program, with `CAP_NET_ADMIN` |
+
+Both are off by default, and the engine is then written as without them. They pass host tests; they have not been tried on the board, where several interfaces, or two tunnels, that say the same thing are not known to work.
 
 ### Host tests
 
@@ -443,6 +464,27 @@ The init reads the mode of the start: `saturn.mode=<mode>` on the kernel command
 
 The service refuses to start, and says why, unless everything a line needs is there: a daemon configuration and a router hook in `/etc/saturn/line` (which this archive leaves empty: the identity presented to an OLT and the addressing of a line belong to an image built for one unit), a kernel and a device tree that allow transmission, and a laser watch of the driver that is sampling the transmit-detect line of the optical module (`saturn_ne/pon_laser` in debugfs). An image adds its own steps to the start with `/etc/saturn/rc`.
 
+### An image for a line
+
+The archive has neither the OAM daemon nor the settings of a line. `OVERLAY=<directory>` adds them: `build-initramfs.sh` copies that directory over the archive.
+
+| File of the overlay | Content |
+| --- | --- |
+| `usr/sbin/oamd`, `usr/sbin/ponctl` | The [OAM daemon](../oamd/README.md) and its control tool, built with the command below |
+| `etc/saturn/line/oamd.toml` | The configuration of the daemon, from [`oamd.example.toml`](../oamd/oamd.example.toml): `[identity] mac` is the address the unit registers with, `[safety] laser_permit` a file under `/run` |
+| `etc/saturn/line/router` | An executable called with `check`, `up`, `down` or `status`: it sets the addresses, the routes and the filter of the line, and undoes them |
+| `etc/saturn/line/line.conf` | Optional: shell assignments over the settings at the head of `saturn-line` (time limits, delays, `CPU_PORT`) |
+
+In `oamd/`, the two programs, static, in `target/mipsel-taroko-linux-musl/release/` and its `examples/`:
+
+```sh
+../toolchain/run.sh cargo build --release -p oamd --bins --example ponctl \
+    --target /opt/taroko/rust/targets/mipsel-taroko-linux-musl.json \
+    -Zbuild-std=std,panic_abort -Zjson-target-spec
+```
+
+Such an image also needs a kernel built with `CONFIG_CORTINA_SATURN_EPON_TX` (`CONFIG_FRAGMENT` of `build-images.sh`) and a device tree that allows transmission ([Transmitting](#transmitting)), then `saturn.mode=line` on the command line or in the device tree. It holds the identity of a unit: keep it private.
+
 ## Booting
 
 The kernel accepts two entry conventions: UHI (`a0 = -2`, `a1` = device tree address), and anything else, in which case it uses the device tree built into it. The entry point is the first word of the raw image.
@@ -494,7 +536,7 @@ bootm 0x85000000 - 0x84f00000
 
 ### Under QEMU
 
-With a QEMU that models the platform (machine `saturn-sfu`, CPU `rlx5281`):
+With [a QEMU that models the platform](../toolchain/patches/qemu-system/README.md) (machine `saturn-sfu`, CPU `rlx5281`):
 
 ```sh
 qemu-system-mipsel -M saturn-sfu -display none -serial stdio -no-reboot \
@@ -510,7 +552,7 @@ The user port needs a QEMU that models the CPU queue manager and the CPU transmi
 
 Runs on the board, started with `go` from the vendor bootloader prompt, with the management and the user port device trees: the kernel boots to the shell of the test initramfs in about one second, with the console working in both directions and the timer and UART interrupts counting. The serial NAND is identified, the vendor bad block table is found and the partitions read back as they were written. The I2C master and its multiplexer answer and the cage of the user port is seen empty. The network engine comes up from reset: both buffer pools fill, the port registers, and opening it programs the MAC, the PCS and the serdes. Given the serdes settings, the user port links with an Intel 82599 over a one metre passive cable, at 10GBASE-R and at 1000BASE-X (with a far end that negotiates under clause 37 and with one that does not), and carries traffic both ways through the queue manager and the transmit DMA, interrupt driven: 20000 pings of 1472 bytes sent as fast as they are answered come back without a loss at either rate, 100 MB fetched over HTTP arrive with the right checksum at about 50 Mbit/s, which is the CPU, and the far end counts no receive error. Without the settings the serdes reports its clock ready and no signal, at either rate, and the far end sees nothing either. The cable used declares 1.3 GBd and is the one the kernel knows as good for 10GBASE-R: with the module-following device tree the port asks for 10GBASE-R and the link with the 82599 is up 0.3 s later. The fall-back to 1000BASE-X after four seconds without a link is seen under emulation, with a far end at either rate and each kind of module; on the board the far end was at 10G each time. The PON device trees run on the board, listening and, with a kernel built to transmit, on a 10G/1G-EPON line (see [On a line](#on-a-line)). The TLB flush covers every entry the refill handler writes: a test program that keeps its process ID in a page at the same address in many processes, while others fork without pause, sees pages of other processes within seconds without the Taroko TLB patch, and none in three minutes and over a hundred thousand forks with it.
 
-Routing through the CPU, measured with the unit as an IPv4 router between two networks behind the user port (each frame crosses the port twice, in then out): 340 Mbit/s of 1400-byte UDP datagrams, 300 Mbit/s without a loss; 81000 packets per second of 64-byte datagrams; 196 Mbit/s of TCP on one stream. The frame data is copied once each way, through the cache; with the pools in coherent memory, uncached here, the same test gave 80 Mbit/s, 54000 packets per second and 68 Mbit/s. The driver also routes in hardware, with the layer-3 engine of the SoC. A netfilter flow table with `flags offload` on the user port is all it takes: the driver sends the frames of the port through the engine while a table holds it, and the kernel hands it each established TCP or UDP connection routed between two VLANs of the port. IPv6 runs at 6.6 Gbit/s of TCP in both directions from the first second. IPv4 behind a NAT and through an IPv4-in-IPv6 tunnel device runs at 6.6 Gbit/s up and 6.4 Gbit/s down, against 130 Mbit/s through the CPU: the driver takes a tunnel of the engine for the first such flow (source translation and encapsulation upstream; outer header removed by a rule of the layer-3 classifier, then destination translation, downstream) and gives it back with the last. A connection in use stays in hardware without a frame reaching the CPU, the age of its entries telling the table that it lives; an idle one leaves the table and the engine about thirty seconds later. A packet without an entry reaches the CPU as received. Without the offload flag the same IPv4 flows take the software fast path of the flow table, at 190 Mbit/s. The debugfs file `saturn_ne/l3fe` shows the tunnels and the flows, and takes them by hand. The frames the engine sends to a front port go through the queue manager, which needs a hardware-managed buffer pool for them: with the CPU pools alone the payload of forwarded frames is wrong as soon as frames queue, and with a pool of a few tens of buffers the IPv4 connection above stays at 3.6 and 2.5 Gbit/s; the driver gives it 1024 buffers. The 6.6 Gbit/s are a limit at the input of the user port, not of the routing: offered the line rate, the port passes 7.1 Gbit/s of line occupancy whatever the frame size (598000 frames per second of 1400-byte datagrams, 1.13 million of 700-byte ones), as much when every frame goes to the CPU port as when the layer-3 engine forwards them, and no drop counter of the engine or of the queue manager moves. Its cause is not established. Not done: the engine counts no frames or bytes for a flow; the end of a connection carried in hardware is not seen by the stack; the engine does not signal a packet too large for the tunnel, so the MSS has to be clamped (the first frames of a connection go through the stack, where a rule can do it); a table that holds two front ports paired both ways with their CPU ports is refused; the key of an entry does not hold the port a frame comes in through. Between the user port and the PON the same offload runs on a line at 3.1 Gbit/s downstream on one connection and 4.6 Gbit/s on four, the PON guarded by a switch of its own that only opens with user traffic and is read back at every tick (see [Routing in hardware](#routing-in-hardware)); upstream through the PON the same path holds 840 Mbit/s over several connections ([On a line](#on-a-line)).
+Routing through the CPU, measured with the unit as an IPv4 router between two networks behind the user port (each frame crosses the port twice, in then out): 340 Mbit/s of 1400-byte UDP datagrams, 300 Mbit/s without a loss; 81000 packets per second of 64-byte datagrams; 196 Mbit/s of TCP on one stream. The frame data is copied once each way, through the cache; with the pools in coherent memory, uncached here, the same test gave 80 Mbit/s, 54000 packets per second and 68 Mbit/s. The driver also routes in hardware, with the layer-3 engine of the SoC. A netfilter flow table with `flags offload` on the user port is all it takes: the driver sends the frames of the port through the engine while a table holds it, and the kernel hands it each established TCP or UDP connection routed between two VLANs of the port. IPv6 runs at 6.6 Gbit/s of TCP in both directions from the first second. IPv4 behind a NAT and through an IPv4-in-IPv6 tunnel device runs at 6.6 Gbit/s up and 6.4 Gbit/s down, against 130 Mbit/s through the CPU: the driver takes a tunnel of the engine for the first such flow (source translation and encapsulation upstream; outer header removed by a rule of the layer-3 classifier, then destination translation, downstream) and gives it back with the last. A connection in use stays in hardware without a frame reaching the CPU, the age of its entries telling the table that it lives; an idle one leaves the table and the engine about thirty seconds later. A packet without an entry reaches the CPU as received. Without the offload flag the same IPv4 flows take the software fast path of the flow table, at 190 Mbit/s. The debugfs file `saturn_ne/l3fe` shows the tunnels and the flows, and takes them by hand. The frames the engine sends to a front port go through the queue manager, which needs a hardware-managed buffer pool for them: with the CPU pools alone the payload of forwarded frames is wrong as soon as frames queue, and with a pool of a few tens of buffers the IPv4 connection above stays at 3.6 and 2.5 Gbit/s; the driver gives it 1024 buffers. The 6.6 Gbit/s are a limit at the input of the user port, not of the routing: offered the line rate, the port passes 7.1 Gbit/s of line occupancy whatever the frame size (598000 frames per second of 1400-byte datagrams, 1.13 million of 700-byte ones), as much when every frame goes to the CPU port as when the layer-3 engine forwards them, and no drop counter of the engine or of the queue manager moves. Its cause is not established. Not done: the engine counts no frames or bytes for a flow by itself ([Traffic counters of the stations](#traffic-counters-of-the-stations) works around it, off by default); the engine does not signal a packet too large for the tunnel, so the MSS has to be clamped (the first frames of a connection go through the stack, where a rule can do it); a table that holds two front ports paired both ways with their CPU ports is refused. Between the user port and the PON the same offload runs on a line at 3.1 Gbit/s downstream on one connection and 4.6 Gbit/s on four, the PON guarded by a switch of its own that only opens with user traffic and is read back at every tick (see [Routing in hardware](#routing-in-hardware)); upstream through the PON the same path holds 840 Mbit/s over several connections ([On a line](#on-a-line)).
 
 Runs under emulation: the kernel boots to the shell with every driver above probed, reads the flash, finds the vendor bad block table, reads the EEPROMs behind the multiplexer and exchanges traffic on `eth0`. With the user port device trees it exchanges traffic on `uni` through the queue manager and the transmit DMA, interrupt driven; against a model of the XFI PCS and of an SFP module it follows the module (10GBASE-R, 1000BASE-X), keeps the carrier down with an empty cage or a far end at another rate, and holds 10GBASE-R when forced to. With `f-mdonu05a-pon` and a model of the EPON MAC and of the board it brings the PON up with the module unpowered; with the board vouched for it receives, delivers broadcast frames on `pon-bc`, refuses every command that would open a transmit gate, and ends dark with the module supply cut in each failure the model can inject. With a flash model that corrupts quad reads while data lines 2 and 3 are not routed, and a GPIO model that only drives pins handed to it, the flash, the watchdog line, the cage and the module supply work from the reset values of the multiplexer. Still to check on a board:
 

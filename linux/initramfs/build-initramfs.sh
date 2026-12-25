@@ -16,6 +16,8 @@
 #   KHDR      exported kernel UAPI headers, if the sysroot of the compiler has
 #             none:  make ARCH=mips INSTALL_HDR_PATH=<dir> headers_install
 #   STRIP     strip tool (default: llvm-strip)
+#   OVERLAY   directory copied over the archive: programs and configuration
+#             of an image of one's own
 #   OUT       output directory (default: ./out); the busybox sources are
 #             downloaded and built there
 #
@@ -31,7 +33,8 @@ mkdir -p "$OUT"
 BB=busybox-1.37.0
 BB_SHA256=3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4
 [ -d "$OUT/$BB" ] || {
-	curl -fsSL -o "$OUT/$BB.tar.bz2" "https://busybox.net/downloads/$BB.tar.bz2"
+	curl -fsSL -o "$OUT/$BB.tar.bz2" "https://sources.openwrt.org/$BB.tar.bz2" ||
+		curl -fsSL -o "$OUT/$BB.tar.bz2" "https://busybox.net/downloads/$BB.tar.bz2"
 	echo "$BB_SHA256  $OUT/$BB.tar.bz2" | sha256sum -c -
 	tar xjf "$OUT/$BB.tar.bz2" -C "$OUT"
 }
@@ -72,9 +75,15 @@ chmod +x "$ir/init"
 cp "$here/saturn-line" "$ir/sbin/saturn-line"
 chmod +x "$ir/sbin/saturn-line"
 mkdir -p "$ir/etc/saturn/line" "$ir/run" "$ir/var/log"
+[ -z "${OVERLAY:-}" ] || cp -R "$OVERLAY/." "$ir/"
 
 # Device nodes are created by devtmpfs; the archive is built without root.
-( cd "$ir" && find . | cpio -o -H newc -R 0:0 2>/dev/null | gzip -9 ) \
+# SOURCE_DATE_EPOCH in the environment fixes the dates: the same sources then
+# give the same archive.
+[ -z "${SOURCE_DATE_EPOCH:-}" ] ||
+	find "$ir" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
+( cd "$ir" && find . | LC_ALL=C sort |
+	cpio -o -H newc -R 0:0 --reproducible 2>/dev/null | gzip -9 -n ) \
 	> "$OUT/initramfs.cpio.gz"
 cp "$ir/bin/busybox" "$OUT/busybox"
 rm -rf "$ir"

@@ -1,0 +1,437 @@
+From 86cbb171cdcae9f6442c1c8238f92fe470c78990 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Thu, 24 Dec 2026 23:44:18 +0100
+Subject: [PATCH 102/103] net: ethernet: cortina: count what each station sends
+ into a tunnel
+
+The flows that enter an IPv4-in-IPv6 tunnel leave by the egress interface
+of the tunnel, the only one: on a line whose IPv4 goes through a tunnel,
+what each station sends in IPv4 cannot be told apart.
+
+Let the accounting give a station a copy of the tunnel: a tunnel with the
+same ends and its egress interface, without a classifier rule, so that
+frames enter it and none is taken out by it. Two tunnels are left free, and
+a copy gives way when a flow brings a tunnel and none is free: its flows
+then enter the tunnel it copies.
+
+Two tunnels with the same ends are not known to work on hardware. This has
+a parameter of its own, tunnel_accounting, off by default, and the command
+"accounting tunnels" of the l3fe file of debugfs. Without it these flows
+are counted for no station.
+---
+ .../net/ethernet/cortina/saturn_ne/l3fe.rs    | 127 ++++++++++++++++--
+ .../ethernet/cortina/saturn_ne/l3fe_ctl.rs    |  12 +-
+ .../ethernet/cortina/saturn_ne/saturn_ne.rs   |   5 +
+ .../ethernet/cortina/saturn_ne/stations.rs    |  35 +++++
+ .../cortina/saturn_ne/stations_test.rs        |  36 +++++
+ 5 files changed, 206 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+index 8678e90f0..1a2d19016 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+@@ -43,7 +43,10 @@
+ //! A flow of a flow table that goes through an IPv4-in-IPv6 tunnel brings
+ //! the tunnel with it: the first such flow, of either direction, takes a
+ //! free tunnel of the engine and its classifier rule, and the last one that
+-//! goes gives them back.
++//! goes gives them back. The accounting may give each station a copy of the
++//! tunnel, which is a tunnel and its egress interface without a classifier
++//! rule: frames enter it, and none is taken out by it. A copy gives way to a
++//! tunnel that goes somewhere else.
+ //!
+ //! Entries age. Each has an age of four bits that the engine takes down by
+ //! one every period of the table, and brings back to its start when a frame
+@@ -100,8 +103,8 @@
+ use crate::port::DEFAULT_MTU;
+ use crate::regs::*;
+ use crate::stations::{
+-    choose, Book, Choice, Counts, Party, Raw, Slot, Station, Way, ETH_BYTES, SLOTS, STATIONS,
+-    TAG_BYTES, TUNNEL_BYTES,
++    choose, choose_copy, Book, Choice, Counts, Party, Raw, Slot, Station, Way, ETH_BYTES, SLOTS,
++    STATIONS, TAG_BYTES, TUNNEL_BYTES,
+ };
+ 
+ /// Profile of the exact match table every frame is looked up with.
+@@ -323,6 +326,10 @@ pub(crate) struct State {
+     tunnels: [Option<Tunnel>; TUNNELS as usize],
+     /// Tunnels that came with a flow and go with the last one.
+     tunnel_brought: [bool; TUNNELS as usize],
++    /// The tunnel each is a copy of, for the accounting.
++    tunnel_copy: [Option<u32>; TUNNELS as usize],
++    /// The accounting may copy tunnels.
++    copies: bool,
+     /// MTU of each port, by logical port, once it has been changed.
+     port_mtus: [u16; PORT_COUNT as usize],
+     /// What the packet editor checks against when set by hand.
+@@ -348,6 +355,8 @@ pub(crate) const fn new() -> Self {
+             if_refs: [0; EGRESS_IFS as usize],
+             tunnels: [None; TUNNELS as usize],
+             tunnel_brought: [false; TUNNELS as usize],
++            tunnel_copy: [None; TUNNELS as usize],
++            copies: false,
+             port_mtus: [0; PORT_COUNT as usize],
+             mtu_pinned: None,
+             accounts: None,
+@@ -393,6 +402,22 @@ fn interface(&self, what: &Interface, party: Party) -> Result<(usize, Choice)> {
+         }
+     }
+ 
++    /// The tunnel for a flow that enters tunnel `n`, counted for `party`:
++    /// `n` or a copy of it, with true for a copy that has to be written.
++    fn tunnel_for(&self, n: u32, party: Party) -> (u32, bool) {
++        match &self.accounts {
++            Some(a) if self.copies => choose_copy(
++                &self.tunnel_copy,
++                |c| self.tunnels[c].is_some(),
++                &a.slots[EGRESS_IFS as usize..],
++                n,
++                party,
++            )
++            .map_or((n, false), |(c, new)| (c as u32, new)),
++            _ => (n, false),
++        }
++    }
++
+     /// Who the frames of a flow with this end are counted for, and the
+     /// station when it is known: the one the flow is sent to, or the one
+     /// that was sent flows at the address this one comes from.
+@@ -841,6 +866,7 @@ pub(crate) fn l3_set_tunnel(&self, n: u32, tunnel: Option<Tunnel>) -> Result {
+         if n >= TUNNELS {
+             return Err(EINVAL);
+         }
++        self.l3_tunnel_uncopy(&mut st, n)?;
+         self.l3_tunnel_write(&mut st, n, tunnel)?;
+         st.tunnel_brought[n as usize] = false;
+         Ok(())
+@@ -897,6 +923,58 @@ fn l3_tunnel_write(&self, st: &mut State, n: u32, tunnel: Option<Tunnel>) -> Res
+         Ok(())
+     }
+ 
++    /// Makes tunnel `c` a copy of tunnel `of`, or with `None` removes the
++    /// copy. The classifier has no rule for it.
++    fn l3_tunnel_copy(&self, st: &mut State, c: u32, of: Option<u32>) -> Result {
++        self.l3_alive()?;
++        self.l3_count_end(st, (EGRESS_IFS + c) as usize);
++        let tunnel = of.and_then(|n| st.tunnels[n as usize]);
++        let words = match &tunnel {
++            Some(t) => crate::l3fe_core::tunnel(&t.local, &t.remote, t.hop_limit),
++            None => [0; TUNNEL_WORDS],
++        };
++        // Set down first: whatever fails below, it is known as a copy, and
++        // is removed as one.
++        if of.is_some() {
++            st.tunnel_copy[c as usize] = of;
++            st.tunnels[c as usize] = tunnel;
++        }
++        self.tbl_write(L3FE_TUNNEL, c, &words)?;
++        st.tunnels[c as usize] = tunnel;
++        self.l3_write_tunnel_if(st, c)?;
++        st.tunnel_copy[c as usize] = of;
++        Ok(())
++    }
++
++    /// Frees tunnel `c` when it is a copy: its flows enter the tunnel it
++    /// copies, and count for nobody.
++    fn l3_tunnel_uncopy(&self, st: &mut State, c: u32) -> Result {
++        let Some(of) = st.tunnel_copy[c as usize] else {
++            return Ok(());
++        };
++        self.l3_alive()?;
++        let to = (EGRESS_IFS + of) as usize;
++        let now = self.l3_counters(to).ok();
++        let overhead = st.overhead(to);
++        self.l3_count_shared(st, to);
++        if let Some(accounts) = &mut st.accounts {
++            if !accounts.slots[to].used {
++                accounts.start(to, Party::Nobody, Way::Up, overhead, now);
++            }
++        }
++        for pos in 0..st.flows.len() {
++            if st.flows[pos].spec.out != Out::Tunnel(c) {
++                continue;
++            }
++            self.l3_flow_move(st, pos, EGRESS_IFS + of)?;
++            st.flows[pos].spec.out = Out::Tunnel(of);
++            if let (Some(accounts), Some(s)) = (&mut st.accounts, st.flows[pos].station) {
++                accounts.check(s, to);
++            }
++        }
++        self.l3_tunnel_copy(st, c, None)
++    }
++
+     // ---- Accounting ----
+ 
+     /// What the engine counted on egress interface `i`: bytes of the
+@@ -960,6 +1038,12 @@ fn l3_count_shared(&self, st: &mut State, i: usize) {
+         }
+     }
+ 
++    /// Lets the accounting copy tunnels, or not: the copies there are stay
++    /// until their flows go.
++    pub(crate) fn l3_set_tunnel_accounting(&self, on: bool) {
++        self.l3.lock().copies = on;
++    }
++
+     /// Notes whether a single flow uses interface `i`, once one is gone.
+     fn l3_count_sole(&self, st: &mut State, i: usize) {
+         let mut users = st.flows.iter().filter(|f| f.spec.rewrite.egress_if == Some(i as u32));
+@@ -1115,14 +1199,19 @@ pub(crate) fn l3_flow_set(
+         };
+ 
+         let found = (0..TUNNELS).find(|&n| {
+-            st.tunnels[n as usize].is_some_and(|t| t.same_ends(&via.tunnel))
++            st.tunnel_copy[n as usize].is_none()
++                && st.tunnels[n as usize].is_some_and(|t| t.same_ends(&via.tunnel))
+         });
+         let n = match found {
+             Some(n) => n,
+             None => {
++                let free = |n: &u32| st.tunnels[*n as usize].is_none();
++                let copy = |n: &u32| st.tunnel_copy[*n as usize].is_some();
+                 let n = (0..TUNNELS)
+-                    .find(|&n| st.tunnels[n as usize].is_none())
++                    .find(free)
++                    .or_else(|| (0..TUNNELS).find(copy))
+                     .ok_or(ENOSPC)?;
++                self.l3_tunnel_uncopy(&mut st, n)?;
+                 self.l3_tunnel_write(&mut st, n, Some(via.tunnel))?;
+                 st.tunnel_brought[n as usize] = true;
+                 n
+@@ -1139,8 +1228,16 @@ pub(crate) fn l3_flow_set(
+         r
+     }
+ 
+-    /// Gives back tunnel `n` when it came with a flow and no flow needs it.
++    /// Gives back tunnel `n` when it came with a flow and no flow needs it,
++    /// and before it the copies of it that no flow enters.
+     fn l3_tunnel_release(&self, st: &mut State, n: u32) {
++        for c in 0..TUNNELS {
++            if st.tunnel_copy[c as usize] == Some(n) && !st.tunnel_in_use(c) {
++                if let Err(e) = self.l3_tunnel_copy(st, c, None) {
++                    pr_warn!("copy {} of a tunnel left in the layer-3 engine ({:?})\n", c, e);
++                }
++            }
++        }
+         if st.tunnel_brought[n as usize] && !st.tunnel_in_use(n) {
+             if let Err(e) = self.l3_tunnel_write(st, n, None) {
+                 pr_warn!("tunnel {} left in the layer-3 engine ({:?})\n", n, e);
+@@ -1239,13 +1336,20 @@ fn l3_flow_insert(
+         let side = owner.and_then(|_| Side::of(spec));
+         let (party, station) = st.party(side.as_ref());
+         let mut rewrite = spec.rewrite;
++        let mut out = spec.out;
++        let mut copy = None;
+         let mut interface = None;
+         rewrite.egress_if = match spec.out {
+             Out::Tunnel(n) => {
+                 if n >= TUNNELS || st.tunnels[n as usize].is_none() {
+                     return Err(ENOENT);
+                 }
+-                Some(EGRESS_IFS + n)
++                let (c, new) = st.tunnel_for(n, party);
++                if new {
++                    copy = Some((c, n));
++                }
++                out = Out::Tunnel(c);
++                Some(EGRESS_IFS + c)
+             }
+             Out::Vlan(vid) if vid == 0 || vid > 4094 => return Err(EINVAL),
+             out => {
+@@ -1292,6 +1396,10 @@ fn l3_flow_insert(
+                 self.tbl_write(L3FE_EGRESS_IF, *i as u32, &what.words())?;
+             }
+         }
++        if let Some((c, of)) = copy {
++            self.l3_tunnel_copy(st, c, Some(of))?;
++            counts_for = party;
++        }
+         // Its counters go on from where the flows before left them.
+         let first = match (&st.accounts, rewrite.egress_if) {
+             (Some(a), Some(i)) if !a.slots[i as usize].used => {
+@@ -1326,7 +1434,7 @@ fn l3_flow_insert(
+             cookie,
+             owner,
+             asked,
+-            spec: FlowSpec { rewrite, ..*spec },
++            spec: FlowSpec { rewrite, out, ..*spec },
+             hash,
+             way,
+             interface,
+@@ -1528,6 +1636,9 @@ pub(crate) fn l3_show(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                     write!(f, " port pon")?;
+                 }
+                 write!(f, " interface {}", EGRESS_IFS + n as u32)?;
++                if let Some(of) = st.tunnel_copy[n] {
++                    write!(f, " copy-of {}", of)?;
++                }
+                 if st.tunnel_brought[n] {
+                     write!(f, " flows {}", st.flows.iter().filter(|f| f.tunnel == Some(n as u32)).count())?;
+                 }
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
+index d91dbec50..c9e80f46f 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
+@@ -21,6 +21,7 @@
+ //! pon-queue <n>
+ //! mtu <bytes>|auto
+ //! accounting on|off
++//! accounting tunnels on|off
+ //! ```
+ //!
+ //! A flow without `src` matches every frame for the destination address; with
+@@ -56,7 +57,8 @@
+ //! `l3fe_counters` shows the totals. It does what the parameter
+ //! `flow_accounting` does at start. The flows that are in the engine at that
+ //! time count for no station; `flush` first makes a flow table give them
+-//! again.
++//! again. `accounting tunnels` lets it, or not, copy the tunnels that flows
++//! enter to tell the stations apart there, as `tunnel_accounting` does.
+ //!
+ //! None of this is needed for the flows of a flow table, which sends the
+ //! frames of the port through the engine while it holds the port and
+@@ -289,6 +291,14 @@ pub(crate) fn command(ne: &Engine, line: &str) -> Result {
+         "accounting" => match words.next() {
+             Some("on") => ne.l3_set_accounting(true),
+             Some("off") => ne.l3_set_accounting(false),
++            Some("tunnels") => {
++                ne.l3_set_tunnel_accounting(match words.next() {
++                    Some("on") => true,
++                    Some("off") => false,
++                    _ => return Err(EINVAL),
++                });
++                Ok(())
++            }
+             _ => Err(EINVAL),
+         },
+         _ => Err(EINVAL),
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+index a8b449fe2..3d2cd285a 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+@@ -517,6 +517,7 @@ fn probe(pdev: &platform::Device<device::Core<'_>>) -> Result<SaturnNe> {
+     }
+ 
+     // Routing does not need the accounting either.
++    engine.l3_set_tunnel_accounting(module_parameters::tunnel_accounting.value());
+     if module_parameters::flow_accounting.value() {
+         if let Err(e) = engine.l3_set_accounting(true) {
+             dev_warn!(dev, "routed frames are not counted by station ({:?})\n", e);
+@@ -626,6 +627,10 @@ fn probe<'bound>(
+             default: false,
+             description: "Count the frames the layer-3 engine routes by station of the local network",
+         },
++        tunnel_accounting: bool {
++            default: false,
++            description: "With flow_accounting, copy a tunnel for each station that sends through it, to count these frames too",
++        },
+         max_mtu: u32 {
+             default: 1946,
+             description: "Largest MTU of the ports, from 1500 to 9000; above 1946 a frame takes several buffers of the queue manager, which is not tried on hardware",
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/stations.rs b/drivers/net/ethernet/cortina/saturn_ne/stations.rs
+index cabed964f..6037a0d28 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/stations.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/stations.rs
+@@ -29,6 +29,10 @@
+ //! flow that gets none shares an interface: its frames are counted, for
+ //! nobody ([`Book::unattributed`]), and its station is marked, for good, as
+ //! one whose total is incomplete.
++//!
++//! A tunnel has one egress interface, so that the flows that enter it can
++//! only be told apart by copies of the tunnel, each with its own: see
++//! [`choose_copy`].
+ 
+ #[cfg(test)]
+ #[path = "stations_test.rs"]
+@@ -46,6 +50,9 @@
+ /// for nobody, whatever these need.
+ pub(crate) const SPARE: usize = 8;
+ 
++/// Tunnels the copies leave free for tunnels that go somewhere else.
++pub(crate) const TUNNEL_SPARE: usize = 2;
++
+ /// Bytes of a frame, as the engine counts them, in front of its IP packet:
+ /// the Ethernet header, a tag, the outer header of an IPv4-in-IPv6 tunnel.
+ pub(crate) const ETH_BYTES: u32 = 14;
+@@ -257,6 +264,34 @@ pub(crate) fn choose<W: PartialEq>(
+     Choice::Full
+ }
+ 
++/// Chooses the copy of tunnel `of` that a flow counted for `party` enters:
++/// the one that counts for it, else a free tunnel while enough are left,
++/// with true for one that has to be written. None for the tunnel itself.
++///
++/// `copy_of` tells which tunnel each is a copy of, `used` which are set,
++/// and `slots` who the interface of each counts for.
++pub(crate) fn choose_copy(
++    copy_of: &[Option<u32>],
++    used: impl Fn(usize) -> bool,
++    slots: &[Slot],
++    of: u32,
++    party: Party,
++) -> Option<(usize, bool)> {
++    if party == Party::Nobody {
++        return None;
++    }
++    let all = 0..copy_of.len();
++    if let Some(c) = all
++        .clone()
++        .find(|&c| copy_of[c] == Some(of) && slots[c].party == party)
++    {
++        return Some((c, false));
++    }
++    let mut free = all.filter(|&c| !used(c));
++    let first = free.next()?;
++    (free.count() >= TUNNEL_SPARE).then_some((first, true))
++}
++
+ /// The totals, and who each interface counts for. `S` and `T` hold
+ /// [`STATIONS`] and [`SLOTS`] entries.
+ pub(crate) struct Book<S, T> {
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/stations_test.rs b/drivers/net/ethernet/cortina/saturn_ne/stations_test.rs
+index e5382b8c9..d68238572 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/stations_test.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/stations_test.rs
+@@ -322,6 +322,42 @@ fn totals_survive_a_change_of_hands() {
+     assert_eq!(b.unattributed, [Counts::ZERO; 2]);
+ }
+ 
++#[test]
++fn copies_of_a_tunnel_leave_some_free() {
++    const N: usize = 16;
++    let mut copy_of = [None; N];
++    let mut used = [false; N];
++    let mut slots = [Slot::FREE; N];
++    used[2] = true;
++    let choose = |copy_of: &[_], used: &[bool; N], slots: &[_], party| {
++        choose_copy(copy_of, |c| used[c], slots, 2, party)
++    };
++    assert_eq!(choose(&copy_of, &used, &slots, Party::Nobody), None);
++    let mut taken = 0;
++    for s in 0..N {
++        let Some((c, true)) = choose(&copy_of, &used, &slots, Party::Station(s)) else {
++            break;
++        };
++        assert!(!used[c]);
++        used[c] = true;
++        copy_of[c] = Some(2);
++        slots[c].party = Party::Station(s);
++        taken += 1;
++    }
++    assert_eq!(taken, N - 1 - TUNNEL_SPARE);
++    assert_eq!(used.iter().filter(|u| !**u).count(), TUNNEL_SPARE);
++    assert_eq!(choose(&copy_of, &used, &slots, A), None);
++    // The copy of a station is found again, for that tunnel alone.
++    assert_eq!(
++        choose(&copy_of, &used, &slots, Party::Station(1)),
++        Some((1, false))
++    );
++    assert_eq!(
++        choose_copy(&copy_of, |c| used[c], &slots, 3, Party::Station(1)),
++        None
++    );
++}
++
+ #[test]
+ fn an_address_counts_for_its_station_once_known() {
+     let mut b = book();

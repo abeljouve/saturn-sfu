@@ -1,0 +1,344 @@
+From f732c378f81bd3b6157573fd65c080de3593db0c Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Thu, 24 Dec 2026 23:32:28 +0100
+Subject: [PATCH 100/103] net: ethernet: cortina: tell a flow table what a flow
+ alone carried
+
+A flow table is told that a flow is in use, never how much it carries, so
+that connection tracking misses all that the engine routes.
+
+With the accounting on, the counters of an egress interface that a single
+flow uses are those of the flow. Report them. They are read before a second
+flow comes to share the interface, and when only one is left. A flow that
+shares its interface still reports nothing: what it carried cannot be told
+from the rest.
+
+Connection tracking takes 32 bits of bytes at a time, and no bytes without
+a packet: what is over is kept for the next report.
+---
+ .../net/ethernet/cortina/saturn_ne/l3fe.rs    | 69 ++++++++++++++++---
+ .../net/ethernet/cortina/saturn_ne/port.rs    |  5 +-
+ .../ethernet/cortina/saturn_ne/stations.rs    | 42 +++++++++--
+ .../cortina/saturn_ne/stations_test.rs        | 34 ++++++++-
+ 4 files changed, 130 insertions(+), 20 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+index 5a05c0b7c..8678e90f0 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+@@ -82,7 +82,9 @@
+ //!   table learns that a flow is in use, not how much. It counts those of
+ //!   each egress interface: with the accounting on, flows that could share
+ //!   one get one per station of the local network (`stations.rs`), and are
+-//!   moved together when an interface is needed for something else;
++//!   moved together when an interface is needed for something else. What a
++//!   flow that is alone on its interface carries is then known too, and
++//!   told to its table;
+ //! - the age of an entry shares its word with those of seven others of its
+ //!   bucket, and is written by reading that word and writing it back: an
+ //!   age the engine changes in between is set back by one period at most.
+@@ -245,6 +247,8 @@ struct Flow {
+     side: Option<Side>,
+     /// The station it is counted for, once known.
+     station: Option<usize>,
++    /// What it is known to have carried and its table was not told.
++    carried: Counts,
+ }
+ 
+ /// What an egress interface of the driver does.
+@@ -907,16 +911,23 @@ fn l3_counters(&self, i: usize) -> Result<Raw> {
+         })
+     }
+ 
+-    /// Brings the totals up to date with what went through interface `i`.
+-    /// Counters that cannot be read are read the next time.
+-    fn l3_count(&self, st: &mut State, i: usize) {
++    /// Brings the totals up to date with what went through interface `i`,
++    /// and tells whether they are. Counters that cannot be read are read
++    /// the next time.
++    fn l3_count(&self, st: &mut State, i: usize) -> bool {
+         if let Some(accounts) = &mut st.accounts {
+             if accounts.slots[i].used {
+                 if let Ok(now) = self.l3_counters(i) {
+-                    accounts.advance(i, now);
++                    let delta = accounts.advance(i, now);
++                    let sole = accounts.slots[i].sole;
++                    if let Some(f) = st.flows.iter_mut().find(|f| sole == Some(f.cookie)) {
++                        f.carried.add(delta);
++                    }
++                    return true;
+                 }
+             }
+         }
++        false
+     }
+ 
+     fn l3_count_all(&self, st: &mut State) {
+@@ -949,6 +960,22 @@ fn l3_count_shared(&self, st: &mut State, i: usize) {
+         }
+     }
+ 
++    /// Notes whether a single flow uses interface `i`, once one is gone.
++    fn l3_count_sole(&self, st: &mut State, i: usize) {
++        let mut users = st.flows.iter().filter(|f| f.spec.rewrite.egress_if == Some(i as u32));
++        let (Some(f), None) = (users.next(), users.next()) else {
++            return;
++        };
++        let cookie = f.cookie;
++        // What went through until now is not that flow's alone.
++        if !self.l3_count(st, i) {
++            return;
++        }
++        if let Some(accounts) = &mut st.accounts {
++            accounts.slots[i].sole = (cookie != 0).then_some(cookie);
++        }
++    }
++
+     /// Turns the accounting by station on, from zero, or off. Flows that
+     /// are in the engine stay as they are: they count for nobody, and their
+     /// stations have incomplete totals.
+@@ -1270,6 +1297,14 @@ fn l3_flow_insert(
+             (Some(a), Some(i)) if !a.slots[i as usize].used => {
+                 Some((i as usize, self.l3_counters(i as usize).ok()))
+             }
++            // The flow that was alone there no longer is.
++            (Some(a), Some(i)) if a.slots[i as usize].sole.is_some() => {
++                self.l3_count(st, i as usize);
++                if let Some(accounts) = &mut st.accounts {
++                    accounts.slots[i as usize].sole = None;
++                }
++                None
++            }
+             _ => None,
+         };
+         self.l3_entry_write(st.wide, &hash, way, &action, spec.age)?;
+@@ -1284,6 +1319,7 @@ fn l3_flow_insert(
+             let overhead = st.overhead(i);
+             if let Some(accounts) = &mut st.accounts {
+                 accounts.start(i, counts_for, way_of(spec), overhead, now);
++                accounts.slots[i].sole = (cookie != 0).then_some(cookie);
+             }
+         }
+         let flow = Flow {
+@@ -1298,6 +1334,7 @@ fn l3_flow_insert(
+             seen_age: spec.age,
+             side,
+             station: None,
++            carried: Counts::ZERO,
+         };
+         // Room was reserved above.
+         st.flows.push_within_capacity(flow).map_err(|_| ENOMEM)?;
+@@ -1338,6 +1375,9 @@ fn l3_flow_remove(&self, st: &mut State, pos: usize) -> Result {
+             let station = &mut accounts.stations[s];
+             station.flows = station.flows.saturating_sub(1);
+         }
++        if let (Some(_), Some(i)) = (&st.accounts, flow.spec.rewrite.egress_if) {
++            self.l3_count_sole(st, i as usize);
++        }
+         if let Some(n) = tunnel {
+             self.l3_tunnel_release(st, n);
+         }
+@@ -1346,12 +1386,13 @@ fn l3_flow_remove(&self, st: &mut State, pos: usize) -> Result {
+ 
+     /// Tells whether the engine saw frames of the flow added under
+     /// `cookie` since the last call: `Some` with how long ago at most, in
+-    /// milliseconds.
++    /// milliseconds. What it carried is told when the engine counted it
++    /// apart, which it does not for a flow that shares its egress interface.
+     ///
+     /// The age of the entry is at its start within one period of a frame
+     /// that matched it, and above the age last read when a frame matched
+     /// it since then, whatever the period.
+-    pub(crate) fn l3_flow_stats(&self, cookie: u64) -> Result<Option<u32>> {
++    pub(crate) fn l3_flow_stats(&self, cookie: u64) -> Result<flow::Stats> {
+         if cookie == 0 {
+             return Err(ENOENT);
+         }
+@@ -1362,7 +1403,7 @@ pub(crate) fn l3_flow_stats(&self, cookie: u64) -> Result<Option<u32>> {
+             (f.hash.bucket, f.way, f.spec.age, f.seen_age)
+         };
+         if start == HL_AGE_STATIC {
+-            return Ok(None);
++            return Ok(flow::Stats::default());
+         }
+         self.l3_alive()?;
+         let mut ages = [0u32; 2];
+@@ -1372,7 +1413,17 @@ pub(crate) fn l3_flow_stats(&self, cookie: u64) -> Result<Option<u32>> {
+         if st.accounts.is_some() && st.counted.is_none_or(|t| t.elapsed() > COUNT_PERIOD) {
+             self.l3_count_all(&mut st);
+         }
+-        Ok((now != 0 && (now >= start || now > seen)).then_some(0))
++        if let Some(i) = st.flows[pos].spec.rewrite.egress_if.map(|i| i as usize) {
++            if st.accounts.as_ref().is_some_and(|a| a.slots[i].sole == Some(cookie)) {
++                self.l3_count(&mut st, i);
++            }
++        }
++        let Counts { bytes, packets } = st.flows[pos].carried.take_report();
++        Ok(flow::Stats {
++            packets,
++            bytes,
++            idle_ms: (now != 0 && (now >= start || now > seen)).then_some(0),
++        })
+     }
+ 
+     /// Removes the flow added under `cookie`, which is not 0.
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/port.rs b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+index 9b14fb806..4a8a090c2 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/port.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/port.rs
+@@ -1057,10 +1057,7 @@ fn flow_destroy(_dev: &Device, data: &Self::Data, cookie: u64) -> Result {
+     }
+ 
+     fn flow_stats(_dev: &Device, data: &Self::Data, cookie: u64) -> Result<flow::Stats> {
+-        Ok(flow::Stats {
+-            idle_ms: data.ne.l3_flow_stats(cookie)?,
+-            ..Default::default()
+-        })
++        data.ne.l3_flow_stats(cookie)
+     }
+ 
+     fn flow_unbind(_dev: &Device, data: &Self::Data, table: flow::Table) {
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/stations.rs b/drivers/net/ethernet/cortina/saturn_ne/stations.rs
+index 0a5b0a647..cabed964f 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/stations.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/stations.rs
+@@ -69,6 +69,30 @@ pub(crate) fn add(&mut self, other: Counts) {
+         self.bytes = self.bytes.wrapping_add(other.bytes);
+         self.packets = self.packets.wrapping_add(other.packets);
+     }
++
++    /// Takes out what one report to a flow table may hold: the connection
++    /// it is added to takes 32 bits of bytes and of packets at a time, and
++    /// no bytes without a packet. The rest stays for the next report.
++    pub(crate) fn take_report(&mut self) -> Counts {
++        const MAX: u64 = u32::MAX as u64;
++        if self.packets == 0 {
++            return Counts::ZERO;
++        }
++        if self.bytes <= MAX && self.packets <= MAX {
++            return core::mem::replace(self, Counts::ZERO);
++        }
++        // Bytes left over keep a packet for each report they take, or one
++        // more. A division of 64 bits is not to be had in the kernel.
++        let bytes = self.bytes.min(MAX);
++        let left = self.bytes - bytes;
++        let packets = match left {
++            0 => self.packets.min(MAX),
++            _ => self.packets.saturating_sub((left >> 32) + 2).clamp(1, MAX),
++        };
++        self.bytes = left;
++        self.packets = (self.packets - packets).max(u64::from(left != 0));
++        Counts { bytes, packets }
++    }
+ }
+ 
+ /// The counters of an egress interface as the engine holds them: bytes of
+@@ -141,6 +165,9 @@ pub(crate) struct Slot {
+     last: Option<Raw>,
+     /// Counted for an address whose station is not known.
+     held: Counts,
++    /// The only flow that uses the interface, by its name: what the
++    /// interface counts is then what the flow carries.
++    pub(crate) sole: Option<u64>,
+ }
+ 
+ impl Slot {
+@@ -151,6 +178,7 @@ impl Slot {
+         overhead: 0,
+         last: None,
+         held: Counts::ZERO,
++        sole: None,
+     };
+ }
+ 
+@@ -350,19 +378,19 @@ pub(crate) fn start(
+     }
+ 
+     /// Counts what went through interface `i` since the last reading of
+-    /// its counters, which say `now`.
+-    pub(crate) fn advance(&mut self, i: usize, now: Raw) {
++    /// its counters, which say `now`, and tells it.
++    pub(crate) fn advance(&mut self, i: usize, now: Raw) -> Counts {
+         let slot = &mut self.slots[i];
+         if !slot.used {
+-            return;
++            return Counts::ZERO;
+         }
+         let Some(last) = slot.last.replace(now) else {
+-            return;
++            return Counts::ZERO;
+         };
+         // 64 bits of bytes do not wrap: counters that went back were
+         // cleared, and what they had counted cannot be told.
+         let Some(bytes) = now.bytes.checked_sub(last.bytes) else {
+-            return;
++            return Counts::ZERO;
+         };
+         let packets = u64::from(now.frames[0].wrapping_sub(last.frames[0]))
+             + u64::from(now.frames[1].wrapping_sub(last.frames[1]));
+@@ -376,13 +404,15 @@ pub(crate) fn advance(&mut self, i: usize, now: Raw) {
+             Party::Station(s) => self.stations[s].total[way].add(delta),
+             Party::Address(_) => slot.held.add(delta),
+         }
++        delta
+     }
+ 
+     /// Interface `i`, whose counters were just read, counts for nobody from
+-    /// now on.
++    /// now on, and for no flow alone.
+     pub(crate) fn share(&mut self, i: usize) {
+         let slot = &mut self.slots[i];
+         slot.party = Party::Nobody;
++        slot.sole = None;
+         let held = core::mem::replace(&mut slot.held, Counts::ZERO);
+         self.unattributed[slot.way as usize].add(held);
+     }
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/stations_test.rs b/drivers/net/ethernet/cortina/saturn_ne/stations_test.rs
+index b368f13d7..e5382b8c9 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/stations_test.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/stations_test.rs
+@@ -283,7 +283,7 @@ fn cleared_or_unread_counters_count_nothing() {
+     b.start(3, Party::Station(s), Way::Up, 14, None);
+     b.advance(3, raw(1 << 40, 77));
+     assert_eq!(b.everything(), Counts::ZERO);
+-    b.advance(3, raw((1 << 40) + 114, 78));
++    assert_eq!(b.advance(3, raw((1 << 40) + 114, 78)), counts(100, 1));
+     b.advance(3, raw(10, 1));
+     assert_eq!(b.everything(), counts(100, 1));
+     b.advance(3, raw(124, 2));
+@@ -410,3 +410,35 @@ fn the_station_unused_for_longest_makes_room() {
+     assert_eq!(b.unattributed[0], counts(10, 1));
+     assert_eq!(b.everything().bytes, 10 * STATIONS as u64);
+ }
++
++#[test]
++fn a_report_fits_in_32_bits_and_loses_nothing() {
++    for (bytes, packets) in [
++        (0, 0),
++        (1500, 1),
++        (u32::MAX as u64, 3_000_000),
++        (u32::MAX as u64 + 1, 3_000_000),
++        (40 << 30, 30_000_000),
++        (40 << 30, 1),
++        (5 << 32, 6 << 32),
++        (10, 6 << 32),
++        (u64::MAX, u64::MAX),
++    ] {
++        let mut left = Counts { bytes, packets };
++        let mut told = Counts::ZERO;
++        for _ in 0..64 {
++            let r = left.take_report();
++            assert!(r.bytes <= u32::MAX as u64 && r.packets <= u32::MAX as u64);
++            // Bytes are never told without a packet, nor left without one.
++            assert!(r.bytes == 0 || r.packets != 0);
++            assert!(left.bytes == 0 || left.packets != 0);
++            told.add(r);
++        }
++        if bytes < 64 << 31 && packets < 64 << 31 {
++            assert_eq!(left, Counts::ZERO);
++            assert_eq!(told.bytes, bytes);
++            // Fewer packets than reports is the one case that adds some.
++            assert!(told.packets == packets || packets == 1);
++        }
++    }
++}

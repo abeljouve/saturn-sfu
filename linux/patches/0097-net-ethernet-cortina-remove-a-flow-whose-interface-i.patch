@@ -1,0 +1,35 @@
+From ebab316a77fb3741c59980135d315c29323a27e0 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Thu, 24 Dec 2026 23:42:56 +0100
+Subject: [PATCH 097/103] net: ethernet: cortina: remove a flow whose interface
+ is not cleared
+
+When the last flow of an egress interface goes, the interface is cleared.
+Should that write time out, the removal stops half way: the flow stays in
+the list while its interface counts no user, and the next flow that needs
+one takes it and changes what it does. Removing the flow again then takes
+the count of users below zero.
+
+An interface that no entry names does no harm, and is written before the
+next entry names it. Report the error and remove the flow.
+---
+ drivers/net/ethernet/cortina/saturn_ne/l3fe.rs | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+index 5debf4d4e..1669e52b7 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+@@ -996,7 +996,11 @@ fn l3_flow_remove(&self, st: &mut State, pos: usize) -> Result {
+         if let Some(i) = interface {
+             st.if_refs[i] -= 1;
+             if st.if_refs[i] == 0 {
+-                self.tbl_write(L3FE_EGRESS_IF, i as u32, &[0; EGRESS_IF_WORDS])?;
++                // No entry names it, and it is written before one does: the
++                // flow is gone whether it is cleared or not.
++                if let Err(e) = self.tbl_write(L3FE_EGRESS_IF, i as u32, &[0; EGRESS_IF_WORDS]) {
++                    pr_warn!("egress interface {} not cleared ({:?})\n", i, e);
++                }
+             }
+         }
+         st.flows.remove(pos).map_err(|_| EINVAL)?;

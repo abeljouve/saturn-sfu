@@ -1,0 +1,1586 @@
+From b9c1911dede97befd2e6bcd4d3014e8cb2cce9de Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Thu, 24 Dec 2026 23:30:48 +0100
+Subject: [PATCH 098/103] net: ethernet: cortina: count routed frames by
+ station
+
+The layer-3 engine counts nothing per entry of its exact match table, but
+it counts the frames and the bytes that leave through each of its egress
+interfaces. Two interfaces that say the same thing give the same frame, so
+that which one an entry names can tell who its frames are counted for.
+
+Give each station of the local network an egress interface of its own, by
+way, instead of one shared by every flow that leaves by the same port with
+the same tag. The station is the destination address of the frames of a
+flow towards the local network. A rule that goes the other way does not
+name it: the address the flow comes from does, which is known from the
+flows sent to it.
+
+The driver keeps the totals, on 64 bits, as bytes of the IP packets. It
+reads the counters before an interface changes hands, and at least once a
+minute, before the 32 bits that count frames can wrap.
+
+Interfaces are few. The accounting leaves eight of them alone, shares one
+when it has no other, and marks the total of a station that had to share as
+incomplete. When a flow needs an interface that does something else and
+none is free, two that do the same become one: no flow is refused that is
+accepted without the accounting.
+
+IPv4 flows that enter a tunnel all use the interface of the tunnel, and are
+counted for no station.
+
+The accounting is off by default, and the engine is then written as it was:
+several interfaces that say the same thing are not known to have been tried
+on hardware. The parameter flow_accounting turns it on at start, and the
+command "accounting" of the l3fe file of debugfs at any time. The
+l3fe_counters file shows the totals.
+---
+ .../net/ethernet/cortina/saturn_ne/l3fe.rs    | 419 ++++++++++++++++-
+ .../ethernet/cortina/saturn_ne/l3fe_ctl.rs    |  12 +
+ .../net/ethernet/cortina/saturn_ne/regs.rs    |   7 +
+ .../ethernet/cortina/saturn_ne/saturn_ne.rs   |  16 +-
+ .../ethernet/cortina/saturn_ne/stations.rs    | 420 ++++++++++++++++++
+ .../cortina/saturn_ne/stations_test.rs        | 412 +++++++++++++++++
+ 6 files changed, 1266 insertions(+), 20 deletions(-)
+ create mode 100644 drivers/net/ethernet/cortina/saturn_ne/stations.rs
+ create mode 100644 drivers/net/ethernet/cortina/saturn_ne/stations_test.rs
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+index 1669e52b7..69adebd39 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+@@ -79,7 +79,10 @@
+ //! - a bucket of the table has 16 ways and its overflow is not used: a
+ //!   seventeenth flow of a bucket stays with the CPU;
+ //! - the engine counts neither the frames nor the bytes of an entry: a flow
+-//!   table learns that a flow is in use, not how much;
++//!   table learns that a flow is in use, not how much. It counts those of
++//!   each egress interface: with the accounting on, flows that could share
++//!   one get one per station of the local network (`stations.rs`), and are
++//!   moved together when an interface is needed for something else;
+ //! - the age of an entry shares its word with those of seven others of its
+ //!   bucket, and is written by reading that word and writing it back: an
+ //!   age the engine changes in between is set back by one period at most.
+@@ -88,11 +91,16 @@
+ 
+ use kernel::net::flow;
+ use kernel::prelude::*;
++use kernel::time::{Delta, Instant, Monotonic};
+ 
+ use crate::engine::Engine;
+ use crate::l3fe_core::*;
+ use crate::port::DEFAULT_MTU;
+ use crate::regs::*;
++use crate::stations::{
++    choose, Book, Choice, Counts, Party, Raw, Slot, Station, Way, ETH_BYTES, SLOTS, STATIONS,
++    TAG_BYTES, TUNNEL_BYTES,
++};
+ 
+ /// Profile of the exact match table every frame is looked up with.
+ const HASH_PROFILE: usize = 0;
+@@ -106,6 +114,13 @@
+ /// First egress interface handed out. Interface 0 is never used, so that
+ /// no entry names it by accident.
+ const IF_FIRST: usize = 1;
++/// The accounting reads every counter at least this often while a flow
++/// table asks about its flows: frames are counted on 32 bits, which take
++/// more than four minutes to wrap at the rate of the port.
++const COUNT_PERIOD: Delta = Delta::from_secs(60);
++
++// Every interface the driver uses, tunnels among them, has its counters.
++const _: () = assert!((EGRESS_IFS + TUNNELS) as usize <= SLOTS);
+ 
+ /// The port profiles of the first stage: WAN side, LAN side, and the two
+ /// the destination map names for frames the engine gets back.
+@@ -165,6 +180,50 @@ pub(crate) struct Owner {
+     pub(crate) port: u32,
+ }
+ 
++/// The end of a flow that is in the local network.
++#[derive(Clone, Copy)]
++struct Side {
++    way: Way,
++    /// Its address there.
++    address: [u8; 16],
++    /// Its station, which only a flow towards it tells.
++    mac: Option<[u8; 6]>,
++}
++
++impl Side {
++    /// None for a flow whose frames the CPU gets.
++    fn of(spec: &FlowSpec) -> Option<Self> {
++        let r = &spec.rewrite;
++        if matches!(r.exit, Exit::Cpu(_)) {
++            return None;
++        }
++        let way = way_of(spec);
++        if way == Way::Up {
++            return Some(Self { way, address: spec.tuple.src, mac: None });
++        }
++        let mut address = spec.tuple.dst;
++        if let Some(hi) = &r.da_hi {
++            address[..12].copy_from_slice(hi);
++        }
++        if let Some(low) = &r.dnat_ip {
++            address[12..].copy_from_slice(low);
++        }
++        Some(Self { way, address, mac: r.mac_da })
++    }
++}
++
++/// The way of the frames of a flow: those that enter a tunnel or go to the
++/// PON leave the local network, whatever leaves by the front port is taken
++/// to go to it. The router of a network of the operator behind the front
++/// port is therefore a station like any other.
++fn way_of(spec: &FlowSpec) -> Way {
++    match (spec.out, spec.rewrite.exit) {
++        (Out::Tunnel(_), _) => Way::Up,
++        (_, Exit::Port(port)) if is_pon(port) => Way::Up,
++        _ => Way::Down,
++    }
++}
++
+ struct Flow {
+     /// Name given by whoever added the flow; 0 for none.
+     cookie: u64,
+@@ -182,6 +241,10 @@ struct Flow {
+     tunnel: Option<u32>,
+     /// Age last read for the statistics.
+     seen_age: u32,
++    /// Its end in the local network, for a flow of a flow table.
++    side: Option<Side>,
++    /// The station it is counted for, once known.
++    station: Option<usize>,
+ }
+ 
+ /// What an egress interface of the driver does.
+@@ -195,6 +258,11 @@ impl Interface {
+     fn words(&self) -> [u32; EGRESS_IF_WORDS] {
+         egress_if(self.vid.map(u32::from), self.ldpid)
+     }
++
++    /// Bytes the engine counts in front of the IP packet.
++    fn overhead(&self) -> u32 {
++        ETH_BYTES + if self.vid.is_some() { TAG_BYTES } else { 0 }
++    }
+ }
+ 
+ /// An IPv4-in-IPv6 tunnel.
+@@ -218,8 +286,16 @@ fn same_ends(&self, other: &Tunnel) -> bool {
+             && self.vid == other.vid
+             && self.port == other.port
+     }
++
++    /// Bytes the engine counts in front of the inner packet.
++    fn overhead(&self) -> u32 {
++        ETH_BYTES + TUNNEL_BYTES + if self.vid.is_some() { TAG_BYTES } else { 0 }
++    }
+ }
+ 
++/// The accounting by station, with what it needs of memory.
++pub(crate) type Accounts = Book<KVVec<Station>, KVec<Slot>>;
++
+ /// What the driver knows of the engine.
+ pub(crate) struct State {
+     /// The engine answered and is programmed.
+@@ -247,6 +323,10 @@ pub(crate) struct State {
+     port_mtus: [u16; PORT_COUNT as usize],
+     /// What the packet editor checks against when set by hand.
+     mtu_pinned: Option<u32>,
++    /// The accounting by station, while it is on.
++    accounts: Option<Accounts>,
++    /// When every counter was last read for it.
++    counted: Option<Instant<Monotonic>>,
+ }
+ 
+ impl State {
+@@ -266,6 +346,8 @@ pub(crate) const fn new() -> Self {
+             tunnel_brought: [false; TUNNELS as usize],
+             port_mtus: [0; PORT_COUNT as usize],
+             mtu_pinned: None,
++            accounts: None,
++            counted: None,
+         }
+     }
+ 
+@@ -294,18 +376,78 @@ fn action_has_destination(&self) -> bool {
+         self.groups & GROUP_DESTINATION != 0
+     }
+ 
+-    /// The egress interface that does `what`: the one in use, else a free
+-    /// one, which then has to be written.
+-    fn interface(&self, what: &Interface) -> Result<(usize, bool)> {
+-        let ifs = IF_FIRST..EGRESS_IFS as usize;
+-        if let Some(i) = ifs
+-            .clone()
+-            .find(|&i| self.if_refs[i] != 0 && self.interfaces[i] == *what)
+-        {
+-            return Ok((i, false));
++    /// The egress interface for a flow that needs one that does `what`,
++    /// counted for `party`, and what has to be done to have it.
++    fn interface(&self, what: &Interface, party: Party) -> Result<(usize, Choice)> {
++        let slots = self.accounts.as_ref().map(|a| &a.slots[..EGRESS_IFS as usize]);
++        let choice = choose(IF_FIRST, &self.interfaces, &self.if_refs, slots, what, party);
++        match choice {
++            Choice::Join(i) | Choice::Share(i) | Choice::Take(i, _) | Choice::Merge(i, _) => {
++                Ok((i, choice))
++            }
++            Choice::Full => Err(ENOSPC),
++        }
++    }
++
++    /// Who the frames of a flow with this end are counted for, and the
++    /// station when it is known: the one the flow is sent to, or the one
++    /// that was sent flows at the address this one comes from.
++    fn party(&mut self, side: Option<&Side>) -> (Party, Option<usize>) {
++        let (Some(accounts), Some(side)) = (&mut self.accounts, side) else {
++            return (Party::Nobody, None);
++        };
++        let station = match &side.mac {
++            Some(mac) => accounts.station(mac),
++            None => accounts.station_at(&side.address),
++        };
++        let party = match station {
++            Some(s) => Party::Station(s),
++            None if side.way == Way::Up => Party::Address(side.address),
++            None => Party::Nobody,
++        };
++        (party, station)
++    }
++
++    /// Notes that flow `pos` is one of station `s`.
++    fn attribute(&mut self, pos: usize, s: usize) {
++        let Some(accounts) = &mut self.accounts else {
++            return;
++        };
++        let f = &mut self.flows[pos];
++        f.station = Some(s);
++        accounts.stations[s].flows += 1;
++        match f.spec.rewrite.egress_if {
++            Some(i) => accounts.check(s, i as usize),
++            None => accounts.stations[s].partial[way_of(&f.spec) as usize] = true,
++        }
++    }
++
++    /// Flow `pos`, when it is sent to a station, tells the station of an
++    /// address: the flows from that address are flows of that station.
++    fn learn(&mut self, pos: usize) {
++        let f = &self.flows[pos];
++        let (Some(s), Some(Side { address, mac: Some(_), .. })) = (f.station, f.side) else {
++            return;
++        };
++        if let Some(accounts) = &mut self.accounts {
++            accounts.learn(&address, s);
++        }
++        for pos in 0..self.flows.len() {
++            let f = &self.flows[pos];
++            if f.station.is_none()
++                && f.side.is_some_and(|s| s.way == Way::Up && s.address == address)
++            {
++                self.attribute(pos, s);
++            }
++        }
++    }
++
++    /// Bytes the engine counts in front of the IP packets of interface `i`.
++    fn overhead(&self, i: usize) -> u32 {
++        match i.checked_sub(EGRESS_IFS as usize) {
++            None => self.interfaces[i].overhead(),
++            Some(n) => self.tunnels[n].map_or(0, |t| t.overhead()),
+         }
+-        let i = ifs.into_iter().find(|&i| self.if_refs[i] == 0).ok_or(ENOSPC)?;
+-        Ok((i, true))
+     }
+ 
+     fn tunnel_in_use(&self, n: u32) -> bool {
+@@ -713,6 +855,7 @@ fn l3_tunnel_write(&self, st: &mut State, n: u32, tunnel: Option<Tunnel>) -> Res
+             return Err(EOPNOTSUPP);
+         }
+         self.l3_alive()?;
++        self.l3_count_end(st, (EGRESS_IFS + n) as usize);
+         // The rule that takes the frames of the tunnel out of it is among
+         // those of the profile that the frames of the port of the tunnel
+         // get: two entries each, which the sixteen tunnels fill. A rule
+@@ -750,6 +893,152 @@ fn l3_tunnel_write(&self, st: &mut State, n: u32, tunnel: Option<Tunnel>) -> Res
+         Ok(())
+     }
+ 
++    // ---- Accounting ----
++
++    /// What the engine counted on egress interface `i`: bytes of the
++    /// frames, frames to one station, frames to several. Reading clears
++    /// nothing.
++    fn l3_counters(&self, i: usize) -> Result<Raw> {
++        let mut w = [0u32; L3FE_PE_TX_IFID_CNT_WORDS];
++        self.tbl_read(L3FE_PE_TX_IFID_CNT, i as u32, &mut w)?;
++        Ok(Raw {
++            bytes: u64::from(w[1]) << 32 | u64::from(w[0]),
++            frames: [w[2], w[3]],
++        })
++    }
++
++    /// Brings the totals up to date with what went through interface `i`.
++    /// Counters that cannot be read are read the next time.
++    fn l3_count(&self, st: &mut State, i: usize) {
++        if let Some(accounts) = &mut st.accounts {
++            if accounts.slots[i].used {
++                if let Ok(now) = self.l3_counters(i) {
++                    accounts.advance(i, now);
++                }
++            }
++        }
++    }
++
++    fn l3_count_all(&self, st: &mut State) {
++        if st.accounts.is_some() && st.ready && self.l3_alive().is_ok() {
++            for i in 0..SLOTS {
++                self.l3_count(st, i);
++            }
++            st.counted = Some(Instant::now());
++        }
++    }
++
++    /// Interface `i` lost its last flow, or the tunnel it goes with.
++    fn l3_count_end(&self, st: &mut State, i: usize) {
++        self.l3_count(st, i);
++        if let Some(accounts) = &mut st.accounts {
++            accounts.release(i);
++        }
++    }
++
++    /// Interface `i` counts for nobody from now on.
++    fn l3_count_shared(&self, st: &mut State, i: usize) {
++        self.l3_count(st, i);
++        if let Some(accounts) = &mut st.accounts {
++            accounts.share(i);
++            for f in st.flows.iter().filter(|f| f.spec.rewrite.egress_if == Some(i as u32)) {
++                if let Some(s) = f.station {
++                    accounts.check(s, i);
++                }
++            }
++        }
++    }
++
++    /// Turns the accounting by station on, from zero, or off. Flows that
++    /// are in the engine stay as they are: they count for nobody, and their
++    /// stations have incomplete totals.
++    pub(crate) fn l3_set_accounting(&self, on: bool) -> Result {
++        let mut st = self.l3.lock();
++        let st = &mut *st;
++        if on == st.accounts.is_some() {
++            return Ok(());
++        }
++        st.counted = None;
++        for f in st.flows.iter_mut() {
++            f.station = None;
++        }
++        if !on {
++            st.accounts = None;
++            return Ok(());
++        }
++        let mut accounts = Book::new(
++            KVVec::from_elem(Station::NONE, STATIONS, GFP_KERNEL)?,
++            KVec::from_elem(Slot::FREE, SLOTS, GFP_KERNEL)?,
++        );
++        let readable = st.ready && self.l3_alive().is_ok();
++        for f in st.flows.iter() {
++            let Some(i) = f.spec.rewrite.egress_if.map(|i| i as usize) else {
++                continue;
++            };
++            if !accounts.slots[i].used {
++                let now = if readable { self.l3_counters(i).ok() } else { None };
++                accounts.start(i, Party::Nobody, way_of(&f.spec), st.overhead(i), now);
++            }
++        }
++        st.accounts = Some(accounts);
++        for pos in 0..st.flows.len() {
++            if st.flows[pos].station.is_some() {
++                continue;
++            }
++            let side = st.flows[pos].side;
++            if let Some(s) = st.party(side.as_ref()).1 {
++                st.attribute(pos, s);
++                st.learn(pos);
++            }
++        }
++        Ok(())
++    }
++
++    /// Makes flow `pos` use egress interface `to`, which gives its frames
++    /// what the one it has gives them. Its entry is not valid while it is
++    /// rewritten: the frames that come then go through the CPU.
++    fn l3_flow_move(&self, st: &mut State, pos: usize, to: u32) -> Result {
++        let (hash, way, mut spec) = {
++            let f = &st.flows[pos];
++            (f.hash, f.way, f.spec)
++        };
++        spec.rewrite.egress_if = Some(to);
++        let action =
++            route_action(st.groups, spec.mask, &rewrite(&spec.rewrite.fit(st.groups))?)
++                .map_err(|_| EOPNOTSUPP)?;
++        let mut ages = [0u32; 2];
++        self.hl_read(HL_MEM_AGE, hash.bucket, &mut ages)?;
++        let now = age(&ages, way);
++        // An entry the engine let die is written when it is revived.
++        if now != 0 {
++            set_age(&mut ages, way, 0);
++            self.hl_write(HL_MEM_AGE, hash.bucket, &ages)?;
++            self.l3_entry_write(st.wide, &hash, way, &action, now)?;
++        }
++        st.flows[pos].spec = spec;
++        Ok(())
++    }
++
++    /// Moves the flows of interface `from` to interface `into`, which does
++    /// the same, and frees the first.
++    fn l3_interface_merge(&self, st: &mut State, from: usize, into: usize) -> Result {
++        self.l3_count_shared(st, into);
++        for pos in 0..st.flows.len() {
++            if st.flows[pos].interface != Some(from) {
++                continue;
++            }
++            self.l3_flow_move(st, pos, into as u32)?;
++            st.flows[pos].interface = Some(into);
++            st.if_refs[from] -= 1;
++            st.if_refs[into] += 1;
++            if let (Some(accounts), Some(s)) = (&mut st.accounts, st.flows[pos].station) {
++                accounts.check(s, into);
++            }
++        }
++        self.l3_count_end(st, from);
++        Ok(())
++    }
++
+     // ---- Flows ----
+ 
+     /// Adds a flow under the name `cookie`.
+@@ -913,6 +1202,8 @@ fn l3_flow_insert(
+             Exit::Port(port) if !st.action_has_destination() => Some(dest(port)?),
+             _ => None,
+         };
++        let side = owner.and_then(|_| Side::of(spec));
++        let (party, station) = st.party(side.as_ref());
+         let mut rewrite = spec.rewrite;
+         let mut interface = None;
+         rewrite.egress_if = match spec.out {
+@@ -934,8 +1225,8 @@ fn l3_flow_insert(
+                 if what.vid.is_none() && what.ldpid.is_none() {
+                     None
+                 } else {
+-                    let (i, new) = st.interface(&what)?;
+-                    interface = Some((i, what, new));
++                    let (i, choice) = st.interface(&what, party)?;
++                    interface = Some((i, what, choice));
+                     Some(i as u32)
+                 }
+             }
+@@ -954,9 +1245,26 @@ fn l3_flow_insert(
+             .find(|&w| st.ways[bucket as usize] >> w & 1 == 0 && age(&ages, w) == 0)
+             .ok_or(ENOSPC)?;
+ 
+-        if let Some((i, what, true)) = &interface {
+-            self.tbl_write(L3FE_EGRESS_IF, *i as u32, &what.words())?;
++        // Who the interface counts for when this flow is its first.
++        let mut counts_for = Party::Nobody;
++        if let Some((i, what, choice)) = &interface {
++            match *choice {
++                Choice::Take(_, party) => counts_for = party,
++                Choice::Merge(from, into) => self.l3_interface_merge(st, from, into)?,
++                Choice::Share(i) => self.l3_count_shared(st, i),
++                Choice::Join(_) | Choice::Full => {}
++            }
++            if matches!(choice, Choice::Take(..) | Choice::Merge(..)) {
++                self.tbl_write(L3FE_EGRESS_IF, *i as u32, &what.words())?;
++            }
+         }
++        // Its counters go on from where the flows before left them.
++        let first = match (&st.accounts, rewrite.egress_if) {
++            (Some(a), Some(i)) if !a.slots[i as usize].used => {
++                Some((i as usize, self.l3_counters(i as usize).ok()))
++            }
++            _ => None,
++        };
+         self.l3_entry_write(st.wide, &hash, way, &action, spec.age)?;
+ 
+         st.ways[bucket as usize] |= 1 << way;
+@@ -965,6 +1273,12 @@ fn l3_flow_insert(
+             st.if_refs[i] += 1;
+             i
+         });
++        if let Some((i, now)) = first {
++            let overhead = st.overhead(i);
++            if let Some(accounts) = &mut st.accounts {
++                accounts.start(i, counts_for, way_of(spec), overhead, now);
++            }
++        }
+         let flow = Flow {
+             cookie,
+             owner,
+@@ -975,9 +1289,17 @@ fn l3_flow_insert(
+             interface,
+             tunnel,
+             seen_age: spec.age,
++            side,
++            station: None,
+         };
+         // Room was reserved above.
+-        st.flows.push_within_capacity(flow).map_err(|_| ENOMEM)
++        st.flows.push_within_capacity(flow).map_err(|_| ENOMEM)?;
++        if let Some(s) = station {
++            let pos = st.flows.len() - 1;
++            st.attribute(pos, s);
++            st.learn(pos);
++        }
++        Ok(())
+     }
+ 
+     /// Removes flow `pos` of the list: its age goes to zero. A tunnel that
+@@ -996,6 +1318,7 @@ fn l3_flow_remove(&self, st: &mut State, pos: usize) -> Result {
+         if let Some(i) = interface {
+             st.if_refs[i] -= 1;
+             if st.if_refs[i] == 0 {
++                self.l3_count_end(st, i);
+                 // No entry names it, and it is written before one does: the
+                 // flow is gone whether it is cleared or not.
+                 if let Err(e) = self.tbl_write(L3FE_EGRESS_IF, i as u32, &[0; EGRESS_IF_WORDS]) {
+@@ -1003,7 +1326,11 @@ fn l3_flow_remove(&self, st: &mut State, pos: usize) -> Result {
+                 }
+             }
+         }
+-        st.flows.remove(pos).map_err(|_| EINVAL)?;
++        let flow = st.flows.remove(pos).map_err(|_| EINVAL)?;
++        if let (Some(accounts), Some(s)) = (&mut st.accounts, flow.station) {
++            let station = &mut accounts.stations[s];
++            station.flows = station.flows.saturating_sub(1);
++        }
+         if let Some(n) = tunnel {
+             self.l3_tunnel_release(st, n);
+         }
+@@ -1035,6 +1362,9 @@ pub(crate) fn l3_flow_stats(&self, cookie: u64) -> Result<Option<u32>> {
+         self.hl_read(HL_MEM_AGE, bucket, &mut ages)?;
+         let now = age(&ages, way);
+         st.flows[pos].seen_age = now;
++        if st.accounts.is_some() && st.counted.is_none_or(|t| t.elapsed() > COUNT_PERIOD) {
++            self.l3_count_all(&mut st);
++        }
+         Ok((now != 0 && (now >= start || now > seen)).then_some(0))
+     }
+ 
+@@ -1235,7 +1565,7 @@ pub(crate) fn l3_show(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+ 
+     /// Writes the counters that tell where routed frames are lost.
+     pub(crate) fn l3_show_counters(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+-        let st = self.l3.lock();
++        let mut st = self.l3.lock();
+         writeln!(f, "queue manager: {} frames in, {} out, {} dropped for lack of a buffer, {} dropped by the engines",
+             self.counter(QM_RX_PKT_CNT),
+             self.counter(QM_TX_PKT_CNT),
+@@ -1263,10 +1593,61 @@ pub(crate) fn l3_show_counters(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
+                 writeln!(f, "layer-3 drop cause {}: {} frames", cause, n)?;
+             }
+         }
++        self.l3_count_all(&mut st);
++        self.l3_show_accounts(&st, f)
++    }
++
++    /// Writes the totals by station, then who each interface counts for
++    /// and its counters as the engine holds them.
++    fn l3_show_accounts(&self, st: &State, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        const WAYS: [&str; 2] = ["to", "from"];
++        let Some(accounts) = &st.accounts else {
++            return writeln!(f, "accounting by station off");
++        };
++        let totals = |f: &mut fmt::Formatter<'_>, total: &[Counts; 2]| {
++            for (way, n) in WAYS.iter().zip(total) {
++                write!(f, " {} {} bytes {} packets", way, n.bytes, n.packets)?;
++            }
++            Ok(())
++        };
++        writeln!(f, "accounting by station: bytes of the IP packets routed by the engine")?;
++        for s in accounts.stations.iter().filter(|s| s.known) {
++            write!(f, "station {} flows {}", Mac(&s.mac), s.flows)?;
++            totals(f, &s.total)?;
++            for (way, _) in WAYS.iter().zip(s.partial).filter(|(_, partial)| *partial) {
++                write!(f, " incomplete-{}", way)?;
++            }
++            writeln!(f)?;
++        }
++        write!(f, "no station")?;
++        totals(f, &accounts.unattributed)?;
++        writeln!(f)?;
++        for (i, slot) in accounts.slots.iter().enumerate().filter(|(_, s)| s.used) {
++            write!(f, "interface {} counts {} ", i, WAYS[slot.way as usize])?;
++            match slot.party {
++                Party::Nobody => write!(f, "anyone")?,
++                Party::Station(s) => write!(f, "station {}", Mac(&accounts.stations[s].mac))?,
++                Party::Address(a) => write!(f, "address {}", Addr(&a, a[..12] != [0; 12]))?,
++            }
++            match slot.raw() {
++                Some(raw) => writeln!(f, ": {} bytes {}+{} frames", raw.bytes, raw.frames[0], raw.frames[1])?,
++                None => writeln!(f, ": not read")?,
++            }
++        }
+         Ok(())
+     }
+ }
+ 
++/// The address of a station, for display.
++struct Mac<'a>(&'a [u8; 6]);
++
++impl fmt::Display for Mac<'_> {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        let m = self.0;
++        write!(f, "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", m[0], m[1], m[2], m[3], m[4], m[5])
++    }
++}
++
+ /// An address of a [`Tuple`], for display.
+ struct Addr<'a>(&'a [u8; 16], bool);
+ 
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
+index e3c8ae77c..d91dbec50 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe_ctl.rs
+@@ -20,6 +20,7 @@
+ //! flush
+ //! pon-queue <n>
+ //! mtu <bytes>|auto
++//! accounting on|off
+ //! ```
+ //!
+ //! A flow without `src` matches every frame for the destination address; with
+@@ -51,6 +52,12 @@
+ //! period of the table from a duration, of which one step of an age is an
+ //! eighteenth or so.
+ //!
++//! `accounting` turns the accounting by station on, from zero, or off:
++//! `l3fe_counters` shows the totals. It does what the parameter
++//! `flow_accounting` does at start. The flows that are in the engine at that
++//! time count for no station; `flush` first makes a flow table give them
++//! again.
++//!
+ //! None of this is needed for the flows of a flow table, which sends the
+ //! frames of the port through the engine while it holds the port and
+ //! brings the tunnels its flows go through. `path` overrides it either
+@@ -279,6 +286,11 @@ pub(crate) fn command(ne: &Engine, line: &str) -> Result {
+             Some("auto") => ne.l3_set_editor_mtu(None),
+             word => ne.l3_set_editor_mtu(Some(number(word)?)),
+         },
++        "accounting" => match words.next() {
++            Some("on") => ne.l3_set_accounting(true),
++            Some("off") => ne.l3_set_accounting(false),
++            _ => Err(EINVAL),
++        },
+         _ => Err(EINVAL),
+     }
+ }
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/regs.rs b/drivers/net/ethernet/cortina/saturn_ne/regs.rs
+index 0ba75c8a4..373c4391a 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/regs.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/regs.rs
+@@ -195,6 +195,13 @@ pub(crate) const fn l3fe_pe_mtu(mtu: u32) -> u32 {
+ }
+ /// IPv4-in-IPv6 tunnels: ten data words.
+ pub(crate) const L3FE_TUNNEL: usize = 0x3594;
++/// What left through egress interface `i`, for the first 64 of them, with
++/// `i` as the index of the access: bytes of the frames without their FCS,
++/// tag and outer header included (low word, high word), frames to one
++/// station, frames to several, then bytes (two words) and frames dropped.
++/// Reading clears nothing.
++pub(crate) const L3FE_PE_TX_IFID_CNT: usize = 0x35fc;
++pub(crate) const L3FE_PE_TX_IFID_CNT_WORDS: usize = 7;
+ /// Frames dropped, by cause: the access register takes the cause, the
+ /// count is read from the second data word.
+ pub(crate) const L3FE_DROP_PKT: usize = 0x35c0;
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+index d69a24a01..fe1b850df 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/saturn_ne.rs
+@@ -30,7 +30,9 @@
+ //! out of the path of every frame. A flow table that offloads to the port
+ //! puts it in for as long as it holds the port; `l3_path=1` on the command
+ //! line of the kernel, or the `l3fe` file of the driver in debugfs, does so
+-//! for whoever routes by hand.
++//! for whoever routes by hand. With `flow_accounting=1` the driver counts
++//! what the engine routes by station of the local network: see
++//! `stations.rs`.
+ //!
+ //! The register descriptions this driver follows are those of the open
+ //! CA8271A register map; the frame formats on the CPU side (receive
+@@ -59,6 +61,7 @@
+ mod pon;
+ mod port;
+ mod regs;
++mod stations;
+ mod xfi;
+ 
+ use engine::Engine;
+@@ -510,6 +513,13 @@ fn probe(pdev: &platform::Device<device::Core<'_>>) -> Result<SaturnNe> {
+         Err(e) => dev_warn!(dev, "layer-3 engine not available ({:?})\n", e),
+     }
+ 
++    // Routing does not need the accounting either.
++    if module_parameters::flow_accounting.value() {
++        if let Err(e) = engine.l3_set_accounting(true) {
++            dev_warn!(dev, "routed frames are not counted by station ({:?})\n", e);
++        }
++    }
++
+     let mut ports = KVec::new();
+     let mut pon = None;
+     let root = dev.fwnode().ok_or(ENODEV)?;
+@@ -603,6 +613,10 @@ fn probe<'bound>(
+             default: false,
+             description: "Send the frames of the front port through the layer-3 engine",
+         },
++        flow_accounting: bool {
++            default: false,
++            description: "Count the frames the layer-3 engine routes by station of the local network",
++        },
+         max_mtu: u32 {
+             default: 1946,
+             description: "Largest MTU of the ports, from 1500 to 9000; above 1946 a frame takes several buffers of the queue manager, which is not tried on hardware",
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/stations.rs b/drivers/net/ethernet/cortina/saturn_ne/stations.rs
+new file mode 100644
+index 000000000..0a5b0a647
+--- /dev/null
++++ b/drivers/net/ethernet/cortina/saturn_ne/stations.rs
+@@ -0,0 +1,420 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! Accounting of the frames the layer-3 engine routes, by station of the
++//! local network.
++//!
++//! The engine counts nothing per entry of its exact match table. It counts
++//! the frames and the bytes that leave through each of its egress
++//! interfaces, the first 64 of them one by one, which are all those the
++//! driver uses. Two interfaces that say the same thing give the same frame:
++//! which of them an entry names is free, and tells who its frames are
++//! counted for.
++//!
++//! This file decides who an interface counts for and keeps the totals. It
++//! touches no register, so that it can be checked on any machine:
++//! `l3fe.rs` reads the counters and writes the interfaces.
++//!
++//! - A flow towards the local network counts for the station it is sent
++//!   to, the destination address of its frames.
++//! - A flow towards the network of the operator counts for the station it
++//!   comes from, which its rule does not tell. The other direction of a
++//!   connection does: it is sent to the same address, which is remembered
++//!   as one of the station ([`Book::learn`]). Until it is known, an
++//!   interface counts for the address ([`Party::Address`]); what it
++//!   counted is then the station's.
++//! - A station behind another router is that router.
++//!
++//! Interfaces are fewer than stations can be. The accounting takes all but
++//! [`SPARE`] of them, and gives one back with the last flow that uses it. A
++//! flow that gets none shares an interface: its frames are counted, for
++//! nobody ([`Book::unattributed`]), and its station is marked, for good, as
++//! one whose total is incomplete.
++
++#[cfg(test)]
++#[path = "stations_test.rs"]
++mod test;
++
++use core::ops::DerefMut;
++
++/// Egress interfaces the engine counts one by one.
++pub(crate) const SLOTS: usize = 64;
++/// Stations remembered. The one unused for longest makes room for another.
++pub(crate) const STATIONS: usize = 128;
++/// Addresses remembered for each station, the last ones it was sent flows at.
++const ADDRESSES: usize = 4;
++/// Interfaces the accounting never takes: they are for the flows that count
++/// for nobody, whatever these need.
++pub(crate) const SPARE: usize = 8;
++
++/// Bytes of a frame, as the engine counts them, in front of its IP packet:
++/// the Ethernet header, a tag, the outer header of an IPv4-in-IPv6 tunnel.
++pub(crate) const ETH_BYTES: u32 = 14;
++pub(crate) const TAG_BYTES: u32 = 4;
++pub(crate) const TUNNEL_BYTES: u32 = 40;
++
++/// Packets and the bytes of them, from the IP header on.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(crate) struct Counts {
++    pub(crate) bytes: u64,
++    pub(crate) packets: u64,
++}
++
++impl Counts {
++    pub(crate) const ZERO: Self = Self {
++        bytes: 0,
++        packets: 0,
++    };
++
++    pub(crate) fn add(&mut self, other: Counts) {
++        self.bytes = self.bytes.wrapping_add(other.bytes);
++        self.packets = self.packets.wrapping_add(other.packets);
++    }
++}
++
++/// The counters of an egress interface as the engine holds them: bytes of
++/// frames without their FCS, frames to one station and to several.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(crate) struct Raw {
++    pub(crate) bytes: u64,
++    pub(crate) frames: [u32; 2],
++}
++
++/// The way of the frames of an interface.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(crate) enum Way {
++    /// To a station of the local network.
++    Down,
++    /// From one.
++    Up,
++}
++
++/// Who an interface counts for.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(crate) enum Party {
++    /// Anyone: it is shared, as every interface is without accounting.
++    Nobody,
++    /// This station.
++    Station(usize),
++    /// The station that has this address, not known yet.
++    Address([u8; 16]),
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(crate) struct Station {
++    pub(crate) mac: [u8; 6],
++    /// It was given a flow: the place is taken.
++    pub(crate) known: bool,
++    /// Some of its flows were counted for nobody, by way.
++    pub(crate) partial: [bool; 2],
++    /// Flows it has in the engine.
++    pub(crate) flows: u32,
++    /// By way.
++    pub(crate) total: [Counts; 2],
++    /// When it was last given a flow, in flows.
++    last: u64,
++    /// Its addresses, the last one first; zero for none.
++    addresses: [[u8; 16]; ADDRESSES],
++}
++
++impl Station {
++    pub(crate) const NONE: Self = Self {
++        mac: [0; 6],
++        known: false,
++        partial: [false; 2],
++        flows: 0,
++        total: [Counts::ZERO; 2],
++        last: 0,
++        addresses: [[0; 16]; ADDRESSES],
++    };
++}
++
++/// The accounting of one egress interface.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(crate) struct Slot {
++    /// Used by a flow.
++    pub(crate) used: bool,
++    pub(crate) party: Party,
++    pub(crate) way: Way,
++    /// Bytes in front of the IP packet in each frame.
++    overhead: u32,
++    /// The counters when they were last read; none before a first reading.
++    last: Option<Raw>,
++    /// Counted for an address whose station is not known.
++    held: Counts,
++}
++
++impl Slot {
++    pub(crate) const FREE: Self = Self {
++        used: false,
++        party: Party::Nobody,
++        way: Way::Down,
++        overhead: 0,
++        last: None,
++        held: Counts::ZERO,
++    };
++}
++
++impl Slot {
++    /// The counters as they were last read.
++    pub(crate) fn raw(&self) -> Option<Raw> {
++        self.last
++    }
++}
++
++/// What to do for the egress interface of a flow.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(crate) enum Choice {
++    /// Use this one, which is in use and does what the flow needs.
++    Join(usize),
++    /// The same, but it counts for somebody and has to count for nobody.
++    Share(usize),
++    /// Take this free one, to count for `Party`.
++    Take(usize, Party),
++    /// None is free and none does what the flow needs. Two do the same:
++    /// the flows of the first go to the second, which counts for nobody
++    /// from then on, and the first is free.
++    Merge(usize, usize),
++    /// Each does something else.
++    Full,
++}
++
++/// Chooses the egress interface of a flow among those from `first` on.
++/// `whats` tells what each does, `refs` how many flows use it, `slots` who
++/// it counts for. The flow needs one that does `what`, and is to be counted
++/// for `party`.
++///
++/// Whatever the accounting took, a flow is refused only where one that
++/// shares every interface would refuse it: when each does something else.
++pub(crate) fn choose<W: PartialEq>(
++    first: usize,
++    whats: &[W],
++    refs: &[u16],
++    slots: Option<&[Slot]>,
++    what: &W,
++    party: Party,
++) -> Choice {
++    let all = first..whats.len();
++    let party_of = |i: usize| slots.map_or(Party::Nobody, |s| s[i].party);
++    let same = |i: usize| refs[i] != 0 && whats[i] == *what;
++    let free = all.clone().find(|&i| refs[i] == 0);
++    if party != Party::Nobody {
++        if let Some(i) = all.clone().find(|&i| same(i) && party_of(i) == party) {
++            return Choice::Join(i);
++        }
++        let taken = all
++            .clone()
++            .filter(|&i| refs[i] != 0 && party_of(i) != Party::Nobody)
++            .count();
++        if let Some(i) = free.filter(|_| taken + SPARE < all.len()) {
++            return Choice::Take(i, party);
++        }
++    }
++    if let Some(i) = all
++        .clone()
++        .find(|&i| same(i) && party_of(i) == Party::Nobody)
++    {
++        return Choice::Join(i);
++    }
++    if let Some(i) = free {
++        return Choice::Take(i, Party::Nobody);
++    }
++    if let Some(i) = all.clone().find(|&i| same(i)) {
++        return Choice::Share(i);
++    }
++    for i in all.clone() {
++        if let Some(j) = (first..i).find(|&j| whats[j] == whats[i]) {
++            return Choice::Merge(i, j);
++        }
++    }
++    Choice::Full
++}
++
++/// The totals, and who each interface counts for. `S` and `T` hold
++/// [`STATIONS`] and [`SLOTS`] entries.
++pub(crate) struct Book<S, T> {
++    pub(crate) stations: S,
++    pub(crate) slots: T,
++    /// Counted for nobody, by way.
++    pub(crate) unattributed: [Counts; 2],
++    clock: u64,
++}
++
++impl<S, T> Book<S, T>
++where
++    S: DerefMut<Target = [Station]>,
++    T: DerefMut<Target = [Slot]>,
++{
++    pub(crate) fn new(stations: S, slots: T) -> Self {
++        Self {
++            stations,
++            slots,
++            unattributed: [Counts::ZERO; 2],
++            clock: 0,
++        }
++    }
++
++    /// The place of station `mac`, which is given one if it has none: a
++    /// free one, else that of the station without a flow that was given one
++    /// the longest ago, whose totals join those of nobody. None when every
++    /// station has flows.
++    pub(crate) fn station(&mut self, mac: &[u8; 6]) -> Option<usize> {
++        self.clock += 1;
++        if let Some(i) = self.stations.iter().position(|s| s.known && s.mac == *mac) {
++            self.stations[i].last = self.clock;
++            return Some(i);
++        }
++        let i = match self.stations.iter().position(|s| !s.known) {
++            Some(i) => i,
++            None => {
++                let slots = &self.slots;
++                let (i, _) = self
++                    .stations
++                    .iter()
++                    .enumerate()
++                    .filter(|&(i, s)| {
++                        s.flows == 0
++                            && !slots.iter().any(|t| t.used && t.party == Party::Station(i))
++                    })
++                    .min_by_key(|(_, s)| s.last)?;
++                for way in 0..2 {
++                    self.unattributed[way].add(self.stations[i].total[way]);
++                }
++                i
++            }
++        };
++        self.stations[i] = Station {
++            mac: *mac,
++            known: true,
++            last: self.clock,
++            ..Station::NONE
++        };
++        Some(i)
++    }
++
++    /// The station last sent a flow at `address`.
++    pub(crate) fn station_at(&self, address: &[u8; 16]) -> Option<usize> {
++        if *address == [0; 16] {
++            return None;
++        }
++        self.stations
++            .iter()
++            .position(|s| s.known && s.addresses.contains(address))
++    }
++
++    /// Station `s` is sent a flow at `address`, which is its own and no
++    /// other's from now on: what was counted for the address until its
++    /// station was known is counted for the station.
++    pub(crate) fn learn(&mut self, address: &[u8; 16], s: usize) {
++        for (i, other) in self.stations.iter_mut().enumerate() {
++            if i != s {
++                for a in other.addresses.iter_mut().filter(|a| *a == address) {
++                    *a = [0; 16];
++                }
++            }
++        }
++        let known = &mut self.stations[s].addresses;
++        let at = known
++            .iter()
++            .position(|a| a == address)
++            .unwrap_or(ADDRESSES - 1);
++        known[at] = *address;
++        known[..=at].rotate_right(1);
++        for slot in self.slots.iter_mut() {
++            if slot.used && slot.party == Party::Address(*address) {
++                slot.party = Party::Station(s);
++                let held = core::mem::replace(&mut slot.held, Counts::ZERO);
++                self.stations[s].total[slot.way as usize].add(held);
++            }
++        }
++    }
++
++    /// Interface `i` is taken by a first flow, or found in use when the
++    /// accounting starts. `now` is what its counters say, when they can be
++    /// read.
++    pub(crate) fn start(
++        &mut self,
++        i: usize,
++        party: Party,
++        way: Way,
++        overhead: u32,
++        now: Option<Raw>,
++    ) {
++        self.slots[i] = Slot {
++            used: true,
++            party,
++            way,
++            overhead,
++            last: now,
++            ..Slot::FREE
++        };
++    }
++
++    /// Counts what went through interface `i` since the last reading of
++    /// its counters, which say `now`.
++    pub(crate) fn advance(&mut self, i: usize, now: Raw) {
++        let slot = &mut self.slots[i];
++        if !slot.used {
++            return;
++        }
++        let Some(last) = slot.last.replace(now) else {
++            return;
++        };
++        // 64 bits of bytes do not wrap: counters that went back were
++        // cleared, and what they had counted cannot be told.
++        let Some(bytes) = now.bytes.checked_sub(last.bytes) else {
++            return;
++        };
++        let packets = u64::from(now.frames[0].wrapping_sub(last.frames[0]))
++            + u64::from(now.frames[1].wrapping_sub(last.frames[1]));
++        let delta = Counts {
++            bytes: bytes.saturating_sub(packets * u64::from(slot.overhead)),
++            packets,
++        };
++        let way = slot.way as usize;
++        match slot.party {
++            Party::Nobody => self.unattributed[way].add(delta),
++            Party::Station(s) => self.stations[s].total[way].add(delta),
++            Party::Address(_) => slot.held.add(delta),
++        }
++    }
++
++    /// Interface `i`, whose counters were just read, counts for nobody from
++    /// now on.
++    pub(crate) fn share(&mut self, i: usize) {
++        let slot = &mut self.slots[i];
++        slot.party = Party::Nobody;
++        let held = core::mem::replace(&mut slot.held, Counts::ZERO);
++        self.unattributed[slot.way as usize].add(held);
++    }
++
++    /// The last flow of interface `i`, whose counters were just read, is
++    /// gone.
++    pub(crate) fn release(&mut self, i: usize) {
++        self.share(i);
++        self.slots[i] = Slot::FREE;
++    }
++
++    /// Station `s` has a flow on interface `i`: its total is not complete
++    /// unless the interface counts for it.
++    pub(crate) fn check(&mut self, s: usize, i: usize) {
++        let slot = &self.slots[i];
++        if slot.party != Party::Station(s) {
++            self.stations[s].partial[slot.way as usize] = true;
++        }
++    }
++
++    /// Everything counted, whoever for.
++    #[cfg(test)]
++    pub(crate) fn everything(&self) -> Counts {
++        let mut sum = self.unattributed[0];
++        sum.add(self.unattributed[1]);
++        for s in self.stations.iter() {
++            sum.add(s.total[0]);
++            sum.add(s.total[1]);
++        }
++        for t in self.slots.iter() {
++            sum.add(t.held);
++        }
++        sum
++    }
++}
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/stations_test.rs b/drivers/net/ethernet/cortina/saturn_ne/stations_test.rs
+new file mode 100644
+index 000000000..b368f13d7
+--- /dev/null
++++ b/drivers/net/ethernet/cortina/saturn_ne/stations_test.rs
+@@ -0,0 +1,412 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! Host tests of the accounting by station.
++//!
++//! Run with `rustc --edition 2021 --test stations.rs`.
++
++extern crate std;
++
++use super::*;
++use std::{vec, vec::Vec};
++
++type TestBook = Book<Vec<Station>, Vec<Slot>>;
++
++fn book() -> TestBook {
++    Book::new(vec![Station::NONE; STATIONS], vec![Slot::FREE; SLOTS])
++}
++
++fn raw(bytes: u64, frames: u32) -> Raw {
++    Raw {
++        bytes,
++        frames: [frames, 0],
++    }
++}
++
++fn counts(bytes: u64, packets: u64) -> Counts {
++    Counts { bytes, packets }
++}
++
++fn mac(n: u16) -> [u8; 6] {
++    let [a, b] = n.to_be_bytes();
++    [0x00, 0x00, 0x5e, 0x00, a, b]
++}
++
++const A: Party = Party::Address([1; 16]);
++const FIRST: usize = 1;
++const IFS: usize = 48;
++
++/// The interfaces of a driver that does what `choose` says, without the
++/// hardware.
++struct Model {
++    whats: [u32; IFS],
++    refs: [u16; IFS],
++    book: TestBook,
++    /// What each flow needs and the interface it has.
++    flows: Vec<(u32, usize)>,
++}
++
++impl Model {
++    fn new() -> Self {
++        Self {
++            whats: [0; IFS],
++            refs: [0; IFS],
++            book: book(),
++            flows: Vec::new(),
++        }
++    }
++
++    fn free(&self) -> usize {
++        (FIRST..IFS).filter(|&i| self.refs[i] == 0).count()
++    }
++
++    fn add(&mut self, what: u32, party: Party) -> Option<usize> {
++        let i = loop {
++            match choose(
++                FIRST,
++                &self.whats,
++                &self.refs,
++                Some(&self.book.slots),
++                &what,
++                party,
++            ) {
++                Choice::Join(i) => break i,
++                Choice::Share(i) => {
++                    self.book.share(i);
++                    break i;
++                }
++                Choice::Take(i, party) => {
++                    self.whats[i] = what;
++                    self.book.start(i, party, Way::Down, 0, Some(raw(0, 0)));
++                    break i;
++                }
++                Choice::Merge(from, into) => {
++                    assert_eq!(self.whats[from], self.whats[into]);
++                    self.book.share(into);
++                    for f in self.flows.iter_mut().filter(|f| f.1 == from) {
++                        f.1 = into;
++                    }
++                    self.refs[into] += self.refs[from];
++                    self.refs[from] = 0;
++                    self.book.release(from);
++                }
++                Choice::Full => return None,
++            }
++        };
++        self.refs[i] += 1;
++        self.flows.push((what, i));
++        Some(i)
++    }
++
++    fn remove(&mut self, n: usize) {
++        let (_, i) = self.flows.remove(n);
++        self.refs[i] -= 1;
++        if self.refs[i] == 0 {
++            self.book.release(i);
++        }
++    }
++
++    /// Every flow has an interface that does what it needs.
++    fn check(&self) {
++        for &(what, i) in &self.flows {
++            assert!(self.refs[i] != 0 && self.whats[i] == what);
++        }
++        for i in FIRST..IFS {
++            assert_eq!(
++                self.refs[i] as usize,
++                self.flows.iter().filter(|f| f.1 == i).count()
++            );
++            assert_eq!(self.book.slots[i].used, self.refs[i] != 0);
++        }
++    }
++}
++
++#[test]
++fn without_accounting_interfaces_are_shared() {
++    let whats = [0, 7, 8, 0];
++    assert_eq!(
++        choose(1, &whats, &[0, 1, 1, 0], None, &8, Party::Nobody),
++        Choice::Join(2)
++    );
++    assert_eq!(
++        choose(1, &whats, &[0, 1, 0, 0], None, &8, Party::Nobody),
++        Choice::Take(2, Party::Nobody)
++    );
++    assert_eq!(
++        choose(1, &whats, &[0, 1, 1, 1], None, &9, Party::Nobody),
++        Choice::Full
++    );
++}
++
++#[test]
++fn one_interface_per_station_and_stable() {
++    let mut m = Model::new();
++    let a = m.add(7, Party::Station(0)).unwrap();
++    let b = m.add(7, Party::Station(1)).unwrap();
++    assert_ne!(a, b);
++    assert_eq!(m.add(7, Party::Station(0)), Some(a));
++    // The other way does something else.
++    let up = m.add(8, Party::Station(0)).unwrap();
++    assert!(up != a && up != b);
++    m.remove(0);
++    assert_eq!(m.add(7, Party::Station(0)), Some(a));
++    m.check();
++}
++
++#[test]
++fn exhaustion_leaves_spare_interfaces_and_shares() {
++    let mut m = Model::new();
++    let mut taken = Vec::new();
++    for s in 0..100 {
++        taken.push(m.add(7, Party::Station(s)).unwrap());
++    }
++    // One of the spare interfaces is the shared one.
++    assert_eq!(m.free(), SPARE - 1);
++    let own = IFS - FIRST - SPARE;
++    let shared = taken[own];
++    assert!(taken[own..].iter().all(|&i| i == shared));
++    assert_eq!(m.book.slots[shared].party, Party::Nobody);
++    for (s, &i) in taken.iter().enumerate() {
++        m.book.stations[s].known = true;
++        m.book.check(s, i);
++        assert_eq!(m.book.stations[s].partial, [s >= own, false]);
++    }
++    m.check();
++    // An interface given back goes to the next one that asks.
++    m.remove(0);
++    m.remove(own);
++    assert_eq!(m.add(7, Party::Station(99)), Some(taken[0]));
++    m.check();
++}
++
++#[test]
++fn accounting_never_refuses_a_flow() {
++    // Interfaces that differ, as many as there are, come after the
++    // accounting took all it may.
++    let mut m = Model::new();
++    for s in 0..60 {
++        m.add(1000 + (s % 3) as u32, Party::Station(s)).unwrap();
++    }
++    for what in 0..(IFS - FIRST - 3) as u32 {
++        assert!(m.add(what, Party::Nobody).is_some(), "what {what}");
++        m.check();
++    }
++    // Every interface does something else now: there is no room without
++    // accounting either, but for what one already does.
++    assert_eq!(m.add(5000, Party::Nobody), None);
++    assert!(m.add(1001, Party::Station(3)).is_some());
++    m.check();
++}
++
++#[test]
++fn random_flows_keep_an_interface_that_does_what_they_need() {
++    let mut m = Model::new();
++    let mut x = 0x1234_5678u32;
++    let mut next = |n: u32| {
++        x ^= x << 13;
++        x ^= x >> 17;
++        x ^= x << 5;
++        x % n
++    };
++    for _ in 0..20_000 {
++        if !m.flows.is_empty() && next(5) < 2 {
++            let n = next(m.flows.len() as u32) as usize;
++            m.remove(n);
++        } else if m.flows.len() < 400 {
++            let what = next(60);
++            let party = match next(3) {
++                0 => Party::Nobody,
++                1 => Party::Station(next(40) as usize),
++                _ => Party::Address([next(20) as u8; 16]),
++            };
++            let mut needed: Vec<u32> = m.flows.iter().map(|f| f.0).collect();
++            needed.push(what);
++            needed.sort();
++            needed.dedup();
++            // The bound of a driver that shares every interface.
++            assert_eq!(m.add(what, party).is_some(), needed.len() <= IFS - FIRST);
++        }
++        m.check();
++    }
++}
++
++#[test]
++fn counts_are_ip_bytes_and_wrap() {
++    let mut b = book();
++    let s = b.station(&mac(1)).unwrap();
++    b.start(
++        3,
++        Party::Station(s),
++        Way::Down,
++        ETH_BYTES + TAG_BYTES,
++        Some(raw(5000, u32::MAX - 1)),
++    );
++    // Three full frames across the wrap of the frame counter.
++    b.advance(3, raw(5000 + 3 * 1518, 1));
++    assert_eq!(b.stations[s].total[0], counts(4500, 3));
++    // Frames to several stations count as the others.
++    b.advance(
++        3,
++        Raw {
++            bytes: 5000 + 4 * 1518,
++            frames: [1, 1],
++        },
++    );
++    assert_eq!(b.stations[s].total[0], counts(6000, 4));
++    // Nothing went through.
++    b.advance(
++        3,
++        Raw {
++            bytes: 5000 + 4 * 1518,
++            frames: [1, 1],
++        },
++    );
++    assert_eq!(b.stations[s].total[0], counts(6000, 4));
++    // More than 32 bits of bytes between two readings.
++    b.advance(
++        3,
++        Raw {
++            bytes: 5000 + 4 * 1518 + (9u64 << 32),
++            frames: [7_000_001, 1],
++        },
++    );
++    assert_eq!(
++        b.stations[s].total[0],
++        counts(6000 + (9u64 << 32) - 7_000_000 * 18, 7_000_004)
++    );
++    assert_eq!(b.stations[s].total[1], Counts::ZERO);
++}
++
++#[test]
++fn cleared_or_unread_counters_count_nothing() {
++    let mut b = book();
++    let s = b.station(&mac(1)).unwrap();
++    b.start(3, Party::Station(s), Way::Up, 14, None);
++    b.advance(3, raw(1 << 40, 77));
++    assert_eq!(b.everything(), Counts::ZERO);
++    b.advance(3, raw((1 << 40) + 114, 78));
++    b.advance(3, raw(10, 1));
++    assert_eq!(b.everything(), counts(100, 1));
++    b.advance(3, raw(124, 2));
++    // An interface nobody uses.
++    b.advance(4, raw(1000, 1));
++    assert_eq!(b.everything(), counts(200, 2));
++    assert_eq!(b.slots[3].raw(), Some(raw(124, 2)));
++    assert_eq!(b.slots[4].raw(), None);
++    // A header alone, in its tunnel: nothing is counted below zero.
++    b.start(
++        5,
++        Party::Nobody,
++        Way::Up,
++        ETH_BYTES + TAG_BYTES + TUNNEL_BYTES,
++        Some(raw(0, 0)),
++    );
++    b.advance(5, raw(58 + 20, 1));
++    b.advance(5, raw(58 + 20 + 30, 2));
++    assert_eq!(b.unattributed[1], counts(20, 2));
++}
++
++#[test]
++fn totals_survive_a_change_of_hands() {
++    let mut b = book();
++    let one = b.station(&mac(1)).unwrap();
++    let two = b.station(&mac(2)).unwrap();
++    b.start(5, Party::Station(one), Way::Down, 0, Some(raw(100, 1)));
++    b.advance(5, raw(1100, 11));
++    b.release(5);
++    // The counters of the engine go on from where they were.
++    b.start(5, Party::Station(two), Way::Down, 0, Some(raw(1100, 11)));
++    b.advance(5, raw(1600, 16));
++    b.release(5);
++    assert_eq!(b.stations[one].total[0], counts(1000, 10));
++    assert_eq!(b.stations[two].total[0], counts(500, 5));
++    assert_eq!(b.unattributed, [Counts::ZERO; 2]);
++}
++
++#[test]
++fn an_address_counts_for_its_station_once_known() {
++    let mut b = book();
++    b.start(2, A, Way::Up, 0, Some(raw(0, 0)));
++    b.start(3, Party::Address([2; 16]), Way::Up, 0, Some(raw(0, 0)));
++    b.advance(2, raw(300, 3));
++    b.advance(3, raw(700, 7));
++    let s = b.station(&mac(9)).unwrap();
++    assert_eq!(b.stations[s].total[1], Counts::ZERO);
++    b.learn(&[1; 16], s);
++    assert_eq!(b.slots[2].party, Party::Station(s));
++    assert_eq!(b.stations[s].total[1], counts(300, 3));
++    b.advance(2, raw(400, 4));
++    assert_eq!(b.stations[s].total[1], counts(400, 4));
++    b.check(s, 2);
++    assert_eq!(b.stations[s].partial, [false, false]);
++    // The other one is never known.
++    b.release(3);
++    assert_eq!(b.unattributed[1], counts(700, 7));
++    assert_eq!(b.everything(), counts(1100, 11));
++}
++
++#[test]
++fn a_station_is_known_by_its_last_addresses() {
++    let mut b = book();
++    let one = b.station(&mac(1)).unwrap();
++    let two = b.station(&mac(2)).unwrap();
++    assert_eq!(b.station_at(&[0; 16]), None);
++    for n in 1..=5 {
++        b.learn(&[n; 16], one);
++        // One that comes back is not forgotten first.
++        b.learn(&[1; 16], one);
++    }
++    let known: Vec<bool> = (1..=6)
++        .map(|n| b.station_at(&[n; 16]) == Some(one))
++        .collect();
++    assert_eq!(known, [true, false, true, true, true, false]);
++    // An address goes from a station to another.
++    b.learn(&[4; 16], two);
++    assert_eq!(b.station_at(&[4; 16]), Some(two));
++    b.learn(&[4; 16], one);
++    assert_eq!(b.station_at(&[4; 16]), Some(one));
++    assert_eq!(b.stations[two].addresses, [[0; 16]; ADDRESSES]);
++}
++
++#[test]
++fn an_interface_that_has_to_be_shared_keeps_what_it_counted() {
++    let mut b = book();
++    let s = b.station(&mac(1)).unwrap();
++    b.start(2, Party::Station(s), Way::Up, 0, Some(raw(0, 0)));
++    b.advance(2, raw(300, 3));
++    b.share(2);
++    b.advance(2, raw(1000, 10));
++    b.check(s, 2);
++    assert_eq!(b.stations[s].total[1], counts(300, 3));
++    assert_eq!(b.unattributed[1], counts(700, 7));
++    assert_eq!(b.stations[s].partial, [false, true]);
++}
++
++#[test]
++fn the_station_unused_for_longest_makes_room() {
++    let mut b = book();
++    for n in 0..STATIONS as u16 {
++        let s = b.station(&mac(n)).unwrap();
++        b.stations[s].flows = 1;
++        b.stations[s].total[0] = counts(10, 1);
++    }
++    // All of them have flows.
++    assert_eq!(b.station(&mac(500)), None);
++    let (three, four, five) = (
++        b.station(&mac(3)).unwrap(),
++        b.station(&mac(4)).unwrap(),
++        b.station(&mac(5)).unwrap(),
++    );
++    for s in [three, four, five] {
++        b.stations[s].flows = 0;
++    }
++    // The oldest of the three has an interface that still counts for it,
++    // the next one was just given a flow.
++    b.start(7, Party::Station(three), Way::Down, 0, None);
++    b.station(&mac(4));
++    let s = b.station(&mac(500)).unwrap();
++    assert_eq!(s, five);
++    assert_eq!(b.stations[s].total, [Counts::ZERO; 2]);
++    assert_eq!(b.stations[s].mac, mac(500));
++    assert_eq!(b.unattributed[0], counts(10, 1));
++    assert_eq!(b.everything().bytes, 10 * STATIONS as u64);
++}

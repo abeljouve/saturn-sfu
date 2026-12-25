@@ -1,0 +1,94 @@
+From fbd9c3be17f3321cd28a157cbe39bb13206e1d0e Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Thu, 24 Dec 2026 23:32:49 +0100
+Subject: [PATCH 101/103] netfilter: flowtable: count what the hardware carried
+ to the end
+
+The statistics of an offloaded flow are read now and then, and added to its
+connection when the table has a counter. Nothing reads them when the flow
+is removed: what the hardware carried since the last report is lost, all of
+it for a flow shorter than the time between two reports.
+
+Read them once more before the flow is removed, for a table that counts.
+---
+ net/netfilter/nf_flow_table_offload.c | 47 +++++++++++++++++----------
+ 1 file changed, 30 insertions(+), 17 deletions(-)
+
+diff --git a/net/netfilter/nf_flow_table_offload.c b/net/netfilter/nf_flow_table_offload.c
+index 697763425..86ffd12da 100644
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -1086,15 +1086,6 @@ static void flow_offload_work_add(struct flow_offload_work *offload)
+ 	nf_flow_offload_destroy(flow_rule);
+ }
+ 
+-static void flow_offload_work_del(struct flow_offload_work *offload)
+-{
+-	clear_bit(IPS_HW_OFFLOAD_BIT, &offload->flow->ct->status);
+-	flow_offload_tuple_del(offload, FLOW_OFFLOAD_DIR_ORIGINAL);
+-	if (test_bit(NF_FLOW_HW_BIDIRECTIONAL, &offload->flow->flags))
+-		flow_offload_tuple_del(offload, FLOW_OFFLOAD_DIR_REPLY);
+-	set_bit(NF_FLOW_HW_DEAD, &offload->flow->flags);
+-}
+-
+ static void flow_offload_tuple_stats(struct flow_offload_work *offload,
+ 				     enum flow_offload_tuple_dir dir,
+ 				     struct flow_stats *stats)
+@@ -1105,20 +1096,15 @@ static void flow_offload_tuple_stats(struct flow_offload_work *offload,
+ 			      &offload->flowtable->flow_block.cb_list);
+ }
+ 
+-static void flow_offload_work_stats(struct flow_offload_work *offload)
++/* Reads the statistics of both directions and adds them to the connection. */
++static void flow_offload_read_stats(struct flow_offload_work *offload,
++				    struct flow_stats *stats)
+ {
+-	struct flow_stats stats[FLOW_OFFLOAD_DIR_MAX] = {};
+-	u64 lastused;
+-
+ 	flow_offload_tuple_stats(offload, FLOW_OFFLOAD_DIR_ORIGINAL, &stats[0]);
+ 	if (test_bit(NF_FLOW_HW_BIDIRECTIONAL, &offload->flow->flags))
+ 		flow_offload_tuple_stats(offload, FLOW_OFFLOAD_DIR_REPLY,
+ 					 &stats[1]);
+ 
+-	lastused = max_t(u64, stats[0].lastused, stats[1].lastused);
+-	offload->flow->timeout = max_t(u64, offload->flow->timeout,
+-				       lastused + flow_offload_get_timeout(offload->flow));
+-
+ 	if (offload->flowtable->flags & NF_FLOWTABLE_COUNTER) {
+ 		if (stats[0].pkts)
+ 			nf_ct_acct_add(offload->flow->ct,
+@@ -1131,6 +1117,33 @@ static void flow_offload_work_stats(struct flow_offload_work *offload)
+ 	}
+ }
+ 
++static void flow_offload_work_del(struct flow_offload_work *offload)
++{
++	struct flow_stats stats[FLOW_OFFLOAD_DIR_MAX] = {};
++
++	/* What the hardware counted since the last report goes with the flow. */
++	if (offload->flowtable->flags & NF_FLOWTABLE_COUNTER)
++		flow_offload_read_stats(offload, stats);
++
++	clear_bit(IPS_HW_OFFLOAD_BIT, &offload->flow->ct->status);
++	flow_offload_tuple_del(offload, FLOW_OFFLOAD_DIR_ORIGINAL);
++	if (test_bit(NF_FLOW_HW_BIDIRECTIONAL, &offload->flow->flags))
++		flow_offload_tuple_del(offload, FLOW_OFFLOAD_DIR_REPLY);
++	set_bit(NF_FLOW_HW_DEAD, &offload->flow->flags);
++}
++
++static void flow_offload_work_stats(struct flow_offload_work *offload)
++{
++	struct flow_stats stats[FLOW_OFFLOAD_DIR_MAX] = {};
++	u64 lastused;
++
++	flow_offload_read_stats(offload, stats);
++
++	lastused = max_t(u64, stats[0].lastused, stats[1].lastused);
++	offload->flow->timeout = max_t(u64, offload->flow->timeout,
++				       lastused + flow_offload_get_timeout(offload->flow));
++}
++
+ static void flow_offload_work_handler(struct work_struct *work)
+ {
+ 	struct flow_offload_work *offload;

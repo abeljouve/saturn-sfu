@@ -1,0 +1,80 @@
+From 5fa7903d173eaf79e1bc0b6416aaf6427202c70b Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Thu, 24 Dec 2026 23:55:20 +0100
+Subject: [PATCH 103/103] net: ethernet: cortina: use a tunnel only once it is
+ whole
+
+A tunnel takes six writes: the tunnel, its egress interface, and the
+classifier rule. Should one time out, the flow that brought the tunnel is
+refused, but the tunnel stays in the list, and the next flow with the same
+ends uses it as it is. Without its interface, the frames that enter it
+leave with neither a tag nor a port, and no flow ever gives the tunnel
+back.
+
+Note which tunnels were written to the end. A flow table that brings one
+that was not has it written again, and no flow uses it before.
+---
+ drivers/net/ethernet/cortina/saturn_ne/l3fe.rs | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+index 1a2d19016..b93eda7e8 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/l3fe.rs
+@@ -324,6 +324,8 @@ pub(crate) struct State {
+     interfaces: [Interface; EGRESS_IFS as usize],
+     if_refs: [u16; EGRESS_IFS as usize],
+     tunnels: [Option<Tunnel>; TUNNELS as usize],
++    /// Tunnels whose every table entry was written: no flow uses another.
++    tunnel_whole: [bool; TUNNELS as usize],
+     /// Tunnels that came with a flow and go with the last one.
+     tunnel_brought: [bool; TUNNELS as usize],
+     /// The tunnel each is a copy of, for the accounting.
+@@ -354,6 +356,7 @@ pub(crate) const fn new() -> Self {
+             interfaces: [Interface { vid: None, ldpid: None }; EGRESS_IFS as usize],
+             if_refs: [0; EGRESS_IFS as usize],
+             tunnels: [None; TUNNELS as usize],
++            tunnel_whole: [false; TUNNELS as usize],
+             tunnel_brought: [false; TUNNELS as usize],
+             tunnel_copy: [None; TUNNELS as usize],
+             copies: false,
+@@ -886,6 +889,7 @@ fn l3_tunnel_write(&self, st: &mut State, n: u32, tunnel: Option<Tunnel>) -> Res
+         }
+         self.l3_alive()?;
+         self.l3_count_end(st, (EGRESS_IFS + n) as usize);
++        st.tunnel_whole[n as usize] = false;
+         // The rule that takes the frames of the tunnel out of it is among
+         // those of the profile that the frames of the port of the tunnel
+         // get: two entries each, which the sixteen tunnels fill. A rule
+@@ -919,6 +923,7 @@ fn l3_tunnel_write(&self, st: &mut State, n: u32, tunnel: Option<Tunnel>) -> Res
+             let key = classifier_key_tunnel(&t.local, &t.remote, IPPROTO_IPIP);
+             self.tbl_write(L3FE_CLS_KEY, rule + 1, &key[1])?;
+             self.tbl_write(L3FE_CLS_KEY, rule, &key[0])?;
++            st.tunnel_whole[n as usize] = true;
+         }
+         Ok(())
+     }
+@@ -1203,7 +1208,13 @@ pub(crate) fn l3_flow_set(
+                 && st.tunnels[n as usize].is_some_and(|t| t.same_ends(&via.tunnel))
+         });
+         let n = match found {
+-            Some(n) => n,
++            Some(n) if st.tunnel_whole[n as usize] => n,
++            // Left by a write that failed: no flow uses it.
++            Some(n) => {
++                self.l3_tunnel_write(&mut st, n, Some(via.tunnel))?;
++                st.tunnel_brought[n as usize] = true;
++                n
++            }
+             None => {
+                 let free = |n: &u32| st.tunnels[*n as usize].is_none();
+                 let copy = |n: &u32| st.tunnel_copy[*n as usize].is_some();
+@@ -1341,7 +1352,7 @@ fn l3_flow_insert(
+         let mut interface = None;
+         rewrite.egress_if = match spec.out {
+             Out::Tunnel(n) => {
+-                if n >= TUNNELS || st.tunnels[n as usize].is_none() {
++                if n >= TUNNELS || !st.tunnel_whole[n as usize] {
+                     return Err(ENOENT);
+                 }
+                 let (c, new) = st.tunnel_for(n, party);
