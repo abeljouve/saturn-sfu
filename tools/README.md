@@ -24,6 +24,13 @@ sfu-flash boot-area    --bl2 <file> --uboot <file> --out <area>
 sfu-flash flash-image  --out <image> <file>@<offset>...
 ```
 
+`flash-images.sh` ties these together: from a BL2, a U-Boot and the OpenWrt
+images, it writes every whole-flash configuration at once (the bootloader area
+alone, with a bare Linux, with OpenWrt). See the comments at its head.
+
+```
+```
+
 Options of `info` and `extract`:
 
 | Option | Effect |

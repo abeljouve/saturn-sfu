@@ -84,7 +84,11 @@ at the `kernel` offset `0x3400000` and start it from the U-Boot prompt. Any
 combination is possible: the bootloader area alone, with the kernel of
 `linux/`, or with OpenWrt.
 
-Program `flash.bin` onto the clone, refit it, and connect the console.
+[`tools/flash-images.sh`](../tools/flash-images.sh) does all of this at once
+from the parts built above, and writes every configuration (the bootloader
+area alone, with a bare Linux, with OpenWrt) side by side.
+
+Program the image onto the clone, refit it, and connect the console.
 
 ## 6. First boot
 

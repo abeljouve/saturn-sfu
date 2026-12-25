@@ -5,7 +5,16 @@
 # or rust-objcopy.
 set -e
 cd "$(dirname "$0")"
-objcopy=$(command -v llvm-objcopy || command -v rust-objcopy)
+# llvm-objcopy ships with the rustup llvm-tools component, in the toolchain's
+# own bin directory, which is not on PATH; fall back to it when neither tool is.
+objcopy=$(command -v llvm-objcopy || command -v rust-objcopy || true)
+if [ -z "$objcopy" ]; then
+    objcopy=$(echo "$(rustc +nightly --print sysroot)"/lib/rustlib/*/bin/llvm-objcopy)
+fi
+[ -x "$objcopy" ] || {
+    echo "llvm-objcopy not found; run: rustup component add llvm-tools" >&2
+    exit 1
+}
 mkdir -p out
 build() {
     cargo +nightly build --release -Z build-std=core -Zjson-target-spec \
