@@ -1,0 +1,11 @@
+[package]
+name = "boot-sim"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+description = "Runs the boot ROM and a second boot stage on a flash image, in emulation"
+publish = false
+
+[dependencies]
+sfu-flash = { path = "../sfu-flash" }
+unicorn-engine = { version = "2.1.5", default-features = false, features = ["arch_mips"] }

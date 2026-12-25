@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["sfu-flash"]
+members = ["sfu-flash", "boot-sim"]
+# boot-sim builds Unicorn (CMake and a C compiler): only on request, with
+# "-p boot-sim".
+default-members = ["sfu-flash"]
 
 [profile.release]
 opt-level = 3
