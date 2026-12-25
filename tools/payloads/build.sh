@@ -6,15 +6,18 @@
 #                       with qemu-user named in $QEMU_IMAGE, default qemu-user)
 #
 # Needs a nightly Rust toolchain with the rust-src component (build-std),
-# rust-lld and llvm-objcopy.
+# rust-lld and llvm-objcopy. CARGO=cargo takes the default toolchain instead,
+# for one that accepts unstable options (RUSTC_BOOTSTRAP=1).
 set -eu
+cargo=${CARGO:-cargo +nightly}
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here"
 out="$here/out"
 mkdir -p "$out" "$here/histograms"
 
 cargo_target() {
-    (cd onboard && cargo +nightly build --release --features "$1" -Z build-std=core \
+    # shellcheck disable=SC2086
+    (cd onboard && $cargo build --release --features "$1" -Z build-std=core \
         -Zjson-target-spec --target mipsel-taroko-none.json)
 }
 
