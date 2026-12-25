@@ -52,7 +52,7 @@ clone, then go on.
 ./build-all.sh <output directory>
 ```
 
-builds everything from nothing: the toolchain, BL2, U-Boot, the kernel, OpenWrt, then the flash images of the next step. It needs a network access for the sources, whose digests are fixed in the scripts, and about 40 GB in Docker volumes. Parts can be named to build only those: `./build-all.sh <output directory> bl2 u-boot flash`.
+builds everything from nothing: the toolchain, BL2, U-Boot, the kernel, OpenWrt, then the flash images of the next step. It needs a network access for the sources, whose digests are fixed in the scripts, and about 40 GB in Docker volumes. Parts can be named to build only those: `./build-all.sh <output directory> bl2 u-boot flash`. Two more, `sources` and `openwrt-sources`, gather the sources the images were built from.
 
 | Output | Content |
 | --- | --- |
@@ -60,6 +60,8 @@ builds everything from nothing: the toolchain, BL2, U-Boot, the kernel, OpenWrt,
 | `ssb-bl2-uboot.bin` | The bootloader area alone, 4 MiB |
 | `bl2.bin`, `bl2-sram.bin`, `u-boot.bin`, `linux.fit` | The parts |
 | `openwrt/` | The OpenWrt images, with their package list and digests |
+
+The images of the [releases](https://github.com/abeljouve/saturn-sfu/releases) are built the same way, by [`images.yml`](../.github/workflows/images.yml) on the runners of GitHub: [verifying them](#verify-a-release).
 
 Each part can also be built on its own, for work on it:
 
@@ -73,6 +75,26 @@ Each part can also be built on its own, for work on it:
 
 The OpenWrt build carries the kernel of the `linux/` series, so for an
 OpenWrt firmware only the OpenWrt build and BL2 and U-Boot are needed.
+
+### Verify a release
+
+Every file of a release built by the workflow has a SHA-256 digest, a signed attestation of the run and of the commit that built it, and is described by a software bill of materials. With the files in the current directory:
+
+```sh
+sha256sum -c --ignore-missing SHA256SUMS
+gh attestation verify flash-bl2-uboot-openwrt.bin.gz --repo abeljouve/saturn-sfu \
+    --signer-workflow abeljouve/saturn-sfu/.github/workflows/images.yml
+gh attestation verify flash-bl2-uboot-openwrt.bin.gz --repo abeljouve/saturn-sfu \
+    --predicate-type https://cyclonedx.org/bom
+```
+
+The first command finds a damaged download. The second proves that the file is what the workflow built from this repository, and prints the tag; the third, that the bill of materials is the one of this file. `gh` is the [GitHub CLI](https://cli.github.com).
+
+| File | Content |
+| --- | --- |
+| `saturn-sfu-<version>.cdx.json` | Bill of materials, CycloneDX: the images with their digests, what each is made from, versions, licences, digests of the sources |
+| `saturn-sfu-<version>-sources.tar` | The sources: this repository, U-Boot, Linux, BusyBox, the toolchain and its libraries, the Rust crates |
+| `saturn-sfu-<version>-sources-openwrt.tar` | The sources of the OpenWrt images: OpenWrt, its feeds, every archive they download |
 
 ## 5. Choose a flash image
 

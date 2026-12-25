@@ -8,6 +8,7 @@ A Cargo workspace. `cargo build --release` from this directory builds `sfu-flash
 | [`boot-sim/`](#boot-sim) | Runs the boot ROM and BL2 on a flash image, in emulation |
 | `flash-images.sh` | Makes the whole-flash images from the parts ([docs/building.md](../docs/building.md#5-choose-a-flash-image)) |
 | `build-part.sh` | The steps of [`../build-all.sh`](../build-all.sh) that run in the container |
+| `release-assets.sh`, `release-sbom.sh` | The files of a release, from what `build-all.sh` built: images, bill of materials, sources, digests ([docs/building.md](../docs/building.md#verify-a-release)) |
 | [`payloads/`](payloads/README.md) | Bare-metal probes, with their own simulator |
 
 ## sfu-flash
