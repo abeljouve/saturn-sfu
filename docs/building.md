@@ -90,6 +90,8 @@ gh attestation verify flash-bl2-uboot-openwrt.bin.gz --repo abeljouve/saturn-sfu
 
 The first command finds a damaged download. The second proves that the file is what the workflow built from this repository, and prints the tag; the third, that the bill of materials is the one of this file. `gh` is the [GitHub CLI](https://cli.github.com).
 
+The boot loaders and `linux.fit` come out the same, byte for byte, of a second build of the commit on the same kind of machine. The OpenWrt images differ by the key that signs their packages, drawn at each build, whose public half they carry.
+
 | File | Content |
 | --- | --- |
 | `saturn-sfu-<version>.cdx.json` | Bill of materials, CycloneDX: the images with their digests, what each is made from, versions, licences, digests of the sources |
