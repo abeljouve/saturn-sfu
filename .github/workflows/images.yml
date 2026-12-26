@@ -1,5 +1,5 @@
 # Builds every image from nothing with build-all.sh, on tags and on request,
-# and publishes those of a tag as a release.
+# and puts those of a tag in a draft release, which is published by hand.
 #
 #   toolchain ──► boot-linux ──┐
 #   openwrt ───────────────────┴──► assets ──► release (tags only)
@@ -104,8 +104,8 @@ jobs:
           compression-level: 0
           retention-days: 1
 
-  # The files of the release, checked. On a tag they are published by the next
-  # job; otherwise they are the result of the run.
+  # The files of the release, checked. On a tag the next job makes a release of
+  # them; otherwise they are the result of the run.
   assets:
     needs: [boot-linux, openwrt]
     runs-on: ubuntu-24.04
@@ -179,10 +179,11 @@ jobs:
         with:
           subject-checksums: assets/SHA256SUMS
           sbom-path: assets/saturn-sfu-${{ github.ref_name }}.cdx.json
-      - name: Publish
+      # A draft: what changed is added to the notes before it is published.
+      - name: Draft the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           sed "s/@VERSION@/$GITHUB_REF_NAME/g" .github/release-notes.md > notes.md
-          gh release create "$GITHUB_REF_NAME" assets/* --verify-tag \
+          gh release create "$GITHUB_REF_NAME" assets/* --draft --verify-tag \
             --title "$GITHUB_REF_NAME" --notes-file notes.md
