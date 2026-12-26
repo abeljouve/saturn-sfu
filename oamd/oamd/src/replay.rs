@@ -107,7 +107,7 @@ info_oui = \"00-00-5E\"
         assert!(text.contains("fe00100002d600000100d70006085858585858585858"), "{text}");
         assert!(text.contains("     500 < "), "{text}");
         assert!(text.contains("reset requested by the OLT: not done"), "{text}");
-        assert!(text.contains("set D9/0001 (reset ONU) on onu: unsupported"), "{text}");
+        assert!(text.contains("set D9/0001 (reset ONU) on onu: not done, answered \"unsupported\""), "{text}");
     }
 
     #[test]

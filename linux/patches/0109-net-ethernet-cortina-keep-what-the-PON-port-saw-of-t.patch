@@ -1,0 +1,472 @@
+From 4fd8bf0d4e2693b7926af307a0a87e8b63e3f704 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Sat, 26 Dec 2026 01:10:43 +0100
+Subject: [PATCH 109/109] net: ethernet: cortina: keep what the PON port saw of
+ the line
+
+What ended a registration, or disturbed a line, could not be told
+afterwards from what the driver kept.
+
+The MAC counts received frames and FEC codewords from zero again at each
+read, so the errors one reader saw were lost to the next. Read these counters every second and give their totals since
+bring-up, as is done already for two of the transmit counters.
+
+A registration that ended was put down to the OLT whenever a REGISTER
+frame had come in, even when the fibre had just been pulled out. Log the
+interrupt status of the MPCP engine, with its causes by name, and the
+state of the signal; blame the OLT only when the signal is still there.
+
+The MAC handles MPCP by itself and drops what it does not know, counting
+it. Log how many frames with an unknown opcode came in for the link, at
+once and then once a minute at most, and add their count and that of the
+dropped grants to the statistics of the control interface.
+---
+ .../ethernet/cortina/saturn_ne/epon_core.rs   | 135 +++++++++++++++++-
+ .../cortina/saturn_ne/epon_core_test.rs       |  96 +++++++++++--
+ drivers/net/ethernet/cortina/saturn_ne/pon.rs |  39 ++++-
+ include/uapi/linux/saturn_epon.h              |   5 +
+ 4 files changed, 253 insertions(+), 22 deletions(-)
+
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+index 78491ec..2ba6df6 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core.rs
+@@ -314,6 +314,9 @@ const SEC_RX_PKT_ENCRYPTED: u32 = 0x151c;
+ const MPCP_IRQ_STATUS: u32 = 0x2000;
+ /// A REGISTER frame was received, whatever it says.
+ const MPCP_IRQ_REGISTER_RX: u32 = bit(1);
++const MPCP_IRQ_GATE_TIMEOUT: u32 = bit(2);
++const MPCP_IRQ_MPCP_TIMEOUT: u32 = bit(3);
++const MPCP_IRQ_TIME_DRIFT: u32 = bit(6);
+ const MPCP_IRQ_ENABLE: u32 = 0x2004;
+ #[cfg(any(test, CONFIG_CORTINA_SATURN_EPON_TX))]
+ const MPCP_REG_INDEX: u32 = 0x2008;
+@@ -342,6 +345,9 @@ const MPCP_OLT_MAC_LO: u32 = 0x20a4;
+ #[cfg(any(test, CONFIG_CORTINA_SATURN_EPON_TX))]
+ const MPCP_SYNC_TIME_CFG: u32 = 0x20d0;
+ const MPCP_OFFLINE: u32 = 0x20e0;
++/// Grants the engine dropped, eight counters of one byte.
++pub(crate) const MPCP_GRANT_DROP_0: u32 = 0x20bc;
++pub(crate) const MPCP_GRANT_DROP_1: u32 = 0x20c0;
+ pub(crate) const MPCP_RX_PKTS: u32 = 0x2100;
+ /// MPCP frames sent by the engine.
+ pub(crate) const MPCP_TX_PKTS: u32 = 0x2104;
+@@ -564,6 +570,22 @@ const LINGER_TICKS: u32 = 50;
+ /// is taken to be at rest.
+ const QUIET_TICKS: u32 = 5;
+ 
++/// Ticks between two readings of the receive counters: a second.
++const COUNT_TICKS: u32 = 10;
++/// Readings between two reports of MPCP frames nobody knows: a minute.
++const UNKNOWN_REPORT: u32 = 60;
++
++/// Receive counters that restart from zero each time they are read.
++pub(crate) const RX_RESTARTING: [u32; 7] = [
++    MPCP_RX_PKTS,
++    PDC_GOOD_PKTS,
++    PDC_ERROR_PKTS,
++    XGPCS_FEC_GOOD,
++    XGPCS_FEC_ERR,
++    XGPCS_FEC_CORR,
++    XGPCS_FEC_UNCORR,
++];
++
+ /// Reads allowed before an indirect access is declared stuck.
+ const POLL_TRIES: u32 = 1000;
+ 
+@@ -1387,11 +1409,46 @@ pub(crate) enum Reason {
+     LaserWatch,
+ }
+ 
++/// What the MAC and the serdes showed when a registration was found lost.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(crate) struct Loss {
++    /// The interrupt status of the MPCP engine since the registration.
++    pub(crate) status: u32,
++    /// A signal comes in, and the 10G PCS is synchronised on it.
++    pub(crate) signal: bool,
++    pub(crate) sync: bool,
++}
++
++impl Loss {
++    /// The causes the MPCP engine latched, for a log. A REGISTER frame is
++    /// how an OLT takes a registration back.
++    pub(crate) fn causes(&self) -> impl Iterator<Item = &'static str> + '_ {
++        [
++            (MPCP_IRQ_REGISTER_RX, " REGISTER"),
++            (MPCP_IRQ_GATE_TIMEOUT, " GATE-timeout"),
++            (MPCP_IRQ_MPCP_TIMEOUT, " MPCP-timeout"),
++            (MPCP_IRQ_TIME_DRIFT, " time-drift"),
++        ]
++        .into_iter()
++        .filter(|(b, _)| self.status & b != 0)
++        .map(|(_, name)| name)
++    }
++
++    /// The OLT took the registration back: it said so, on a line that still
++    /// carries its signal.
++    pub(crate) fn remote(&self) -> bool {
++        self.status & MPCP_IRQ_REGISTER_RX != 0 && self.signal && self.sync
++    }
++}
++
+ #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+ pub(crate) enum Event {
+     Link(bool),
+     Registered { index: u8, llid: u16 },
+-    Deregistered { index: u8, remote: bool },
++    Deregistered { index: u8, loss: Loss },
++    /// MPCP frames whose opcode the MAC does not know came in for the link:
++    /// how many since the last report.
++    UnknownMpcp(u32),
+     Dark(Reason),
+     /// The audit word that tripped the port.
+     Tripped(u32),
+@@ -1498,6 +1555,17 @@ pub(crate) struct Pon {
+     /// the MAC restart from zero each time they are read.
+     bursts: u32,
+     mpcp_frames: u32,
++    /// The counters of [`RX_RESTARTING`], and the encrypted frames of LLID
++    /// index 0, since bring-up.
++    received: [u32; RX_RESTARTING.len()],
++    received_encrypted: u32,
++    count_ticks: u32,
++    /// MPCP frames with an unknown opcode, as the register held them when
++    /// they were last looked at, not reported yet, and the readings before
++    /// the next report.
++    unknown_seen: u16,
++    unknown: u32,
++    unknown_wait: u32,
+     module: Module,
+     detector: Detector,
+     /// Consecutive ticks with a signal and no synchronisation.
+@@ -1542,6 +1610,12 @@ impl Pon {
+             unjudged: 0,
+             bursts: 0,
+             mpcp_frames: 0,
++            received: [0; RX_RESTARTING.len()],
++            received_encrypted: 0,
++            count_ticks: 0,
++            unknown_seen: 0,
++            unknown: 0,
++            unknown_wait: 0,
+             module: Module::NoLine,
+             detector: Detector::Off,
+             unsynced: 0,
+@@ -2409,6 +2483,41 @@ impl Pon {
+         [self.watch.ctrl_frames, self.bursts, self.mpcp_frames]
+     }
+ 
++    /// Reads the receive counters and adds them to the totals: they restart
++    /// from zero when read, so every read goes through here.
++    fn count(&mut self, hw: &mut impl Hw) {
++        for (total, off) in self.received.iter_mut().zip(RX_RESTARTING) {
++            *total = total.wrapping_add(hw.rd(Epon(off)));
++        }
++        let encrypted = self.rx_encrypted(hw, 0).unwrap_or(0);
++        self.received_encrypted = self.received_encrypted.wrapping_add(encrypted);
++    }
++
++    /// The counters of [`RX_RESTARTING`] and the encrypted frames of LLID
++    /// index 0, since bring-up.
++    pub(crate) fn rx_counters(&mut self, hw: &mut impl Hw) -> ([u32; RX_RESTARTING.len()], u32) {
++        if self.phase == Phase::Listening {
++            self.count(hw);
++        }
++        (self.received, self.received_encrypted)
++    }
++
++    /// Looks for MPCP frames the MAC received for the link without knowing
++    /// their opcode. Reported at once, then once a minute at most.
++    fn look_for_unknown(&mut self, hw: &mut impl Hw, ev: &mut Events) {
++        let now = (mib(hw, false, 0, 1) >> 16) as u16;
++        // Lower than before: the counter started again.
++        let new = now.checked_sub(self.unknown_seen).unwrap_or(now);
++        self.unknown = self.unknown.saturating_add(new.into());
++        self.unknown_seen = now;
++        if self.unknown_wait > 0 {
++            self.unknown_wait -= 1;
++        } else if self.unknown > 0 {
++            ev.push(Event::UnknownMpcp(core::mem::take(&mut self.unknown)));
++            self.unknown_wait = UNKNOWN_REPORT;
++        }
++    }
++
+     // ---- Periodic work ----
+ 
+     /// To be called every 100 ms or so: dead man's switch, audit of the
+@@ -2476,6 +2585,15 @@ impl Pon {
+ 
+         self.track_registration(hw, reg_map, ev);
+         self.track_link(hw, ev);
++
++        self.count_ticks += 1;
++        if self.count_ticks >= COUNT_TICKS {
++            self.count_ticks = 0;
++            self.count(hw);
++            if self.reg_map != 0 {
++                self.look_for_unknown(hw, ev);
++            }
++        }
+     }
+ 
+     /// Whether the optical module may have a supply: only then can the
+@@ -2577,11 +2695,15 @@ impl Pon {
+             }
+         } else {
+             // Lost: nothing re-arms on its own.
+-            // A REGISTER frame received since the registration: the OLT
+-            // took it back.
+-            let remote = hw.rd(Epon(MPCP_IRQ_STATUS)) & MPCP_IRQ_REGISTER_RX != 0;
++            // What happened since the registration, and whether the line is
++            // still there: a fibre pulled out also ends a registration.
++            let loss = Loss {
++                status: hw.rd(Epon(MPCP_IRQ_STATUS)),
++                signal: hw.rd(Epon(PSDS_STATUS)) & PSDS_LOS == 0,
++                sync: hw.rd(Epon(GLB_STATUS)) & STATUS_PCS_SYNC_XG != 0,
++            };
+             hw.wr(Epon(MPCP_IRQ_STATUS), u32::MAX);
+-            ev.push(Event::Deregistered { index, remote });
++            ev.push(Event::Deregistered { index, loss });
+             self.go_dark(hw, Reason::Deregistered, ev);
+         }
+     }
+@@ -3320,7 +3442,8 @@ impl Pon {
+ /// REGISTER_REQ frames in bits 31:24, REGISTER_ACK frames in bits 23:16,
+ /// REPORT frames in bits 15:0; word 1: OAM frames in bits 15:0. Receive
+ /// side, word 0: REGISTER frames in bits 23:16, GATE frames in bits 15:0;
+-/// word 1: OAM frames in bits 15:0.
++/// word 1: MPCP frames with an unknown opcode in bits 31:16, OAM frames in
++/// bits 15:0.
+ pub(crate) fn mib(hw: &mut impl Hw, tx: bool, index: u32, counter: u32) -> u32 {
+     let (cmd, data) = if tx {
+         (MIB_TX_CMD, MIB_TX_DATA)
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+index 96d4b85..4154b42 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/epon_core_test.rs
+@@ -676,8 +676,9 @@ impl Hw for Sim {
+             }
+         }
+         let v = self.read(reg);
+-        if self.clear_on_read && matches!(reg, Epon(GLB_BURST_COUNT) | Epon(MPCP_TX_PKTS)) {
+-            if let Epon(o) = reg {
++        if let Epon(o) = reg {
++            let tx = matches!(o, GLB_BURST_COUNT | MPCP_TX_PKTS);
++            if RX_RESTARTING.contains(&o) || self.clear_on_read && tx {
+                 self.epon.insert(o, 0);
+             }
+         }
+@@ -982,6 +983,16 @@ fn events(ev: &Events) -> Vec<Event> {
+     ev.iter().collect()
+ }
+ 
++/// What was seen of the line when the registration was lost.
++fn lost(ev: &Events) -> Loss {
++    ev.iter()
++        .find_map(|e| match e {
++            Event::Deregistered { index: 0, loss } => Some(loss),
++            _ => None,
++        })
++        .expect("no registration was lost")
++}
++
+ // ---- The gate table ----
+ 
+ #[test]
+@@ -2693,10 +2704,9 @@ mod transmit {
+         let mut ev = Events::new();
+         hw.olt_deregisters();
+         pon.tick(&mut hw, 300, &mut ev);
+-        assert!(events(&ev).contains(&Event::Deregistered {
+-            index: 0,
+-            remote: true
+-        }));
++        let loss = lost(&ev);
++        assert!(loss.remote());
++        assert_eq!(loss.causes().collect::<Vec<_>>(), [" REGISTER"]);
+ 
+         // The MAC drops it on its own, on a watchdog: the REGISTER frame of
+         // the registration itself is not held against the OLT.
+@@ -2705,11 +2715,77 @@ mod transmit {
+         hw.epon.insert(MPCP_REG_BITMAP, 0);
+         hw.poke(Epon(MPCP_IRQ_STATUS), 1 | 1 << 3);
+         pon.tick(&mut hw, 300, &mut ev);
+-        assert!(events(&ev).contains(&Event::Deregistered {
+-            index: 0,
+-            remote: false
+-        }));
++        let loss = lost(&ev);
++        assert!(!loss.remote() && loss.signal && loss.sync);
++        assert_eq!(loss.causes().collect::<Vec<_>>(), [" MPCP-timeout"]);
+         assert!(hw.dark());
++
++        // The fibre is pulled out: whatever the MAC latched, the OLT is not
++        // the one that ended the registration.
++        let (mut pon, mut hw) = registered();
++        let mut ev = Events::new();
++        hw.olt_deregisters();
++        hw.link_down();
++        pon.tick(&mut hw, 300, &mut ev);
++        let loss = lost(&ev);
++        assert!(!loss.remote() && !loss.signal);
++        assert!(hw.dark());
++    }
++
++    #[test]
++    fn receive_counters_that_restart_when_read_are_kept_as_totals() {
++        let (mut pon, mut hw) = registered();
++        let mut ev = Events::new();
++        let (before, _) = pon.rx_counters(&mut hw);
++        // Errors come in between two readings of the port, and more between
++        // two requests of whoever shows them: none is lost.
++        for round in 0..3u64 {
++            hw.epon.insert(XGPCS_FEC_UNCORR, 5);
++            hw.epon.insert(PDC_ERROR_PKTS, 2);
++            for t in 0..COUNT_TICKS as u64 {
++                pon.tick(&mut hw, 300 + 10 * round + t, &mut ev);
++            }
++            assert_eq!(hw.e(XGPCS_FEC_UNCORR), 0);
++        }
++        hw.epon.insert(XGPCS_FEC_UNCORR, 1);
++        let (after, _) = pon.rx_counters(&mut hw);
++        assert_eq!(pon.rx_counters(&mut hw).0, after);
++        let at = |off| RX_RESTARTING.iter().position(|r| *r == off).unwrap();
++        assert_eq!(after[at(XGPCS_FEC_UNCORR)] - before[at(XGPCS_FEC_UNCORR)], 16);
++        assert_eq!(after[at(PDC_ERROR_PKTS)] - before[at(PDC_ERROR_PKTS)], 6);
++    }
++
++    #[test]
++    fn mpcp_frames_nobody_knows_are_reported_and_not_more_than_once_a_minute() {
++        let (mut pon, mut hw) = registered();
++        let mut now = 300;
++        let mut second = |pon: &mut Pon, hw: &mut Sim| {
++            let mut ev = Events::new();
++            for _ in 0..COUNT_TICKS {
++                now += 1;
++                pon.tick(hw, now, &mut ev);
++            }
++            events(&ev)
++                .iter()
++                .filter_map(|e| match e {
++                    Event::UnknownMpcp(n) => Some(*n),
++                    _ => None,
++                })
++                .collect::<Vec<_>>()
++        };
++        // OAM frames, the low half of the word, are not concerned.
++        hw.epon.insert(MIB_RX_DATA, 40);
++        assert_eq!(second(&mut pon, &mut hw), []);
++        hw.epon.insert(MIB_RX_DATA, 3 << 16 | 41);
++        assert_eq!(second(&mut pon, &mut hw), [3]);
++        // One more each second: one report, with the count, after a minute.
++        let mut told = Vec::new();
++        for n in 0..=UNKNOWN_REPORT {
++            hw.epon.insert(MIB_RX_DATA, (4 + n) << 16);
++            told.extend(second(&mut pon, &mut hw));
++        }
++        assert_eq!(told, [UNKNOWN_REPORT + 1]);
++        assert!(!hw.dark());
+     }
+ 
+     #[test]
+diff --git a/drivers/net/ethernet/cortina/saturn_ne/pon.rs b/drivers/net/ethernet/cortina/saturn_ne/pon.rs
+index 8050cf3..af3db94 100644
+--- a/drivers/net/ethernet/cortina/saturn_ne/pon.rs
++++ b/drivers/net/ethernet/cortina/saturn_ne/pon.rs
+@@ -190,7 +190,7 @@ const EV_DARK: u8 = 4;
+ const EV_TRIPPED: u8 = 5;
+ 
+ /// Words of the statistics blob, in order.
+-const STATS: usize = 26;
++const STATS: usize = 29;
+ 
+ /// Period of the housekeeping work.
+ const TICK_MS: u32 = 100;
+@@ -713,14 +713,33 @@ impl Ctl {
+                     dev_warn!(self.dev, "pon: LLID index {} registered\n", index);
+                     (EV_REGISTERED, index, llid, 0)
+                 }
+-                Event::Deregistered { index, remote } => {
++                Event::Deregistered { index, loss } => {
++                    let mut causes = [""; 4];
++                    for (slot, cause) in causes.iter_mut().zip(loss.causes()) {
++                        *slot = cause;
++                    }
+                     dev_warn!(
+                         self.dev,
+-                        "pon: LLID index {} deregistered{}\n",
++                        "pon: LLID index {} deregistered{}: MPCP status {:#x}{}{}{}{}, signal {}, synchronised {}\n",
+                         index,
+-                        if remote { " by the OLT" } else { "" }
++                        if loss.remote() { " by the OLT" } else { "" },
++                        loss.status,
++                        causes[0],
++                        causes[1],
++                        causes[2],
++                        causes[3],
++                        loss.signal,
++                        loss.sync
++                    );
++                    (EV_DEREGISTERED, index, 0, loss.remote().into())
++                }
++                Event::UnknownMpcp(frames) => {
++                    dev_warn!(
++                        self.dev,
++                        "pon: {} MPCP frame(s) with an unknown opcode received from the OLT\n",
++                        frames
+                     );
+-                    (EV_DEREGISTERED, index, 0, remote.into())
++                    continue;
+                 }
+                 Event::Dark(reason) => {
+                     dev_warn!(self.dev, "pon: transmitter gated: {:?}\n", reason);
+@@ -1086,9 +1105,13 @@ fn read_stats(pon: &mut Pon, hw: &mut PonHw) -> [u32; STATS] {
+     // The transmit counters the watch reads are read through it: a read
+     // behind its back would hide from it what they counted.
+     let tx = pon.tx_counters(hw);
++    // Those that restart when read are totals the port keeps.
++    let (rx, rx_encrypted) = pon.rx_counters(hw);
+     for (n, off) in direct.into_iter().enumerate() {
+         s[n] = if off == core_::XMAC_CTRL_FRAMES_TX {
+             tx[0]
++        } else if let Some(i) = core_::RX_RESTARTING.iter().position(|r| *r == off) {
++            rx[i]
+         } else {
+             hw.rd(Reg::Epon(off))
+         };
+@@ -1105,13 +1128,17 @@ fn read_stats(pon: &mut Pon, hw: &mut PonHw) -> [u32; STATS] {
+             n += 1;
+         }
+     }
+-    s[n] = pon.rx_encrypted(hw, 0).unwrap_or(0);
++    s[n] = rx_encrypted;
+     // The two other transmit counters of the watch, then the lines of the
+     // optical module as the SoC sees them.
+     s[n + 1] = tx[1];
+     s[n + 2] = tx[2];
+     s[n + 3] = hw.rd(Reg::Soc(core_::SOC_OPT_STATUS));
+     s[n + 4] = hw.rd(Reg::Soc(core_::SOC_OPT_INTERRUPT));
++    // MPCP frames of the link the MAC did not know, grants it dropped.
++    s[n + 5] = core_::mib(hw, false, 0, 1) >> 16;
++    s[n + 6] = hw.rd(Reg::Epon(core_::MPCP_GRANT_DROP_0));
++    s[n + 7] = hw.rd(Reg::Epon(core_::MPCP_GRANT_DROP_1));
+     s
+ }
+ 
+diff --git a/include/uapi/linux/saturn_epon.h b/include/uapi/linux/saturn_epon.h
+index 37eba98..6e83773 100644
+--- a/include/uapi/linux/saturn_epon.h
++++ b/include/uapi/linux/saturn_epon.h
+@@ -217,6 +217,11 @@ enum {
+ 	/* Pins of the optical module and their events, as the SoC sees them. */
+ 	SATURN_EPON_STAT_MODULE_PINS,
+ 	SATURN_EPON_STAT_MODULE_EVENTS,
++	/* MPCP frames received with an unknown opcode, on LLID index 0. */
++	SATURN_EPON_STAT_MPCP_RX_UNKNOWN,
++	/* Grants dropped, eight counters of one byte. */
++	SATURN_EPON_STAT_GRANT_DROP_0,
++	SATURN_EPON_STAT_GRANT_DROP_1,
+ 	SATURN_EPON_STAT_COUNT,
+ };
+ 

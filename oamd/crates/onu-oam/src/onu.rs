@@ -21,12 +21,14 @@
 use crate::classifier::{PortRule, Refusal};
 use crate::config::{Config, FileTransferPolicy, Permissions, ResetPolicy, UnhandledSet};
 use crate::event::Event;
+use crate::heard::{Seen, describe, printable};
 use crate::platform::{EncryptionMode, Laser, MpcpStatus, Platform, PlatformError};
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use dpoe_oam::MacAddr;
 use dpoe_oam::classify::{Incoming, classify};
 use dpoe_oam::discovery::{self, Discovery};
 use dpoe_oam::dpoe::dict::{self, Access, PHY_ADMIN_STATE};
@@ -39,7 +41,6 @@ use dpoe_oam::dpoe::{self, ListWriter, Opcode, Requested, Requests, Tlv, Tlvs, V
 use dpoe_oam::module::{self, ReadRequest};
 use dpoe_oam::operator::{self, Message};
 use dpoe_oam::pdu::{self, Code, Flags, Header, Pdu};
-use dpoe_oam::{MacAddr, info};
 
 /// How often the registration state of the MAC is read.
 const STATUS_POLL_MS: u64 = 100;
@@ -152,6 +153,8 @@ pub struct Onu {
     provisioning: Provisioning,
     encryption: Encryption,
     dying_gasp: DyingGasp,
+    /// What the log of this registration already shows.
+    seen: Seen,
     /// The second being counted and the refusals sent in it.
     file_window: (u64, u32),
 }
@@ -162,12 +165,6 @@ fn link_of(object: Object) -> u8 {
 
 fn is_port(object: Object) -> bool {
     matches!(object.kind, ObjectKind::NetworkPort | ObjectKind::UserPort)
-}
-
-/// Bytes as text for a log: printable ASCII kept, the rest replaced, cut at
-/// 64 characters.
-fn printable(bytes: &[u8]) -> String {
-    bytes.iter().take(64).map(|&b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '?' }).collect()
 }
 
 impl Onu {
@@ -184,6 +181,7 @@ impl Onu {
             provisioning: Provisioning::default(),
             encryption: Encryption::default(),
             dying_gasp: DyingGasp::default(),
+            seen: Seen::default(),
             file_window: (0, 0),
         }
     }
@@ -480,6 +478,7 @@ impl Onu {
         if !self.permissions.may_transmit() {
             return;
         }
+        self.seen = Seen::default();
         let state = core::mem::take(&mut self.provisioning);
         for (&link, _) in state.traffic.iter().filter(|(_, on)| **on) {
             Self::check(out, "set_user_traffic", p.set_user_traffic(link, false));
@@ -561,7 +560,7 @@ impl Onu {
             return out;
         }
         if !self.permissions.may_transmit() || !self.registered() {
-            out.events.push(Event::Heard { from: header.source, what: self.describe(&incoming) });
+            out.events.push(Event::Heard { from: header.source, what: describe(&incoming, self.cfg.dialect) });
             return self.seal(out);
         }
         if let Ok(pdu) = Pdu::parse(frame)
@@ -578,74 +577,51 @@ impl Onu {
                 Opcode::KeyExchange => {
                     out.events.push(Event::Note("key exchange from the OLT ignored: the ONU supplies the keys".into()));
                 }
-                other => out.events.push(Event::Note(format!("DPoE opcode {:#04x} not handled", other.byte()))),
+                other => self.unhandled(format!("DPoE opcode {:#04x}", other.byte()), body, &mut out),
             },
-            Incoming::Operator { message, .. } => self.operator(&header, message, &mut out),
+            Incoming::Operator { message, .. } => {
+                let data = Pdu::parse(frame).map_or(&[][..], |pdu| pdu.data);
+                self.operator(&header, message, data, &mut out);
+            }
             Incoming::Organization { oui: module::OUI, data, .. } => self.module_read(data, p, &mut out),
             Incoming::Organization { oui, data, .. } => {
-                out.events.push(Event::Note(format!("OAM of organization {oui} not handled, {} bytes", data.len())));
+                self.unhandled(format!("OAM of organization {oui}"), data, &mut out);
             }
             Incoming::Other { .. } => {
-                out.events.push(Event::Note(format!("OAMPDU code {:#04x} not handled", header.code.byte())));
+                let data = Pdu::parse(frame).map_or(&[][..], |pdu| pdu.data);
+                self.unhandled(format!("OAMPDU code {:#04x}", header.code.byte()), data, &mut out);
             }
         }
         self.run(now, p, &mut out);
         self.seal(out)
     }
 
-    /// A one-line description of a frame, for a listen-only log.
-    fn describe(&self, incoming: &Incoming<'_>) -> String {
-        let dialect = self.cfg.dialect;
-        match incoming {
-            Incoming::Information { header, data } => match info::local_info(data) {
-                Some(i) => format!(
-                    "information, flags {:#06x}, {} peer, OUI {}, largest OAMPDU {}",
-                    header.flags.0,
-                    if i.is_active() { "active" } else { "passive" },
-                    i.oui,
-                    i.pdu_config
-                ),
-                None => format!("information, flags {:#06x}, no local TLV", header.flags.0),
-            },
-            Incoming::Dpoe { opcode: Opcode::GetRequest, body, .. } => {
-                let mut text = String::from("DPoE get:");
-                for item in Requests::new(body, dialect).map_while(Result::ok) {
-                    match item {
-                        Requested::Object(t) => text.push_str(&format!(" [{}]", Object::from_tlv(&t))),
-                        Requested::Variable(v) => text.push_str(&format!(" {v}")),
-                    }
-                }
-                text
-            }
-            Incoming::Dpoe { opcode: Opcode::SetRequest, body, .. } => {
-                let mut text = String::from("DPoE set:");
-                for t in Tlvs::new(body, dialect).map_while(Result::ok) {
-                    if t.variable.is_object() {
-                        text.push_str(&format!(" [{}]", Object::from_tlv(&t)));
-                    } else {
-                        text.push_str(&format!(" {}", t.variable));
-                    }
-                }
-                text
-            }
-            Incoming::Dpoe { opcode, body, .. } => format!("DPoE opcode {:#04x}, {} bytes", opcode.byte(), body.len()),
-            Incoming::Operator { message: Ok(m), .. } => match m.kind {
-                operator::kind::OLT_NAME => {
-                    format!("operator OAM type 1, OLT name \"{}\"", printable(operator::olt_name(m.body)))
-                }
-                operator::kind::MAC_LIST => {
-                    format!("operator OAM type 5, {} entries", operator::mac_list(m.body).count())
-                }
-                kind => format!("operator OAM type {kind:#x}, {} body bytes", m.body.len()),
-            },
-            Incoming::Operator { message: Err(_), .. } => String::from("operator OAM, malformed"),
-            Incoming::Organization { oui, data, .. } => format!("OAM of organization {oui}, {} bytes", data.len()),
-            Incoming::Other { header } => format!("OAMPDU code {:#04x}", header.code.byte()),
-        }
+    /// Log a message nothing acts upon.
+    fn unhandled(&mut self, what: String, data: &[u8], out: &mut Output) {
+        let first = self.seen.message(&what, data);
+        out.events.push(Event::Unhandled { what, data: data.to_vec(), first });
+    }
+
+    /// Log a message that cannot be decoded, or not to its end.
+    fn malformed(&mut self, what: &'static str, data: &[u8], out: &mut Output) {
+        let first = self.seen.message(&format!("malformed {what}"), data);
+        out.events.push(Event::Malformed { what, data: data.to_vec(), first });
     }
 
     /// The value of `variable` on `object`, when the agent has one.
-    fn read(&self, object: Object, variable: Variable, p: &mut impl Platform) -> Option<Vec<u8>> {
+    /// `placeholder` is set when it is a zero that stands for a measurement
+    /// the platform does not provide.
+    fn read(
+        &self,
+        object: Object,
+        variable: Variable,
+        p: &mut impl Platform,
+        placeholder: &mut bool,
+    ) -> Option<Vec<u8>> {
+        let mut missing = || {
+            *placeholder = self.cfg.policy.zero_missing_counters;
+            placeholder.then(|| vec![0; 8])
+        };
         if let Some(value) = self.cfg.attribute(variable) {
             return Some(value.to_vec());
         }
@@ -673,13 +649,11 @@ impl Onu {
                     let words = [m.temperature, m.supply_voltage, m.tx_bias, m.tx_power, m.rx_power];
                     Some(u64::from(words[usize::from(leaf - 0x021D)]).to_be_bytes().to_vec())
                 }
-                None if self.cfg.policy.zero_missing_counters => Some(vec![0; 8]),
-                None => None,
+                None => missing(),
             },
             _ if dict::is_counter(variable) => match p.counter(object, variable) {
                 Some(n) => Some(n.to_be_bytes().to_vec()),
-                None if self.cfg.policy.zero_missing_counters => Some(vec![0; 8]),
-                None => None,
+                None => missing(),
             },
             _ => None,
         }
@@ -694,7 +668,7 @@ impl Onu {
         for item in Requests::new(body, self.cfg.dialect) {
             let variable = match item {
                 Err(_) => {
-                    out.events.push(Event::Malformed("get request"));
+                    self.malformed("get request", body, out);
                     break;
                 }
                 Ok(Requested::Object(t)) => {
@@ -706,6 +680,7 @@ impl Onu {
                 }
                 Ok(Requested::Variable(v)) => v,
             };
+            let mut placeholder = false;
             let (written, code) = if variable == rule::ATTRIBUTE && is_port(object) {
                 // The rules of the port: as many containers as they have parts.
                 match self.rule_list(object, ListWriter::FRAME_LIMIT.saturating_sub(w.len())) {
@@ -713,7 +688,7 @@ impl Onu {
                     None => (w.code(variable, status::TOO_LONG).is_ok(), status::TOO_LONG),
                 }
             } else {
-                match self.read(object, variable, p).filter(|v| (1..=128).contains(&v.len())) {
+                match self.read(object, variable, p, &mut placeholder).filter(|v| (1..=128).contains(&v.len())) {
                     Some(value) => match w.value(variable, &value) {
                         Ok(()) => (true, status::OK),
                         // No room left for the value, or no encoding for it.
@@ -727,7 +702,8 @@ impl Onu {
                 break;
             }
             answered += 1;
-            out.events.push(Event::Get { object, variable, status: code });
+            let first = self.seen.read(object, variable);
+            out.events.push(Event::Get { object, variable, status: code, placeholder, first });
         }
         if answered == 0 {
             return;
@@ -745,7 +721,7 @@ impl Onu {
         let mut answered = 0;
         for tlv in Tlvs::new(body, self.cfg.dialect) {
             let Ok(tlv) = tlv else {
-                out.events.push(Event::Malformed("set request"));
+                self.malformed("set request", body, out);
                 break;
             };
             if tlv.variable.is_object() {
@@ -761,7 +737,8 @@ impl Onu {
                     .push(Event::Note(format!("set response full: {} and what follows not applied", tlv.variable)));
                 break;
             }
-            let mut code = self.apply(now, object, &tlv, p, out);
+            let mut effect = true;
+            let mut code = self.apply(now, object, &tlv, p, out, &mut effect);
             if w.code(tlv.variable, code).is_err() {
                 // A configured status that is not a code.
                 code = status::UNDETERMINED;
@@ -770,7 +747,12 @@ impl Onu {
                 }
             }
             answered += 1;
-            out.events.push(Event::Set { object, variable: tlv.variable, status: code });
+            let variable = tlv.variable;
+            out.events.push(if effect && code == status::OK {
+                Event::Set { object, variable }
+            } else {
+                Event::SetNotDone { object, variable, status: code, value: tlv.payload.value().to_vec() }
+            });
         }
         if answered == 0 {
             return;
@@ -780,13 +762,23 @@ impl Onu {
         }
     }
 
-    /// Carry out one container of a Set. Returns the status to answer.
-    fn apply(&mut self, now: u64, object: Object, tlv: &Tlv<'_>, p: &mut impl Platform, out: &mut Output) -> u8 {
+    /// Carry out one container of a Set. Returns the status to answer, and
+    /// clears `effect` when nothing acts upon the variable.
+    fn apply(
+        &mut self,
+        now: u64,
+        object: Object,
+        tlv: &Tlv<'_>,
+        p: &mut impl Platform,
+        out: &mut Output,
+        effect: &mut bool,
+    ) -> u8 {
         let value = tlv.payload.value();
         // A settable variable that nothing acts upon.
         let unhandled =
             if self.cfg.policy.unhandled_set == UnhandledSet::Acknowledge { status::OK } else { status::UNSUPPORTED };
         let Some(handler) = SET_HANDLERS.iter().find(|(v, _)| *v == tlv.variable).map(|(_, h)| *h) else {
+            *effect = false;
             let settable = matches!(dict::lookup(tlv.variable), Some(e) if e.access != Access::Read);
             return if settable { unhandled } else { status::UNSUPPORTED };
         };
@@ -833,7 +825,10 @@ impl Onu {
             Handler::FecMode => match value {
                 [down @ (0 | 1), up @ (0 | 1), ..] => match p.set_fec(link, *down == 1, *up == 1) {
                     // The hardware has no say in its FEC.
-                    Err(PlatformError::Unsupported) => unhandled,
+                    Err(PlatformError::Unsupported) => {
+                        *effect = false;
+                        unhandled
+                    }
                     result => {
                         let st = self.applied(out, "set_fec", result);
                         if st == status::OK {
@@ -952,6 +947,7 @@ impl Onu {
                 // Off is always obeyed; on needs the laser permission.
                 if laser == Laser::On && !self.permissions.may_fire_laser() {
                     out.events.push(Event::LaserRequest { laser, applied: false });
+                    *effect = false;
                     return status::OK;
                 }
                 let st = self.applied(out, "set_laser", p.set_laser(laser));
@@ -964,6 +960,7 @@ impl Onu {
                     code
                 }
                 ResetPolicy::AcknowledgeOnly => {
+                    *effect = false;
                     out.events.push(Event::ResetRequest { honored: false });
                     status::OK
                 }
@@ -991,13 +988,13 @@ impl Onu {
     fn file_transfer(&mut self, now: u64, body: &[u8], out: &mut Output) {
         let (what, block) = match FileTransfer::parse(body) {
             Err(_) => {
-                out.events.push(Event::Malformed("file transfer message"));
+                self.malformed("file transfer message", body, out);
                 return;
             }
             Ok(FileTransfer::WriteRequest { name }) => (format!("write request for \"{}\"", printable(name)), 0),
             Ok(FileTransfer::Data { block, data }) => (format!("data block {block}, {} bytes", data.len()), block),
             Ok(FileTransfer::Ack { .. }) | Ok(FileTransfer::Other { .. }) => {
-                out.events.push(Event::Note("file transfer message ignored".into()));
+                self.unhandled("file transfer message".into(), body, out);
                 return;
             }
         };
@@ -1024,7 +1021,7 @@ impl Onu {
     fn module_read(&mut self, data: &[u8], p: &mut impl Platform, out: &mut Output) {
         let Some(request) = ReadRequest::parse(data) else {
             let opcode = data.first().copied().unwrap_or(0);
-            out.events.push(Event::Note(format!("chip vendor OAM opcode {opcode:#04x} not handled")));
+            self.unhandled(format!("chip vendor OAM opcode {opcode:#04x}"), data, out);
             return;
         };
         let mut bytes = Vec::new();
@@ -1057,9 +1054,16 @@ impl Onu {
 
     /// A message of the operator's private OAM. Only a request addressed to
     /// this link is answered, and only as the answer table says.
-    fn operator(&mut self, header: &Header, message: Result<Message<'_>, operator::Malformed>, out: &mut Output) {
+    /// `data` is what came after the code of the OAMPDU.
+    fn operator(
+        &mut self,
+        header: &Header,
+        message: Result<Message<'_>, operator::Malformed>,
+        data: &[u8],
+        out: &mut Output,
+    ) {
         let (Ok(m), Some(oui)) = (message, self.cfg.operator_oui) else {
-            out.events.push(Event::Malformed("operator message"));
+            self.malformed("operator message", data, out);
             return;
         };
         let addressed = header.flags != Flags::NONE;
@@ -1070,6 +1074,11 @@ impl Onu {
         {
             out.frames.push(frame);
             answered = true;
+        }
+        // A request for this ONU that has no answer in the table.
+        if addressed && !m.response && !answered {
+            self.unhandled(format!("operator OAM type {:#x}", m.kind), m.body, out);
+            return;
         }
         out.events.push(Event::Operator { kind: m.kind, response: m.response, addressed, answered });
     }

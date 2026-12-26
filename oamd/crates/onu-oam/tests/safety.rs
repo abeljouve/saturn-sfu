@@ -4,13 +4,17 @@
 mod common;
 
 use common::*;
+use dpoe_oam::Oui;
 use dpoe_oam::dpoe::file::{FileTransfer, response};
+use dpoe_oam::dpoe::key::KeyExchange;
 use dpoe_oam::dpoe::object::Object;
 use dpoe_oam::dpoe::{Dialect, ListWriter, Opcode, Statuses, Variable, frame, status};
-use dpoe_oam::pdu::Flags;
+use dpoe_oam::operator::Message;
+use dpoe_oam::pdu::{self, Code, Flags, Header};
 use olt_sim::{FileOutcome, Verdict};
+use onu_oam::event::Level;
 use onu_oam::sim::{Call, SimPlatform};
-use onu_oam::{Event, FileTransferPolicy, Laser, MpcpStatus, Onu, Permissions, ResetPolicy};
+use onu_oam::{Broadcasts, Event, FileTransferPolicy, Laser, MpcpStatus, Onu, Permissions, ResetPolicy};
 
 const ARMED: Permissions = Permissions::transmit_and_laser();
 
@@ -336,4 +340,114 @@ fn unknown_and_unhandled_variables() {
     assert!(b.run_until(10_000, Bench::in_service));
     let answers = b.inject(&set_request(Variable::attribute(0x000D), &[1]));
     assert_eq!(statuses(&answers[0]), [(Variable::attribute(0x000D), status::UNSUPPORTED)]);
+}
+
+#[test]
+fn what_nothing_acts_upon_is_logged_with_its_content() {
+    let mut b = Bench::new(gateway_config(), ARMED, gateway_olt());
+    assert!(b.run_until(10_000, Bench::in_service));
+    // A settable variable of the dictionary that nothing acts upon.
+    // The OLT is told a success, the log says what happened.
+    let variable = Variable::attribute(0x0102);
+    let answers = b.inject(&set_request(variable, &[0x12, 0x34]));
+    assert_eq!(statuses(&answers[0]), [(variable, status::OK)]);
+    assert!(b.events.contains(&Event::SetNotDone {
+        object: Object::ONU,
+        variable,
+        status: status::OK,
+        value: vec![0x12, 0x34]
+    }));
+    assert!(!b.events.contains(&Event::Set { object: Object::ONU, variable }));
+    // A variable of no dictionary: refused, with its value in the log.
+    let unknown = Variable::attribute(0xFFFE);
+    let answers = b.inject(&set_request(unknown, &[0x56]));
+    assert_eq!(statuses(&answers[0]), [(unknown, status::UNSUPPORTED)]);
+    assert!(b.events.contains(&Event::SetNotDone {
+        object: Object::ONU,
+        variable: unknown,
+        status: status::UNSUPPORTED,
+        value: vec![0x56]
+    }));
+}
+
+#[test]
+fn an_unhandled_message_is_a_warning_the_first_time_only() {
+    let mut b = Bench::new(gateway_config(), ARMED, gateway_olt());
+    assert!(b.run_until(10_000, Bench::in_service));
+    let levels = |b: &Bench, text: &str| -> Vec<Level> {
+        b.events.iter().filter(|e| e.to_string().contains(text)).map(Event::level).collect()
+    };
+    let loopback = Header::new(OLT_MAC, Flags::STABLE, Code::from_byte(0x04));
+    for data in [[0x01; 50], [0x01; 50], [0x02; 50]] {
+        assert!(b.inject(&pdu::build(&loopback, &data).unwrap()).is_empty());
+    }
+    // New content is a new message.
+    let seen = levels(&b, "OAMPDU code 0x04 not handled");
+    assert_eq!(seen, [Level::Warning, Level::Debug, Level::Warning]);
+    // One that carries a counter does not fill the log.
+    for n in 0..200u8 {
+        b.inject(&pdu::build(&loopback, &[n; 60]).unwrap());
+    }
+    let warnings = levels(&b, "OAMPDU code 0x04 not handled").iter().filter(|l| **l == Level::Warning).count();
+    assert_eq!(warnings, 16);
+    assert!(b.events.iter().any(|e| e.to_string().contains(&"02".repeat(50))));
+
+    let oui = Oui([0x00, 0x00, 0x5F]);
+    b.inject(&pdu::build_organization(OLT_MAC, Flags::STABLE, oui, &[0x77; 50]).unwrap());
+    assert_eq!(levels(&b, "OAM of organization 00-00-5F not handled, 50 bytes: 7777"), [Level::Warning]);
+
+    // A request of the operator without an answer in the table.
+    let request = Message { kind: 0x77, response: false, body: b"what" }.frame(OLT_MAC, Flags::STABLE, OPERATOR);
+    assert!(b.inject(&request.unwrap()).is_empty());
+    assert_eq!(levels(&b, "operator OAM type 0x77 not handled"), [Level::Warning]);
+    assert!(b.onu.in_service());
+}
+
+#[test]
+fn the_first_read_of_a_registration_is_shown_and_a_new_registration_starts_over() {
+    let mut b = Bench::new(gateway_config(), ARMED, gateway_olt());
+    assert!(b.run_until(10_000, Bench::in_service));
+    let firmware = Variable::attribute(0x0003);
+    let shown = |b: &Bench| {
+        let of = |e: &&Event| matches!(e, Event::Get { variable, .. } if *variable == firmware);
+        b.events.iter().filter(of).filter(|e| e.level() == Level::Info).count()
+    };
+    assert_eq!(shown(&b), 1);
+    let read = frame(OLT_MAC, Flags::STABLE, Opcode::GetRequest, &[0xD7, 0x00, 0x03, 0x00, 0x00]).unwrap();
+    assert_eq!(b.inject(&read).len(), 1);
+    assert_eq!(shown(&b), 1);
+    // The registration is lost and taken again.
+    b.hw.olt_llid = None;
+    b.run_for(200);
+    b.hw.olt_llid = Some(LLID);
+    b.run_for(200);
+    b.inject(&read);
+    assert_eq!(shown(&b), 2);
+}
+
+#[test]
+fn broadcasts_are_described_once() {
+    let mut heard = Broadcasts::new(Some(OPERATOR), Dialect::default());
+    let operator = |kind, body| {
+        let message = Message { kind, response: false, body };
+        message.frame(OLT_MAC, Flags::NONE, OPERATOR).unwrap()
+    };
+    // What an OLT broadcasts all the time: shown once.
+    let name = heard.on_frame(&operator(1, b"olt-1\0"));
+    assert_eq!(name.level(), Level::Info);
+    assert_eq!(name.to_string(), "broadcast by the OLT: operator OAM type 1, OLT name \"olt-1\"");
+    assert_eq!(heard.on_frame(&operator(1, b"olt-1\0")).level(), Level::Debug);
+    assert_eq!(heard.on_frame(&operator(1, b"olt-2\0")).level(), Level::Info);
+    // Anything else is a warning, with its content.
+    let other = heard.on_frame(&operator(0x20, &[0xAB; 40]));
+    assert_eq!(other.level(), Level::Warning);
+    assert!(other.to_string().starts_with("broadcast by the OLT, not known: operator OAM type 0x20, 40 body bytes: "));
+    assert!(other.to_string().contains("abababab"));
+    let pushed = FileTransfer::Data { block: 1, data: &[0x5A; 1000] }.frame(OLT_MAC, Flags::NONE).unwrap();
+    assert_eq!(heard.on_frame(&pushed).level(), Level::Warning);
+    // A key never reaches the log.
+    let key = KeyExchange { key_number: 0, key: vec![0xC3; 16] }.frame(OLT_MAC, Flags::NONE).unwrap();
+    assert!(!heard.on_frame(&key).to_string().contains("c3c3"));
+    // Not OAM: nothing to say.
+    assert_eq!(heard.on_frame(&[0; 60]).level(), Level::Debug);
 }

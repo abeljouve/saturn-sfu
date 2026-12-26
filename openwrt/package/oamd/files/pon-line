@@ -33,9 +33,9 @@
 # the optical module; the service also checks it before every session, and
 # refuses to start without it.
 #
-# The unit registers with the address of the section "identity", which the
-# service gives to the device of the link: that of the unit is on its label.
-# Without one the service waits, in the state "unconfigured".
+# The unit registers with the address of the section "identity", the one the
+# line knows, which the service gives to the device of the link. Without one
+# the service waits, in the state "unconfigured".
 #
 # With "option transmit '0'" the daemon only listens: nothing is armed, no
 # session is run and the WAN interfaces are left alone.
@@ -52,7 +52,11 @@
 # "pon-line json" dates the events of a boot from the last one of that boot,
 # when the clock was most likely set.
 #
-# Log: the system log (logread -e pon-line, logread -e oamd).
+# Log: the system log (logread -e pon-line, logread -e oamd). Beside its
+# events the service writes what the optical module, the port and the
+# counters of the driver show: when the connection comes up, when it is lost
+# (before the port is taken dark), when the OLT closes the user traffic,
+# while it waits for a signal, and every "report_interval" seconds.
 
 . /lib/functions.sh
 . /lib/functions/network.sh
@@ -159,6 +163,7 @@ load() {
 	config_get BACKOFF_MIN line backoff_min 30
 	config_get BACKOFF_MAX line backoff_max 900
 	config_get STABLE line stable 600
+	config_get REPORT_EVERY line report_interval 3600
 	config_get MAC identity mac
 }
 
@@ -211,6 +216,7 @@ generate() {
 	echo "# Generated from /etc/config/pon by pon-line: do not edit."
 	echo "[daemon]"
 	t_str interface line interface pon
+	t_str broadcast_interface line broadcast_interface "$BC_DEV"
 	echo "[identity]"
 	t_str mac identity mac
 	t_str info_oui identity info_oui
@@ -294,16 +300,24 @@ held() {
 
 # --- The address of the unit -----------------------------------------------
 # The driver registers with the address of the device of the link, and takes
-# another one only while no session may transmit.
+# another one only while no session may transmit. Until it is given one, the
+# device shows an address of its own, UNSET, which the driver does not
+# register with.
+UNSET=00:00:5e:00:53:01
+
 station() {
 	local want have
 
 	[ "$PLATFORM" = kernel ] || return 0
 	want=$(echo "$MAC" | tr 'A-F' 'a-f')
 	have=$(cat "/sys/class/net/$IFACE/address" 2> /dev/null)
-	[ "$want" = "$have" ] && return 0
-	ip link set dev "$IFACE" down &&
-		ip link set dev "$IFACE" address "$want" &&
+	[ "$want" = "$have" ] && [ "$want" != "$UNSET" ] && return 0
+	ip link set dev "$IFACE" down || return
+	# The kernel hands the driver an address only when it is another one.
+	if [ "$want" = "$have" ]; then
+		ip link set dev "$IFACE" address 00:00:5e:00:53:02 || return
+	fi
+	ip link set dev "$IFACE" address "$want" &&
 		ip link set dev "$IFACE" up &&
 		say "$IFACE has the address of the unit"
 }
@@ -346,6 +360,52 @@ check() {
 		refuse "the laser watch of the kernel is not sampling: $(head -n 1 "$LASER_WATCH")"
 	port_has "transmit support: kernel true, device tree true" ||
 		refuse "this kernel or device tree does not allow transmission: $(echo "$ST" | grep '^transmit support')"
+}
+
+# --- The state of the line in the log --------------------------------------
+# The counters that are not zero, on one line. The words of the registers say
+# more in hexadecimal.
+counters() {
+	local name value rest
+	ponctl stats 2> /dev/null | while read -r name value rest; do
+		case "$value" in
+		0 | '' | *[!0-9]*) continue ;;
+		esac
+		case "${name%:}" in
+		*_status | port_* | llid0_?x_? | grant_drop_* | module_*)
+			printf ' %s=0x%x' "${name%:}" "$value" ;;
+		*) printf ' %s=%s' "${name%:}" "$value" ;;
+		esac
+	done
+}
+
+# What the module, the port and the counters show, in three lines. An event is
+# judged afterwards from what surrounds it: the light received, the errors
+# corrected or not, the frames nobody knew.
+REPORTED=0
+report() {
+	local tx rx temp list=
+
+	REPORTED=$(now)
+	if [ -r "$DDM" ]; then
+		tx=$(dbm "$(ddm 102)")
+		rx=$(dbm "$(ddm 104)")
+		temp=$(signed "$(ddm 96)")
+		list="rx ${rx:-no light}${rx:+ dBm}, tx ${tx:-no light}${tx:+ dBm}, bias $(scaled "$(ddm 100)" 500 2) mA, module $(scaled "$temp" 256 1) C, "
+	fi
+	list="${list}SoC $(soc_temperature) C"
+	read_port
+	say "line ($1): $list"
+	# What never changes on a unit is left out.
+	say "port ($1): $(echo "$ST" | sed '/^gates that depend/d; /^transmit support/d; /^session/d' | tr '\n' ';' | sed 's/;$//; s/;/; /g')"
+
+	say "counters ($1):$(counters)"
+}
+
+# Reports when the last report is old enough.
+report_due() {
+	[ "$REPORT_EVERY" -gt 0 ] || return 0
+	[ $(($(now) - REPORTED)) -lt "$REPORT_EVERY" ] || report "$1"
 }
 
 # --- The WAN ---------------------------------------------------------------
@@ -405,13 +465,27 @@ wan_down() {
 
 # --- A session -------------------------------------------------------------
 OAMD_PID=
+OAMD_LOG_PID=
 WAN_UP=0
 SERVICE_SINCE=
+
+# The lines of the daemon, in the system log with the level they announce.
+log_oamd() {
+	while IFS= read -r line; do
+		case $line in
+		*"] warning: "*) level=warning ;;
+		"["*) level=info ;;
+		*) level=err ;; # what ended it: a usage or a system error
+		esac
+		logger -t oamd -p "daemon.$level" -- "$line"
+	done
+}
 
 start_oamd() {
 	rm -f "$OAMD_OUT"
 	mkfifo "$OAMD_OUT"
-	logger -t oamd -p daemon.info < "$OAMD_OUT" &
+	log_oamd < "$OAMD_OUT" &
+	OAMD_LOG_PID=$!
 	# shellcheck disable=SC2086
 	oamd -c "$CONF" $1 > "$OAMD_OUT" 2>&1 &
 	OAMD_PID=$!
@@ -496,9 +570,11 @@ session() {
 		pause "$POLL"
 		t=$(now)
 		if ! kill -0 "$OAMD_PID" 2> /dev/null; then
+			wait "$OAMD_LOG_PID" 2> /dev/null # its last line is on its way
 			REASON="the OAM daemon ended: $(last_of_oamd)"
 			return
 		fi
+		report_due "$phase"
 		if ! read_port; then
 			REASON="ponctl: $ST"
 			return
@@ -564,6 +640,7 @@ session() {
 				closed_since=
 			elif [ -z "$closed_since" ]; then
 				say "user traffic closed by the OLT"
+				report "user traffic closed"
 				closed_since=$t
 			elif [ $((t - closed_since)) -ge "$CLOSED_GRACE" ]; then
 				REASON="user traffic closed for $CLOSED_GRACE s"
@@ -577,6 +654,7 @@ session() {
 					WAN_UP=1
 					say "WAN up"
 					note up
+					report "WAN up"
 				else
 					wan_down
 				fi
@@ -617,8 +695,10 @@ listen() {
 		read_port
 		state listening
 		while kill -0 "$OAMD_PID" 2> /dev/null; do
+			report_due listening
 			pause 5
 		done
+		wait "$OAMD_LOG_PID" 2> /dev/null
 		say "the OAM daemon ended: $(last_of_oamd)"
 		stop_oamd
 		state backoff "the OAM daemon ended"
@@ -656,8 +736,10 @@ service() {
 			state waiting "no link"
 			say "waiting for a synchronised downstream signal"
 			note link-down
+			report "no signal"
 			until read_port && port_link; do
 				port_tripped && locked
+				report_due "no signal"
 				pause 2
 			done
 			say "link up"
@@ -676,6 +758,8 @@ service() {
 		session
 		say "session $n ended: $REASON"
 		note down "$REASON"
+		# Before the port is taken dark: what the line showed at the end.
+		report "session ended"
 		teardown
 		# The session may have ended on a trip it did not see itself.
 		[ "$REASON" = tripped ] && locked
@@ -705,6 +789,27 @@ ddm() {
 dbm() {
 	[ "$1" -gt 1 ] || return 0
 	awk -v p="$1" 'BEGIN { printf "%.2f", 10 * log(p / 10000) / log(10) }'
+}
+
+# Two bytes read as an unsigned number, as the signed one they hold.
+signed() {
+	if [ "$1" -ge 32768 ]; then echo $(($1 - 65536)); else echo "$1"; fi
+}
+
+# <value> <divisor> <decimals>
+scaled() {
+	awk -v v="$1" -v d="$2" "BEGIN { printf \"%.$3f\", v / d }"
+}
+
+# The die temperature of the SoC, from the monitoring device of its control
+# block, which gives millidegrees.
+soc_temperature() {
+	local i value
+	for i in /sys/class/hwmon/hwmon*; do
+		[ "$(cat "$i/name" 2> /dev/null)" = ca8271_soc ] || continue
+		value=$(cat "$i/temp1_input" 2> /dev/null) && scaled "$value" 1000 1
+		return
+	done
 }
 
 # The value of a line "<name>: ..., <key>: <value>, ..." of ponctl status.
@@ -782,25 +887,18 @@ json() {
 	if [ -r "$DDM" ]; then
 		# Internally calibrated diagnostics: 1/256 degree, 100 uV, 2 uA,
 		# 0.1 uW. A module that has no supply answers nothing.
-		value=$(ddm 96)
-		[ "$value" -ge 32768 ] && value=$((value - 65536))
-		json_add_string temperature "$(awk -v v="$value" 'BEGIN { printf "%.1f", v / 256 }')"
-		json_add_string supply "$(awk -v v="$(ddm 98)" 'BEGIN { printf "%.2f", v / 10000 }')"
-		json_add_string bias "$(awk -v v="$(ddm 100)" 'BEGIN { printf "%.2f", v / 500 }')"
+		json_add_string temperature "$(scaled "$(signed "$(ddm 96)")" 256 1)"
+		json_add_string supply "$(scaled "$(ddm 98)" 10000 2)"
+		json_add_string bias "$(scaled "$(ddm 100)" 500 2)"
 		tx=$(ddm 102); rx=$(ddm 104)
 		json_add_string tx_dbm "$(dbm "$tx")"
 		json_add_string rx_dbm "$(dbm "$rx")"
 	fi
 	json_close_object
 
-	# The die temperature of the SoC, from the monitoring device of its
-	# control block, in millidegrees.
 	json_add_object soc
-	for i in /sys/class/hwmon/hwmon*; do
-		[ "$(cat "$i/name" 2> /dev/null)" = ca8271_soc ] || continue
-		value=$(cat "$i/temp1_input" 2> /dev/null) || continue
-		json_add_string temperature "$(awk -v v="$value" 'BEGIN { printf "%.1f", v / 1000 }')"
-	done
+	value=$(soc_temperature)
+	[ -n "$value" ] && json_add_string temperature "$value"
 	json_close_object
 
 	json_add_object counters

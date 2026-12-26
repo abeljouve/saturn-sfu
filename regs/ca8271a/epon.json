@@ -416,7 +416,7 @@
           "offset": "0x74", "name": "RX_STATUS", "width": 32, "access": "R",
           "fields": [{"name": "SYNC", "hi": 8, "lo": 8}]
         },
-        {"offset": "0x78", "name": "FEC_RX_GOOD_PKTS", "width": 32, "access": "R"},
+        {"offset": "0x78", "name": "FEC_RX_GOOD_PKTS", "width": 32, "access": "R", "description": "Restarts from zero when read."},
         {"offset": "0x7c", "name": "FEC_RX_ERR_PKTS", "width": 32, "access": "R"},
         {"offset": "0x80", "name": "FEC_RX_ERR_PATTERN", "width": 32, "access": "R"},
         {"offset": "0x84", "name": "FEC_RX_ERR_BLOCKS", "width": 32, "access": "R"},
@@ -720,7 +720,7 @@
         {"offset": "0xe0", "name": "OFFLINE", "width": 32, "access": "RW", "description": "Bit n = 1: LLID index n taken offline by software (deregistration cause 'software'). Cleared when registration is requested again. Whether setting a bit makes the engine send a deregistration request is not established."},
         {"offset": "0xec", "name": "REG_COUNT", "width": 32, "access": "R", "description": "Registration count, one byte."},
         {"offset": "0xf0", "name": "REG_RETRY", "width": 32, "access": "R", "description": "Registration attempts, 16 bits."},
-        {"offset": "0x100", "name": "RX_MPCP_PKTS", "width": 32, "access": "R", "description": "MPCP frames received."},
+        {"offset": "0x100", "name": "RX_MPCP_PKTS", "width": 32, "access": "R", "description": "MPCP frames received. Restarts from zero when read."},
         {"offset": "0x104", "name": "REG_104", "width": 32, "access": "R", "description": "Counter read with the MPCP statistics (role not decoded)."}
       ],
       "notes": [

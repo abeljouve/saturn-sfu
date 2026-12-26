@@ -25,7 +25,7 @@ use crate::log::{Logger, dump};
 use crate::packet::FrameIo;
 use crate::platform::{Bench, Detached, Hardware, Kernel};
 use dpoe_oam::MacAddr;
-use onu_oam::{Event, Laser, Onu, Output, Permissions};
+use onu_oam::{Broadcasts, Event, Laser, Onu, Output, Permissions};
 use std::io;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -257,6 +257,45 @@ impl<IO: FrameIo> Daemon<IO> {
     }
 }
 
+/// Describe in the log what comes down the broadcast channel, from a thread
+/// of its own that has nothing to send with. A channel that cannot be
+/// listened to is a warning: the link does not need it.
+fn listen_to_broadcasts(settings: &Settings, log: Logger) {
+    use crate::packet::{PacketSocket, signals};
+    let Some(interface) = settings.broadcast_interface.clone() else { return };
+    let mut socket = match PacketSocket::open(&interface) {
+        Ok(socket) => socket,
+        Err(e) => return log.warning(&format!("broadcast channel {interface} not listened to: {e}")),
+    };
+    let mut broadcasts = Broadcasts::new(settings.onu.operator_oui, settings.onu.dialect);
+    let listen = move || {
+        while !signals::stop_requested() {
+            if let Err(e) = hear(&mut socket, &mut broadcasts, &log) {
+                // An interface that goes down says so once per outage.
+                log.warning(&format!("broadcast channel {interface}: {e}"));
+                std::thread::sleep(std::time::Duration::from_secs(10));
+            }
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("broadcasts".into()).stack_size(64 << 10).spawn(listen) {
+        log.warning(&format!("broadcast channel not listened to: {e}"));
+    }
+}
+
+/// Wait up to a second for one frame of the broadcast channel and log it.
+fn hear(io: &mut impl FrameIo, broadcasts: &mut Broadcasts, log: &Logger) -> io::Result<()> {
+    let mut buf = [0u8; 2048];
+    if let Some(n) = io.receive(&mut buf, 1_000)? {
+        let frame = &buf[..n.min(buf.len())];
+        if log.frames {
+            log.debug(&format!("rx broadcast {}", dump(frame)));
+        }
+        let event = broadcasts.on_frame(frame);
+        log.log(event.level(), &event.to_string());
+    }
+    Ok(())
+}
+
 /// Run the daemon on its packet socket until a signal stops it.
 pub fn run(settings: &Settings, options: Options) -> Result<(), String> {
     use crate::packet::{PacketSocket, signals};
@@ -273,6 +312,7 @@ pub fn run(settings: &Settings, options: Options) -> Result<(), String> {
     log.info(&format!("listening on {} as {}", settings.interface, settings.onu.mac));
     signals::install();
     let hardware = hardware(settings, permissions)?;
+    listen_to_broadcasts(settings, log);
     let onu = Onu::new(settings.onu.clone(), permissions);
     let mut daemon =
         Daemon::new(onu, hardware, socket, TxGate::new(options), log).with_hold(settings.laser_hold.clone());

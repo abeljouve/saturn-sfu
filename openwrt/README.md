@@ -277,6 +277,8 @@ In `/etc/config/firewall`, the default zones, plus `option flow_offloading '1'` 
 
 Measured on the board this way, with a host on each VLAN of the user port: IPv6 routed at 6.6 Gbit/s of TCP each way, IPv4 through the NAT and the tunnel at 6.6 Gbit/s up and 6.5 Gbit/s down, with no frame dropped by the engine; a 1432-byte ping fills the tunnel; the LAN host takes its address from the router advertisements.
 
+The LAN may also be untagged, `uni` itself in `br-lan` as in the configuration the image starts with, and the WAN on a VLAN, of `uni` or of `pon`: the driver takes these flows as well, both ways. Measured on a line, with the WAN on VLAN 836 of `pon`: the engine adds the tag of the WAN and removes it, IPv4 through the tunnel included, and the connections show `[HW_OFFLOAD]` in `/proc/net/nf_conntrack` ([Routing in hardware](../linux/README.md#routing-in-hardware)). To have the CPU route instead, set `flow_offloading_hw` to `0` and run `fw4 reload`.
+
 The `map` package also brings `kmod-nat46`, an out-of-tree module that only its MAP-T mode uses; both are built from the stock OpenWrt package definitions.
 
 ## PON line
@@ -287,7 +289,7 @@ Everything it needs is in `/etc/config/pon`, kept by `sysupgrade`. The shipped f
 
 | Section | Content |
 | --- | --- |
-| `line` | `enabled`; `transmit` (1, the default: the unit registers; 0: the daemon only listens); `interface`, the device of the OAM channel; `platform`; `wan`, the interfaces of `/etc/config/network` to bring up once the OLT has opened the user traffic (one that does not exist is skipped); `broadcast_vlan`; `log_level`, `log_frames`; `led`, the LED of the PON cage (0: off); the timeouts of a session |
+| `line` | `enabled`; `transmit` (1, the default: the unit registers; 0: the daemon only listens); `interface`, the device of the OAM channel; `platform`; `wan`, the interfaces of `/etc/config/network` to bring up once the OLT has opened the user traffic (one that does not exist is skipped); `broadcast_vlan`; `broadcast_interface`, the device of the broadcast channel the daemon listens to (`pon-bc`); `log_level`, `log_frames`; `report_interval`, seconds between two reports of the state of the line in the log (3600; 0: at the events only); `led`, the LED of the PON cage (0: off); the timeouts of a session |
 | `identity` | The MAC address the unit registers with, which the service gives to the network device of the link, the OUI and vendor word of its Local Information TLV |
 | `discovery`, `information`, `operator`, `attributes`, `policy` | The sections of the same names of [the daemon configuration](../oamd/oamd.example.toml); its tables are lists of `key=value` entries |
 
@@ -305,7 +307,18 @@ An OLT can turn the transmitter of a unit off for good. The daemon then writes `
 
 The service drives the LEDs of the PON cage (`led '1'`, the default): green while the line carries the user traffic, red and green together (amber) while a session registers and is provisioned, or while the daemon listens or waits for its next session with a downstream signal, red when the port is locked, the transmitter held or the configuration refused, off otherwise and when the service is stopped. The colours are steady: the LED controller blinks through patterns shared by all its channels, and one LED blinking would stop the others. With `led '0'` they stay off.
 
-`/etc/init.d/pon line` shows the state of the service, of the port and of the laser watch. The log is the system log (`logread -e pon-line`, `logread -e oamd`).
+`/etc/init.d/pon line` shows the state of the service, of the port and of the laser watch. The log is the system log (`logread -e pon-line`, `logread -e oamd`). What the OLT asked and got no answer for is there at level warning, with its bytes.
+
+To tell afterwards why a line was lost, the service logs what the unit saw of it, in three lines: the light received and sent with the temperatures, the state of the port, then every counter of the driver that is not zero. It does so when the connection comes up, when a session ends, before the port is taken dark, when the OLT closes the user traffic, when it waits for a signal, and every `report_interval` seconds. [What the daemon logs](../oamd/README.md) of the orders of the OLT, and what the driver logs of the registration, stand beside it.
+
+The system log is held in memory and a restart empties it. To keep it, send it to a machine that receives syslog:
+
+```sh
+uci set system.@system[0].log_ip='192.168.1.2'
+uci set system.@system[0].log_proto='tcp'
+uci commit system
+/etc/init.d/log restart
+```
 
 The service keeps a history of the line in `/etc/pon/history`, which a restart and `sysupgrade` leave in place: one line per event (service started or stopped, signal from the OLT, registered, connection up, connection down and why, trip, hold), with the wall clock, the uptime and the boot it happened in, the last 500 kept. The unit has no clock of its own, so the wall clock of an event may be the one of before the network set it; `pon-line json` dates the events of a boot from the last one of that boot.
 

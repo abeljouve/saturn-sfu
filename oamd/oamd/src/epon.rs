@@ -78,7 +78,7 @@ pub const QUEUE_SETS: usize = 4;
 pub const DYING_GASP_LEN: std::ops::RangeInclusive<usize> = 18..=64;
 
 /// Names of the words of the statistics, in order.
-pub const STAT_NAMES: [&str; 26] = [
+pub const STAT_NAMES: [&str; 29] = [
     "serdes_status",
     "mac_status",
     "link_10g",
@@ -105,6 +105,9 @@ pub const STAT_NAMES: [&str; 26] = [
     "mpcp_tx_frames",
     "module_pins",
     "module_events",
+    "mpcp_rx_unknown",
+    "grant_drop_0",
+    "grant_drop_1",
 ];
 
 /// Names of the transmit gates, by bit of the audit word, in the order the

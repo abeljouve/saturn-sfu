@@ -110,17 +110,32 @@ a unit comes from the configuration: the MAC address, the Local Information
 TLV, and each attribute value an OLT reads. Nothing is compiled in, and the
 example holds placeholders only.
 
-Listen on a line and log what the OLT broadcasts. With the kernel platform
-the broadcast channel is the interface `pon-bc`, the link is `pon`:
+Listen on a line and log what the OLT sends. With the kernel platform the
+link is the interface `pon`, the broadcast channel is `pon-bc`:
 
 ```sh
 oamd -c oamd.toml
 ```
 
 `level = "info"` keeps what changes the state of the unit (registration,
-discovery, sets, keys, rules, commands to the transmitter); an OLT polls its
-counters for as long as the link lives, and a read answered with a value is
-only logged at `debug`. A read refused is a warning.
+discovery, sets, keys, rules, commands to the transmitter), and the first read
+of each variable in a registration: an OLT polls its counters for as long as
+the link lives, and the reads that follow are only logged at `debug`. The value
+answered to a read is never logged, since some identify the unit; a counter
+answered zero because the platform does not measure it is marked as such.
+
+What the ONU does not do is a warning: a read refused, a set that changed
+nothing (even when the policy answers it with a success), a pushed file, a
+reset request, a message nothing acts upon. The value of the set and the first
+64 bytes of the message are in the line. A message repeated with the same
+content is a warning once per registration, then `debug`; so are the messages
+of one kind past the sixteenth content, since one may carry a counter.
+
+With `broadcast_interface`, the daemon also listens to the broadcast channel,
+where an OLT speaks to every unit at once, and logs each message it hears
+there the first time: those it knows at `info`, the others as warnings with
+their first 64 bytes. It never sends anything on that channel, and the content
+of a key message is not logged.
 
 The kernel platform implements the registration state, arming, the
 transmitter, the downstream keys, encryption, FEC, report thresholds, user
