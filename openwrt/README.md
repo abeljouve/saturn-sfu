@@ -50,6 +50,8 @@ The output directory receives, from `bin/targets/saturn/generic/`:
 - `CONFIG_PACKAGE_luci` and the `packages` and `luci` feeds: the web interface, as in the release images of OpenWrt (`luci-base` needs `cgi-io` from the `packages` feed).
 - `CONFIG_PACKAGE_oamd`, `CONFIG_PACKAGE_luci-app-pon` and `CONFIG_PACKAGE_latency`: the packages of this repository. `latency` takes `fping`, `collectd`, `rrdtool1` and `luci-app-statistics` from the feeds.
 - `CONFIG_PACKAGE_px5g-mbedtls`: the certificate of the web interface.
+- `CONFIG_KERNEL_BUILD_USER` and `CONFIG_KERNEL_BUILD_DOMAIN`: the banner of the kernel does not name the machine of the build.
+- `CONFIG_JSON_CYCLONEDX_SBOM`: the list of the packages of the images, for the bill of materials of a release.
 
 - `CONFIG_KERNEL_PREEMPT_VOLUNTARY`: Linux 7.4 no longer offers "no forced preemption" on MIPS, so the OpenWrt default ends as full preemption; the kernel series runs with voluntary preemption.
 - `CONFIG_DEVEL` and `CONFIG_BPF_TOOLCHAIN_HOST`: bindgen, which Rust in the kernel needs, takes its libclang from the LLVM of the build host (`clang`, `libclang-dev` and `llvm` in the `Dockerfile`). Without them OpenWrt builds LLVM from source for it.
