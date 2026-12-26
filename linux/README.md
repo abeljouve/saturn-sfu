@@ -117,6 +117,7 @@ Apply `patches/*.patch` in order onto Linux 7.4, the `v7.4` tag of mainline (`gi
 | Defconfig for a line | The transmit side of the PON port and its fault injection, VLAN devices, IPv6 and its tunnels, UBIFS, the monitoring class |
 | Layer-3 engine: whole tunnels | A tunnel whose writes did not all succeed is written again before a flow uses it |
 | Layer-3 engine: untagged networks | A flow between a VLAN and an untagged network is taken in hardware: its egress interface gives its frames one tag, or none, whether they came with one or not (see [Routing in hardware](#routing-in-hardware)) |
+| PON port: what a line showed | Totals of the receive counters that restart when read, the causes of a lost registration, the MPCP frames nobody knows (see [Control interface](#control-interface)) |
 
 ## Build
 
@@ -348,10 +349,12 @@ The frames of the logical PON ports do not come out of the FIFOs of the CPU port
 
 The generic netlink family `saturn-epon` (`include/uapi/linux/saturn_epon.h`):
 
-- status and counters, for anyone: link, signal, the gates open now, the gates that tripped the port, the gates that are not counted, the state of the module supply and of the laser detector, the session, registration and LLID; the three watched transmit counters and the pins of the optical module as the SoC sees them;
+- status and counters, for anyone: link, signal, the gates open now, the gates that tripped the port, the gates that are not counted, the state of the module supply and of the laser detector, the session, registration and LLID; the three watched transmit counters and the pins of the optical module as the SoC sees them. The MAC counts received frames and FEC codewords from zero again at each read: the driver reads them every second and gives their totals since bring-up. It takes the frames in error, which the same block counts, to do the same: that one was never seen above zero. The grants the MPCP engine dropped are given as the registers hold them, eight counters of one byte;
 - everything else needs `CAP_NET_ADMIN` and a *session*. A session belongs to the netlink socket that opened it, and its owner must send a command, the keep-alive if nothing else, within the timeout it chose (0.5 to 10 s). When it does not, or when its socket is released, the port goes dark and what the session had set up is undone: registration, keys, user traffic. This is the dead man's switch for the daemon that drives the port;
 - commands: arm or take back the MPCP registration of LLID index 0, hold the transmitter off or let it burst, load a downstream decryption key in slot 0 or 1 of an LLID index, enable or disable its decryption, open or close its user traffic in the forwarding engine, which also opens or closes the switch of the frames the layer-3 engine routes to the PON;
 - every command is logged with the netlink port of its sender and its outcome; those that can lead to a transmission are logged at warning level whether granted or refused. Keys are never logged.
+
+The kernel log tells what the line did. A registration that ends is logged with the interrupt status of the MPCP engine since it began and its causes by name (`REGISTER`: such a frame came in, which is how an OLT takes a registration back; `GATE-timeout`, `MPCP-timeout`, `time-drift`: watchdogs of the engine), and whether a signal still comes in and is synchronised. It is put down to the OLT only when a REGISTER frame came in and the signal is still there. The MAC handles MPCP by itself and only counts the frames of the link whose opcode it does not know: the driver logs how many came in, at once, then once a minute at most.
 
 ### Transmitting
 
