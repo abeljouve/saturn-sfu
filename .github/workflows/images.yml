@@ -8,7 +8,6 @@ name: Images
 on:
   push:
     tags: ['v*']
-    branches: [ci]
   workflow_dispatch:
 
 permissions:
