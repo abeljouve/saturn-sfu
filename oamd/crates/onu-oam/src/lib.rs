@@ -18,6 +18,7 @@
 //!   classifier.
 //! - [`config`]: identity, policy and permissions.
 //! - [`event`]: what happened, for logs and tests.
+//! - [`heard`]: what the OLT broadcasts, described for a log.
 //! - [`onu`]: the state machine.
 //! - [`sim`]: a simulated hardware.
 #![no_std]
@@ -29,11 +30,13 @@ extern crate std;
 pub mod classifier;
 pub mod config;
 pub mod event;
+pub mod heard;
 pub mod onu;
 pub mod platform;
 pub mod sim;
 
 pub use config::{Config, FileTransferPolicy, Permissions, Policy, ResetPolicy, UnhandledSet};
 pub use event::Event;
+pub use heard::Broadcasts;
 pub use onu::{Onu, Output};
 pub use platform::{EncryptionMode, Key, Laser, MpcpStatus, OpticalMonitor, Platform, PlatformError};

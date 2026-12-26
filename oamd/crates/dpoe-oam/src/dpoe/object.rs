@@ -13,7 +13,7 @@ use super::{Full, ListWriter, Payload, Tlv, Variable, branch};
 use core::fmt;
 
 /// The kinds of object, by `D6` leaf.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum ObjectKind {
     Onu,
     /// The network (PON) port.
@@ -51,7 +51,7 @@ impl ObjectKind {
 }
 
 /// An object and its instance.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Object {
     pub kind: ObjectKind,
     /// The last value byte of the `D6` container (0 when it has none): the

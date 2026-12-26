@@ -6,6 +6,10 @@
 [daemon]
 # The interface OAMPDUs (EtherType 0x8809) are received on and sent to.
 interface = "eth0"
+# The interface of the broadcast channel, which carries what the OLT sends to
+# every unit. It is only listened to, and only for the log. Without it the
+# broadcasts are not logged.
+# broadcast_interface = "pon-bc"
 
 [identity]
 # The MAC address the ONU registers with.

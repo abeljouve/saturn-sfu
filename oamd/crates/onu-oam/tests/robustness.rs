@@ -155,7 +155,10 @@ fn a_truncated_set_applies_only_its_whole_containers() {
     f.extend([0xD7, 0x04, 0x01, 0x02, 0x00]);
     let sent = b.inject(&f);
     assert_eq!(statuses(&sent[0]), [status::OK]);
-    assert!(b.events.contains(&Event::Malformed("set request")));
+    let event = b.events.iter().find(|e| matches!(e, Event::Malformed { .. })).expect("no event");
+    let text = event.to_string();
+    // The log keeps what came, up to the byte that is missing.
+    assert!(text.starts_with("malformed set request, ") && text.ends_with("d704010200"), "{text}");
     assert!(!b.onu.in_service());
 }
 

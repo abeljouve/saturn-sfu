@@ -129,7 +129,7 @@ pub mod status {
 }
 
 /// A variable: branch and leaf, written `D7/010D`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Variable {
     pub branch: u8,
     pub leaf: u16,

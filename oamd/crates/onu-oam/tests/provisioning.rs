@@ -115,7 +115,9 @@ fn a_missing_model_number_ends_the_registration() {
         assert!(b.events.contains(&Event::Get {
             object: Object::ONU,
             variable: Variable::attribute(leaf),
-            status: status::UNSUPPORTED
+            status: status::UNSUPPORTED,
+            placeholder: false,
+            first: true
         }));
         // The MAC loses its registration; nothing was provisioned.
         b.run_for(200);

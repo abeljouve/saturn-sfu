@@ -199,6 +199,8 @@ pub enum PlatformKind {
 pub struct Settings {
     /// The interface OAMPDUs are received on and sent to.
     pub interface: String,
+    /// The interface of the broadcast channel, when it is to be listened to.
+    pub broadcast_interface: Option<String>,
     pub onu: Config,
     /// The file whose presence, with the unit's MAC address as content,
     /// lets `--arm-laser` take effect.
@@ -268,6 +270,7 @@ impl Settings {
 
     fn from_entries(entries: &[Entry]) -> Result<Self, ConfigError> {
         let mut interface = None;
+        let mut broadcast_interface = None;
         let mut mac = None;
         let mut info_oui = None;
         let mut info_vendor = 0u32;
@@ -292,6 +295,7 @@ impl Settings {
         for e in entries {
             match (e.section.as_str(), e.key.as_str()) {
                 ("daemon", "interface") => interface = Some(string(e)?.to_string()),
+                ("daemon", "broadcast_interface") => broadcast_interface = Some(string(e)?.to_string()),
                 ("identity", "mac") => match MacAddr::parse(string(e)?) {
                     Some(m) if m.is_unicast() && m != MacAddr::ZERO => mac = Some(m),
                     _ => {
@@ -433,7 +437,17 @@ impl Settings {
                     .to_string(),
             );
         }
-        Ok(Self { interface, onu, laser_permit, laser_hold, platform, log_level, log_frames, warnings })
+        Ok(Self {
+            interface,
+            broadcast_interface,
+            onu,
+            laser_permit,
+            laser_hold,
+            platform,
+            log_level,
+            log_frames,
+            warnings,
+        })
     }
 }
 
@@ -493,9 +507,17 @@ info_oui = \"00-00-5E\"
     }
 
     #[test]
+    fn the_broadcast_channel_is_an_interface_of_its_own() {
+        let text = MINIMAL.replacen("[daemon]", "[daemon]\nbroadcast_interface = \"eth1\"", 1);
+        let s = Settings::from_text(&text).unwrap();
+        assert_eq!((s.interface.as_str(), s.broadcast_interface.as_deref()), ("eth0", Some("eth1")));
+    }
+
+    #[test]
     fn minimal_file_and_defaults() {
         let s = Settings::from_text(MINIMAL).unwrap();
         assert_eq!(s.interface, "eth0");
+        assert_eq!(s.broadcast_interface, None);
         assert_eq!(s.onu.mac, MacAddr([0x00, 0x00, 0x5E, 0x00, 0x53, 0x01]));
         assert_eq!(s.onu.discovery.mode, Mode::Passive);
         assert_eq!(s.onu.operator_oui, None);
