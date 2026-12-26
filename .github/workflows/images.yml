@@ -11,9 +11,6 @@ on:
     branches: [ci]
   workflow_dispatch:
 
-env:
-  SOURCE_DATE_EPOCH: 1798232928
-
 permissions:
   contents: read
 
