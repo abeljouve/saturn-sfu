@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+# Nothing for them to do on this board: Linux runs on one core, and no GPIO is
+# a switch.
+for service in packet_steering gpio_switch; do
+	[ -x "/etc/init.d/$service" ] && "/etc/init.d/$service" disable
+done
+
+exit 0

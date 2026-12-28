@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+# Every start waits this long for the button or the key of the failsafe mode,
+# in seconds, in place of the time of 00_preinit.conf.
+fs_failsafe_wait_timeout=1

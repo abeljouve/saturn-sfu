@@ -1,0 +1,60 @@
+From: Abel JOUVE <abel.jouve@live.fr>
+Subject: map: wait for the rule of a lw4o6 tunnel, not for a time
+
+A tunnel in lw4o6 mode always slept five seconds, in case the address of
+its rule came after the first ones of the interface below it. Look for the
+rule at once, and again every second, five times, only while it is missing.
+
+diff --git a/package/network/ipv6/map/Makefile b/package/network/ipv6/map/Makefile
+--- a/package/network/ipv6/map/Makefile
++++ b/package/network/ipv6/map/Makefile
+@@ -8,7 +8,7 @@
+ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=map
+-PKG_RELEASE:=7
++PKG_RELEASE:=8
+ PKG_LICENSE:=GPL-2.0
+ 
+ include $(INCLUDE_DIR)/package.mk
+diff --git a/package/network/ipv6/map/files/map.sh b/package/network/ipv6/map/files/map.sh
+index 652c306..1aa4ce7 100755
+--- a/package/network/ipv6/map/files/map.sh
++++ b/package/network/ipv6/map/files/map.sh
+@@ -26,6 +26,7 @@ proto_map_setup() {
+ 	local link="map-$cfg"
+ 
+ 	local maptype type legacymap mtu ttl tunlink zone encaplimit
++	local status tries=0
+ 	local rule ipaddr ip4prefixlen ip6prefix ip6prefixlen peeraddr ealen psidlen psid offset
+ 	json_get_vars maptype type legacymap mtu ttl tunlink zone encaplimit
+ 	json_get_vars rule ipaddr ip4prefixlen ip6prefix ip6prefixlen peeraddr ealen psidlen psid offset
+@@ -39,9 +40,6 @@ proto_map_setup() {
+ 
+ 	( proto_add_host_dependency "$cfg" "::" "$tunlink" )
+ 
+-	# fixme: handle RA/DHCPv6 address race for LW
+-	[ "$maptype" = lw4o6 ] && sleep 5
+-
+ 	if [ -z "$rule" ]; then
+ 		rule="type=$maptype,ipv6prefix=$ip6prefix,prefix6len=$ip6prefixlen,ipv4prefix=$ipaddr,prefix4len=$ip4prefixlen"
+ 		[ -n "$psid" ] && rule="$rule,psid=$psid"
+@@ -57,7 +55,17 @@ proto_map_setup() {
+ 
+ 	echo "rule=$rule" > /tmp/map-$cfg.rules
+ 	RULE_DATA=$(LEGACY="$legacymap" mapcalc ${tunlink:-\*} $rule)
+-	if [ "$?" != 0 ]; then
++	status=$?
++	# The address or the prefix of the rule may come after the others of its
++	# interface: look again for a few seconds.
++	while [ "$maptype" = lw4o6 ] && [ "$tries" -lt 5 ] && \
++	      { [ "$status" != 0 ] || [ "${RULE_DATA#*RULE_BMR=[0-9]}" = "$RULE_DATA" ]; }; do
++		tries=$((tries + 1))
++		sleep 1
++		RULE_DATA=$(LEGACY="$legacymap" mapcalc ${tunlink:-\*} $rule)
++		status=$?
++	done
++	if [ "$status" != 0 ]; then
+ 		proto_notify_error "$cfg" "INVALID_MAP_RULE"
+ 		proto_block_restart "$cfg"
+ 		return

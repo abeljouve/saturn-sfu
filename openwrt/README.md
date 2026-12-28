@@ -15,7 +15,7 @@ The kernel is the one of the [kernel series](../linux) of this repository: Linux
 | `package/oamd/` | The OAM daemon of [`../oamd`](../oamd/README.md) as a package, with the service that keeps the unit on its PON line |
 | `package/luci-app-pon/` | The pages of that service in the web interface: state of the line, history, settings |
 | `package/latency/` | The history of the round-trip times to the gateway of the WAN and beyond |
-| `patches/` | Changes to existing OpenWrt files: the `taroko` CPU type, Rust in the kernel and in user space for `taroko` |
+| `patches/` | Changes to existing OpenWrt files: the `taroko` CPU type, Rust in the kernel and in user space for `taroko`, and two waits of the start of the WAN (see [Start](#start)) |
 | `install.sh` | Copies the above into an OpenWrt tree, puts `../linux/files` and `../linux/patches` in `target/linux/saturn/`, as `files-7.4/` and `patches-7.4/`, and the sources of `../oamd` in `package/oamd/src/`, and applies `patches/` |
 | `Dockerfile` | Build environment |
 | `build-image.sh`, `recipe/` | Build of the images from nothing, with the revisions and the configuration it uses |
@@ -134,7 +134,7 @@ The device trees are the board files of the series, `f-mdonu05a`, `f-mdonu05a-un
 | Network | `lan` bridge on `uni`, the 10G user port, static 192.168.1.1, with the network engine device trees; on `eth0` with `f-mdonu05a`. At the first boot the `oamd` package adds the WAN of the PON port, `wan6`, DHCPv6 on the VLAN 836 of `pon` (see [PON line](#pon-line)) |
 | Station address | The board has none of its own. At the first boot `02_network` draws a locally administered one from the identifier of the chip, read in the fuses of the nvmem device `ca8271-efuse` and hashed, as other targets draw one from the identifier of their SD card (`macaddr_generate_from_mmc_cid`): a reset to the factory state gives the same address again. When the fuses cannot be read, it draws a random one (`macaddr_random`). The first `config_generate` writes it to `/etc/config/network`, for the `uni` device and the `lan` bridge: it then stays, across reboots and `sysupgrade` |
 | Flash | OpenWrt layout, see [Flash](#flash) |
-| Button | `SW800` on GPIO 7, polled: `KEY_RESTART`, the OpenWrt reset button (a press reboots, a press of five seconds and more resets the configuration, a press during the start enters the failsafe mode). Held at power-on it also makes the boot loader start the recovery image |
+| Button | `SW800` on GPIO 7, polled: `KEY_RESTART`, the OpenWrt reset button (a press reboots, a press of five seconds and more resets the configuration, a press during the start enters the failsafe mode, see [Start](#start)). Held at power-on it also makes the boot loader start the recovery image |
 | Watchdog | The watchdog of the SoC, `/dev/watchdog`: armed by the boot loader, kept running by its driver and fed by procd (30 seconds), it restarts the board when the system stops feeding it. The external watchdog on GPIO3, `/dev/watchdog1`, is kicked by `gpio_wdt` from early boot (see [Starts counted by the boot loader](#starts-counted-by-the-boot-loader)) |
 | Web interface | LuCI, served by `uhttpd` over HTTP on port 80 and HTTPS on port 443, with a self-signed certificate that it creates at its first start (`px5g-mbedtls`) and that `sysupgrade` keeps. `uhttpd` and the SSH server listen on every address, and the default firewall zones keep them out of reach from the WAN side |
 | PON | Registers and carries the WAN as soon as the settings have the address of the unit. See [PON line](#pon-line) |
@@ -180,6 +180,16 @@ The watchdog keeps running: its driver hands it to procd, which feeds it as `/de
 ## Last messages of the kernel
 
 The kernel writes its messages to the end of the RAM as well (`ramoops`, the 60 KiB above the count of the starts), which a restart leaves alone. At the next start `/etc/init.d/crashlog` looks at them: after a panic, or when they do not end with a restart that was asked for, as when the watchdog ends a hang, it copies them to `/etc/crash/<n>`, keeps the last five, and says so in the system log at level `crit`. A power cut loses them.
+
+## Start
+
+Nearly all of the time between the kernel and the first packet to the Internet is spent in the scripts of the system, one after the other on one core. What this target does about it:
+
+- the failsafe mode is offered for one second, not four (`/lib/preinit/01_saturn_failsafe_wait`): press the button, or `f` and enter on the console, when the console says so;
+- the service of the PON line starts right after the network, before the web interface and the statistics;
+- the `lw4o6` tunnel looks for its address at once, instead of always sleeping five seconds, and waits only while the address is missing (`patches/0004`);
+- the DHCPv6 client sends its first router solicitation again after one second when the interface was not ready for it, and no longer waits ten seconds for a router advertisement that came before the lease (`patches/0005`);
+- there is no `ustp`, the bridge of the LAN having one port, and `packet_steering` and `gpio_switch` are disabled at the first boot (`/etc/uci-defaults/90_saturn_services`): Linux runs on one core and no GPIO is a switch. After a change of settings that needs one, `/etc/init.d/<service> enable`.
 
 ## Boot
 

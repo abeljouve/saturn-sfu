@@ -1,0 +1,112 @@
+From: Abel JOUVE <abel.jouve@live.fr>
+Subject: odhcp6c: bring the interface up as soon as all is there
+
+Two patches of the client: a router solicitation that could not leave is
+sent again after one second instead of four, and a lease no longer waits
+ten seconds for a router advertisement that came before it.
+
+diff --git a/package/network/ipv6/odhcp6c/Makefile b/package/network/ipv6/odhcp6c/Makefile
+--- a/package/network/ipv6/odhcp6c/Makefile
++++ b/package/network/ipv6/odhcp6c/Makefile
+@@ -8,7 +8,7 @@
+ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=odhcp6c
+-PKG_RELEASE:=1
++PKG_RELEASE:=2
+ 
+ PKG_SOURCE_PROTO:=git
+ PKG_SOURCE_URL=$(PROJECT_GIT)/project/odhcp6c.git
+diff --git a/package/network/ipv6/odhcp6c/patches/200-ra-send-a-solicitation-again-soon-when-it-could-not-leave.patch b/package/network/ipv6/odhcp6c/patches/200-ra-send-a-solicitation-again-soon-when-it-could-not-leave.patch
+new file mode 100644
+index 0000000..f6bf03f
+--- /dev/null
++++ b/package/network/ipv6/odhcp6c/patches/200-ra-send-a-solicitation-again-soon-when-it-could-not-leave.patch
+@@ -0,0 +1,41 @@
++From: Abel JOUVE <abel.jouve@live.fr>
++Subject: [PATCH] ra: send a solicitation again soon when it could not leave
++
++On an interface that has just come up, the link-local address is tentative
++for about a second and the first router solicitation fails with
++EADDRNOTAVAIL. It was counted as sent, and the next one left four seconds
++later. Try again after one second, five times at most.
++
++---
++--- a/src/ra.c
+++++ b/src/ra.c
++@@ -54,6 +54,7 @@ static int sock = -1, rtnl = -1;
++ static int if_index = 0;
++ static char if_name[IF_NAMESIZE] = {0};
++ static volatile int rs_attempt = 0;
+++static volatile int rs_unsent = 0;
++ static struct in6_addr ra_addr = IN6ADDR_ANY_INIT;
++ static unsigned int ra_options = 0;
++ static unsigned int ra_holdoff_interval = 0;
++@@ -221,8 +222,19 @@ static void ra_send_rs(_o_unused int signal)
++ 	else
++ 		len = sizeof(struct icmp6_hdr);
++ 
++-	if (sendto(sock, &rs, len, MSG_DONTWAIT, (struct sockaddr*)&dest, sizeof(dest)) < 0)
++-		error("Failed to send RS (%s)",  strerror(errno));
+++	if (sendto(sock, &rs, len, MSG_DONTWAIT, (struct sockaddr*)&dest, sizeof(dest)) < 0) {
+++		int err = errno;
+++
+++		error("Failed to send RS (%s)",  strerror(err));
+++
+++		// Nothing left: the link-local address is still tentative
+++		if (err == EADDRNOTAVAIL && ++rs_unsent <= 5) {
+++			alarm(1);
+++			return;
+++		}
+++	} else {
+++		rs_unsent = 0;
+++	}
++ 
++ 	if (++rs_attempt <= 3)
++ 		alarm(4);
+diff --git a/package/network/ipv6/odhcp6c/patches/201-do-not-wait-for-a-router-advertisement-already-there.patch b/package/network/ipv6/odhcp6c/patches/201-do-not-wait-for-a-router-advertisement-already-there.patch
+new file mode 100644
+index 0000000..d6b9bde
+--- /dev/null
++++ b/package/network/ipv6/odhcp6c/patches/201-do-not-wait-for-a-router-advertisement-already-there.patch
+@@ -0,0 +1,40 @@
++From: Abel JOUVE <abel.jouve@live.fr>
++Subject: [PATCH] do not wait for a router advertisement already there
++
++The state script waits up to ten seconds so that the lease of the DHCPv6
++server and the router advertisement are given together. When the
++advertisement came first, the lease still waited for the whole time: only
++the advertisement looked at what was there before it. Remember every
++advertisement, and let the lease wait only for one that is missing.
++
++---
++--- a/src/odhcp6c.c
+++++ b/src/odhcp6c.c
++@@ -679,9 +679,11 @@ int main(_o_unused int argc, char* const argv[])
++ 				if (mode == DHCPV6_STATELESS) {
++ 					notice("entering stateless-mode on %s", ifname);
++ 					signal_usr1 = false;
++-					notify_state_change("informed", script_sync_delay, true);
+++					notify_state_change("informed", ra ?
+++							script_accu_delay : script_sync_delay, true);
++ 				} else {
++-					notify_state_change("bound", script_sync_delay, true);
+++					notify_state_change("bound", ra ?
+++							script_accu_delay : script_sync_delay, true);
++ 					notice("entering stateful-mode on %s", ifname);
++ 				}
++ 			}
++@@ -986,9 +988,10 @@ bool odhcp6c_signal_process(void)
++ 			signal_usr2 = true;
++ 		}
++ 
++-		if (ra_updated && (bound || config_dhcp->allow_slaac_only)) {
++-			notify_state_change("ra-updated", (!ra && !bound) ?
++-					script_sync_delay : script_accu_delay, false);
+++		if (ra_updated) {
+++			if (bound || config_dhcp->allow_slaac_only)
+++				notify_state_change("ra-updated", (!ra && !bound) ?
+++						script_sync_delay : script_accu_delay, false);
++ 			ra = true;
++ 		}
++ 	}
