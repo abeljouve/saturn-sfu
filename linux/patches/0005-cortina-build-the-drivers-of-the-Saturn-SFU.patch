@@ -1,0 +1,554 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Wed, 16 Dec 2026 02:40:07 +0100
+Subject: [PATCH] cortina: build the drivers of the Saturn SFU
+
+Declare the drivers of the Cortina Access "Saturn SFU" (CA8271x) to the
+configuration and to the build of their subsystems: UART, interrupt
+controllers, pin multiplexing, GPIO, SoC identification, serial flash, I2C,
+MDIO, built-in gigabit PHY, Ethernet, watchdog and second core.
+
+The reset registers of the SoC need no driver of their own: reset-simple
+learns their compatible strings.
+---
+ drivers/gpio/Kconfig                  | 10 +++
+ drivers/gpio/Makefile                 |  1 +
+ drivers/i2c/busses/Kconfig            | 11 +++
+ drivers/i2c/busses/Makefile           |  1 +
+ drivers/irqchip/Kconfig               | 19 ++++++
+ drivers/irqchip/Makefile              |  2 +
+ drivers/net/ethernet/cortina/Kconfig  | 97 ++++++++++++++++++++++++++-
+ drivers/net/ethernet/cortina/Makefile |  3 +
+ drivers/net/mdio/Kconfig              |  9 +++
+ drivers/net/mdio/Makefile             |  1 +
+ drivers/net/phy/Kconfig               |  8 +++
+ drivers/net/phy/Makefile              |  1 +
+ drivers/pinctrl/Kconfig               | 16 +++++
+ drivers/pinctrl/Makefile              |  1 +
+ drivers/remoteproc/Kconfig            | 10 +++
+ drivers/remoteproc/Makefile           |  1 +
+ drivers/reset/reset-simple.c          |  3 +
+ drivers/soc/Kconfig                   |  1 +
+ drivers/soc/Makefile                  |  1 +
+ drivers/spi/Kconfig                   |  9 +++
+ drivers/spi/Makefile                  |  1 +
+ drivers/tty/serial/Kconfig            | 19 ++++++
+ drivers/tty/serial/Makefile           |  1 +
+ drivers/watchdog/Kconfig              | 10 +++
+ drivers/watchdog/Makefile             |  1 +
+ 25 files changed, 236 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpio/Kconfig b/drivers/gpio/Kconfig
+index 55e428002..0ed5d09a4 100644
+--- a/drivers/gpio/Kconfig
++++ b/drivers/gpio/Kconfig
+@@ -262,6 +262,16 @@ config GPIO_BLZP1600
+ 	  The controller is based on the Verisilicon Microelectronics GPIO APB v0.2
+ 	  IP block.
+ 
++config GPIO_CORTINA_SATURN
++	tristate "Cortina Access Saturn SFU GPIO support"
++	depends on MACH_CORTINA_SATURN || COMPILE_TEST
++	depends on OF
++	default MACH_CORTINA_SATURN
++	select GPIOLIB_IRQCHIP
++	help
++	  GPIO driver for the Cortina Access Saturn SFU (CA8271x): four banks
++	  of 32 lines, with interrupts on a level or on an edge.
++
+ config GPIO_BRCMSTB
+ 	tristate "BRCMSTB GPIO support"
+ 	default y if (ARCH_BRCMSTB || BMIPS_GENERIC)
+diff --git a/drivers/gpio/Makefile b/drivers/gpio/Makefile
+index 88f748846..9348fdea4 100644
+--- a/drivers/gpio/Makefile
++++ b/drivers/gpio/Makefile
+@@ -51,6 +51,7 @@ obj-$(CONFIG_GPIO_BD73800)		+= gpio-bd73800.o
+ obj-$(CONFIG_GPIO_BD9571MWV)		+= gpio-bd9571mwv.o
+ obj-$(CONFIG_GPIO_BLZP1600)		+= gpio-blzp1600.o
+ obj-$(CONFIG_GPIO_BRCMSTB)		+= gpio-brcmstb.o
++obj-$(CONFIG_GPIO_CORTINA_SATURN)	+= gpio-cortina-saturn.o
+ obj-$(CONFIG_GPIO_BT8XX)		+= gpio-bt8xx.o
+ obj-$(CONFIG_GPIO_BY_PINCTRL)		+= gpio-by-pinctrl.o
+ obj-$(CONFIG_GPIO_CADENCE)		+= gpio-cadence.o
+diff --git a/drivers/i2c/busses/Kconfig b/drivers/i2c/busses/Kconfig
+index 275aaa7f3..e4359c66e 100644
+--- a/drivers/i2c/busses/Kconfig
++++ b/drivers/i2c/busses/Kconfig
+@@ -540,6 +540,17 @@ config I2C_CGBC
+ 	  This driver can also be built as a module. If so, the module will
+ 	  be called i2c-cgbc.ko.
+ 
++config I2C_CORTINA
++	tristate "Cortina Access I2C master"
++	depends on MACH_CORTINA_SATURN || COMPILE_TEST
++	depends on HAS_IOMEM
++	help
++	  Say Y here to support the I2C master of the Cortina Access CA8271x
++	  SoCs.
++
++	  This driver can also be built as a module. If so, the module
++	  will be called i2c-cortina.
++
+ config I2C_CPM
+ 	tristate "Freescale CPM1 or CPM2 (MPC8xx/826x)"
+ 	depends on CPM1 || CPM2
+diff --git a/drivers/i2c/busses/Makefile b/drivers/i2c/busses/Makefile
+index e5440de0f..84b18e87f 100644
+--- a/drivers/i2c/busses/Makefile
++++ b/drivers/i2c/busses/Makefile
+@@ -48,6 +48,7 @@ obj-$(CONFIG_I2C_BCM_IPROC)	+= i2c-bcm-iproc.o
+ obj-$(CONFIG_I2C_CADENCE)	+= i2c-cadence.o
+ obj-$(CONFIG_I2C_CBUS_GPIO)	+= i2c-cbus-gpio.o
+ obj-$(CONFIG_I2C_CGBC)		+= i2c-cgbc.o
++obj-$(CONFIG_I2C_CORTINA)	+= i2c-cortina.o
+ obj-$(CONFIG_I2C_CPM)		+= i2c-cpm.o
+ obj-$(CONFIG_I2C_DAVINCI)	+= i2c-davinci.o
+ obj-$(CONFIG_I2C_DESIGNWARE_CORE)			+= i2c-designware-core.o
+diff --git a/drivers/irqchip/Kconfig b/drivers/irqchip/Kconfig
+index ca915fca0..bd5542531 100644
+--- a/drivers/irqchip/Kconfig
++++ b/drivers/irqchip/Kconfig
+@@ -240,6 +240,25 @@ config IRQ_MIPS_CPU
+ 	select IRQ_DOMAIN
+ 	select GENERIC_IRQ_EFFECTIVE_AFF_MASK if SMP
+ 
++config LEXRA_VEC_IRQ
++	bool "Lexra vectored interrupt controller"
++	depends on CPU_TAROKO
++	default CPU_TAROKO
++	select IRQ_DOMAIN
++	help
++	  Support for the eight vectored interrupts (IP8 to IP15) of Lexra
++	  cores such as the Realtek RLX528x "Taroko", controlled through the
++	  ESTATUS, ECAUSE and INTVEC extended coprocessor 0 registers.
++
++config CORTINA_SATURN_ICTL
++	bool "Cortina Access Saturn interrupt aggregator"
++	depends on MACH_CORTINA_SATURN || COMPILE_TEST
++	default MACH_CORTINA_SATURN
++	select IRQ_DOMAIN
++	help
++	  Support for the two-register interrupt aggregators (cortina,per-ictl)
++	  on the Cortina Access Saturn SFU (CA8271x).
++
+ config CLPS711X_IRQCHIP
+ 	bool
+ 	depends on ARCH_CLPS711X
+diff --git a/drivers/irqchip/Makefile b/drivers/irqchip/Makefile
+index 16a5fd126..74b578b09 100644
+--- a/drivers/irqchip/Makefile
++++ b/drivers/irqchip/Makefile
+@@ -45,6 +45,8 @@ obj-$(CONFIG_ATMEL_AIC_IRQ)		+= irq-atmel-aic-common.o irq-atmel-aic.o
+ obj-$(CONFIG_ATMEL_AIC5_IRQ)	+= irq-atmel-aic-common.o irq-atmel-aic5.o
+ obj-$(CONFIG_I8259)			+= irq-i8259.o
+ obj-$(CONFIG_IRQ_MIPS_CPU)		+= irq-mips-cpu.o
++obj-$(CONFIG_CORTINA_SATURN_ICTL)	+= irq-cortina-saturn-ictl.o
++obj-$(CONFIG_LEXRA_VEC_IRQ)		+= irq-lexra-vec.o
+ obj-$(CONFIG_IXP4XX_IRQ)		+= irq-ixp4xx.o
+ obj-$(CONFIG_JCORE_AIC)			+= irq-jcore-aic.o
+ obj-$(CONFIG_RDA_INTC)			+= irq-rda-intc.o
+diff --git a/drivers/net/ethernet/cortina/Kconfig b/drivers/net/ethernet/cortina/Kconfig
+index aaf9e294b..90eae5689 100644
+--- a/drivers/net/ethernet/cortina/Kconfig
++++ b/drivers/net/ethernet/cortina/Kconfig
+@@ -2,7 +2,7 @@
+ # Cortina ethernet devices
+ 
+ config NET_VENDOR_CORTINA
+-	bool "Cortina Gemini devices"
++	bool "Cortina devices"
+ 	default y
+ 	help
+ 	  If you have a network (Ethernet) card belonging to this class, say Y
+@@ -20,4 +20,99 @@ config GEMINI_ETHERNET
+ 	help
+ 	  This driver supports StorLink SL351x (Gemini) dual Gigabit Ethernet.
+ 
++config CORTINA_SATURN_NI
++	tristate "Cortina Access CA8271x management Ethernet"
++	depends on MACH_CORTINA_SATURN || COMPILE_TEST
++	depends on OF && HAS_IOMEM
++	select PHYLIB
++	select CRC32
++	select MFD_SYSCON
++	help
++	  Ethernet on a gigabit port of the Cortina Access CA8271x ("Saturn
++	  SFU") through the CPU packet memory of its network interface block.
++	  This path bypasses the forwarding engine of the SoC: it is meant as
++	  a management interface and for bring-up, not for fast forwarding.
++
++choice
++	prompt "CA8271x management Ethernet implementation"
++	depends on CORTINA_SATURN_NI
++	default CORTINA_SATURN_NI_C
++	help
++	  Pick the C driver or its Rust rewrite. Both drive the same hardware
++	  the same way; only one is built. The Rust one needs a Rust-capable
++	  toolchain and is built in (not as a module).
++
++config CORTINA_SATURN_NI_C
++	bool "C"
++	help
++	  The reference C driver.
++
++config CORTINA_SATURN_NI_RUST
++	bool "Rust"
++	depends on RUST
++	select RUST_NETDEV_ABSTRACTIONS
++	help
++	  The Rust rewrite, on the in-kernel network device abstractions. It is
++	  functionally equivalent to the C driver and kept beside it.
++
++endchoice
++
++config CORTINA_SATURN_NE
++	bool "Cortina Access CA8271x network engine ports"
++	depends on MACH_CORTINA_SATURN || COMPILE_TEST
++	depends on OF && HAS_IOMEM && HAS_DMA
++	depends on RUST && RESET_CONTROLLER && GPIOLIB
++	select RUST_NETDEV_ABSTRACTIONS
++	select RUST_PHYLINK_ABSTRACTIONS
++	select RUST_FW_LOADER_ABSTRACTIONS
++	select MFD_SYSCON
++	imply SFP
++	help
++	  Ethernet on the front ports of the Cortina Access CA8271x ("Saturn
++	  SFU") that are only reached through its forwarding engine: the 10G
++	  XFI ports and the PON port. The driver initialises the forwarding
++	  engine, the traffic manager, the CPU queue manager and the CPU
++	  transmit DMA, and gives each port of the device tree a network
++	  device, managed by phylink.
++
++	  The PON port is a 10G-EPON MAC. It is brought up receive only: its
++	  transmitter stays gated, and this option alone cannot make it
++	  transmit.
++
++	  The driver and the management Ethernet driver above use the same
++	  network interface block: enable only one of the two in a device
++	  tree.
++
++config CORTINA_SATURN_EPON_TX
++	bool "Allow the CA8271x EPON MAC to transmit"
++	depends on CORTINA_SATURN_NE && EXPERT
++	help
++	  A PON is shared with other subscribers: an ONU that transmits
++	  outside the windows its OLT grants disturbs all of them. Without
++	  this option the driver contains no code that opens a transmit gate
++	  of the EPON MAC, and the PON port only listens.
++
++	  With it, MPCP registration can be armed through the control
++	  interface of the driver, and only when all of the following hold:
++	  the PON port node of the device tree has cortina,pon-tx-allowed,
++	  the caller owns a live control session that it opened with the
++	  station address of this unit, and no transmit gate was ever found
++	  open without cause since boot. The session is a dead man's switch.
++
++	  Say N unless the unit is on a line of your own subscription, or on
++	  a bench, and you have measured that it stays dark when told to.
++
++config CORTINA_SATURN_NE_FAULTS
++	bool "Fault injection into the switches towards the PON"
++	depends on CORTINA_SATURN_NE && EXPERT
++	help
++	  Lets the pon_tables file of the driver in debugfs make the writes
++	  to the switches of the forwarding engine towards the PON, or their
++	  read back, fail, or open one entry of the switch of the routed
++	  frames behind the back of the control state, so that a bench can
++	  watch the driver take the port dark and trip it. Refused while the
++	  PON receiver may have light.
++
++	  Say N: this is for a bench kernel without fibre.
++
+ endif # NET_VENDOR_CORTINA
+diff --git a/drivers/net/ethernet/cortina/Makefile b/drivers/net/ethernet/cortina/Makefile
+index 4e86d398a..d36316597 100644
+--- a/drivers/net/ethernet/cortina/Makefile
++++ b/drivers/net/ethernet/cortina/Makefile
+@@ -2,3 +2,6 @@
+ # Makefile for the Cortina Gemini network device drivers.
+ 
+ obj-$(CONFIG_GEMINI_ETHERNET) += gemini.o
++obj-$(CONFIG_CORTINA_SATURN_NI_C) += saturn_ni.o
++obj-$(CONFIG_CORTINA_SATURN_NI_RUST) += saturn_ni_rust.o
++obj-$(CONFIG_CORTINA_SATURN_NE) += saturn_ne/
+diff --git a/drivers/net/mdio/Kconfig b/drivers/net/mdio/Kconfig
+index d44278f26..4f6c5ccd3 100644
+--- a/drivers/net/mdio/Kconfig
++++ b/drivers/net/mdio/Kconfig
+@@ -84,6 +84,15 @@ config MDIO_BCM_UNIMAC
+ 	  controllers as well as some Broadcom Ethernet switches such as the
+ 	  Starfighter 2 switches.
+ 
++config MDIO_CORTINA
++	tristate "Cortina Access CA8271x MDIO bus"
++	depends on MACH_CORTINA_SATURN || COMPILE_TEST
++	depends on HAS_IOMEM && OF_MDIO
++	help
++	  MDIO bus of the Cortina Access CA8271x: the memory-mapped window of
++	  the built-in gigabit PHYs and the MDIO master of the peripheral
++	  block behind one bus.
++
+ config MDIO_CAVIUM
+ 	tristate
+ 
+diff --git a/drivers/net/mdio/Makefile b/drivers/net/mdio/Makefile
+index 048586746..ffb823590 100644
+--- a/drivers/net/mdio/Makefile
++++ b/drivers/net/mdio/Makefile
+@@ -11,6 +11,7 @@ obj-$(CONFIG_MDIO_BCM_IPROC)		+= mdio-bcm-iproc.o
+ obj-$(CONFIG_MDIO_BCM_UNIMAC)		+= mdio-bcm-unimac.o
+ obj-$(CONFIG_MDIO_BITBANG)		+= mdio-bitbang.o
+ obj-$(CONFIG_MDIO_CAVIUM)		+= mdio-cavium.o
++obj-$(CONFIG_MDIO_CORTINA)		+= mdio-cortina.o
+ obj-$(CONFIG_MDIO_GPIO)			+= mdio-gpio.o
+ obj-$(CONFIG_MDIO_HISI_FEMAC)		+= mdio-hisi-femac.o
+ obj-$(CONFIG_MDIO_I2C)			+= mdio-i2c.o
+diff --git a/drivers/net/phy/Kconfig b/drivers/net/phy/Kconfig
+index 30e9d22c8..f49038727 100644
+--- a/drivers/net/phy/Kconfig
++++ b/drivers/net/phy/Kconfig
+@@ -165,6 +165,14 @@ config AX88796B_RUST_PHY
+ 	  The features are equivalent. It supports the Asix Electronics PHY
+ 	  found in the X-Surf 100 AX88796B package.
+ 
++config CA8271_GPHY
++	tristate "Cortina Access CA8271x built-in gigabit PHY"
++	depends on RUST_PHYLIB_ABSTRACTIONS
++	help
++	  Driver, written in Rust, for the gigabit PHY built into the Cortina
++	  Access CA8271x SoCs. It runs the bring-up sequence the PHY needs
++	  after its reset line is released.
++
+ config BROADCOM_PHY
+ 	tristate "Broadcom 54XX PHYs"
+ 	select BCM_NET_PHYLIB
+diff --git a/drivers/net/phy/Makefile b/drivers/net/phy/Makefile
+index 579066a63..ef455f800 100644
+--- a/drivers/net/phy/Makefile
++++ b/drivers/net/phy/Makefile
+@@ -36,6 +36,7 @@ obj-$(CONFIG_AIR_NET_PHYLIB)	+= air_phy_lib.o
+ obj-$(CONFIG_AMD_PHY)		+= amd.o
+ obj-$(CONFIG_AMCC_QT2025_PHY)	+= qt2025.o
+ obj-$(CONFIG_AQUANTIA_PHY)	+= aquantia/
++obj-$(CONFIG_CA8271_GPHY)	+= ca8271_gphy.o
+ obj-$(CONFIG_AS21XXX_PHY)	+= as21xxx.o
+ ifdef CONFIG_AX88796B_RUST_PHY
+   obj-$(CONFIG_AX88796B_PHY)	+= ax88796b_rust.o
+diff --git a/drivers/pinctrl/Kconfig b/drivers/pinctrl/Kconfig
+index dc7138302..8cb2b0576 100644
+--- a/drivers/pinctrl/Kconfig
++++ b/drivers/pinctrl/Kconfig
+@@ -223,6 +223,22 @@ config PINCTRL_DA9062
+ 
+ 	  Say Y to enable pinctrl and GPIO support for the DA9062 PMIC.
+ 
++config PINCTRL_CORTINA_SATURN
++	bool "Cortina Access CA8271x pin multiplexing"
++	depends on MACH_CORTINA_SATURN || COMPILE_TEST
++	depends on OF && HAS_IOMEM
++	select PINMUX
++	select GENERIC_PINCONF
++	default MACH_CORTINA_SATURN
++	help
++	  Pin multiplexing of the Cortina Access CA8271x ("Saturn SFU"): the
++	  words that hand each pin of the four GPIO banks to the GPIO
++	  controller, and the function enables of the SoC control block.
++
++	  At reset no pin belongs to the GPIO controller: without this
++	  driver the GPIO lines of a board only work if a boot loader
++	  happened to set them up.
++
+ config PINCTRL_DIGICOLOR
+ 	bool
+ 	depends on ARCH_DIGICOLOR || COMPILE_TEST
+diff --git a/drivers/pinctrl/Makefile b/drivers/pinctrl/Makefile
+index ce0825f4f..7d054f9e7 100644
+--- a/drivers/pinctrl/Makefile
++++ b/drivers/pinctrl/Makefile
+@@ -25,6 +25,7 @@ obj-$(CONFIG_PINCTRL_BM1880)	+= pinctrl-bm1880.o
+ obj-$(CONFIG_PINCTRL_CY8C95X0)	+= pinctrl-cy8c95x0.o
+ obj-$(CONFIG_PINCTRL_DA850_PUPD) += pinctrl-da850-pupd.o
+ obj-$(CONFIG_PINCTRL_DA9062)	+= pinctrl-da9062.o
++obj-$(CONFIG_PINCTRL_CORTINA_SATURN)	+= pinctrl-cortina-saturn.o
+ obj-$(CONFIG_PINCTRL_DIGICOLOR)	+= pinctrl-digicolor.o
+ obj-$(CONFIG_PINCTRL_EIC7700)	+= pinctrl-eic7700.o
+ obj-$(CONFIG_PINCTRL_EQUILIBRIUM)   += pinctrl-equilibrium.o
+diff --git a/drivers/remoteproc/Kconfig b/drivers/remoteproc/Kconfig
+index 70dec8c3f..5ee78a6ad 100644
+--- a/drivers/remoteproc/Kconfig
++++ b/drivers/remoteproc/Kconfig
+@@ -65,6 +65,16 @@ config INGENIC_VPU_RPROC
+ 	  This can be either built-in or a loadable module.
+ 	  If unsure say N.
+ 
++config SATURN_REMOTEPROC
++	tristate "Cortina Access Saturn SFU second core"
++	depends on MACH_CORTINA_SATURN || COMPILE_TEST
++	depends on OF && RESET_CONTROLLER
++	help
++	  Loads and starts a program of its own on the second core of the
++	  Cortina Access Saturn SFU (CA8271A), which cannot run Linux beside
++	  the first one: its data caches are not coherent with those of the
++	  first core.
++
+ config MTK_SCP
+ 	tristate "Mediatek SCP support"
+ 	depends on ARCH_MEDIATEK || COMPILE_TEST
+diff --git a/drivers/remoteproc/Makefile b/drivers/remoteproc/Makefile
+index 689686de0..8b02a938b 100644
+--- a/drivers/remoteproc/Makefile
++++ b/drivers/remoteproc/Makefile
+@@ -15,6 +15,7 @@ obj-$(CONFIG_AMD_MBV_BRAM_REMOTEPROC)	+= amd_mbv_bram_rproc.o
+ obj-$(CONFIG_IMX_REMOTEPROC)		+= imx_rproc.o
+ obj-$(CONFIG_IMX_DSP_REMOTEPROC)	+= imx_dsp_rproc.o
+ obj-$(CONFIG_INGENIC_VPU_RPROC)		+= ingenic_rproc.o
++obj-$(CONFIG_SATURN_REMOTEPROC)		+= saturn_rproc.o
+ obj-$(CONFIG_MTK_SCP)			+= mtk_scp.o mtk_scp_ipi.o
+ obj-$(CONFIG_OMAP_REMOTEPROC)		+= omap_remoteproc.o
+ obj-$(CONFIG_WKUP_M3_RPROC)		+= wkup_m3_rproc.o
+diff --git a/drivers/reset/reset-simple.c b/drivers/reset/reset-simple.c
+index 85e3ac55c..3b4358ce4 100644
+--- a/drivers/reset/reset-simple.c
++++ b/drivers/reset/reset-simple.c
+@@ -148,6 +148,9 @@ static const struct of_device_id reset_simple_dt_ids[] = {
+ 		.data = &reset_simple_active_low },
+ 	{ .compatible = "brcm,bcm4908-misc-pcie-reset",
+ 		.data = &reset_simple_active_low },
++	{ .compatible = "cortina,ca8271a-reset" },
++	{ .compatible = "cortina,ca8271a-gphy-reset",
++		.data = &reset_simple_active_low },
+ 	{ .compatible = "snps,dw-high-reset" },
+ 	{ .compatible = "snps,dw-low-reset",
+ 		.data = &reset_simple_active_low },
+diff --git a/drivers/soc/Kconfig b/drivers/soc/Kconfig
+index 483cbdcae..e9e36206e 100644
+--- a/drivers/soc/Kconfig
++++ b/drivers/soc/Kconfig
+@@ -7,6 +7,7 @@ source "drivers/soc/aspeed/Kconfig"
+ source "drivers/soc/atmel/Kconfig"
+ source "drivers/soc/bcm/Kconfig"
+ source "drivers/soc/canaan/Kconfig"
++source "drivers/soc/cortina/Kconfig"
+ source "drivers/soc/cirrus/Kconfig"
+ source "drivers/soc/fsl/Kconfig"
+ source "drivers/soc/fujitsu/Kconfig"
+diff --git a/drivers/soc/Makefile b/drivers/soc/Makefile
+index 5a3efd683..142316fcd 100644
+--- a/drivers/soc/Makefile
++++ b/drivers/soc/Makefile
+@@ -8,6 +8,7 @@ obj-y				+= aspeed/
+ obj-$(CONFIG_ARCH_AT91)		+= atmel/
+ obj-y				+= bcm/
+ obj-$(CONFIG_ARCH_CANAAN)	+= canaan/
++obj-$(CONFIG_MACH_CORTINA_SATURN)	+= cortina/
+ obj-$(CONFIG_EP93XX_SOC)        += cirrus/
+ obj-$(CONFIG_ARCH_DOVE)		+= dove/
+ obj-$(CONFIG_MACH_DOVE)		+= dove/
+diff --git a/drivers/spi/Kconfig b/drivers/spi/Kconfig
+index 49088e588..ca25bd4af 100644
+--- a/drivers/spi/Kconfig
++++ b/drivers/spi/Kconfig
+@@ -351,6 +351,15 @@ config SPI_CLPS711X
+ 	  This enables dedicated general purpose SPI/Microwire1-compatible
+ 	  master mode interface (SSI1) for CLPS711X-based CPUs.
+ 
++config SPI_CORTINA_SFLASH
++	tristate "Cortina Access serial flash controller"
++	depends on MACH_CORTINA_SATURN || COMPILE_TEST
++	depends on HAS_IOMEM
++	help
++	  This enables the serial flash controller of the Cortina Access
++	  CA8271x, which drives the serial NAND of the board. The controller
++	  only implements the spi-mem interface.
++
+ config SPI_COLDFIRE_QSPI
+ 	tristate "Freescale Coldfire QSPI controller"
+ 	depends on (M520x || M523x || M5249 || M525x || M527x || M528x || M532x)
+diff --git a/drivers/spi/Makefile b/drivers/spi/Makefile
+index b493f50b9..451f1293d 100644
+--- a/drivers/spi/Makefile
++++ b/drivers/spi/Makefile
+@@ -49,6 +49,7 @@ obj-$(CONFIG_SPI_CADENCE_XSPI)		+= spi-cadence-xspi.o
+ obj-$(CONFIG_SPI_CH341)			+= spi-ch341.o
+ obj-$(CONFIG_SPI_CLPS711X)		+= spi-clps711x.o
+ obj-$(CONFIG_SPI_COLDFIRE_QSPI)		+= spi-coldfire-qspi.o
++obj-$(CONFIG_SPI_CORTINA_SFLASH)	+= spi-cortina-sflash.o
+ obj-$(CONFIG_SPI_CS42L43)		+= spi-cs42l43.o
+ obj-$(CONFIG_SPI_DAVINCI)		+= spi-davinci.o
+ obj-$(CONFIG_SPI_DLN2)			+= spi-dln2.o
+diff --git a/drivers/tty/serial/Kconfig b/drivers/tty/serial/Kconfig
+index 3864cef71..e8c4fca82 100644
+--- a/drivers/tty/serial/Kconfig
++++ b/drivers/tty/serial/Kconfig
+@@ -973,6 +973,25 @@ config SERIAL_OMAP_CONSOLE
+ 	  your boot loader about how to pass options to the kernel at
+ 	  boot time.)
+ 
++config SERIAL_CORTINA_SATURN
++	tristate "Cortina Access Saturn SFU UART support"
++	depends on OF
++	depends on MACH_CORTINA_SATURN || COMPILE_TEST
++	default MACH_CORTINA_SATURN
++	select SERIAL_CORE
++	help
++	  Driver for the UART found in the Cortina Access Saturn SFU (CA8271x).
++	  This is not an 8250-compatible UART.
++
++config SERIAL_CORTINA_SATURN_CONSOLE
++	bool "Console on Cortina Access Saturn SFU UART"
++	depends on SERIAL_CORTINA_SATURN=y
++	default MACH_CORTINA_SATURN
++	select SERIAL_CORE_CONSOLE
++	select SERIAL_EARLYCON
++	help
++	  Use the Saturn SFU UART as the system console (console=ttyS0).
++
+ config SERIAL_SIFIVE
+ 	tristate "SiFive UART support"
+ 	depends on OF
+diff --git a/drivers/tty/serial/Makefile b/drivers/tty/serial/Makefile
+index d63b126f4..78374fa01 100644
+--- a/drivers/tty/serial/Makefile
++++ b/drivers/tty/serial/Makefile
+@@ -79,6 +79,7 @@ obj-$(CONFIG_SERIAL_SC16IS7XX_SPI)	+= sc16is7xx_spi.o
+ obj-$(CONFIG_SERIAL_SC16IS7XX_I2C)	+= sc16is7xx_i2c.o
+ obj-$(CONFIG_SDIO_UART)			+= sdio_uart.o
+ obj-$(CONFIG_SERIAL_SH_SCI)		+= sh-sci.o
++obj-$(CONFIG_SERIAL_CORTINA_SATURN)	+= cortina-saturn.o
+ obj-$(CONFIG_SERIAL_SIFIVE)		+= sifive.o
+ obj-$(CONFIG_SERIAL_SPRD)		+= sprd_serial.o
+ obj-$(CONFIG_SERIAL_ST_ASC)		+= st-asc.o
+diff --git a/drivers/watchdog/Kconfig b/drivers/watchdog/Kconfig
+index 9123f72b2..d3c5883a3 100644
+--- a/drivers/watchdog/Kconfig
++++ b/drivers/watchdog/Kconfig
+@@ -1823,6 +1823,16 @@ config M54xx_WATCHDOG
+ 
+ # MIPS Architecture
+ 
++config SATURN_WATCHDOG
++	bool "Cortina Access Saturn SFU watchdog"
++	depends on MACH_CORTINA_SATURN && RUST && OF
++	select WATCHDOG_CORE
++	help
++	  Watchdog of the peripheral block of the Cortina Access Saturn SFU
++	  (CA8271x), written in Rust. It resets the chip when user space
++	  stops feeding it, and keeps running a watchdog that the boot
++	  loader started.
++
+ config ATH79_WDT
+ 	tristate "Atheros AR71XX/AR724X/AR913X hardware watchdog"
+ 	depends on ATH79 || (ARM && COMPILE_TEST)
+diff --git a/drivers/watchdog/Makefile b/drivers/watchdog/Makefile
+index 9ac406677..3bc375d90 100644
+--- a/drivers/watchdog/Makefile
++++ b/drivers/watchdog/Makefile
+@@ -167,6 +167,7 @@ obj-$(CONFIG_XILINX_WATCHDOG) += of_xilinx_wdt.o
+ obj-$(CONFIG_XILINX_WINDOW_WATCHDOG) += xilinx_wwdt.o
+ 
+ # MIPS Architecture
++obj-$(CONFIG_SATURN_WATCHDOG) += saturn_wdt.o
+ obj-$(CONFIG_ATH79_WDT) += ath79_wdt.o
+ obj-$(CONFIG_BCM47XX_WDT) += bcm47xx_wdt.o
+ obj-$(CONFIG_RC32434_WDT) += rc32434_wdt.o

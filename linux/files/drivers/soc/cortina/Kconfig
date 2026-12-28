@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-2.0
+config SOC_CORTINA_SATURN
+	bool "Cortina Access Saturn SFU SoC identification"
+	depends on MACH_CORTINA_SATURN || COMPILE_TEST
+	default MACH_CORTINA_SATURN
+	help
+	  Minimal driver that reports the CA8271x chip identification at boot.
+	  There is an equivalent Rust implementation (ca_saturn_soc.rs); build
+	  one or the other.
+
+config SOC_CORTINA_SATURN_RUST
+	bool "Use the Rust implementation of the Saturn SoC driver"
+	depends on SOC_CORTINA_SATURN && RUST
+	help
+	  Build the Rust version of the Saturn SoC identification driver
+	  instead of the C one. Requires a Rust-enabled kernel.
+
+	  With hardware monitoring built into the kernel (HWMON=y), this
+	  version also starts the temperature sensor of the die and shows
+	  it as a monitoring device.
+
+	  With nvmem built into the kernel (NVMEM=y), it also shows the
+	  fuses of the block, read only, as the nvmem device ca8271-efuse.

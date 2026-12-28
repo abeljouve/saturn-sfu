@@ -29,15 +29,12 @@ fetch() {
 	echo "$sum  $file" | sha256sum -c -
 }
 
-# patched <tree> <archive> <directory of the series>: a fresh tree each time,
-# so that a patch removed from the series leaves it too.
-patched() {
+# unpacked <tree> <archive>: a fresh tree each time, so that what is removed
+# from this repository leaves it too.
+unpacked() {
 	rm -rf "$1"
 	mkdir -p "$1"
 	tar -C "$1" --strip-components=1 -xf "$2"
-	for p in "$3"/*.patch; do
-		patch -d "$1" -p1 -s --no-backup-if-mismatch < "$p"
-	done
 }
 
 case $part in
@@ -53,7 +50,10 @@ u-boot)
 	fetch u-boot-2026.10.tar.bz2 3f856da3cbbc93af51ff95fde18588a348b4a26723b01d9841e999d988481015 \
 		https://sources.openwrt.org/u-boot-2026.10.tar.bz2 \
 		https://ftp.denx.de/pub/u-boot/u-boot-2026.10.tar.bz2
-	patched /build/u-boot /build/dl/u-boot-2026.10.tar.bz2 /saturn/u-boot/patches
+	unpacked /build/u-boot /build/dl/u-boot-2026.10.tar.bz2
+	for p in /saturn/u-boot/patches/*.patch; do
+		patch -d /build/u-boot -p1 -s --no-backup-if-mismatch < "$p"
+	done
 	rm -rf /build/u-boot-out
 	mkdir /build/u-boot-out
 	/saturn/u-boot/build.sh /build/u-boot /build/u-boot-out
@@ -64,7 +64,8 @@ linux)
 	sum=$(sed -n 's/^LINUX_KERNEL_HASH-7.4 = //p' "$version")
 	fetch linux-7.4.tar.xz "$sum" \
 		https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.4.tar.xz
-	patched /build/linux /build/dl/linux-7.4.tar.xz /saturn/linux/patches
+	unpacked /build/linux /build/dl/linux-7.4.tar.xz
+	/saturn/linux/apply.sh /build/linux
 	make -C /build/linux -s ARCH=mips INSTALL_HDR_PATH=/build/headers \
 		headers_install
 	# The OAM daemon and its control tool, as linux/README.md builds them.

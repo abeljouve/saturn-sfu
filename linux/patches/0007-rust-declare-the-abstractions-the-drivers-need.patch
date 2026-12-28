@@ -1,0 +1,206 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Wed, 16 Dec 2026 02:40:09 +0100
+Subject: [PATCH] rust: declare the abstractions the drivers need
+
+The network drivers of the Cortina Access CA8271x are written in Rust, and
+so are its watchdog and the driver of its SoC control block. Declare the
+abstractions they need to the kernel crate, to its bindings and to its
+helpers: network devices, NAPI, socket buffers, DMA buffers, phylink, flow
+table offload, GPIO lines, reset, reboot notifiers, hardware monitoring,
+nvmem providers and watchdog devices.
+---
+ net/Kconfig                     | 18 ++++++++++++++++++
+ rust/bindings/bindings_helper.h | 16 ++++++++++++++++
+ rust/helpers/helpers.c          |  6 ++++++
+ rust/kernel/lib.rs              | 11 +++++++++++
+ rust/kernel/net/mod.rs          | 15 +++++++++++++++
+ 5 files changed, 66 insertions(+)
+
+diff --git a/net/Kconfig b/net/Kconfig
+index 76ab44aa4..ec906d5f6 100644
+--- a/net/Kconfig
++++ b/net/Kconfig
+@@ -26,6 +26,24 @@ menuconfig NET
+ 
+ if NET
+ 
++config RUST_NETDEV_ABSTRACTIONS
++	bool
++	depends on RUST
++	help
++	  Adds the abstractions needed for network device drivers written in
++	  Rust: network device allocation and registration, the net_device
++	  operations, NAPI receive, socket buffers and a phylib attachment. It
++	  is selected by the Rust network drivers that use it.
++
++config RUST_PHYLINK_ABSTRACTIONS
++	bool
++	depends on RUST_NETDEV_ABSTRACTIONS
++	select PHYLINK
++	help
++	  Adds the abstraction a Rust network driver needs to have phylink
++	  manage the link of a MAC with a built-in PCS, such as a serdes port
++	  facing an SFP cage. It is selected by the drivers that use it.
++
+ config WANT_COMPAT_NETLINK_MESSAGES
+ 	bool
+ 	help
+diff --git a/rust/bindings/bindings_helper.h b/rust/bindings/bindings_helper.h
+index 3791af0aa..1ec392408 100644
+--- a/rust/bindings/bindings_helper.h
++++ b/rust/bindings/bindings_helper.h
+@@ -57,12 +57,15 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/dma-resv.h>
+ #include <linux/errname.h>
++#include <linux/etherdevice.h>
+ #include <linux/ethtool.h>
+ #include <linux/fdtable.h>
+ #include <linux/file.h>
+ #include <linux/firmware.h>
+ #include <linux/fwctl.h>
++#include <linux/gpio/consumer.h>
+ #include <linux/fs.h>
++#include <linux/hwmon.h>
+ #include <linux/i2c.h>
+ #include <linux/interrupt.h>
+ #include <linux/io-pgtable.h>
+@@ -71,11 +74,17 @@
+ #include <linux/jiffies.h>
+ #include <linux/jump_label.h>
+ #include <linux/mdio.h>
++#include <linux/mfd/syscon.h>
+ #include <linux/mm.h>
+ #include <linux/miscdevice.h>
++#include <linux/netdevice.h>
++#include <linux/nvmem-provider.h>
+ #include <linux/of_device.h>
++#include <linux/of_mdio.h>
++#include <linux/of_net.h>
+ #include <linux/pci.h>
+ #include <linux/phy.h>
++#include <linux/phylink.h>
+ #include <linux/pid_namespace.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_opp.h>
+@@ -83,9 +92,14 @@
+ #include <linux/property.h>
+ #include <linux/pwm.h>
+ #include <linux/random.h>
++#include <linux/reboot.h>
+ #include <linux/refcount.h>
++#include <linux/notifier.h>
++#include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/reset.h>
+ #include <linux/sched.h>
++#include <net/gro.h>
+ #include <linux/security.h>
+ #include <linux/serdev.h>
+ #include <linux/slab.h>
+@@ -94,8 +108,10 @@
+ #include <linux/tracepoint.h>
+ #include <linux/usb.h>
+ #include <linux/wait.h>
++#include <linux/watchdog.h>
+ #include <linux/workqueue.h>
+ #include <linux/xarray.h>
++#include <net/flow_offload.h>
+ #include <net/genetlink.h>
+ #include <net/netlink.h>
+ #include <trace/events/rust_sample.h>
+diff --git a/rust/helpers/helpers.c b/rust/helpers/helpers.c
+index d62c7be1c..a3db9129c 100644
+--- a/rust/helpers/helpers.c
++++ b/rust/helpers/helpers.c
+@@ -77,7 +77,11 @@
+ #include "math.c"
+ #include "mm.c"
+ #include "mutex.c"
++#include "net/dev.c"
++#include "net/dmabuf.c"
++#include "net/flow.c"
+ #include "net/genetlink.c"
++#include "net/phylink.c"
+ #include "of.c"
+ #include "page.c"
+ #include "pci.c"
+@@ -91,7 +95,9 @@
+ #include "rbtree.c"
+ #include "rcu.c"
+ #include "refcount.c"
++#include "regmap.c"
+ #include "regulator.c"
++#include "reset.c"
+ #include "scatterlist.c"
+ #include "security.c"
+ #include "serdev.c"
+diff --git a/rust/kernel/lib.rs b/rust/kernel/lib.rs
+index 960d4b79e..15f6d2d85 100644
+--- a/rust/kernel/lib.rs
++++ b/rust/kernel/lib.rs
+@@ -83,6 +83,10 @@
+ pub mod fs;
+ #[cfg(CONFIG_RUST_FWCTL_ABSTRACTIONS)]
+ pub mod fwctl;
++#[cfg(CONFIG_GPIOLIB)]
++pub mod gpio;
++#[cfg(CONFIG_HWMON = "y")]
++pub mod hwmon;
+ #[cfg(CONFIG_GPU_BUDDY = "y")]
+ pub mod gpu;
+ #[cfg(CONFIG_I2C = "y")]
+@@ -110,6 +114,8 @@
+ pub mod module_param;
+ #[cfg(CONFIG_NET)]
+ pub mod net;
++#[cfg(CONFIG_NVMEM = "y")]
++pub mod nvmem;
+ pub mod num;
+ pub mod of;
+ #[cfg(CONFIG_PM_OPP)]
+@@ -127,7 +133,10 @@
+ pub mod pwm;
+ pub mod ratelimit;
+ pub mod rbtree;
++pub mod reboot;
+ pub mod regulator;
++#[cfg(CONFIG_RESET_CONTROLLER)]
++pub mod reset;
+ pub mod revocable;
+ pub mod safety;
+ pub mod scatterlist;
+@@ -150,6 +159,8 @@
+ pub mod uaccess;
+ #[cfg(CONFIG_USB = "y")]
+ pub mod usb;
++#[cfg(CONFIG_WATCHDOG_CORE = "y")]
++pub mod watchdog;
+ pub mod workqueue;
+ pub mod xarray;
+ 
+diff --git a/rust/kernel/net/mod.rs b/rust/kernel/net/mod.rs
+index 8ecae7577..3da31cb65 100644
+--- a/rust/kernel/net/mod.rs
++++ b/rust/kernel/net/mod.rs
+@@ -5,4 +5,19 @@
+ #[cfg(CONFIG_RUST_PHYLIB_ABSTRACTIONS)]
+ pub mod phy;
+ 
++#[cfg(CONFIG_RUST_NETDEV_ABSTRACTIONS)]
++pub mod dev;
++#[cfg(CONFIG_RUST_NETDEV_ABSTRACTIONS)]
++pub mod dmabuf;
++#[cfg(CONFIG_RUST_NETDEV_ABSTRACTIONS)]
++pub mod flow;
++#[cfg(CONFIG_RUST_NETDEV_ABSTRACTIONS)]
++pub mod napi;
++#[cfg(CONFIG_RUST_PHYLINK_ABSTRACTIONS)]
++pub mod phylink;
++#[cfg(CONFIG_RUST_NETDEV_ABSTRACTIONS)]
++pub mod poll;
++#[cfg(CONFIG_RUST_NETDEV_ABSTRACTIONS)]
++pub mod skb;
++
+ pub mod netlink;

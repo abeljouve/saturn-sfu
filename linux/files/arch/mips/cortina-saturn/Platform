@@ -1,0 +1,9 @@
+#
+# Cortina Access Saturn SFU (CA8271x)
+#
+# The vendor kernel is loaded as a raw image at physical 0x00010000 and entered
+# in KSEG0; keep the same load address.
+#
+cflags-$(CONFIG_MACH_CORTINA_SATURN) += \
+		-I$(srctree)/arch/mips/include/asm/mach-cortina-saturn
+load-$(CONFIG_MACH_CORTINA_SATURN) += 0xffffffff80010000

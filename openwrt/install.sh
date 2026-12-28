@@ -7,19 +7,18 @@
 #
 # Copies target/linux/saturn, the generic kernel files for Linux 7.4, the
 # toolchain patches, package/oamd, package/luci-app-pon and package/latency
-# into the tree, puts the sources of
-# ../oamd in package/oamd/src and the kernel series of
-# ../linux/patches in target/linux/saturn/patches-7.4, then applies the
-# patches of patches/
+# into the tree, puts the sources of ../oamd in package/oamd/src and those of
+# ../linux/files and ../linux/patches in target/linux/saturn, as files-7.4
+# and patches-7.4, then applies the patches of patches/
 # (changes to OpenWrt files) with git apply. Running it twice is harmless:
 # already applied patches are skipped.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
-series=$here/../linux/patches
+kernel=$here/../linux
 tree=${1:?usage: install.sh <openwrt-tree>}
 [ -f "$tree/include/target.mk" ] || { echo "not an OpenWrt tree: $tree" >&2; exit 1; }
-[ -d "$series" ] || { echo "no kernel series in $series" >&2; exit 1; }
+[ -d "$kernel/files" ] || { echo "no kernel sources in $kernel" >&2; exit 1; }
 
 mkdir -p "$tree/target/linux/saturn"
 cp -R "$here/target/linux/saturn/." "$tree/target/linux/saturn/"
@@ -48,10 +47,12 @@ cp -R "$here/package/luci-app-pon" "$tree/package/luci-app-pon"
 rm -rf "$tree/package/latency"
 cp -R "$here/package/latency" "$tree/package/latency"
 
-# The kernel series, unchanged: it applies after the generic patches.
-rm -rf "$tree/target/linux/saturn/patches-7.4"
-mkdir -p "$tree/target/linux/saturn/patches-7.4"
-cp "$series"/*.patch "$tree/target/linux/saturn/patches-7.4/"
+# What the kernel gets, unchanged: OpenWrt copies the files into its tree, then
+# applies the patches after the generic ones.
+for part in files patches; do
+	rm -rf "$tree/target/linux/saturn/$part-7.4"
+	cp -R "$kernel/$part" "$tree/target/linux/saturn/$part-7.4"
+done
 
 for p in "$here"/patches/*.patch; do
 	if git -C "$tree" apply --check "$p" 2>/dev/null; then

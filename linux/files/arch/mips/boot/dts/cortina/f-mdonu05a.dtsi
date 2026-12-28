@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Free F-MDONU05A: external EPON ONU built on the CA8271A. Common part.
+ *
+ * 256 MiB of DDR3, 128 MiB of serial NAND, serial console on UART0, GPIO3
+ * driving an external watchdog that must be toggled from early boot, one I2C
+ * bus behind a four-channel multiplexer, an SFP+ cage on the XFI port of the
+ * user side. Board wiring (GPIO roles, I2C devices) is documented in the
+ * register descriptions.
+ *
+ * Every pin the board files use is given its function by a pin state of the
+ * device that uses it: nothing relies on what the boot chain left in the
+ * multiplexer.
+ *
+ * The board files differ in the network port they enable: the management
+ * path to gigabit port 3 and the network engine use the same network
+ * interface block and exclude each other.
+ */
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/leds/common.h>
+#include "ca8271a.dtsi"
+
+/ {
+	model = "Free F-MDONU05A";
+	compatible = "freebox,f-mdonu05a", "cortina,ca8271a";
+
+	aliases {
+		serial0 = &uart0;
+		/* The watchdog of the SoC is the one user space feeds. */
+		watchdog0 = &wdt;
+		watchdog1 = &ext_wdt;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+		bootargs = "console=ttyS0,115200 earlycon";
+	};
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0x00000000 0x10000000>;	/* 256 MiB */
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/* The memory of the second core, where its vendor firmware sits. */
+		second_core_mem: second-core@2000000 {
+			reg = <0x02000000 0x200000>;
+			no-map;
+		};
+	};
+
+	ext_wdt: watchdog {
+		compatible = "linux,wdt-gpio";
+		pinctrl-names = "default";
+		pinctrl-0 = <&wdt_pins>;
+		gpios = <&gpio 3 GPIO_ACTIVE_LOW>;
+		hw_algo = "toggle";
+		hw_margin_ms = <100>;
+		always-running;
+	};
+};
+
+&uart0 {
+	status = "okay";
+};
+
+&pinctrl {
+	/* Line to the external watchdog */
+	wdt_pins: wdt-pins {
+		pins = "gpio3";
+		function = "gpio";
+	};
+
+	/* Supply of the cage of the user port */
+	uni_power_pins: uni-power-pins {
+		pins = "gpio2";
+		function = "gpio";
+	};
+
+	/* Cage of the user port: TX_DISABLE and module presence */
+	uni_sfp_pins: uni-sfp-pins {
+		pins = "gpio4", "gpio9";
+		function = "gpio";
+	};
+
+	/* Supply of the optical module of the PON */
+	/* Falls when the supply of the board fails. */
+	dying_gasp_pins: dying-gasp-pins {
+		pins = "gpio1";
+		function = "gpio";
+	};
+
+	pon_power_pins: pon-power-pins {
+		pins = "gpio10";
+		function = "gpio";
+	};
+};
+
+/*
+ * W25N01GV. The vendor firmware keeps a bad block table in the last blocks
+ * of the device and trusts it over the block markers. Every partition is
+ * read-only here: drop the property from image1 or userdata to write them,
+ * never from ssb, image0 or fbxserial.
+ *
+ * The pin state routes data lines 2 and 3; without it the controller keeps
+ * to two lines.
+ */
+&sflash {
+	pinctrl-names = "default";
+	pinctrl-0 = <&sflash_quad_pins>;
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		spi-max-frequency = <50000000>;
+		spi-rx-bus-width = <4>;
+		spi-tx-bus-width = <4>;
+		nand-on-flash-bbt;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "ssb";
+				reg = <0x0000000 0x0400000>;
+				read-only;
+			};
+
+			partition@400000 {
+				label = "uboot-env";
+				reg = <0x0400000 0x0100000>;
+				read-only;
+			};
+
+			partition@500000 {
+				label = "image0";
+				reg = <0x0500000 0x2f00000>;
+				read-only;
+			};
+
+			partition@3400000 {
+				label = "image1";
+				reg = <0x3400000 0x2f00000>;
+				read-only;
+			};
+
+			partition@6300000 {
+				label = "userdata";
+				reg = <0x6300000 0x1400000>;
+				read-only;
+			};
+
+			partition@7700000 {
+				label = "fbxserial";
+				reg = <0x7700000 0x0100000>;
+				read-only;
+			};
+		};
+	};
+};
+
+&i2c {
+	status = "okay";
+
+	i2c-mux@70 {
+		compatible = "nxp,pca9544";
+		reg = <0x70>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/* PON optical module */
+		i2c@0 {
+			reg = <0>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			eeprom@50 {
+				compatible = "atmel,24c02";
+				reg = <0x50>;
+				label = "pon-module-id";
+				read-only;
+			};
+
+			eeprom@51 {
+				compatible = "atmel,24c02";
+				reg = <0x51>;
+				label = "pon-module-diag";
+				read-only;
+			};
+		};
+
+		/* SFP+ cage of the user port */
+		i2c_uni: i2c@1 {
+			reg = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+
+		/*
+		 * LED controller: an ST LED1202 at 0x59, which also answers at
+		 * 0x5c, its global address. Two red and green LEDs, one for
+		 * each cage; channel 4 drives a green LED of a variant of the
+		 * board with an RJ45 connector, absent here. The brightness is
+		 * the current of the channel, about 78 uA a step, at full duty
+		 * cycle: the limits give the average current of the vendor
+		 * settings, about 3 mA in red and 5 mA in green.
+		 */
+		i2c@2 {
+			reg = <2>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			led-controller@59 {
+				compatible = "st,led1202";
+				reg = <0x59>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				led@0 {
+					reg = <0>;
+					color = <LED_COLOR_ID_RED>;
+					max-brightness = <40>;
+					function = LED_FUNCTION_LAN;
+				};
+
+				led@1 {
+					reg = <1>;
+					color = <LED_COLOR_ID_GREEN>;
+					max-brightness = <67>;
+					function = LED_FUNCTION_LAN;
+				};
+
+				led@2 {
+					reg = <2>;
+					color = <LED_COLOR_ID_RED>;
+					max-brightness = <40>;
+					function = LED_FUNCTION_WAN;
+				};
+
+				led@3 {
+					reg = <3>;
+					color = <LED_COLOR_ID_GREEN>;
+					max-brightness = <67>;
+					function = LED_FUNCTION_WAN;
+				};
+			};
+		};
+	};
+};
+
+&second_core {
+	memory-region = <&second_core_mem>;
+	status = "okay";
+};

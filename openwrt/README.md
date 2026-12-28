@@ -16,7 +16,7 @@ The kernel is the one of the [kernel series](../linux) of this repository: Linux
 | `package/luci-app-pon/` | The pages of that service in the web interface: state of the line, history, settings |
 | `package/latency/` | The history of the round-trip times to the gateway of the WAN and beyond |
 | `patches/` | Changes to existing OpenWrt files: the `taroko` CPU type, Rust in the kernel and in user space for `taroko` |
-| `install.sh` | Copies the above into an OpenWrt tree, puts the kernel series of `../linux/patches` in `target/linux/saturn/patches-7.4/` and the sources of `../oamd` in `package/oamd/src/`, and applies `patches/` |
+| `install.sh` | Copies the above into an OpenWrt tree, puts `../linux/files` and `../linux/patches` in `target/linux/saturn/`, as `files-7.4/` and `patches-7.4/`, and the sources of `../oamd` in `package/oamd/src/`, and applies `patches/` |
 | `Dockerfile` | Build environment |
 | `build-image.sh`, `recipe/` | Build of the images from nothing, with the revisions and the configuration it uses |
 
@@ -119,7 +119,7 @@ The standard library is shared between the packages (`libstd-rust`, about 1 MiB)
 | --- | --- |
 | Source | The release archive `linux-7.4.tar.xz` from kernel.org, checked against its SHA-256 in `target/linux/generic/kernel-7.4` |
 | Generic patches | `pending-7.4/`: MTD partition splitting (400, which also brings the `MTD_ROOTFS_ROOT_DEV` option the UBI patches depend on), initramfs file names (240), root file system on UBI (490 to 494), IPv6 policy routing rejects used by netifd (670, 671), flow table offload (700, 701). `hack-7.4/`: kconfig stops on an unset symbol (205), connection tracking table sized for the memory (661), the uevent helpers of `gpio-button-hotplug` (910, 911) |
-| Target patches | The kernel series of `../linux/patches`, unchanged |
+| Target files and patches | `../linux/files` and `../linux/patches`, unchanged |
 | Configuration | OpenWrt's generic configuration of 6.18 as the base (copied by `install.sh`) and `config-7.4`, which holds every difference, the symbols that are new in 7.4 included |
 
 The other generic OpenWrt patches are not applied: most are backports already in 7.4 or support hardware this board does not have. The UBI auto-attach patch takes the extra argument of `ubi_attach_mtd_dev()` in 7.4.

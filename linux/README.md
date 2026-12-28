@@ -4,118 +4,109 @@ A port of a current mainline Linux kernel to the Realtek RLX528x "Taroko" core a
 
 ## What this is
 
-The Taroko core (processor ID `0x0000dc02`) keeps the R3000 exception model and a 64-entry R3000-style TLB, but adds MIPS II `ll/sc` and `movn/movz`, a cache controlled through coprocessor 0 register 20 (CCTL) and the Hit cache operations, and a Lexra extended coprocessor 0 register file that also holds eight vectored interrupts. Its TLB has a Wired register (coprocessor 0 register 6) where an R3000 has eight entries its Random register never points to; Wired reads 0 when the kernel starts, so the refill handler writes entries 0 to 7 like the others and every flush has to include them. Mainline does not recognise it; these patches add the CPU, the platform and its drivers.
+The Taroko core (processor ID `0x0000dc02`) keeps the R3000 exception model and a 64-entry R3000-style TLB, but adds MIPS II `ll/sc` and `movn/movz`, a cache controlled through coprocessor 0 register 20 (CCTL) and the Hit cache operations, and a Lexra extended coprocessor 0 register file that also holds eight vectored interrupts. Its TLB has a Wired register (coprocessor 0 register 6) where an R3000 has eight entries its Random register never points to; Wired reads 0 when the kernel starts, so the refill handler writes entries 0 to 7 like the others and every flush has to include them. Mainline does not recognise it; this directory adds the CPU, the platform and its drivers.
 
 ## Layout
 
 | Path | Content |
 | --- | --- |
-| `patches/` | The series, as `git format-patch` against Linux 7.4 |
+| `files/` | The files this port adds to the kernel, whole, at the path they have in its tree: drivers, platform, device trees, defconfig, Rust abstractions |
+| `patches/` | What it changes in the files the kernel already has, against Linux 7.4 |
+| `apply.sh` | Puts both into a kernel tree |
 | `initramfs/` | Recipe for an initramfs: a static busybox, the OAM daemon and the service of the PON line with its settings |
 | `Dockerfile` | Kernel build image: the [toolchain image](../toolchain) plus `bindgen` and the image tools |
 | `build-images.sh` | Builds the kernel and packages the boot images; [`../build-all.sh`](../build-all.sh) prepares the tree and calls it |
 | `build-fit.sh` | Wraps the kernel and the device trees of an output directory in one FIT image; called by `build-images.sh` |
 
-## The series
+## The sources
 
-Apply `patches/*.patch` in order onto Linux 7.4, the `v7.4` tag of mainline (`git am patches/*.patch`); they also apply with `patch -p1` to the `linux-7.4.tar.xz` release archive.
+```sh
+./apply.sh <kernel tree>     # Linux 7.4: the release archive, or the v7.4 tag
+```
 
-| Patch | Content |
+copies `files/` into the tree and applies `patches/` in order. The two never touch the same file. The drivers are edited in `files/`; a change to a file of the kernel goes in the patch of its subject. The [OpenWrt target](../openwrt/README.md) takes both directories as they are.
+
+### Changes to the kernel
+
+| Patch of `patches/` | Content |
 | --- | --- |
-| MIPS: Taroko CPU | Processor ID in `cpu-r3k-probe.c`, `CPU_TAROKO`, `CPU_R3K_EXC` for the R3000 exception return path, R3000 TLB settings keyed on `CPU_R3K_TLB` (ASID field, page sizes), cache driver (`mm/c-taroko.c`), Lexra register accessors (`asm/lexra.h`), thread pointer in the Lexra TLPTR register and `rdhwr` emulation in the page fault path, no `sync` (`CPU_TAROKO_SYNC`), `break` for `BUG_ON` |
-| MIPS: Saturn SFU platform | `MACH_CORTINA_SATURN`: device tree boot (UHI or built-in), CP0 timer on IP7 at the CPU clock, early console, restart, write buffer drain, CPU feature overrides |
-| UART | `cortina,saturn-uart`, with earlycon |
-| Interrupt aggregator | `cortina,per-ictl`: status and mask words, chained |
-| Lexra vectored interrupts | `lexra,vectored-intc`: IP8 to IP15 through ESTATUS, ECAUSE and INTVEC |
-| Pin multiplexing | `cortina,ca8271a-pinctrl`: the words that hand pins to the GPIO controller and the function enables of the SoC control block (see [Pin multiplexing](#pin-multiplexing)) |
-| GPIO | Four banks of 32 lines, handed over by the pin controller when requested; interrupts on a level or an edge, one parent line per bank |
-| Rust for MIPS | `HAVE_RUST` for 32-bit little-endian MIPS, generated target specification, and what a MIPS build of the `kernel` crate needs |
-| SoC identification | Minimal platform driver, in C and in Rust |
-| Die temperature | The temperature sensor of the SoC control block, started by the Rust version of that driver and shown as a hardware monitoring device (`ca8271_soc`, `temp1_input`) |
-| Resets | Block resets and built-in PHY reset through `reset-simple` |
-| Serial flash controller | `cortina,ca8271a-sflash`, spi-mem; quad accesses when a pin state routes data lines 2 and 3 |
-| Serial NAND bad block table | `nand-on-flash-bbt`: read-only use of the table the vendor firmware keeps in the last blocks |
-| I2C master | `cortina,ca8271a-i2c` |
-| MDIO bus | `cortina,ca8271a-mdio`: built-in PHY window and MDIO master |
-| Management Ethernet | `cortina,ca8271a-ni`: gigabit port through the CPU packet memory of the network interface block |
-| Built-in gigabit PHY | Rust PHY driver for `0x001cc900` |
-| Rust network device abstractions | Network device, NAPI, socket buffers, a poll timer and phylib attachment, plus consumer-side reset and a syscon handle |
-| Management Ethernet (Rust) | Rust rewrite of the management driver on those abstractions, beside the C one; a Kconfig choice selects which is built |
-| Rust network device abstractions, second part | Interrupt handler of a network device, coherent DMA buffers, device naming, link management as a driver constant |
-| Rust phylink abstraction | A MAC with a built-in PCS managed by phylink: interface mode changes, PCS link state, SFP cages |
-| Network engine | `cortina,ca8271a-ne`: forwarding engine, traffic manager, CPU queue manager, CPU transmit DMA and the XFI ports (10G MAC, PCS, serdes), one network device per front port |
-| Device trees | `ca8271a.dtsi` and the `f-mdonu05a` board in three variants (see [Device trees](#device-trees)), every used pin given its function |
-| defconfig | `cortina_saturn_defconfig` |
-| Rust generic netlink commands | A generic netlink family that receives commands: attribute policy, handlers, replies, and a notifier of released sockets |
-| Rust GPIO output line, reboot notifier | The consumer side of one output line described in a firmware node; a callback when the machine goes down |
-| Rust network device abstractions, third part | A station address set by the driver; reads and writes of a system controller register |
-| PON port | The EPON MAC, its controllers and its serdes in the network engine driver, receive only until a control session may transmit, with the control interface `saturn-epon` (see [PON port](#pon-port)) |
-| Device trees, PON | The register range of the EPON MAC, and the `f-mdonu05a-pon` board variant |
-| SFP: a passive cable | A one metre passive cable whose EEPROM declares 1.3 GBd is also known for 10GBASE-R |
-| User port: rate search | Asked for 10GBASE-R and without a link, the user port tries 1000BASE-X, and alternates until one of the two links |
-| Rust: cached DMA buffers | A second kind of DMA buffer, cached memory handed over explicitly, beside the coherent one |
-| Network engine: cached frame data | The buffer pools of the CPU ports and the transmit bounce area in cached memory |
-| Rust: flow table offload | What a driver needs to take the flows of a netfilter flow table: the block, the rule and its actions |
-| Layer-3 engine: table formats | Keys, hash, actions, classifier results, egress interfaces and tunnels of the layer-3 engine, with tests that run on the build host |
-| Network engine: forwarding pool | A hardware-managed buffer pool for the frames forwarded between front ports |
-| Layer-3 engine: routing | The engine programmed at probe, the user port directed to it on request, flows and tunnels through debugfs |
-| Layer-3 engine: flow table | The flows of a netfilter flow table with `flags offload` taken in hardware |
-| IPv6 tunnel devices: forward path | The forward path of an IPv6 tunnel device also describes the IPv4 it carries |
-| Flow table: IPv4 in IPv6 | Both directions of an IPv4 flow that leaves through an IPv6 tunnel device, in the software fast path |
-| Flow table: stations below a tunnel | The Ethernet addresses given to a driver for a direction that enters a tunnel |
-| Flow table: VLAN keys | The VLAN keys of the rule given to a driver are listed as used |
-| Flow table: tunnels to the hardware | Flows through an IP tunnel device are offered to the driver, the tunnel described in both rules |
-| Rust: flow table offload, second part | Outer addresses, tunnel actions, the binding of a table and the use of a flow |
-| Layer-3 engine: tunnel flows | IPv4 flows of an IPv4-in-IPv6 tunnel device taken in hardware, the tunnel brought by its flows |
-| Layer-3 engine: path | The frames of the port go through the engine while a flow table holds the port |
-| Layer-3 engine: use of a flow | Entries that age, and the answer to the statistics request of a flow table |
-| PON port: bring-up order | The serdes first, the MAC once its clocks run, no access to a register that would not answer; serdes power sequence and control settings |
-| PON serdes: receiver offsets | The offsets the equaliser found are held once the lane is out of reset |
-| PON port: upstream path | Arming resets and sets up the upstream controller, its queues and REPORT frames, and the framing of the transmitter; only in a kernel built to transmit |
-| PON port: FEC and REPORT thresholds | Two commands of `saturn-epon` for what an OLT provisions through OAM |
-| PON serdes: receiver restart | The receiver enable is cycled when a signal shows up and the 10G PCS does not synchronise; delays of the power-up sequence |
-| PON port: receive path | The frames of the logical PON ports come out of CPU port 0: they are handed to the network device of their source port, internal header removed |
-| PON port: OAM before user traffic | A registered LLID index is routed to the PON MAC at once; until user traffic is opened its network device only sends slow-protocol frames |
-| PON port: transmit counters | Totals of the counters that restart when read; a bounded rest of the watch after a registration ends |
-| Network engine: receive-only ports | A port paired with its CPU port in the receive direction only, as the logical PON ports are, brings no CPU port to the flooding group and no longer keeps the layer-3 engine from serving the front port |
-| PON port: switch of the routed frames | A switch of the layer-2 engine for what the layer-3 engine routes to the PON, open only while user traffic is; every write to it and to the routes of the logical PON ports covers every entry and is read back, and an audit reads them all at every tick; `saturn_ne/pon_tables` in debugfs, with injected faults for a bench kernel; host tests that judge the switches at every access (see [Switches towards the PON](#switches-towards-the-pon)) |
-| Layer-3 engine: user port and PON | Flows and tunnels between the user port and the first LLID index of the PON, from a flow table or by hand; the PON named only through its switch, the upstream queue of the CPU refused to routed frames, flows from the PON back to it refused |
-| PON port: laser watch | A sampler of the transmit-detect line of the optical module that trips the port when the line stays high, and without which nothing is armed; `saturn_ne/pon_laser` in debugfs; a trip cuts the module supply before it closes the tables (see [Laser watch](#laser-watch)) |
-| MIPS: Taroko TLB flush | The TLB is flushed from the Wired register on, entries 0 to 7 included, and Wired is cleared when the TLB is set up |
-| Rust: MTU of a network device | The range of MTUs a device accepts, its current MTU, and a change of MTU handed to the driver |
-| Network engine: MTU above 1500 | An MTU of 68 to 1946 on the user port and on the PON, changed with the port up: the frame length bounds of the driver follow it, and the packet editor of the layer-3 engine takes the largest MTU of the ports; `tx_too_long` counts what is dropped for its length; `saturn_ne.max_mtu` raises the bound to frames spread over several buffers, which no path of the engine has been seen to carry |
-| Layer-3 engine: flows written back | The action of every flow writes the addresses and ports its packets leave with, so that a frame that meets the signature of an entry leaves as a packet of its flow |
-| Layer-3 engine: flags and port of a flow | The key masks of flows compare the FIN, SYN and RST flags, so that a segment that opens or ends a TCP connection goes to the stack, and, for a flow that comes in through the front port, the port |
-| Flow tables that share a device | A device may be held by several flow tables at a time, as when a firewall replaces its rule set or tries a table before it uses one; each flow goes with the table that gave it |
-| Layer-3 engine: both ends of a tunnel | The classifier rule of a tunnel compares the source of the outer packet as well as its destination: a full key, two entries of the table |
-| Layer-3 engine: port of a flow of the PON | A flow that comes in through the PON is told by its port as well: the logical port of its LLID index |
-| PON port: limit of the laser watch | The laser watch trips on a transmit-detect line that stays high for 3 s, the mark of a laser held on: a busy link shows runs of more than a hundred samples all high |
-| Rust: hardware monitoring | A monitoring device with one temperature, for a driver that gives a sensor |
-| Die temperature of the SoC | The Rust driver of the SoC control block starts its temperature sensor and registers the monitoring device |
-| Rust: read-only nvmem | A read-only nvmem device, readable by root only, for a driver that gives words of four bytes |
-| Fuses of the SoC | The Rust driver of the SoC control block shows the fuse bank of the block as the nvmem device `ca8271-efuse`, and only ever writes a read command to its controller |
-| Rust: watchdog | A watchdog device registered with the watchdog core, which can take over a watchdog that already runs |
-| Watchdog of the SoC | `saturn_wdt`, in Rust: the peripheral watchdog of the SoC, with the scope of its reset; it keeps a watchdog that the boot loader started running, under its own timeout |
-| GPIO interrupts | The interrupt registers of each bank: EDGE selects an edge or a level, LVL the polarity, BOTHEDGE both edges; every line masked at start, its latched status cleared when its trigger is set |
-| Rust: interrupt line of a network device | A network device that requests several lines learns which one fired |
-| PON port: dying gasp | A netlink command stores, for the session, an OAMPDU of at most 64 bytes; on the interrupt named `dying-gasp`, the PON link port queues three copies of it, only while its LLID index may transmit |
-| Dying gasp line of the board | GPIO 1, falling when the supply fails, is the `dying-gasp` interrupt of the engine in `f-mdonu05a-pon.dts` |
-| Second core | A remoteproc driver that loads an ELF program into a reserved region of 2 MiB, maps it at address 0 of the second core and its reset vector to the start of the region through the address translation unit of that core, releases the core, and holds it again when stopped and at shutdown |
-| Second core held at restart | The restart code sets the reset bits of the second core, which survive the restart while its address translation does not |
-| Memory of the second core | 2 MiB at `0x02000000` reserved for the second core in the board device tree; remoteproc and its driver in the defconfig |
-| LEDs of the board | The ST LED1202 behind the multiplexer and its four LEDs, for the upstream `leds-st1202` driver, each limited to the average current of the vendor settings; the LED class and the timer and netdev triggers in the defconfig |
-| Layer-3 engine: end of an interface | A flow is removed even when its egress interface cannot be cleared; the error is reported |
-| Layer-3 engine: counters by station | With the parameter `flow_accounting`, each station of the local network has egress interfaces of its own, whose counters give what it receives and sends (see [Traffic counters of the stations](#traffic-counters-of-the-stations)) |
-| Counters for user space | The generic netlink family `saturn-flow`, read-only, described in `include/uapi/linux/saturn_flow.h` |
-| Layer-3 engine: counters of a flow | With the accounting on, a flow alone on its interface reports its bytes and packets to its flow table |
-| Flow table: last report | A table that counts reads a flow once more before it removes it from the hardware |
-| Layer-3 engine: counters into a tunnel | With the parameter `tunnel_accounting`, a copy of the tunnel for each station that sends into it |
-| Station address of a device | A driver that cannot take a new address keeps the one it had |
-| PON port: station address | The link registers with the address of its network device, which can be set until a session may transmit; the one of the device tree is its first value |
-| Defconfig for a line | The transmit side of the PON port and its fault injection, VLAN devices, IPv6 and its tunnels, UBIFS, the monitoring class |
-| Layer-3 engine: whole tunnels | A tunnel whose writes did not all succeed is written again before a flow uses it |
-| Layer-3 engine: untagged networks | A flow between a VLAN and an untagged network is taken in hardware: its egress interface gives its frames one tag, or none, whether they came with one or not (see [Routing in hardware](#routing-in-hardware)) |
-| PON port: what a line showed | Totals of the receive counters that restart when read, the causes of a lost registration, the MPCP frames nobody knows (see [Control interface](#control-interface)) |
+| 0001 Taroko CPU | Processor ID in `cpu-r3k-probe.c`, `CPU_TAROKO`, `CPU_R3K_EXC` for the R3000 exception return path, R3000 TLB settings keyed on `CPU_R3K_TLB` (ASID field, page sizes), thread pointer in the Lexra TLPTR register and `rdhwr` emulation in the page fault path, no `sync` (`CPU_TAROKO_SYNC`), `break` for `BUG_ON` |
+| 0002 Taroko TLB flush | The TLB is flushed from the Wired register on, entries 0 to 7 included, and Wired is cleared when the TLB is set up |
+| 0003 Saturn SFU platform | `MACH_CORTINA_SATURN` in the MIPS configuration and build |
+| 0004 Rust for MIPS | `HAVE_RUST` for 32-bit little-endian MIPS, generated target specification, and what a MIPS build of the `kernel` crate needs |
+| 0005 Drivers | The Kconfig and Makefile entries of the drivers of `files/`; block resets and built-in PHY reset through `reset-simple` |
+| 0006 Serial NAND bad block table | `nand-on-flash-bbt`: read-only use of the table the vendor firmware keeps in the last blocks |
+| 0007 Rust abstractions | The declarations of the abstractions of `files/rust/` in the kernel crate, its bindings and its helpers |
+| 0008 Rust generic netlink | A generic netlink family that receives commands: attribute policy, handlers, replies, and a notifier of released sockets |
+| 0009 SFP: a passive cable | A one metre passive cable whose EEPROM declares 1.3 GBd is also known for 10GBASE-R |
+| 0010 IPv6 tunnel devices | The forward path of an IPv6 tunnel device also describes the IPv4 it carries |
+| 0011 Flow table: IPv4 in IPv6 | Both directions of an IPv4 flow that leaves through an IPv6 tunnel device, in the software fast path |
+| 0012 Flow table: stations below a tunnel | The Ethernet addresses given to a driver for a direction that enters a tunnel |
+| 0013 Flow table: VLAN keys | The VLAN keys of the rule given to a driver are listed as used |
+| 0014 Flow table: tunnels to the hardware | Flows through an IP tunnel device are offered to the driver, the tunnel described in both rules |
+| 0015 Flow table: last report | A table that counts reads a flow once more before it removes it from the hardware |
+
+### CPU, platform and board
+
+| Path in `files/` | Content |
+| --- | --- |
+| `arch/mips/mm/c-taroko.c`, `arch/mips/include/asm/lexra.h` | Cache driver of the core, and accessors of the Lexra registers |
+| `arch/mips/cortina-saturn/`, `arch/mips/include/asm/mach-cortina-saturn/` | The platform: device tree boot (UHI or built-in), CP0 timer on IP7 at the CPU clock, early console, write buffer drain, CPU feature overrides; the restart, which holds the second core in reset, as the reset bits survive it and its address translation does not |
+| `arch/mips/boot/dts/cortina/` | The SoC and the `f-mdonu05a` board in four variants (see [Device trees](#device-trees)), every used pin given its function: supply failure line, LEDs limited to the average current of the vendor settings, 2 MiB at `0x02000000` for the second core |
+| `arch/mips/configs/cortina_saturn_defconfig` | The configuration, for a unit on its line: transmit side of the PON port and its fault injection, VLAN devices, IPv6 and its tunnels, UBIFS |
+
+### Drivers of the SoC
+
+| Path in `files/drivers/` | Content |
+| --- | --- |
+| `tty/serial/cortina-saturn.c` | `cortina,saturn-uart`, with earlycon |
+| `irqchip/irq-cortina-saturn-ictl.c` | `cortina,per-ictl`, the interrupt aggregator: status and mask words, chained |
+| `irqchip/irq-lexra-vec.c` | `lexra,vectored-intc`: IP8 to IP15 through ESTATUS, ECAUSE and INTVEC |
+| `pinctrl/pinctrl-cortina-saturn.c` | `cortina,ca8271a-pinctrl`: the words that hand pins to the GPIO controller and the function enables of the SoC control block (see [Pin multiplexing](#pin-multiplexing)) |
+| `gpio/gpio-cortina-saturn.c` | Four banks of 32 lines, handed over by the pin controller when requested; interrupts on a level or an edge, one parent line per bank, every line masked at start and its latched status cleared when its trigger is set |
+| `spi/spi-cortina-sflash.c` | `cortina,ca8271a-sflash`, spi-mem; quad accesses when a pin state routes data lines 2 and 3 |
+| `i2c/busses/i2c-cortina.c` | `cortina,ca8271a-i2c` |
+| `soc/cortina/` | The SoC control block, in C (identification) and in Rust: identification, die temperature as a monitoring device (`ca8271_soc`, `temp1_input`), and the fuse bank as the nvmem device `ca8271-efuse`, to whose controller it only ever writes a read command |
+| `watchdog/saturn_wdt.rs` | The peripheral watchdog of the SoC, with the scope of its reset; it keeps a watchdog that the boot loader started running, under its own timeout |
+| `remoteproc/saturn_rproc.c` | The second core: loads an ELF program into the reserved region, maps it at address 0 of that core and its reset vector to the start of the region through its address translation unit, releases the core, and holds it again when stopped and at shutdown |
+| `net/mdio/mdio-cortina.c`, `net/phy/ca8271_gphy.rs` | `cortina,ca8271a-mdio`, the built-in PHY window and the MDIO master, and the built-in gigabit PHY, `0x001cc900` |
+| `net/ethernet/cortina/saturn_ni.c`, `saturn_ni_rust.rs` | `cortina,ca8271a-ni`, the management Ethernet: gigabit port through the CPU packet memory of the network interface block, in C and in Rust; a Kconfig choice selects which is built |
+
+### Network engine
+
+`cortina,ca8271a-ne`, in `files/drivers/net/ethernet/cortina/saturn_ne/`, in Rust: one network device per front port.
+
+| File | Content |
+| --- | --- |
+| `saturn_ne.rs` | Probe, module parameters, files of debugfs |
+| `regs.rs` | Register map |
+| `engine.rs` | What the ports share: forwarding engine, traffic manager, CPU queue manager, buffer pools in cached memory, the hardware-managed pool of the frames forwarded between ports, and the switch of what is routed to the PON (see [Switches towards the PON](#switches-towards-the-pon)) |
+| `port.rs` | A front port: receive and transmit rings of the CPU, link through phylink, MTU of 68 to 1946 changed with the port up (`tx_too_long` counts what is dropped for its length; `saturn_ne.max_mtu` raises the bound to frames spread over several buffers, which no path of the engine has been seen to carry), and the dying gasp: on the interrupt named `dying-gasp`, three copies of the OAMPDU the session stored, only while the LLID index may transmit |
+| `xfi.rs` | The 10G MAC, its PCS and its serdes. Asked for 10GBASE-R and without a link, the user port tries 1000BASE-X, and alternates until one of the two links |
+| `l3fe_core.rs` | Formats of the layer-3 engine: keys, hash, actions, classifier results, egress interfaces and tunnels |
+| `l3fe.rs`, `offload.rs` | Routing in hardware: the flows of a netfilter flow table with `flags offload`, tunnels included, between VLANs or an untagged network of the user port and the PON (see [Routing in hardware](#routing-in-hardware)). An entry compares the FIN, SYN and RST flags, so that a segment that opens or ends a connection goes to the stack, and the port the frame came in by; its action writes every address and port, so that a frame that only meets its signature leaves as a packet of its flow. Entries age, and a device may be held by several flow tables at a time |
+| `l3fe_ctl.rs` | Text commands of the layer-3 engine, in debugfs |
+| `stations.rs`, `flow_ctl.rs` | Traffic of each station of the local network with `flow_accounting`, into a tunnel with `tunnel_accounting`, and the read-only netlink family `saturn-flow` that gives it to user space (see [Traffic counters of the stations](#traffic-counters-of-the-stations)) |
+| `epon_core.rs` | The EPON MAC as a state machine: transmit gates, bring-up receive only, registration, encryption, FEC, REPORT thresholds, audit of the gates and of the switches at every tick (see [PON port](#pon-port)) |
+| `pon.rs` | Its access to the hardware, its periodic work, and the control interface `saturn-epon` (see [Control interface](#control-interface)) |
+| `laser.rs` | The sampler of the transmit-detect line of the optical module, which trips the port when the line stays high for 3 s and without which nothing is armed (see [Laser watch](#laser-watch)) |
+| `*_test.rs` | Tests that run on the build host (see [Host tests](#host-tests)) |
+
+`files/include/uapi/linux/saturn_epon.h` and `saturn_flow.h` describe the two netlink families.
+
+### Rust abstractions
+
+`files/rust/kernel/`, with their C helpers in `files/rust/helpers/`:
+
+| File | Content |
+| --- | --- |
+| `net/dev.rs` | Network device: naming, station address, MTU and its range, statistics, interrupt lines, phylib attachment, a system controller handle |
+| `net/napi.rs`, `net/poll.rs`, `net/skb.rs` | NAPI, a poll timer, socket buffers |
+| `net/dmabuf.rs` | DMA buffers, coherent, or cached and handed over explicitly |
+| `net/phylink.rs` | A MAC with a built-in PCS managed by phylink: interface mode changes, PCS link state, SFP cages |
+| `net/flow.rs` | The flows of a netfilter flow table: the block, the rule and its actions, tunnels, the binding of a table, the use of a flow |
+| `gpio.rs`, `reset.rs`, `reboot.rs` | One output line and reset controls described in a firmware node, a callback when the machine goes down |
+| `hwmon.rs`, `nvmem.rs`, `watchdog.rs` | A monitoring device with one temperature, a read-only nvmem device readable by root only, a watchdog device that can take over one that already runs |
 
 ## Build
 
@@ -126,7 +117,7 @@ Build the toolchain image, then the kernel build image:
 docker build -t saturn-sfu/kernel-build .
 ```
 
-In that image, from a patched tree:
+In that image, in a tree made by `apply.sh`:
 
 ```sh
 make ARCH=mips CROSS_COMPILE=mipsel-linux-gnu- cortina_saturn_defconfig
@@ -405,10 +396,10 @@ Both are off by default, and the engine is then written as without them. They pa
 
 ### Host tests
 
-The gates, the receive-only bring-up and the control state machine are in `drivers/net/ethernet/cortina/saturn_ne/epon_core.rs`, which depends on nothing but `core`. Its tests run on the build machine against a simulated register file:
+The gates, the receive-only bring-up and the control state machine are in `epon_core.rs`, which depends on nothing but `core`. Its tests run on the build machine against a simulated register file:
 
 ```sh
-cd drivers/net/ethernet/cortina/saturn_ne
+cd files/drivers/net/ethernet/cortina/saturn_ne
 rustc --edition 2021 --test -A dead_code -A unexpected_cfgs epon_core.rs -o /tmp/epon && /tmp/epon
 rustc --edition 2021 --test -A dead_code -A unexpected_cfgs --cfg CONFIG_CORTINA_SATURN_EPON_TX \
     epon_core.rs -o /tmp/epon-tx && /tmp/epon-tx
@@ -447,7 +438,7 @@ The laser watch of the driver samples the transmit-detect line of the optical mo
 
 ### Device trees
 
-The series adds them in `arch/mips/boot/dts/cortina/`, and the defconfig in `arch/mips/configs/`.
+In `files/arch/mips/boot/dts/cortina/`:
 
 | File | Network |
 | --- | --- |

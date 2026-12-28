@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Abel JOUVE <abel.jouve@live.fr>
+Date: Wed, 16 Dec 2026 02:40:06 +0100
+Subject: [PATCH] MIPS: add Cortina Access Saturn SFU platform
+
+Add the MACH_CORTINA_SATURN platform for the Cortina Access "Saturn SFU"
+(CA8271x). The board is described by a device tree, passed by the bootloader
+with the UHI convention (a0 = -2, a1 = device tree) or built into the kernel
+for bootloaders that can only jump to an address. Provide the device-tree
+memory and interrupt setup, a CP0 (r4k) clock event and source running at the
+CPU clock with the compare interrupt on IP7, an early console to UART0, the
+write-buffer drain, and a restart through the peripheral watchdog.
+
+The CPU feature overrides state what the only core of the platform has, which
+drops the code for the optional features of later architecture revisions.
+---
+ arch/mips/Kbuild.platforms  |  1 +
+ arch/mips/Kconfig           | 23 +++++++++++++++++++++++
+ arch/mips/boot/dts/Makefile |  1 +
+ 3 files changed, 25 insertions(+)
+
+diff --git a/arch/mips/Kbuild.platforms b/arch/mips/Kbuild.platforms
+index 41a00fa86..8ba0870c3 100644
+--- a/arch/mips/Kbuild.platforms
++++ b/arch/mips/Kbuild.platforms
+@@ -9,6 +9,7 @@ platform-$(CONFIG_BCM63XX)		+= bcm63xx/
+ platform-$(CONFIG_BMIPS_GENERIC)	+= bmips/
+ platform-$(CONFIG_CAVIUM_OCTEON_SOC)	+= cavium-octeon/
+ platform-$(CONFIG_EYEQ)			+= mobileye/
++platform-$(CONFIG_MACH_CORTINA_SATURN)	+= cortina-saturn/
+ platform-$(CONFIG_MIPS_COBALT)		+= cobalt/
+ platform-$(CONFIG_MACH_DECSTATION)	+= dec/
+ platform-$(CONFIG_ECONET)		+= econet/
+diff --git a/arch/mips/Kconfig b/arch/mips/Kconfig
+index 58c7b4b98..682c136e3 100644
+--- a/arch/mips/Kconfig
++++ b/arch/mips/Kconfig
+@@ -1049,6 +1049,28 @@ config CAVIUM_OCTEON_SOC
+ 		Hikari
+ 	  Say Y here for most Octeon reference boards.
+ 
++config MACH_CORTINA_SATURN
++	bool "Cortina Access Saturn SFU (CA8271x)"
++	select BOOT_RAW
++	select CEVT_R4K
++	select CSRC_R4K
++	select COMMON_CLK
++	select DMA_NONCOHERENT
++	select GPIOLIB
++	select IRQ_MIPS_CPU
++	select PINCTRL
++	select SYS_HAS_CPU_TAROKO
++	select SYS_HAS_EARLY_PRINTK
++	select SYS_SUPPORTS_32BIT_KERNEL
++	select SYS_SUPPORTS_LITTLE_ENDIAN
++	select USE_OF
++	select BUILTIN_DTB if MIPS_NO_APPENDED_DTB
++	help
++	  Cortina Access "Saturn SFU" PON system-on-chip (CA8271x), a Realtek
++	  RLX528x "Taroko" core with Cortina peripherals. The board is
++	  described by a device tree passed by the bootloader (UHI: a0 = -2,
++	  a1 = device tree address).
++
+ endchoice
+ 
+ source "arch/mips/alchemy/Kconfig"
+@@ -1057,6 +1079,7 @@ source "arch/mips/ath79/Kconfig"
+ source "arch/mips/bcm47xx/Kconfig"
+ source "arch/mips/bcm63xx/Kconfig"
+ source "arch/mips/bmips/Kconfig"
++source "arch/mips/cortina-saturn/Kconfig"
+ source "arch/mips/econet/Kconfig"
+ source "arch/mips/generic/Kconfig"
+ source "arch/mips/ingenic/Kconfig"
+diff --git a/arch/mips/boot/dts/Makefile b/arch/mips/boot/dts/Makefile
+index 36c5e4c6e..11c07814e 100644
+--- a/arch/mips/boot/dts/Makefile
++++ b/arch/mips/boot/dts/Makefile
+@@ -10,6 +10,7 @@ subdir-y	+= loongson
+ subdir-y	+= mscc
+ subdir-y	+= mti
+ subdir-y	+= ni
++subdir-y	+= cortina
+ subdir-y	+= pic32
+ subdir-y	+= qca
+ subdir-y	+= ralink

@@ -64,7 +64,7 @@ The PON optics of this board are in a cage and the SoC also has GPON, XG-PON and
 | [`bl2/`](bl2/README.md) | Second boot stage in Rust: DDR3 bring-up, serial loader, start of U-Boot |
 | [`regs/`](regs/README.md) | Machine-readable register descriptions, the single source for headers and register documentation, with a validator |
 | [`toolchain/`](toolchain/README.md) | Reproducible C and Rust toolchain for the Taroko core (Docker image), `isacheck` instruction set gate, tests, patches of a full-system QEMU machine |
-| [`linux/`](linux/README.md) | Kernel patch series against mainline, with its device trees and defconfig; initramfs with the service of the PON line, build image |
+| [`linux/`](linux/README.md) | Kernel port: the drivers, device trees and defconfig as files, the changes to mainline as patches; initramfs with the service of the PON line, build image |
 | [`oamd/`](oamd/README.md) | OAM daemon in Rust: protocol library, ONU state machine, simulated OLT, Linux daemon |
 | [`tools/`](tools/README.md) | `sfu-flash`: flash dump inspection, signature verification, firmware package re-signing, serial NAND raw dumps and clone images, whole-flash images; `boot-sim`: the boot ROM and BL2 run on a flash image, in emulation |
 | [`tools/payloads/`](tools/payloads/README.md) | Read-only probes for the vendor U-Boot prompt and for a root shell, host tool, simulator bench |

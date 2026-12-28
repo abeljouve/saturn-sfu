@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0
+if MACH_CORTINA_SATURN
+
+config CORTINA_SATURN_BUILTIN_DTB_NAME
+	string "Built-in device tree"
+	depends on BUILTIN_DTB
+	default "f-mdonu05a"
+	help
+	  Name, without extension, of the device tree source of
+	  arch/mips/boot/dts/cortina that the kernel uses when the bootloader
+	  passes none, which is the case of a bootloader that can only jump
+	  to an address.
+
+endif

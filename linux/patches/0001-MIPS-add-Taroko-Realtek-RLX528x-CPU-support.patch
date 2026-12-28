@@ -1,7 +1,7 @@
-From e77ed42b047c0e25c74feded93d39e85d4449a64 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Abel JOUVE <abel.jouve@live.fr>
 Date: Wed, 16 Dec 2026 02:40:06 +0100
-Subject: [PATCH 01/96] MIPS: add Taroko (Realtek RLX528x) CPU support
+Subject: [PATCH] MIPS: add Taroko (Realtek RLX528x) CPU support
 
 The Realtek RLX528x "Taroko" core (processor ID 0x0000dc02, found in the
 Cortina Access CA8271x) keeps the R3000 exception model and a 64-entry
@@ -18,9 +18,9 @@ ASID field of EntryHi (six bits at bit 6), the page sizes and the TLB dump.
 Without the ASID change every address space ends up with the same hardware
 ASID and copy-on-write breaks after the first fork.
 
-Add a cache driver (c-taroko.c) using CCTL and the Hit operations with a
+The cache driver of the core (c-taroko.c) uses CCTL and the Hit operations with a
 fixed 64 KiB I / 32 KiB D geometry, since the core has no Config register.
-Add asm/lexra.h for the extended register accessors.
+The extended register accessors are in asm/lexra.h.
 
 User space finds its thread pointer in the Lexra TLPTR register, which it
 reads with mflxc0: write it from set_thread_area() and at every context
@@ -39,35 +39,30 @@ The vDSO is built with flags of its own and runs in user space on the same
 core: give it -mno-branch-likely and -mdivide-breaks as well. Without them
 its time functions contain branch-likely instructions and every program
 that reads the clock through the C library is killed by SIGILL.
-
 ---
- arch/mips/Kconfig                  |  51 +++++++-
- arch/mips/Makefile                 |   3 +
- arch/mips/include/asm/bug.h        |   8 +-
- arch/mips/include/asm/cache.h      |   1 +
- arch/mips/include/asm/cpu-type.h   |   4 +
- arch/mips/include/asm/cpu.h        |   6 +
- arch/mips/include/asm/isadep.h     |   2 +-
- arch/mips/include/asm/lexra.h      |  77 +++++++++++
- arch/mips/include/asm/stackframe.h |   6 +-
- arch/mips/include/asm/switch_to.h  |   3 +
- arch/mips/include/asm/traps.h      |   5 +
- arch/mips/include/asm/vermagic.h   |   2 +
- arch/mips/kernel/cpu-r3k-probe.c   |  19 +++
- arch/mips/kernel/entry.S           |   2 +-
- arch/mips/kernel/genex.S           |  12 +-
- arch/mips/kernel/process.c         |   2 +-
- arch/mips/kernel/syscall.c         |   2 +
- arch/mips/kernel/traps.c           |  28 ++++
- arch/mips/lib/Makefile             |   2 +-
- arch/mips/mm/Makefile              |   1 +
- arch/mips/mm/c-taroko.c            | 199 +++++++++++++++++++++++++++++
- arch/mips/mm/cache.c               |   4 +
- arch/mips/mm/fault.c               |  11 ++
- arch/mips/vdso/Makefile            |   2 +
- 24 files changed, 437 insertions(+), 15 deletions(-)
- create mode 100644 arch/mips/include/asm/lexra.h
- create mode 100644 arch/mips/mm/c-taroko.c
+ arch/mips/Kconfig                  | 51 +++++++++++++++++++++++++++---
+ arch/mips/Makefile                 |  3 ++
+ arch/mips/include/asm/bug.h        |  8 ++++-
+ arch/mips/include/asm/cache.h      |  1 +
+ arch/mips/include/asm/cpu-type.h   |  4 +++
+ arch/mips/include/asm/cpu.h        |  6 ++++
+ arch/mips/include/asm/isadep.h     |  2 +-
+ arch/mips/include/asm/stackframe.h |  6 ++--
+ arch/mips/include/asm/switch_to.h  |  3 ++
+ arch/mips/include/asm/traps.h      |  5 +++
+ arch/mips/include/asm/vermagic.h   |  2 ++
+ arch/mips/kernel/cpu-r3k-probe.c   | 19 +++++++++++
+ arch/mips/kernel/entry.S           |  2 +-
+ arch/mips/kernel/genex.S           | 12 +++++--
+ arch/mips/kernel/process.c         |  2 +-
+ arch/mips/kernel/syscall.c         |  2 ++
+ arch/mips/kernel/traps.c           | 28 ++++++++++++++++
+ arch/mips/lib/Makefile             |  2 +-
+ arch/mips/mm/Makefile              |  1 +
+ arch/mips/mm/cache.c               |  4 +++
+ arch/mips/mm/fault.c               | 11 +++++++
+ arch/mips/vdso/Makefile            |  2 ++
+ 22 files changed, 161 insertions(+), 15 deletions(-)
 
 diff --git a/arch/mips/Kconfig b/arch/mips/Kconfig
 index dac3ec512..58c7b4b98 100644
@@ -290,89 +285,6 @@ index 8fc1e3ae8..6d2d2f274 100644
  /*
   * R2000 or R3000
   */
-diff --git a/arch/mips/include/asm/lexra.h b/arch/mips/include/asm/lexra.h
-new file mode 100644
-index 000000000..36f642780
---- /dev/null
-+++ b/arch/mips/include/asm/lexra.h
-@@ -0,0 +1,77 @@
-+/* SPDX-License-Identifier: GPL-2.0 */
-+/*
-+ * Accessors for the Lexra/RLX extended coprocessor 0 registers found on
-+ * Realtek RLX528x "Taroko" cores.
-+ *
-+ * These cores add a second coprocessor 0 register file, read with mflxc0
-+ * (COP0 rs = 3) and written with mtlxc0 (COP0 rs = 7). Binutils does not know
-+ * the mnemonics, so the instructions are emitted as .word. The encoding is
-+ * COP0 | rs | rt | rd : mflxc0 $rt,$rd = 0x40600000 | rt<<16 | rd<<11, and
-+ * mtlxc0 $rt,$rd = 0x40e00000 | rt<<16 | rd<<11. The fixed assembler temporary
-+ * ($1) carries the value, so rd must be a compile-time constant.
-+ *
-+ * Register numbers come from the register descriptions, not from vendor code.
-+ */
-+#ifndef _ASM_LEXRA_H
-+#define _ASM_LEXRA_H
-+
-+/* Extended CP0 register numbers. */
-+#define LXC0_ESTATUS		0	/* vectored interrupt masks (IM8..15) */
-+#define LXC0_ECAUSE		1	/* vectored interrupt pending (IP8..15) */
-+#define LXC0_INTVEC		2	/* base of the vector stub table */
-+#define LXC0_CVSTAG		3
-+#define LXC0_BPCTL		4
-+#define LXC0_WMPCTL		5
-+#define LXC0_WMPSTATUS		6
-+#define LXC0_WMPVADDR		7
-+#define LXC0_TLPTR		8	/* user thread pointer (TLS) */
-+#define LXC0_WMPEXTRAMASK	19
-+
-+/* CCTL is a plain CP0 register (number 20), not part of the extended file. */
-+#define TAROKO_CCTL		$20
-+#define CCTL_DCACHE_WBINV_ALL	0x200	/* writeback + invalidate all of D */
-+#define CCTL_ICACHE_INV_ALL	0x002	/* invalidate all of I */
-+
-+#ifndef __ASSEMBLY__
-+
-+#define __read_lxc0(rd)							\
-+({									\
-+	unsigned int __res;						\
-+	__asm__ __volatile__(						\
-+	"	.set	push			\n"			\
-+	"	.set	noat			\n"			\
-+	"	.word	0x40600000 | (1 << 16) | ((" #rd ") << 11)\n"	\
-+	"	move	%0, $1			\n"			\
-+	"	.set	pop			\n"			\
-+	: "=r" (__res));						\
-+	__res;								\
-+})
-+
-+#define __write_lxc0(rd, val)						\
-+do {									\
-+	unsigned int __val = (val);					\
-+	__asm__ __volatile__(						\
-+	"	.set	push			\n"			\
-+	"	.set	noat			\n"			\
-+	"	move	$1, %0			\n"			\
-+	"	.word	0x40e00000 | (1 << 16) | ((" #rd ") << 11)\n"	\
-+	"	.set	pop			\n"			\
-+	: : "r" (__val));						\
-+} while (0)
-+
-+/* Expand the register number before it is turned into a string. */
-+#define read_lxc0(rd)		__read_lxc0(rd)
-+#define write_lxc0(rd, val)	__write_lxc0(rd, val)
-+
-+/*
-+ * TLPTR holds the user thread pointer. User mode reads it directly with
-+ * mflxc0, so it has to follow set_thread_area() and every context switch.
-+ */
-+#ifdef CONFIG_CPU_TAROKO
-+#define write_lxc0_tlptr(val)	write_lxc0(LXC0_TLPTR, val)
-+#else
-+#define write_lxc0_tlptr(val)	do { (void)(val); } while (0)
-+#endif
-+
-+#endif /* __ASSEMBLY__ */
-+#endif /* _ASM_LEXRA_H */
 diff --git a/arch/mips/include/asm/stackframe.h b/arch/mips/include/asm/stackframe.h
 index a13431379..0260f7d99 100644
 --- a/arch/mips/include/asm/stackframe.h
@@ -659,211 +571,6 @@ index 304692391..47085dd6d 100644
  obj-$(CONFIG_CPU_SB1)		+= c-r4k.o cerr-sb1.o cex-sb1.o tlb-r4k.o
  obj-$(CONFIG_CPU_CAVIUM_OCTEON) += c-octeon.o cex-oct.o tlb-r4k.o
  
-diff --git a/arch/mips/mm/c-taroko.c b/arch/mips/mm/c-taroko.c
-new file mode 100644
-index 000000000..ba24a48b9
---- /dev/null
-+++ b/arch/mips/mm/c-taroko.c
-@@ -0,0 +1,199 @@
-+// SPDX-License-Identifier: GPL-2.0
-+/*
-+ * Cache management for Realtek RLX528x "Taroko" cores.
-+ *
-+ * The core keeps the R3000 exception model and TLB but replaces the R3000
-+ * cache-isolation scheme with a cache controller reached through CP0 register
-+ * 20 (CCTL) for whole-cache operations, and the MIPS32 "cache" Hit operations
-+ * for ranges. The cache geometry is fixed (no Config register is implemented):
-+ * a 64 KiB instruction cache and a 32 KiB data cache, both with 32-byte lines.
-+ * A store-buffer drain is a read of an uncached location.
-+ *
-+ * Written from the register descriptions in the SoC documentation; the whole
-+ * cache operation sequence and the Hit opcodes follow the behaviour observed
-+ * in the vendor kernel and the published Realtek RLX cache code (GPL-2.0),
-+ * rewritten here.
-+ */
-+#include <linux/kernel.h>
-+#include <linux/sched.h>
-+#include <linux/mm.h>
-+
-+#include <asm/page.h>
-+#include <asm/mmu_context.h>
-+#include <asm/io.h>
-+#include <asm/bootinfo.h>
-+#include <asm/cpu.h>
-+#include <asm/lexra.h>
-+
-+/* Fixed geometry (the core has no Config1 to probe). */
-+#define TAROKO_ICACHE_SIZE	(64 * 1024)
-+#define TAROKO_DCACHE_SIZE	(32 * 1024)
-+#define TAROKO_CACHE_LINE	32
-+
-+/* MIPS "cache" Hit operations used on this core. */
-+#define Hit_Invalidate_I	0x10
-+#define Hit_Invalidate_D	0x11
-+#define Hit_Writeback_Inv_D	0x15
-+
-+#define cache_op(op, addr)						\
-+	__asm__ __volatile__(						\
-+	"	.set	push			\n"			\
-+	"	.set	noreorder		\n"			\
-+	"	.set	arch=r4000		\n"			\
-+	"	cache	%0, 0(%1)		\n"			\
-+	"	.set	pop			\n"			\
-+	: : "i" (op), "r" (addr))
-+
-+/*
-+ * Drain the write buffer: an uncached read forces previously posted stores
-+ * out of the store buffer. The vendor kernel uses the same idiom instead of
-+ * "sync", which this core does not implement.
-+ */
-+static inline void taroko_wb_drain(void)
-+{
-+	(void)__raw_readl((const volatile void __iomem *)CKSEG1);
-+}
-+
-+static inline void cctl(unsigned int op)
-+{
-+	__asm__ __volatile__(
-+	"	.set	push			\n"
-+	"	.set	noreorder		\n"
-+	"	mtc0	$0, $20			\n"
-+	"	nop				\n"
-+	"	mtc0	%0, $20			\n"
-+	"	nop				\n"
-+	"	.set	pop			\n"
-+	: : "r" (op));
-+}
-+
-+static void taroko_flush_icache_range(unsigned long start, unsigned long end)
-+{
-+	unsigned long addr;
-+
-+	start &= ~(TAROKO_CACHE_LINE - 1);
-+	end = (end + TAROKO_CACHE_LINE - 1) & ~(TAROKO_CACHE_LINE - 1);
-+
-+	if (end - start >= TAROKO_ICACHE_SIZE) {
-+		cctl(CCTL_DCACHE_WBINV_ALL);
-+		cctl(CCTL_ICACHE_INV_ALL);
-+		taroko_wb_drain();
-+		return;
-+	}
-+
-+	/* Push the just-written bytes out of D, then drop stale I lines. */
-+	for (addr = start; addr < end; addr += TAROKO_CACHE_LINE)
-+		cache_op(Hit_Writeback_Inv_D, addr);
-+	taroko_wb_drain();
-+	for (addr = start; addr < end; addr += TAROKO_CACHE_LINE)
-+		cache_op(Hit_Invalidate_I, addr);
-+}
-+
-+static void taroko_flush_dcache_range(unsigned long start, unsigned long end)
-+{
-+	unsigned long addr;
-+
-+	start &= ~(TAROKO_CACHE_LINE - 1);
-+	end = (end + TAROKO_CACHE_LINE - 1) & ~(TAROKO_CACHE_LINE - 1);
-+
-+	if (end - start >= TAROKO_DCACHE_SIZE) {
-+		cctl(CCTL_DCACHE_WBINV_ALL);
-+		taroko_wb_drain();
-+		return;
-+	}
-+
-+	for (addr = start; addr < end; addr += TAROKO_CACHE_LINE)
-+		cache_op(Hit_Writeback_Inv_D, addr);
-+	taroko_wb_drain();
-+}
-+
-+static void taroko_flush_cache_all(void)
-+{
-+}
-+
-+static void taroko___flush_cache_all(void)
-+{
-+	cctl(CCTL_DCACHE_WBINV_ALL);
-+	cctl(CCTL_ICACHE_INV_ALL);
-+	taroko_wb_drain();
-+}
-+
-+static void taroko_flush_cache_mm(struct mm_struct *mm)
-+{
-+}
-+
-+static void taroko_flush_cache_range(struct vm_area_struct *vma,
-+				     unsigned long start, unsigned long end)
-+{
-+}
-+
-+static void taroko_flush_cache_page(struct vm_area_struct *vma,
-+				    unsigned long addr, unsigned long pfn)
-+{
-+	unsigned long kaddr = CKSEG0ADDR(pfn << PAGE_SHIFT);
-+	int exec = vma->vm_flags & VM_EXEC;
-+	struct mm_struct *mm = vma->vm_mm;
-+	pmd_t *pmdp;
-+	pte_t *ptep;
-+
-+	if (cpu_context(smp_processor_id(), mm) == 0)
-+		return;
-+
-+	pmdp = pmd_off(mm, addr);
-+	ptep = pte_offset_kernel(pmdp, addr);
-+
-+	if (!(pte_val(*ptep) & _PAGE_PRESENT))
-+		return;
-+
-+	taroko_flush_dcache_range(kaddr, kaddr + PAGE_SIZE);
-+	if (exec)
-+		taroko_flush_icache_range(kaddr, kaddr + PAGE_SIZE);
-+}
-+
-+static void taroko_flush_data_cache_page(unsigned long addr)
-+{
-+	taroko_flush_dcache_range(addr, addr + PAGE_SIZE);
-+}
-+
-+static void taroko_flush_kernel_vmap_range(unsigned long vaddr, int size)
-+{
-+	taroko_flush_dcache_range(vaddr, vaddr + size);
-+}
-+
-+static void taroko_dma_cache_wback_inv(unsigned long start, unsigned long size)
-+{
-+	BUG_ON(size == 0);
-+	iob();
-+	taroko_flush_dcache_range(start, start + size);
-+}
-+
-+void taroko_cache_init(void)
-+{
-+	extern void build_clear_page(void);
-+	extern void build_copy_page(void);
-+
-+	flush_cache_all = taroko_flush_cache_all;
-+	__flush_cache_all = taroko___flush_cache_all;
-+	flush_cache_mm = taroko_flush_cache_mm;
-+	flush_cache_range = taroko_flush_cache_range;
-+	flush_cache_page = taroko_flush_cache_page;
-+	flush_icache_range = taroko_flush_icache_range;
-+	local_flush_icache_range = taroko_flush_icache_range;
-+	__flush_icache_user_range = taroko_flush_icache_range;
-+	__local_flush_icache_user_range = taroko_flush_icache_range;
-+
-+	__flush_kernel_vmap_range = taroko_flush_kernel_vmap_range;
-+
-+	flush_data_cache_page = taroko_flush_data_cache_page;
-+
-+	_dma_cache_wback_inv = taroko_dma_cache_wback_inv;
-+	_dma_cache_wback = taroko_dma_cache_wback_inv;
-+	_dma_cache_inv = taroko_dma_cache_wback_inv;
-+
-+	pr_info("Primary instruction cache %dkB, data cache %dkB, linesize %d bytes.\n",
-+		TAROKO_ICACHE_SIZE >> 10, TAROKO_DCACHE_SIZE >> 10,
-+		TAROKO_CACHE_LINE);
-+
-+	build_clear_page();
-+	build_copy_page();
-+}
 diff --git a/arch/mips/mm/cache.c b/arch/mips/mm/cache.c
 index ad9b0430a..884afcc4c 100644
 --- a/arch/mips/mm/cache.c

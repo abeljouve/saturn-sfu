@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the boot images from a patched kernel tree.
+# Build the boot images from a kernel tree made by apply.sh.
 #
 # Run it in the kernel build image (see Dockerfile), from anywhere:
 #
@@ -7,14 +7,14 @@
 #       -v <this directory>:/saturn saturn-sfu/kernel-build \
 #       /saturn/build-images.sh /linux /out [initramfs.cpio.gz]
 #
-# The kernel tree must be Linux 7.4 with patches/*.patch applied. When an
+# The kernel tree is Linux 7.4 after apply.sh. When an
 # initramfs archive is given it is built into the kernel. BUILTIN_DTB names
 # the device tree built into the kernel (default f-mdonu05a; for instance
 # -e BUILTIN_DTB=f-mdonu05a-uni-10g): it is the one used when the kernel is
 # entered with "go".
 # CONFIG_FRAGMENT names a configuration fragment merged over the defconfig.
 # DTS_DIR names a directory of board files f-mdonu05a*.dts that take the place
-# of those of the series in the output, such as those of the OpenWrt target,
+# of those of files/ in the output, such as those of the OpenWrt target,
 # with its flash layout and its serdes settings; FIT_CONFIG then names the
 # default configuration of the FIT image.
 #
