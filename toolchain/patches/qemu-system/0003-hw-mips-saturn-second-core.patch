@@ -1,0 +1,378 @@
+hw/mips: second core of the saturn-sfu machine
+
+The second Taroko core of the CA8271A, held at start as on the board, with
+its address translation unit, the doorbells between the cores and its
+interrupt aggregator. Caches are not modelled: the cores are coherent here,
+which they are not on the chip.
+
+diff --git a/hw/mips/meson.build b/hw/mips/meson.build
+index 52ddfb9..a04420a 100644
+--- a/hw/mips/meson.build
++++ b/hw/mips/meson.build
+@@ -10,7 +10,7 @@ if 'CONFIG_TCG' in config_all_accel
+ mips_ss.add(when: 'CONFIG_JAZZ', if_true: files('jazz.c'))
+ mips_ss.add(when: 'CONFIG_FULOONG', if_true: files('fuloong2e.c'))
+ mips_ss.add(when: 'CONFIG_MIPS_BOSTON', if_true: files('boston.c'))
+-mips_ss.add(when: 'CONFIG_SATURN_SFU', if_true: files('saturn_sfu.c'))
++mips_ss.add(when: 'CONFIG_SATURN_SFU', if_true: files('saturn_sfu.c', 'saturn_core1.c'))
+ endif
+ 
+ hw_arch += {'mips': mips_ss}
+diff --git b/hw/mips/saturn_core1.c b/hw/mips/saturn_core1.c
+new file mode 100644
+index 0000000..cd6a01a
+--- /dev/null
++++ b/hw/mips/saturn_core1.c
+@@ -0,0 +1,248 @@
++/*
++ * Second Taroko core of the CA8271A: resets, address translation unit,
++ * doorbells and interrupt aggregator.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Behaviour measured on the board, unless noted:
++ * - bits 19 and 21 of GLOBAL+0x28 each hold the core; it starts from its
++ *   reset vector when both are clear;
++ * - its translation unit has eight entries. Every write of the command word,
++ *   a read command included, also sets the mask of the enabled entries;
++ * - a doorbell sets, in the status of the other core, the bit of the sender.
++ *
++ * Not modelled: the caches of the two cores are coherent here and ll/sc is
++ * atomic between them, which is wrong on the chip. Entries whose output is
++ * neither the DDR nor the on-chip SRAM are taken as identity.
++ */
++#include "qemu/osdep.h"
++#include "qemu/units.h"
++#include "qapi/error.h"
++#include "hw/core/clock.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-clock.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/sysbus.h"
++#include "hw/mips/mips.h"
++#include "hw/mips/saturn_core1.h"
++#include "system/address-spaces.h"
++#include "system/reset.h"
++#include "target/mips/cpu.h"
++
++qemu_irq *cpu_lexra_irq_init(MIPSCPU *cpu);
++
++#define HOLD_BITS   ((1u << 19) | (1u << 21))
++#define ATU_RESET   (1u << 24)
++#define ATU_ENTRIES 8
++
++typedef struct {
++    uint16_t compare, mask, output;
++} AtuEntry;
++
++static struct {
++    MIPSCPU *cpu;
++    MemoryRegion view, all, window[ATU_ENTRIES];
++    AtuEntry atu[ATU_ENTRIES];
++    uint8_t enabled;
++    uint32_t data[6];
++    bool held;
++    MemoryRegion bells;
++    uint32_t status[2], enable[2];      /* first core, second core */
++    qemu_irq irq[2];
++} c1;
++
++static const AtuEntry atu_default[ATU_ENTRIES] = {
++    { 0x1800, 0xf800, 0x4000 }, { 0x1e00, 0xffe0, 0x6000 },
++    { 0x1420, 0xff40, 0xc000 }, { 0x1400, 0xffe0, 0xd000 },
++    { 0x1000, 0xfc00, 0x5000 }, { 0, 0, 0 }, { 0, 0, 0 },
++    { 0x1fc0, 0xfffe, 0x4204 },
++};
++
++static void atu_apply(void)
++{
++    memory_region_transaction_begin();
++    for (int i = 0; i < ATU_ENTRIES; i++) {
++        AtuEntry *e = &c1.atu[i];
++        hwaddr out = (hwaddr)e->output << 16;
++        bool ddr = e->output < 0x1000, sram = (e->output & 0xfff0) == 0x4000;
++        bool on = (c1.enabled >> i & 1) && e->mask && (ddr || sram) &&
++                  !(i == 0 && e->compare == 0x1800);
++
++        memory_region_set_enabled(&c1.window[i], false);
++        if (on) {
++            memory_region_set_size(&c1.window[i],
++                                   ((uint64_t)(uint16_t)~e->mask + 1) << 16);
++            memory_region_set_address(&c1.window[i], (hwaddr)e->compare << 16);
++            memory_region_set_alias_offset(&c1.window[i],
++                                           sram ? out - 0x40000000 + 0x18000000
++                                                : out);
++            memory_region_set_enabled(&c1.window[i], true);
++        }
++    }
++    memory_region_transaction_commit();
++}
++
++static void atu_reset(void)
++{
++    memcpy(c1.atu, atu_default, sizeof(c1.atu));
++    c1.enabled = 0x9f;
++    atu_apply();
++}
++
++static void core1_hold(CPUState *cs, run_on_cpu_data unused)
++{
++    cpu_reset(cs);
++    c1.cpu->env.CP0_PRid = 0x0001dc02;
++    cs->halted = 1;
++}
++
++static void core1_release(CPUState *cs, run_on_cpu_data unused)
++{
++    core1_hold(cs, unused);
++    c1.cpu->env.CP0_Status = 0x00400000;    /* BEV; ERL does not exist */
++    c1.cpu->env.active_tc.PC = (int32_t)0xbfc00000;
++    cs->halted = 0;
++}
++
++/* Writes of the GLOBAL block that concern this core; returns what to store. */
++uint32_t saturn_core1_global_write(hwaddr off, uint32_t val)
++{
++    if (off == 0x28 && c1.cpu) {
++        bool held = val & HOLD_BITS;
++
++        if (val & ATU_RESET) {
++            atu_reset();
++        }
++        if (held != c1.held) {
++            c1.held = held;
++            async_run_on_cpu(CPU(c1.cpu), held ? core1_hold : core1_release,
++                             RUN_ON_CPU_NULL);
++            qemu_cpu_kick(CPU(c1.cpu));
++        }
++    } else if (off >= 0x1204 && off < 0x121c) {
++        c1.data[(off - 0x1204) / 4] = val;
++    } else if (off == 0x1200) {
++        AtuEntry *e = &c1.atu[val >> 24 & 7];
++
++        c1.enabled = val;
++        if (val >> 31) {
++            *e = (AtuEntry) { c1.data[0], c1.data[1], c1.data[2] };
++        } else if (val >> 30 & 1) {
++            c1.data[0] = e->compare;
++            c1.data[1] = e->mask;
++            c1.data[2] = e->output;
++        }
++        atu_apply();
++    }
++    return val;
++}
++
++bool saturn_core1_global_read(hwaddr off, uint32_t *val)
++{
++    if (off >= 0x1204 && off < 0x121c) {
++        *val = c1.data[(off - 0x1204) / 4];
++        return true;
++    }
++    return false;
++}
++
++static void bells_update(void)
++{
++    for (int i = 0; i < 2; i++) {
++        qemu_set_irq(c1.irq[i], (c1.status[i] & c1.enable[i]) != 0);
++    }
++}
++
++/* Three words for each core: doorbell, status, enable. */
++static uint64_t bells_read(void *opaque, hwaddr off, unsigned size)
++{
++    unsigned core = off / 12;
++
++    switch (off % 12) {
++    case 4:
++        return c1.status[core];
++    case 8:
++        return c1.enable[core];
++    default:
++        return 0;
++    }
++}
++
++static void bells_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
++{
++    unsigned core = off / 12;
++
++    switch (off % 12) {
++    case 0:
++        for (int to = 0; to < 2; to++) {
++            if (to != core && (val & 0x10u << to)) {
++                c1.status[to] |= 0x10u << core;
++            }
++        }
++        break;
++    case 4:
++        c1.status[core] &= ~val;
++        break;
++    case 8:
++        c1.enable[core] = val;
++        break;
++    }
++    bells_update();
++}
++
++static const MemoryRegionOps bells_ops = {
++    .read = bells_read,
++    .write = bells_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void core1_machine_reset(void *opaque)
++{
++    c1.held = true;
++    core1_hold(CPU(c1.cpu), RUN_ON_CPU_NULL);
++    atu_reset();
++    memset(c1.status, 0, sizeof(c1.status));
++    memset(c1.enable, 0, sizeof(c1.enable));
++    bells_update();
++}
++
++void saturn_core1_init(MachineState *machine, Clock *clk, qemu_irq bell0,
++                       DeviceState *(*add_ictl)(hwaddr, qemu_irq))
++{
++    MemoryRegion *sysmem = get_system_memory();
++    DeviceState *cpu = qdev_new(machine->cpu_type), *soft;
++    qemu_irq *lexra;
++
++    memory_region_init(&c1.view, NULL, "saturn.core1", 4 * GiB);
++    memory_region_init_alias(&c1.all, NULL, "saturn.core1-bus", sysmem, 0,
++                             4 * GiB);
++    memory_region_add_subregion(&c1.view, 0, &c1.all);
++    for (int i = 0; i < ATU_ENTRIES; i++) {
++        memory_region_init_alias(&c1.window[i], NULL, "saturn.core1-atu",
++                                 sysmem, 0, 64 * KiB);
++        memory_region_set_enabled(&c1.window[i], false);
++        memory_region_add_subregion_overlap(&c1.view, 0, &c1.window[i], 10 + i);
++    }
++
++    qdev_connect_clock_in(cpu, "clk-in", clk);
++    object_property_set_bool(OBJECT(cpu), "big-endian", false, &error_abort);
++    object_property_set_link(OBJECT(cpu), "memory", OBJECT(&c1.view),
++                             &error_abort);
++    qdev_realize(cpu, NULL, &error_abort);
++    c1.cpu = MIPS_CPU(cpu);
++    cpu_mips_irq_init_cpu(c1.cpu);
++    cpu_mips_clock_init(c1.cpu);
++    lexra = cpu_lexra_irq_init(c1.cpu);
++
++    /* Aggregator of the second core, GLOBAL+0xb0: doorbells on bit 3. */
++    soft = add_ictl(0x1c1000b0, lexra[6]);
++    c1.irq[0] = bell0;
++    c1.irq[1] = qdev_get_gpio_in(soft, 3);
++
++    memory_region_init_io(&c1.bells, NULL, &bells_ops, NULL, "saturn.bells",
++                          24);
++    memory_region_add_subregion_overlap(sysmem, 0x1c1100f8, &c1.bells, 2);
++    qemu_register_reset(core1_machine_reset, NULL);
++}
+diff --git a/hw/mips/saturn_sfu.c b/hw/mips/saturn_sfu.c
+index 31e110e..ec978a0 100644
+--- a/hw/mips/saturn_sfu.c
++++ b/hw/mips/saturn_sfu.c
+@@ -33,6 +33,7 @@
+ #include "hw/char/cortina_uart.h"
+ #include "hw/misc/unimp.h"
+ #include "hw/mips/mips.h"
++#include "hw/mips/saturn_core1.h"
+ #include "hw/core/cpu.h"
+ #include "hw/core/loader.h"
+ #include "system/system.h"
+@@ -422,7 +423,10 @@ static void saturn_sfu_init(MachineState *machine)
+     per_ictl = saturn_add_ictl(SATURN_PER_BASE + 0x4004, cpu->env.irq[3]);
+     qm_ictl = saturn_add_ictl(SATURN_GLOBAL_BASE + 0x94, cpu->env.irq[4]);
+     ne_ictl = saturn_add_ictl(SATURN_GLOBAL_BASE + 0x9c, lexra[4]);
+-    saturn_add_ictl(SATURN_GLOBAL_BASE + 0x7c, lexra[6]);
++    saturn_core1_init(machine, cpuclk,
++                      qdev_get_gpio_in(saturn_add_ictl(SATURN_GLOBAL_BASE + 0x7c,
++                                                       lexra[6]), 2),
++                      saturn_add_ictl);
+     (void)ne_ictl;
+ 
+     /* UARTs. UART0 is the console. */
+@@ -668,6 +672,9 @@ static void saturn_sfu_machine_init(MachineClass *mc)
+ {
+     mc->desc = "Cortina Access CA8271A Saturn SFU (F-MDONU05A)";
+     mc->init = saturn_sfu_init;
++    mc->max_cpus = 2;
++    mc->min_cpus = 2;
++    mc->default_cpus = 2;
+     mc->default_cpu_type = MIPS_CPU_TYPE_NAME("rlx5281");
+     mc->default_ram_id = "saturn.ddr";
+     mc->default_ram_size = 256 * MiB;
+diff --git a/hw/misc/saturn_soc.c b/hw/misc/saturn_soc.c
+index 1b234f4..adf3ec4 100644
+--- a/hw/misc/saturn_soc.c
++++ b/hw/misc/saturn_soc.c
+@@ -25,6 +25,7 @@
+ #include "qemu/log.h"
+ #include "qemu/module.h"
+ #include "qom/object.h"
++#include "hw/mips/saturn_core1.h"
+ 
+ #define TYPE_SATURN_SOC "saturn-soc"
+ OBJECT_DECLARE_SIMPLE_TYPE(SaturnSocState, SATURN_SOC)
+@@ -73,13 +74,13 @@ static SaturnSocState *saturn_soc_singleton;
+ 
+ /* Published reset values applied to the backing store (saturn-sfu/regs and the
+  * vendor header): registers the firmware or BL2 reads back without writing
+- * first must show their silicon reset value, not zero. The model does not act
+- * on block-reset bits, so BLOCK_RESET is cosmetic here; SECURITY_OVERRIDE is
+- * load-bearing (BL2 enters its monitor when it reads != 0x00f80000). */
++ * first must show their silicon reset value, not zero. Of BLOCK_RESET only the
++ * bits that hold the second core act; SECURITY_OVERRIDE is load-bearing (BL2
++ * enters its monitor when it reads != 0x00f80000). */
+ static const struct { uint32_t off, val; } saturn_soc_reset_defaults[] = {
+     { 0x0004, 0x00030000 }, /* EPON_CNTL */
+     { 0x0014, 0x00ff00ff }, /* OPT_MODULE_LAO_CNTL */
+-    { 0x0028, 0x4f29003f }, /* BLOCK_RESET (not honoured: cosmetic read-back) */
++    { 0x0028, 0x4f29003f }, /* BLOCK_RESET */
+     { 0x004c, 0x00000001 }, /* PHY_CONTROL: cfg_xfi0_10g */
+     { SOC_PIN_MUX,  0x02000004 },
+     { SOC_IO_DRIVE, 0x00330000 },
+@@ -196,6 +197,13 @@ static uint64_t saturn_soc_read(void *opaque, hwaddr off, unsigned size)
+         if (off >= SATURN_SOC_WINDOW) {
+             return 0;
+         }
++        {
++            uint32_t val;
++
++            if (saturn_core1_global_read(off, &val)) {
++                return val;
++            }
++        }
+         qemu_log_mask(LOG_UNIMP,
+                       "saturn-soc: unmodelled read  off=0x%05" HWADDR_PRIx
+                       " size=%u -> 0x%08x\n",
+@@ -235,6 +243,7 @@ static void saturn_soc_write(void *opaque, hwaddr off, uint64_t val,
+                       "saturn-soc: unmodelled write off=0x%05" HWADDR_PRIx
+                       " size=%u val=0x%08" PRIx64 "\n",
+                       off, size, val);
++        val = saturn_core1_global_write(off, val);
+         s->store[off / 4] = val;
+         return;
+     }
+diff --git b/include/hw/mips/saturn_core1.h b/include/hw/mips/saturn_core1.h
+new file mode 100644
+index 0000000..48fcf0f
+--- /dev/null
++++ b/include/hw/mips/saturn_core1.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef HW_MIPS_SATURN_CORE1_H
++#define HW_MIPS_SATURN_CORE1_H
++
++#include "hw/core/boards.h"
++
++void saturn_core1_init(MachineState *machine, Clock *clk, qemu_irq bell0,
++                       DeviceState *(*add_ictl)(hwaddr, qemu_irq));
++uint32_t saturn_core1_global_write(hwaddr off, uint32_t val);
++bool saturn_core1_global_read(hwaddr off, uint32_t *val);
++
++#endif

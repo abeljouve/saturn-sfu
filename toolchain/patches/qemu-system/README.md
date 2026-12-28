@@ -1,12 +1,13 @@
 <!-- SPDX-License-Identifier: GPL-2.0-or-later -->
 # Full-system QEMU machine
 
-Two patches on QEMU 11.2.0 that add the platform to `qemu-system-mipsel`. The user-mode emulator of the toolchain image has [its own patch](../qemu), which gives the core another name and another instruction set check: one source tree carries one or the other.
+Three patches on QEMU 11.2.0 that add the platform to `qemu-system-mipsel`. The user-mode emulator of the toolchain image has [its own patch](../qemu), which gives the core another name and another instruction set check: one source tree carries one or the other.
 
 | Patch | What it adds |
 | --- | --- |
 | `0001-target-mips-rlx5281-system-CPU.patch` | The `rlx5281` CPU: the Taroko core on the MIPS R3000 exception base, 64-entry TLB, `rfe`, Lexra vectored interrupts and coprocessor 0 registers. |
 | `0002-hw-mips-saturn-sfu-machine.patch` | The `saturn-sfu` machine and the CA8271A device models (UART, GPIO, GLOBAL block, I2C with the PCA9544 multiplexer, serial NAND, network interface CPU path). |
+| `0003-hw-mips-saturn-second-core.patch` | The second core of the machine: held at start until bits 19 and 21 of `GLOBAL` + `0x28` are cleared, its address translation unit, the doorbells between the cores, its interrupt aggregator. |
 
 ## Build
 
@@ -39,6 +40,8 @@ qemu-system-mipsel -M saturn-sfu -serial stdio -display none \
 qemu-system-mipsel -M saturn-sfu -serial stdio -display none -no-reboot \
     -bios bl33.bin -kernel image.fit -nic user
 ```
+
+The second core sees the memory through its translation unit, whose entries a program on the first core writes before it lets the core go ([the measured sequence](../../../tools/payloads/second-core/README.md)). The two cores are coherent in the model and `ll`/`sc` is atomic between them; on the chip neither holds: a program that relies on it runs here and fails there.
 
 Options:
 
