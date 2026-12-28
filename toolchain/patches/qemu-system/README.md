@@ -7,7 +7,7 @@ Three patches on QEMU 11.2.0 that add the platform to `qemu-system-mipsel`. The 
 | --- | --- |
 | `0001-target-mips-rlx5281-system-CPU.patch` | The `rlx5281` CPU: the Taroko core on the MIPS R3000 exception base, 64-entry TLB, `rfe`, Lexra vectored interrupts and coprocessor 0 registers. |
 | `0002-hw-mips-saturn-sfu-machine.patch` | The `saturn-sfu` machine and the CA8271A device models (UART, GPIO, GLOBAL block, I2C with the PCA9544 multiplexer, serial NAND, network interface CPU path). |
-| `0003-hw-mips-saturn-second-core.patch` | The second core of the machine: held at start until bits 19 and 21 of `GLOBAL` + `0x28` are cleared, the address translation units of both cores, the doorbells between them, its interrupt aggregator. Bits 18 and 20 hold the first core, after their names in the vendor header (not measured). Frames the transmit DMA sends past the forwarding decision to a CPU port come back in the queue of that port. |
+| `0003-hw-mips-saturn-second-core.patch` | The second core of the machine: held at start until bits 19 and 21 of `GLOBAL` + `0x28` are cleared, the address translation units of both cores, the doorbells between them, its interrupt aggregator. Bits 18 and 20 hold the first core. The watchdog of the SoC, which keeps the reset word: a machine whose second core runs when it bites stops with a message, as the board does not start. Frames the transmit DMA sends past the forwarding decision to a CPU port come back in the queue of that port. |
 
 ## Build
 
@@ -41,7 +41,7 @@ qemu-system-mipsel -M saturn-sfu -serial stdio -display none -no-reboot \
     -bios bl33.bin -kernel image.fit -nic user
 ```
 
-The second core sees the memory through its translation unit, whose entries a program on the first core writes before it lets the core go ([the measured sequence](../../../tools/payloads/second-core/README.md)). The two cores are coherent in the model and `ll`/`sc` is atomic between them; on the chip neither holds: a program that relies on it runs here and fails there.
+The second core sees the memory through its translation unit, whose entries a program on the first core writes before it lets the core go ([the measured sequence](../../../tools/payloads/second-core/README.md)). The two cores are coherent in the model and `ll`/`sc` is atomic between them; on the chip neither holds: a program that relies on it runs here and fails there. The plugin `coherence` (`make contrib-plugins`, then `-plugin contrib/plugins/libcoherence.so -d plugin`) follows each line of the memory through the cached and uncached accesses of both cores, and reports a line read before the other core wrote it back, an old copy used, or a line both modified. It does not follow DMA nor instruction fetches.
 
 Options:
 

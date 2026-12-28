@@ -97,7 +97,7 @@ On the second core, with a page of code entered through `rfe` with `KUp` set and
 
 ### Attributes and secured regions
 
-Loads through an entry of the translation unit marked secure, not secure or without attribute (`DATA3` bits 25, 6:4, 2:0) all succeed, in GLOBAL, the clock generator, the UART, the flash controller and the DDR. So do loads and stores in a page declared as secured region 7 of the DDR scheduler (`GLOBAL+0x8838`, `+0x883c`), with each value of its two enables. No way to close a block or a part of the memory to one core was found this way.
+Loads through an entry of the translation unit marked secure, not secure or without attribute (`DATA3` bits 25, 6:4, 2:0) all succeed, in GLOBAL, the clock generator, the UART, the flash controller and the DDR. No way to close a block to one core was found this way. Whether the secured regions of the DDR scheduler (`GLOBAL+0x8800` and up) close a part of the memory is not established.
 
 ## From a single `go`
 

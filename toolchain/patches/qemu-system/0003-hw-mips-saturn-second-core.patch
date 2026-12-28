@@ -3,9 +3,287 @@ hw/mips: second core of the saturn-sfu machine
 The second Taroko core of the CA8271A, held at start as on the board, the
 address translation unit and the reset bits of both cores, the doorbells
 between them and the interrupt aggregator of the second. Frames sent past
-the forwarding decision to a CPU port come back in its queue. Caches are not
-modelled: the cores are coherent here, which they are not on the chip.
+the forwarding decision to a CPU port come back in its queue. The watchdog
+resets the machine and keeps the reset word, as on the chip.
 
+Caches are not modelled: the cores are coherent here, which they are not on
+the chip. The plugin `coherence` follows each line of the memory and says
+where a core would not see what the other one wrote.
+
+diff --git b/contrib/plugins/coherence.c b/contrib/plugins/coherence.c
+new file mode 100644
+index 0000000..26049df
+--- /dev/null
++++ b/contrib/plugins/coherence.c
+@@ -0,0 +1,256 @@
++/*
++ * Data shared by cores whose caches are not coherent.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * QEMU has no caches: a program that forgets to write a line back, or to throw
++ * one away, works here and fails on the chip. This plugin follows each line of
++ * the memory through the cached and uncached accesses of both cores of the
++ * saturn-sfu machine and says where one would not see what the other wrote.
++ *
++ * The caches it imagines never evict: it reports what may go wrong, even where
++ * chance would have saved the day. Instruction fetches and DMA are not
++ * followed.
++ */
++#include <glib.h>
++#include <inttypes.h>
++#include <stdio.h>
++#include <string.h>
++#include "plugins/qemu-plugin.h"
++
++QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
++
++#define CORES       2
++#define LINE_SHIFT  5
++#define WINDOW      0x200000u
++#define DDR         0x10000000u
++
++typedef struct {
++    uint32_t version;           /* of what the memory holds */
++    uint32_t seen[CORES];       /* version in the cache of a core, plus one */
++    uint32_t epoch[CORES];      /* of the cache when it was filled */
++    bool dirty[CORES];
++} Line;
++
++static GMutex lock;            /* the cores run in threads of their own */
++static GHashTable *lines;
++static uint32_t epoch[CORES] = { 1, 1 };
++static uint32_t window[CORES];          /* what address 0 is, for each core */
++static uint32_t aside[CORES];           /* and what 0x1d000000 is */
++static uint32_t atu[CORES][3];
++static bool held[CORES];
++static GHashTable *said;
++static unsigned reports;
++
++static Line *line_of(uint32_t phys)
++{
++    gpointer key = GUINT_TO_POINTER((phys >> LINE_SHIFT) + 1);
++    Line *l = g_hash_table_lookup(lines, key);
++
++    if (!l) {
++        l = g_new0(Line, 1);
++        g_hash_table_insert(lines, key, l);
++    }
++    return l;
++}
++
++static bool holds(const Line *l, unsigned c)
++{
++    return l->seen[c] && l->epoch[c] == epoch[c];
++}
++
++static bool dirty(const Line *l, unsigned c)
++{
++    return holds(l, c) && l->dirty[c];
++}
++
++static void report(unsigned c, uint32_t pc, uint32_t phys, const char *what)
++{
++    char *key = g_strdup_printf("%u:%x:%s", c, pc, what);
++
++    if (g_hash_table_add(said, key)) {
++        char *s = g_strdup_printf("coherence: core %u at 0x%08x, memory "
++                                  "0x%08x: %s\n", c, pc, phys, what);
++        qemu_plugin_outs(s);
++        g_free(s);
++        reports++;
++    }
++}
++
++static uint32_t bus(unsigned c, uint32_t phys)
++{
++    if ((phys & ~(WINDOW - 1)) == 0x1d000000) {
++        return phys - 0x1d000000 + aside[c];
++    }
++    return phys < WINDOW ? phys + window[c] : phys;
++}
++
++static void on_register(unsigned c, uint32_t phys, uint32_t v)
++{
++    /* A core held in reset loses what its cache had. */
++    if (phys == 0x1c100028) {
++        for (unsigned n = 0; n < CORES; n++) {
++            held[n] = v & (0x140000u << n);
++            if (held[n]) {
++                epoch[n]++;
++            }
++        }
++    }
++    for (unsigned n = 0; n < CORES; n++) {
++        uint32_t base = 0x1c101100 + 0x100 * n;
++
++        if (phys >= base + 4 && phys < base + 0x10) {
++            atu[n][(phys - base) / 4 - 1] = v;
++        } else if (phys == base && v >> 31 && (v >> 24 & 7) == 6) {
++            window[n] = atu[n][2] << 16;
++        } else if (phys == base && v >> 31 && (v >> 24 & 7) == 5) {
++            aside[n] = atu[n][2] << 16;
++        }
++    }
++}
++
++static void memory_locked(unsigned c, qemu_plugin_meminfo_t info, uint64_t vaddr,
++                      void *pc_)
++{
++    uint32_t pc = GPOINTER_TO_UINT(pc_);
++    struct qemu_plugin_hwaddr *h = qemu_plugin_get_hwaddr(info, vaddr);
++    bool store = qemu_plugin_mem_is_store(info);
++    bool cached = ((uint32_t)vaddr >> 29) != 5;
++    uint32_t phys;
++    Line *l;
++
++    if (!h || c >= CORES) {
++        return;
++    }
++    phys = qemu_plugin_hwaddr_phys_addr(h);
++    if (bus(c, phys) >= DDR) {
++        if (store && (phys & 0xffffe000) == 0x1c100000) {
++            on_register(c, phys, qemu_plugin_mem_get_value(info).data.u32);
++        }
++        return;
++    }
++    phys = bus(c, phys);
++    if (held[c]) {
++        report(c, pc, phys, "a core held in reset runs");
++    }
++    l = line_of(phys);
++    for (unsigned n = 0; n < CORES; n++) {
++        if (n != c && dirty(l, n)) {
++            report(c, pc, phys, store ?
++                   "stored while the other core has it modified in its cache" :
++                   "read before the other core wrote it back");
++        }
++    }
++    if (!cached) {
++        if (dirty(l, c)) {
++            report(c, pc, phys, "uncached access to a line modified in the "
++                                "cache of this core");
++        }
++        if (store) {
++            l->version++;
++        }
++        return;
++    }
++    if (!holds(l, c)) {
++        l->seen[c] = l->version + 1;
++        l->epoch[c] = epoch[c];
++        l->dirty[c] = false;
++    } else if (!l->dirty[c] && l->seen[c] != l->version + 1) {
++        report(c, pc, phys, "an old copy in the cache is used");
++        l->seen[c] = l->version + 1;
++    }
++    if (store) {
++        l->dirty[c] = true;
++    }
++}
++
++static void on_memory(unsigned c, qemu_plugin_meminfo_t info, uint64_t vaddr,
++                      void *pc)
++{
++    g_mutex_lock(&lock);
++    memory_locked(c, info, vaddr, pc);
++    g_mutex_unlock(&lock);
++}
++
++/* The emulator loads a byte of the line a Hit operation names. */
++static void cache_locked(unsigned c, qemu_plugin_meminfo_t info, uint64_t vaddr,
++                     void *op)
++{
++    struct qemu_plugin_hwaddr *h = qemu_plugin_get_hwaddr(info, vaddr);
++    uint32_t phys;
++    Line *l;
++
++    if (!h || c >= CORES || qemu_plugin_hwaddr_phys_addr(h) >= DDR) {
++        return;
++    }
++    phys = bus(c, qemu_plugin_hwaddr_phys_addr(h));
++    l = line_of(phys);
++    if (dirty(l, c) && GPOINTER_TO_UINT(op) == 0x15) {
++        l->version++;
++    }
++    l->seen[c] = 0;
++    l->dirty[c] = false;
++}
++
++static void on_cache(unsigned c, qemu_plugin_meminfo_t info, uint64_t vaddr,
++                     void *op)
++{
++    g_mutex_lock(&lock);
++    cache_locked(c, info, vaddr, op);
++    g_mutex_unlock(&lock);
++}
++
++/* The value is not seen: a program writes CCTL to empty its caches. */
++static void on_cctl(unsigned c, void *unused)
++{
++    if (c < CORES) {
++        g_mutex_lock(&lock);
++        epoch[c]++;
++        g_mutex_unlock(&lock);
++    }
++}
++
++static void on_block(struct qemu_plugin_tb *tb, void *unused)
++{
++    size_t n = qemu_plugin_tb_n_insns(tb);
++
++    for (size_t i = 0; i < n; i++) {
++        struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, i);
++        uint32_t w = 0;
++        void *pc = GUINT_TO_POINTER((uint32_t)qemu_plugin_insn_vaddr(insn));
++
++        qemu_plugin_insn_data(insn, &w, 4);
++        if (w >> 26 == 0x2f) {
++            qemu_plugin_register_vcpu_mem_cb(insn, on_cache,
++                                             QEMU_PLUGIN_CB_NO_REGS,
++                                             QEMU_PLUGIN_MEM_RW,
++                                             GUINT_TO_POINTER(w >> 16 & 31));
++        } else if ((w & 0xffe0ffff) == 0x4080a000) {
++            qemu_plugin_register_vcpu_insn_exec_cb(
++                insn, on_cctl, QEMU_PLUGIN_CB_NO_REGS, NULL);
++        } else {
++            qemu_plugin_register_vcpu_mem_cb(insn, on_memory,
++                                             QEMU_PLUGIN_CB_NO_REGS,
++                                             QEMU_PLUGIN_MEM_RW, pc);
++        }
++    }
++}
++
++static void on_exit_(void *unused)
++{
++    char *s = g_strdup_printf("coherence: %u report(s)\n", reports);
++
++    qemu_plugin_outs(s);
++    g_free(s);
++}
++
++QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
++                                           const qemu_info_t *info,
++                                           int argc, char **argv)
++{
++    lines = g_hash_table_new_full(NULL, NULL, NULL, g_free);
++    said = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
++    qemu_plugin_register_vcpu_tb_trans_cb(id, on_block, NULL);
++    qemu_plugin_register_atexit_cb(id, on_exit_, NULL);
++    return 0;
++}
+diff --git a/contrib/plugins/meson.build b/contrib/plugins/meson.build
+index e7fc4d6..4ef1534 100644
+--- a/contrib/plugins/meson.build
++++ b/contrib/plugins/meson.build
+@@ -2,6 +2,7 @@ contrib_plugins = [
+ 'bbv.c',
+ 'cache.c',
+ 'cflow.c',
++'coherence.c',
+ 'drcov.c',
+ 'execlog.c',
+ 'hotblocks.c',
 diff --git a/hw/mips/meson.build b/hw/mips/meson.build
 index 52ddfb9..a04420a 100644
 --- a/hw/mips/meson.build
@@ -21,10 +299,10 @@ index 52ddfb9..a04420a 100644
  hw_arch += {'mips': mips_ss}
 diff --git b/hw/mips/saturn_core1.c b/hw/mips/saturn_core1.c
 new file mode 100644
-index 0000000..9354927
+index 0000000..4c7e6cb
 --- /dev/null
 +++ b/hw/mips/saturn_core1.c
-@@ -0,0 +1,292 @@
+@@ -0,0 +1,407 @@
 +/*
 + * The two Taroko cores of the CA8271A: resets, address translation units,
 + * doorbells, and the second core itself with its interrupt aggregator.
@@ -32,9 +310,13 @@ index 0000000..9354927
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + *
 + * Behaviour measured on the board, unless noted:
-+ * - bits 19 and 21 of GLOBAL+0x28 each hold the second core; it starts from
-+ *   its reset vector when both are clear. Bits 18 and 20 do the same for the
-+ *   first core here, after their names in the vendor header: not measured;
++ * - bits 19 and 21 of GLOBAL+0x28 each hold the second core, bits 18 and 20
++ *   the first; a core starts from its reset vector when both are clear;
++ * - the reset word keeps its value through a reset by the watchdog, the
++ *   translation units do not: a second core left running then runs the boot
++ *   ROM beside the first one, and the board does not start until the power is
++ *   cut. The machine stops there with a message;
++ * - a read of the direct window of the flash stalls the bus: same end;
 + * - its translation unit has eight entries. Every write of the command word,
 + *   a read command included, also sets the mask of the enabled entries;
 + * - a doorbell sets, in the status of the other core, the bit of the sender.
@@ -45,6 +327,8 @@ index 0000000..9354927
 + */
 +#include "qemu/osdep.h"
 +#include "qemu/units.h"
++#include "qemu/error-report.h"
++#include "qemu/timer.h"
 +#include "qapi/error.h"
 +#include "hw/core/clock.h"
 +#include "hw/core/irq.h"
@@ -55,6 +339,7 @@ index 0000000..9354927
 +#include "hw/mips/saturn_core1.h"
 +#include "system/address-spaces.h"
 +#include "system/reset.h"
++#include "system/runstate.h"
 +#include "target/mips/cpu.h"
 +
 +qemu_irq *cpu_lexra_irq_init(MIPSCPU *cpu);
@@ -79,7 +364,8 @@ index 0000000..9354927
 +} SaturnCore;
 +
 +static SaturnCore cores[2];
-+static MemoryRegion bells;
++static MemoryRegion bells, stall;
++static uint32_t global_reset_word = 0x4f29003f;
 +
 +static const AtuEntry atu_default[ATU_ENTRIES] = {
 +    { 0x1800, 0xf800, 0x4000 }, { 0x1e00, 0xffe0, 0x6000 },
@@ -167,6 +453,7 @@ index 0000000..9354927
 +        return val;
 +    }
 +    if (off == 0x28) {
++        global_reset_word = val;
 +        for (int n = 0; n < 2; n++) {
 +            SaturnCore *c = &cores[n];
 +            bool held = val & HOLD_BITS(n);
@@ -176,8 +463,14 @@ index 0000000..9354927
 +            }
 +            if (held != c->held) {
 +                c->held = held;
-+                async_run_on_cpu(CPU(c->cpu), held ? core_hold : core_release,
-+                                 RUN_ON_CPU_NULL);
++                if (held && current_cpu && CPU(c->cpu) != current_cpu) {
++                    /* The core stops at once: wait for its thread. */
++                    run_on_cpu(CPU(c->cpu), core_hold, RUN_ON_CPU_NULL);
++                } else {
++                    async_run_on_cpu(CPU(c->cpu),
++                                     held ? core_hold : core_release,
++                                     RUN_ON_CPU_NULL);
++                }
 +                qemu_cpu_kick(CPU(c->cpu));
 +            }
 +        }
@@ -254,8 +547,100 @@ index 0000000..9354927
 +    .valid.max_access_size = 4,
 +};
 +
++/*
++ * Watchdog of the peripheral block: prescaler, divider, load, update, count.
++ * With the settings of the drivers it counts milliseconds.
++ */
++static struct {
++    MemoryRegion io;
++    QEMUTimer *timer;
++    uint32_t regs[6];
++    bool bit;                   /* the reset under way is its own */
++    uint32_t reset_word;        /* GLOBAL+0x28 as it was then */
++} wdt;
++
++static void wdt_arm(void)
++{
++    if ((wdt.regs[0] & 3) == 3) {
++        uint64_t ns = (uint64_t)(wdt.regs[1] + 1) * MAX(wdt.regs[2], 1) * 8;
++
++        timer_mod(wdt.timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                             ns * MAX(wdt.regs[3], 1));
++    } else {
++        timer_del(wdt.timer);
++    }
++}
++
++static void wdt_expired(void *opaque)
++{
++    wdt.bit = true;
++    wdt.reset_word = global_reset_word;
++    qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++}
++
++static uint64_t wdt_read(void *opaque, hwaddr off, unsigned size)
++{
++    return wdt.regs[off / 4];
++}
++
++static void wdt_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
++{
++    wdt.regs[off / 4] = val;
++    if (off == 0 || (off == 0x10 && (val & 1))) {
++        wdt_arm();
++    }
++}
++
++static const MemoryRegionOps wdt_ops = {
++    .read = wdt_read,
++    .write = wdt_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static uint64_t stall_read(void *opaque, hwaddr off, unsigned size)
++{
++    error_report("saturn-sfu: read of the direct window of the flash: this "
++                 "stalls the bus until the power is cut");
++    exit(1);
++}
++
++static void stall_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
++{
++    stall_read(opaque, off, size);
++}
++
++static const MemoryRegionOps stall_ops = {
++    .read = stall_read,
++    .write = stall_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++/* The reset word at the end of a reset: kept when the watchdog did it. */
++uint32_t saturn_core1_reset_word(uint32_t cold)
++{
++    global_reset_word = wdt.bit ? wdt.reset_word : cold;
++    return global_reset_word;
++}
++
 +static void cores_machine_reset(void *opaque)
 +{
++    if (wdt.bit) {
++        bool held[2] = { wdt.reset_word & HOLD_BITS(0),
++                         wdt.reset_word & HOLD_BITS(1) };
++
++        if (held[0] || !held[1]) {
++            error_report("saturn-sfu: reset by the watchdog with %s: the board "
++                         "does not start until the power is cut",
++                         held[0] ? "the first core held"
++                                 : "the second core running");
++            exit(1);
++        }
++    }
++    wdt.bit = false;
++    memset(wdt.regs, 0, sizeof(wdt.regs));
++    timer_del(wdt.timer);
 +    cores[0].held = false;
 +    cores[1].held = true;
 +    core_hold(CPU(cores[1].cpu), RUN_ON_CPU_NULL);
@@ -315,6 +700,14 @@ index 0000000..9354927
 +    memory_region_init_io(&bells, NULL, &bells_ops, NULL, "saturn.bells", 24);
 +    memory_region_add_subregion_overlap(get_system_memory(), 0x1c1100f8,
 +                                        &bells, 2);
++    memory_region_init_io(&wdt.io, NULL, &wdt_ops, NULL, "saturn.wdt", 0x18);
++    memory_region_add_subregion_overlap(get_system_memory(), 0x1222401c,
++                                        &wdt.io, 2);
++    wdt.timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, wdt_expired, NULL);
++    memory_region_init_io(&stall, NULL, &stall_ops, NULL, "saturn.stall",
++                          2 * MiB);
++    memory_region_add_subregion_overlap(get_system_memory(), 0x1e000000,
++                                        &stall, 2);
 +    qemu_register_reset(cores_machine_reset, NULL);
 +}
 diff --git a/hw/mips/saturn_sfu.c b/hw/mips/saturn_sfu.c
@@ -361,7 +754,7 @@ index 31e110e..0119520 100644
      mc->default_ram_id = "saturn.ddr";
      mc->default_ram_size = 256 * MiB;
 diff --git a/hw/misc/saturn_soc.c b/hw/misc/saturn_soc.c
-index 1b234f4..adf3ec4 100644
+index 1b234f4..6bfe734 100644
 --- a/hw/misc/saturn_soc.c
 +++ b/hw/misc/saturn_soc.c
 @@ -25,6 +25,7 @@
@@ -412,8 +805,16 @@ index 1b234f4..adf3ec4 100644
          s->store[off / 4] = val;
          return;
      }
+@@ -257,6 +266,7 @@ static void saturn_soc_reset(DeviceState *dev)
+         s->store[saturn_soc_reset_defaults[i].off / 4] =
+             saturn_soc_reset_defaults[i].val;
+     }
++    s->store[0x28 / 4] = saturn_core1_reset_word(s->store[0x28 / 4]);
+ }
+ 
+ static void saturn_soc_init(Object *obj)
 diff --git a/hw/net/saturn_ni.c b/hw/net/saturn_ni.c
-index 3f1e418..8cc505f 100644
+index 3f1e418..ff092f2 100644
 --- a/hw/net/saturn_ni.c
 +++ b/hw/net/saturn_ni.c
 @@ -219,11 +219,29 @@ static bool qm_rx_ready(SaturnNiState *s)
@@ -524,14 +925,19 @@ index 3f1e418..8cc505f 100644
              in_pkt = true;
              flen = 0;
              continue;
-@@ -456,7 +490,12 @@ static void dma_tx(SaturnNiState *s, unsigned vp, unsigned q, uint32_t new_wr)
+@@ -456,7 +490,17 @@ static void dma_tx(SaturnNiState *s, unsigned vp, unsigned q, uint32_t new_wr)
                      fprintf(stderr, "[saturn-ni] TX %u bytes (vp%u txq%u)\n",
                              flen, vp, q);
                  }
 -                qemu_send_packet(qemu_get_queue(s->nic), frame, flen);
 +                /* Sent past the forwarding decision to a CPU port. */
 +                if ((tag1 & 1u << 29) && (tag1 >> 3 & 0x38) == 0x10) {
-+                    qm_deliver(s, tag1 >> 3 & 7, tag1 >> 9 & 0x3f, frame, flen);
++                    unsigned from = tag1 >> 9 & 0x3f;
++
++                    /* The received tag numbers the CPU ports from 8. */
++                    qm_deliver(s, tag1 >> 3 & 7,
++                               (from & 0x38) == 0x10 ? from - 8 : from,
++                               frame, flen);
 +                } else {
 +                    qemu_send_packet(qemu_get_queue(s->nic), frame, flen);
 +                }
@@ -540,10 +946,10 @@ index 3f1e418..8cc505f 100644
              in_pkt = false;
 diff --git b/include/hw/mips/saturn_core1.h b/include/hw/mips/saturn_core1.h
 new file mode 100644
-index 0000000..386a15e
+index 0000000..b9d2cac
 --- /dev/null
 +++ b/include/hw/mips/saturn_core1.h
-@@ -0,0 +1,14 @@
+@@ -0,0 +1,15 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +#ifndef HW_MIPS_SATURN_CORE1_H
 +#define HW_MIPS_SATURN_CORE1_H
@@ -555,6 +961,30 @@ index 0000000..386a15e
 +void saturn_core1_init(MachineState *machine, Clock *clk, qemu_irq bell0,
 +                       DeviceState *(*add_ictl)(hwaddr, qemu_irq));
 +uint32_t saturn_core1_global_write(hwaddr off, uint32_t val);
++uint32_t saturn_core1_reset_word(uint32_t cold);
 +bool saturn_core1_global_read(hwaddr off, uint32_t *val);
 +
 +#endif
+diff --git a/target/mips/tcg/translate.c b/target/mips/tcg/translate.c
+index 9cd5283..fccbef7 100644
+--- a/target/mips/tcg/translate.c
++++ b/target/mips/tcg/translate.c
+@@ -14762,7 +14762,17 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
+         if (ctx->hflags & MIPS_HFLAG_ITC_CACHE) {
+             gen_cache_operation(ctx, rt, rs, imm);
+         }
+-        /* Treat as NOP. */
++        /*
++         * There is no cache to act on. The Hit operations of the Taroko load
++         * a byte of the line and drop it: they translate the address as the
++         * core does, and a plugin sees which line is meant.
++         */
++        if (cpu_mips_r3k(env) && (rt == 0x10 || rt == 0x11 || rt == 0x15)) {
++            TCGv line = tcg_temp_new();
++
++            gen_base_offset_addr(ctx, line, rs, imm);
++            tcg_gen_qemu_ld_tl(line, line, ctx->mem_idx, MO_UB);
++        }
+         break;
+     case OPC_PREF:
+         check_insn(ctx, ISA_MIPS4 | ISA_MIPS_R1 | INSN_R5900);
