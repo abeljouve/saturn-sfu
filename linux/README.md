@@ -11,8 +11,6 @@ The Taroko core (processor ID `0x0000dc02`) keeps the R3000 exception model and 
 | Path | Content |
 | --- | --- |
 | `patches/` | The series, as `git format-patch` against Linux 7.4 |
-| `dts/` | Device tree sources (also in the patches) |
-| `configs/` | `cortina_saturn_defconfig` (also in the patches) |
 | `initramfs/` | Recipe for an initramfs: a static busybox, the OAM daemon and the service of the PON line with its settings |
 | `Dockerfile` | Kernel build image: the [toolchain image](../toolchain) plus `bindgen` and the image tools |
 | `build-images.sh` | Builds the kernel and packages the boot images; [`../build-all.sh`](../build-all.sh) prepares the tree and calls it |
@@ -448,6 +446,8 @@ On a 10G/1G-EPON line, with a kernel built to transmit, a device tree that allow
 The laser watch of the driver samples the transmit-detect line of the optical module (also bit 1 of the module pins in the status of `saturn-epon`). On a registered line, with its limit set to 0, the port trips at the next burst, about 50 ms later: port down, module supply cut, transmission locked until the next boot. A registered line under downstream load shows the line high in at most 5 % of the samples, in runs of at most 3 samples; under upstream load it shows it high in 32 % of the samples at 200 Mbit/s, 58 % at 400 and 74 % at 600, in runs of at most 32 samples, and at 840 Mbit/s in 93 % of the samples, in runs of up to 133, measured with a limit of 200 ms that the port did not reach; the default limit of 3 s is more than twenty times the longest of these runs; an idle registered link shows it high in well under 1 % of the samples, and a port that is dark again never. The diagnostics of this module do not help: they show the bias current and the power of its bursts, not an average, and keep the last values once it has stopped transmitting.
 
 ### Device trees
+
+The series adds them in `arch/mips/boot/dts/cortina/`, and the defconfig in `arch/mips/configs/`.
 
 | File | Network |
 | --- | --- |
