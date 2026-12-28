@@ -62,6 +62,7 @@ use crate::l3fe::Owner;
 use crate::offload;
 use crate::pon::Ctl;
 use crate::regs::*;
+use crate::watch::{Fault, Watch};
 use crate::xfi::{self, Rate};
 
 const ETH_ZLEN: usize = 60;
@@ -158,8 +159,8 @@ const RET_MAX: usize = 32;
 /// the CPU tag, the CPU header and the internal header of the PON.
 const RX_PEEK: usize = 32;
 
-/// Time a rate is given to find a link before the other one is tried. The
-/// two differ so that a far end that searches the same way does not stay in
+/// Time a rate is given to find a link before the port says why it has none
+/// and the other one is tried. The two differ so that a far end that searches the same way does not stay in
 /// step.
 const SEARCH_10G_MS: i64 = 4000;
 const SEARCH_1G_MS: i64 = 3000;
@@ -264,10 +265,8 @@ struct State {
     ret: [u32; RET_MAX],
     ret_n: usize,
     rate: Option<Rate>,
-    /// Whether the port searches the rate of the far end.
-    search: bool,
-    /// When the current rate was programmed, or last had a link.
-    since: Option<Instant<Monotonic>>,
+    /// The wait for the link at that rate.
+    watch: Watch,
     warned_no_table: bool,
 }
 
@@ -293,6 +292,8 @@ pub(crate) struct PortData {
     max_mtu: u32,
     serdes_10g: KVec<u32>,
     serdes_1g: KVec<u32>,
+    /// Origin of the times of the link watch.
+    epoch: Instant<Monotonic>,
     #[pin]
     napi: Napi,
     #[pin]
@@ -919,6 +920,38 @@ impl PortData {
         let _ = self.tx_resync();
     }
 
+    fn now_ms(&self) -> i64 {
+        self.epoch.elapsed().as_millis()
+    }
+
+    /// Says why the port has no link at `rate`, once for each wait.
+    fn tell(&self, rate: Rate, fault: Fault) {
+        if !self.state.lock().watch.tell(fault) {
+            return;
+        }
+        let (port, speed) = (self.port, rate.speed());
+        match fault {
+            Fault::NoClock => dev_warn!(
+                self.dev,
+                "port {}: at {} Mbit/s the clock of the serdes is not ready\n",
+                port,
+                speed
+            ),
+            Fault::NoSignal => dev_info!(
+                self.dev,
+                "port {}: no link at {} Mbit/s, no signal received\n",
+                port,
+                speed
+            ),
+            Fault::NoLock => dev_warn!(
+                self.dev,
+                "port {}: no link at {} Mbit/s, a signal is received but the PCS does not lock on it\n",
+                port,
+                speed
+            ),
+        }
+    }
+
     fn table(&self, rate: Rate) -> &[u32] {
         match rate {
             Rate::G1 => &self.serdes_1g,
@@ -1045,6 +1078,7 @@ impl Port {
                 max_mtu,
                 serdes_10g,
                 serdes_1g,
+                epoch: Instant::now(),
                 napi <- Napi::new(),
                 phylink <- phylink,
                 state <- new_spinlock_irq!(State {
@@ -1063,8 +1097,7 @@ impl Port {
                     ret: [0; RET_MAX],
                     ret_n: 0,
                     rate: None,
-                    search: false,
-                    since: None,
+                    watch: Watch::new(),
                     warned_no_table: false,
                 }),
             }))
@@ -1365,15 +1398,19 @@ impl phylink::Mac for Port {
                 netdev_warn(dev, rate);
             }
         }
-        xfi::set_rate(&data.ne, x, rate, table)?;
+        let clock = xfi::set_rate(&data.ne, x, rate, table)?;
         // Neither rate negotiates the other one. Asked for 10GBASE-R, the
         // port also tries 1000BASE-X when no link comes: a far end that
         // runs the same cable or fibre at the lower rate is found that way.
         // Asked for 1000BASE-X, it stays there.
-        let mut st = data.state.lock();
-        st.rate = Some(rate);
-        st.search = rate == Rate::G10;
-        st.since = Some(Instant::now());
+        {
+            let mut st = data.state.lock();
+            st.rate = Some(rate);
+            st.watch.start(data.now_ms(), rate == Rate::G10);
+        }
+        if !clock {
+            data.tell(rate, Fault::NoClock);
+        }
         Ok(())
     }
 
@@ -1397,28 +1434,33 @@ impl phylink::Mac for Port {
             };
         };
         let link = xfi::link(&data.ne, x).unwrap_or(false);
-        let next = {
-            let mut st = data.state.lock();
-            let wait = match rate {
-                Rate::G10 => SEARCH_10G_MS,
-                Rate::G1 => SEARCH_1G_MS,
-            };
-            if link || !st.search {
-                st.since = Some(Instant::now());
-                None
-            } else if st.since.is_some_and(|t| t.elapsed().as_millis() >= wait) {
-                Some(rate.other())
-            } else {
-                None
-            }
+        let wait = match rate {
+            Rate::G10 => SEARCH_10G_MS,
+            Rate::G1 => SEARCH_1G_MS,
         };
+        let (over, search) = {
+            let mut st = data.state.lock();
+            let over = st.watch.poll(data.now_ms(), link, wait);
+            (over, st.watch.searches())
+        };
+        if over {
+            if let Ok(fault) = xfi::fault(&data.ne, x) {
+                data.tell(rate, fault);
+            }
+        }
         // Programming the serdes sleeps: done outside the lock. The link is
         // reported down for this poll, and read at the new rate at the next.
-        if let Some(next) = next {
-            if xfi::set_rate(&data.ne, x, next, data.table(next)).is_ok() {
-                let mut st = data.state.lock();
-                st.rate = Some(next);
-                st.since = Some(Instant::now());
+        if over && search {
+            let next = rate.other();
+            if let Ok(clock) = xfi::set_rate(&data.ne, x, next, data.table(next)) {
+                {
+                    let mut st = data.state.lock();
+                    st.rate = Some(next);
+                    st.watch.switched(data.now_ms());
+                }
+                if !clock {
+                    data.tell(next, Fault::NoClock);
+                }
             }
         }
         LinkState {

@@ -495,7 +495,10 @@ pub(crate) const SERDES_RG_104_RX_EN: u32 = bit(19);
 /// enable, the receiver idle override (20) and the serdes power (21).
 pub(crate) const SERDES_RG_104_TABLE_MASK: u32 = 0x37_ffff;
 pub(crate) const SERDES_RG_STATUS: usize = 0x11c;
+/// Clock of the lane ready. It is with a link and without one: it tells a
+/// dead lane, not a working one.
 pub(crate) const SERDES_CLK_RDY: u32 = bit(2);
+/// No signal at the receiver.
 pub(crate) const SERDES_RXIDLE: u32 = bit(1);
 pub(crate) const SERDES_RG_134: usize = 0x134;
 /// Equalisers: the decision feedback one (bit 24) first, then the linear

@@ -116,7 +116,8 @@ const L3_MC_ENTRY: u32 = 2;
 /// Port count of the CPU side of the queue manager.
 const CPU_PORTS: u32 = 8;
 
-fn ms(n: i64) {
+/// Sleeps for `n` milliseconds.
+pub(crate) fn sleep_ms(n: i64) {
     fsleep(Delta::from_millis(n));
 }
 
@@ -484,7 +485,7 @@ impl Engine {
             mask(25, 16) | mask(13, 0),
             NI_MIN_PKT << 16 | NI_MAX_PKT,
         )?;
-        ms(1);
+        sleep_ms(1);
         self.rmw(NI_PKT_STORE_CFG, mask(13, 0), NI_MAX_PKT)?;
 
         // The replication vectors are the one table known not to come up

@@ -65,6 +65,7 @@ mod pon;
 mod port;
 mod regs;
 mod stations;
+mod watch;
 mod xfi;
 
 use engine::Engine;

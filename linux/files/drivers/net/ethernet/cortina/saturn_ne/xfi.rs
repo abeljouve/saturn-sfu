@@ -16,10 +16,10 @@
 //! or may not give a link.
 
 use kernel::prelude::*;
-use kernel::time::{delay::fsleep, Delta};
 
-use crate::engine::Engine;
+use crate::engine::{sleep_ms, Engine};
 use crate::regs::*;
+use crate::watch::Fault;
 
 /// A line rate of the serdes.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,8 +80,32 @@ impl Rate {
     }
 }
 
-fn ms(n: i64) {
-    fsleep(Delta::from_millis(n));
+// Waits of the rate change, in milliseconds. Only the clock of the lane is
+// known to say when it is ready: the other steps have a time of their own,
+// and why it is that long is not documented. They are those the sequence is
+// known to work with, and nothing says how much of them is margin.
+
+/// After a step, and after each write of the analog settings.
+const STEP_MS: i64 = 1;
+/// The serdes lines under register control, then one of them released.
+const LINES_MS: i64 = 5;
+/// Reset of the 1G PCS.
+const PCS1G_RESET_MS: i64 = 30;
+/// The mode of the PCS, before the serdes is touched.
+const MODE_MS: i64 = 10;
+/// The register of the analog settings that holds the impedance calibration
+/// and the power of the serdes.
+const RG_104_MS: i64 = 30;
+/// Longest wait for the clock of the lane, once all is programmed.
+const CLOCK_MS: i64 = 30;
+
+/// The register of the analog settings that holds the equalisers and the
+/// clock units.
+const fn rg_134_ms(rate: Rate) -> i64 {
+    match rate {
+        Rate::G1 => 10,
+        Rate::G10 => 20,
+    }
 }
 
 /// Checks a list of serdes writes: pairs of (offset, value), offsets being
@@ -132,24 +156,25 @@ pub(crate) fn mac_set_addr(ne: &Engine, x: u32, m: &[u8; 6]) -> Result {
 }
 
 /// Programs XFI port `x` for `rate`, with the analog settings of `table`.
-/// Leaves the MAC stopped. Sleeps, for about 150 ms plus 1 ms per table
-/// entry.
-pub(crate) fn set_rate(ne: &Engine, x: u32, rate: Rate, table: &[u32]) -> Result {
+/// Leaves the MAC stopped. Sleeps, for about 110 ms plus 1 ms per table
+/// entry. Tells whether the clock of the lane is ready at the end; the link
+/// comes later, or not, and is for [`link`] to tell.
+pub(crate) fn set_rate(ne: &Engine, x: u32, rate: Rate, table: &[u32]) -> Result<bool> {
     let (mac, pcs, sds) = (xge(x), pcs(x), serdes(x));
     let pcs_rst = ni_xfi_pcs_rst(x);
 
     // PCS out of reset, MAC held in reset, receiver of the lane off.
     ne.rmw(NI_INTF_RST, pcs_rst, 0)?;
-    ms(1);
+    sleep_ms(STEP_MS);
     mac_enable(ne, x, false)?;
-    ms(1);
+    sleep_ms(STEP_MS);
     ne.rmw(sds + SERDES_RG_104, SERDES_RG_104_RX_EN, 0)?;
-    ms(1);
+    sleep_ms(STEP_MS);
 
     ne.wr(pcs + PCS_SERDES_LINES, PCS_LINES_TAKEN)?;
-    ms(5);
+    sleep_ms(LINES_MS);
     ne.wr(pcs + PCS_SERDES_LINES, PCS_LINES_OOB_RELEASED)?;
-    ms(5);
+    sleep_ms(LINES_MS);
 
     // Mode of the MAC and of the PCS: a pulse on the reset of the 1G PCS
     // with the 1G enable in its final state. The registers of the 1G PCS
@@ -161,12 +186,12 @@ pub(crate) fn set_rate(ne: &Engine, x: u32, rate: Rate, table: &[u32]) -> Result
         pcs + PCS_LINKSPDCTL,
         rate.pcs1g_enable() | PCS_LINKSPDCTL_PCS1G_RESET,
     )?;
-    ms(30);
+    sleep_ms(PCS1G_RESET_MS);
     ne.wr(pcs + PCS_LINKSPDCTL, rate.pcs1g_enable())?;
     if rate == Rate::G1 {
         ne.wr(pcs + PCS_MODE_45C, 0)?;
     }
-    ms(10);
+    sleep_ms(MODE_MS);
 
     // Analog settings. Two registers of the list take time to settle, and
     // the receiver enable stays clear until the end.
@@ -175,33 +200,33 @@ pub(crate) fn set_rate(ne: &Engine, x: u32, rate: Rate, table: &[u32]) -> Result
         match off {
             SERDES_RG_104 => {
                 ne.wr(sds + off, val & SERDES_RG_104_TABLE_MASK)?;
-                ms(30);
+                sleep_ms(RG_104_MS);
             }
             SERDES_RG_134 => {
                 ne.wr(sds + off, val)?;
-                ms(if rate == Rate::G10 { 20 } else { 10 });
+                sleep_ms(rg_134_ms(rate));
             }
             _ => {
                 ne.wr(sds + off, val)?;
-                ms(1);
+                sleep_ms(STEP_MS);
             }
         }
     }
 
     // Equalisers on, one after the other, then the receiver.
     ne.wr(sds + SERDES_RG_134, SERDES_RG_134_DFE)?;
-    ms(1);
+    sleep_ms(STEP_MS);
     ne.wr(sds + SERDES_RG_134, SERDES_RG_134_DFE_LEQ)?;
-    ms(1);
+    sleep_ms(STEP_MS);
     ne.rmw(sds + SERDES_RG_104, 0, SERDES_RG_104_RX_EN)?;
-    ms(1);
+    sleep_ms(STEP_MS);
 
     // Pulse the PCS reset, select the mode again and have the speed code
     // taken.
     ne.rmw(NI_INTF_RST, 0, pcs_rst)?;
-    ms(1);
+    sleep_ms(STEP_MS);
     ne.rmw(NI_INTF_RST, pcs_rst, 0)?;
-    ms(1);
+    sleep_ms(STEP_MS);
     ne.rmw(pcs + PCS_SXG_INTR_CFG, 0, PCS_SXG_INTR_CFG_B31)?;
     ne.wr(pcs + PCS_LINKSPDCTL, rate.linkspdctl())?;
     if rate == Rate::G1 {
@@ -212,13 +237,26 @@ pub(crate) fn set_rate(ne: &Engine, x: u32, rate: Rate, table: &[u32]) -> Result
         PCS_SPEED_CODE | PCS_SPEED_AN_COMPLETE,
         rate.code(),
     )?;
-    ms(1);
+    sleep_ms(STEP_MS);
     ne.rmw(pcs + PCS_SPEED_CTRL, 0, PCS_SPEED_AN_COMPLETE)?;
-    ms(1);
+    sleep_ms(STEP_MS);
 
     ne.rmw(sds + SERDES_RG_028, SERDES_RG_028_CLK_AMP_EN, 0)?;
-    ms(1);
-    Ok(())
+    sleep_ms(STEP_MS);
+
+    for _ in 0..CLOCK_MS {
+        if ne.rd(sds + SERDES_RG_STATUS)? & SERDES_CLK_RDY != 0 {
+            return Ok(true);
+        }
+        sleep_ms(1);
+    }
+    Ok(false)
+}
+
+/// Why XFI port `x` has no link, from the status word of its serdes.
+pub(crate) fn fault(ne: &Engine, x: u32) -> Result<Fault> {
+    let st = ne.rd(serdes(x) + SERDES_RG_STATUS)?;
+    Ok(Fault::of(st & SERDES_CLK_RDY != 0, st & SERDES_RXIDLE != 0))
 }
 
 /// Raw status word `which` of XFI port `x` for the statistics: lane status

@@ -293,7 +293,7 @@
           "offset": "0x11c", "name": "RG_STATUS", "width": 32, "access": "R",
           "description": "SerDes status (printed by the driver as XFI_RG4D).",
           "fields": [
-            {"name": "CLK_RDY", "hi": 2, "lo": 2, "description": "Lane clock ready."},
+            {"name": "CLK_RDY", "hi": 2, "lo": 2, "description": "Lane clock ready. Set with a link and without one, with an empty cage and without analog settings: it tells a dead lane, not a working one."},
             {"name": "RXIDLE", "hi": 1, "lo": 1, "description": "Receiver idle (no signal)."},
             {"name": "BER_NOTIFY", "hi": 0, "lo": 0, "description": "Bit-error-rate notification."}
           ]
