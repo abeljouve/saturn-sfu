@@ -183,7 +183,7 @@ The kernel writes its messages to the end of the RAM as well (`ramoops`, the 60 
 
 ## Start
 
-Nearly all of the time between the kernel and the first packet to the Internet is spent in the scripts of the system, one after the other on one core. What this target does about it:
+Nearly all of the time between the kernel and the first packet to the Internet is spent in the scripts of the system, one after the other on one core. On a unit in service the processor is busy all along, no script sleeps, and the reads of the flash take less than two seconds of it; the WAN is up 42 to 47 s after the kernel starts, a router and its statistics included. What this target does about it:
 
 - the failsafe mode is offered for one second, not four (`/lib/preinit/01_saturn_failsafe_wait`): press the button, or `f` and enter on the console, when the console says so;
 - the service of the PON line starts right after the network, before the web interface and the statistics;

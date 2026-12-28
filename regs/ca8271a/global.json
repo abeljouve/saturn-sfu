@@ -308,8 +308,8 @@
         },
         {
           "offset": "0x28", "name": "CPU0_FREQ_CONF", "width": 32, "access": "RW",
-          "description": "Clock of the first core (the core that runs Linux), changed while it runs. Same layout as CPU1_FREQ_CONF, where the rule is measured: with SPEED_CHANGE_EN set, a pulse of CPU0_FREQ_START moves the core to 4000 MHz / NEW_DIVSEL. The vendor kernel reads the low fields as a divider and a multiplier of the CPLL; the measurement on the second core does not support that reading. Not tried on this core.",
-          "confidence": "inferred", "sources": ["published-vendor-header", "vendor-kernel"],
+          "description": "Clock of the first core (the core that runs Linux), changed while it runs. Same layout as CPU1_FREQ_CONF, where the rule is measured: with SPEED_CHANGE_EN set, a pulse of CPU0_FREQ_START moves the core to 4000 MHz / NEW_DIVSEL. The vendor kernel reads the low fields as a divider and a multiplier of the CPLL; the measurements do not support that reading. Measured on this core from 666 to 800 MHz and back, the core changing its own clock.",
+          "confidence": "confirmed", "sources": ["published-vendor-header", "vendor-kernel"],
           "fields": [
             {"name": "NEW_DIVSEL", "hi": 6, "lo": 0},
             {"name": "DIVSEL", "hi": 14, "lo": 8},
