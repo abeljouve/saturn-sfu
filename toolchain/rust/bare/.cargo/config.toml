@@ -1,5 +1,7 @@
 [build]
 target = "/opt/taroko/rust/targets/mipsel-taroko-none.json"
+# Code generation in the patched lld, which knows the taroko processor.
+rustflags = ["-Clinker-plugin-lto"]
 
 [unstable]
 build-std = ["core", "compiler_builtins"]

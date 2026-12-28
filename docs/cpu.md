@@ -93,7 +93,20 @@ Other measurements:
 - `Status` is `0x10400000` when U-Boot starts a program (`BEV` set). With `BEV` cleared, exceptions go to the RAM vectors at `0x80000000`, general vector at `+0x80`.
 - `Config`, `Config1` to `Config3`, `EBase` and `HWREna` read as zero. `Random` reads `0x700` and the index wraps at 64 entries. CP0 register 20 (CCTL) reads `0x202`.
 - Lexra registers: `$3` reads `0x000d2182`, `$4` reads `0x38`, `$10` reads `0x55855555`; ESTATUS, ECAUSE, INTVEC and TLPTR read zero at the U-Boot prompt.
-- A cached loop of three instructions takes two counter ticks per iteration: the core issues more than one instruction per cycle.
+- The core issues two instructions per cycle. Sequences repeated 16 times in a cached loop, cycles per sequence with the share of the loop (about 0.07 per instruction):
+
+| Sequence | Cycles |
+| --- | --- |
+| Two `addu`; two `lw`; `sll` and `srl`; `lw` and `addu` | 1.15 |
+| `addu` then `xor` of its result; `lw` then `addu` of its result | 1.15 |
+| `multu` | 1.07 |
+| `maddu` | 2.02 |
+| `maddu` and `addu` | 2.06 |
+| `multu`, `mflo` | 6.1 |
+| `multu`, `mflo`, `mfhi` | 7.1 |
+| `multu`, three `maddu`, `mflo`, `mfhi` | 13.1 |
+
+  A multiplication starts every cycle, a multiply-accumulate every other cycle with a free slot beside it, and HI/LO is readable about five cycles after the last one. Long chains of dependent instructions were not timed.
 - Cache probes: the data cache knee is between 32 and 64 KiB with 32-byte lines, the instruction cache knee between 64 and 128 KiB.
 - An uncached `nop` loop costs about 210 counter ticks per iteration.
 
@@ -121,9 +134,10 @@ User mode, measured with `sfu-probe isa` as a process of the kernel of [`linux/`
 A safe target is **MIPS II plus `movn`/`movz`, soft-float, o32, little-endian**, without branch-likely instructions and without conditional traps. The board confirms each part of it (**measured**, kernel mode): `ll`/`sc`, `sync`, `movn`/`movz` and the interlocks are there; branch-likely, `teq`, `mul` and `clz` are not.
 
 - **LLVM** needs no patch for that: with `cpu=mips2` and the features `+mips2,+mips4_32,+soft-float`, it emits only MIPS I, `ll/sc`, `sync` and `movn/movz`, never branch-likely instructions, and `-mno-check-zero-division` removes `teq`. **static** on the generated code.
+- **LLVM with the patches of [`toolchain/`](../toolchain/README.md)** knows the core as `taroko` and also uses `madd` and `maddu`, which this core has. Poly1305 in plain Rust then takes 10 790 cycles for 1420 bytes instead of 31 717, against 8136 for hand-written assembly; code without 64-bit arithmetic hardly changes. **measured** on the second core.
 - **GCC** needs `-march=mips2 -mno-branch-likely -mdivide-breaks -msoft-float`. The `libgcc` of the common cross-compiler packages is built for MIPS32r2 with a hard-float ABI and cannot be linked; compiler-rt builtins replace it.
 - **Thread pointer.** Compilers read it with `rdhwr $29`. On a Radiax core this encoding coincides with a Radiax store through register zero, so it faults as a page fault rather than as a reserved instruction (**measured**: see [Measured on the board](#measured-on-the-board)). The vendor kernel does not emulate `rdhwr` (**inferred, strong**: its reserved instruction handler has no decoding for it and there is no fast path), so a binary that reads its thread pointer with `rdhwr` does not work on the vendor Linux. The vendor C library reads TLPTR with `mflxc0 $x, $8` instead.
-- **LLVM defect.** LLVM 23 crashes when it expands atomic minimum and maximum for MIPS II (the branch expansion pass meets an unconditional jump it cannot size). Rust code for this target must avoid `fetch_max` and `fetch_min` as long as `rustc` embeds an unpatched LLVM.
+- **LLVM defect.** LLVM 23 crashes when it expands atomic minimum and maximum for MIPS II (the branch expansion pass meets an unconditional jump it cannot size). Rust code for this target must avoid `fetch_max` and `fetch_min`, unless the patched `lld` generates the code (`-Clinker-plugin-lto`).
 - **System calls.** The vendor kernel 4.4 knows the o32 calls up to 4359. The only newer calls that musl and the Rust standard library make (`statx`, `clock_gettime64`) fall back to older ones.
 
 ### The toolchain of this repository

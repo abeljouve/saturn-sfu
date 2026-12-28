@@ -1,6 +1,6 @@
 # Toolchain image for the Realtek Taroko core (RLX5281 family) of the CA8271x.
 #
-#   clang/LLVM + lld   patched for Lexra (mflxc0/mtlxc0, -mlexra-tls), Mips only
+#   clang/LLVM + lld   patched for the Taroko core (-march=taroko), Mips only
 #   compiler-rt        builtins and crt objects, MIPS II soft-float
 #   musl               libc, Lexra TLS (clang) and rdhwr TLS (GCC) variants
 #   libunwind          for Rust panic=unwind
@@ -44,7 +44,9 @@ ENV TAROKO=/opt/taroko
 FROM base AS llvm
 COPY --from=sources /llvm-project-*.tar.xz /src/llvm-project.tar.xz
 COPY patches/llvm /patches/llvm
-COPY scripts/build-llvm.sh /scripts/
+COPY scripts/apply-patches.sh scripts/build-llvm.sh /scripts/
+ARG LLVM_VERSION=23.1.7
+ARG JOBS
 RUN /scripts/build-llvm.sh
 
 # ---------------------------------------------------------------- QEMU ---
@@ -52,6 +54,7 @@ FROM base AS qemu
 COPY --from=sources /qemu-*.tar.xz /src/qemu.tar.xz
 COPY patches/qemu /patches/qemu
 COPY scripts/build-qemu.sh /scripts/
+ARG JOBS
 RUN /scripts/build-qemu.sh
 
 # ---------------------------------------------------------------- Rust ---
@@ -85,6 +88,7 @@ COPY --from=sources /musl-*.tar.gz /src/musl.tar.gz
 COPY patches/musl /patches/musl
 COPY cc /opt/taroko/cc
 COPY scripts/build-runtimes.sh scripts/install-cc.sh /scripts/
+ARG JOBS
 RUN /scripts/install-cc.sh && /scripts/build-runtimes.sh
 
 # --------------------------------------------------------------- final ---

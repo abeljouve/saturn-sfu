@@ -111,10 +111,10 @@ fn atomics(s: &mut Section) {
     check!(s, b.fetch_add(10, Ordering::Relaxed) == 250 && b.load(Ordering::Relaxed) == 4);
     let h = AtomicU16::new(7);
     check!(s, h.compare_exchange(7, 9, Ordering::AcqRel, Ordering::Acquire) == Ok(7));
-    // fetch_max/fetch_min are avoided: the LLVM inside rustc fails on them for
-    // MIPS II (fixed by patches/llvm/0002); fetch_update is the workaround.
-    check!(s, h.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| Some(v.max(3))) == Ok(9));
-    check!(s, h.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| Some(v.min(3))) == Ok(9));
+    // The LLVM inside rustc fails on these two for MIPS II; the patched lld,
+    // which generates the code here, does not.
+    check!(s, h.fetch_max(3, Ordering::AcqRel) == 9);
+    check!(s, h.fetch_min(3, Ordering::AcqRel) == 9);
     check!(s, h.load(Ordering::Relaxed) == 3);
     let u = AtomicUsize::new(0b1010);
     check!(s, u.fetch_xor(0b1111, Ordering::SeqCst) == 0b1010 && u.load(Ordering::SeqCst) == 0b0101);
@@ -361,10 +361,46 @@ fn files(s: &mut Section) {
     check!(s, std::env::args().count() >= 1);
 }
 
+/// Sums of 32x32-bit products, compiled to madd/maddu/msub/msubu chains.
+fn mac(s: &mut Section) {
+    #[inline(never)]
+    fn dot(a: &[u32], b: &[u32]) -> u64 {
+        a.iter().zip(b).fold(0, |t: u64, (&x, &y)| t.wrapping_add(x as u64 * y as u64))
+    }
+    #[inline(never)]
+    fn cross(a: [i32; 2], b: [i32; 2]) -> i64 {
+        (a[0] as i64 * b[1] as i64).wrapping_sub(a[1] as i64 * b[0] as i64)
+    }
+    /// The same product from shifts and additions.
+    fn slow(a: u32, b: u32) -> u64 {
+        (0..32).filter(|i| b >> i & 1 != 0).fold(0u64, |t, i| t.wrapping_add((a as u64) << i))
+    }
+    let mut x = 0x9e37_79b9u32;
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        x
+    };
+    for _ in 0..2000 {
+        let a = std::array::from_fn::<u32, 7, _>(|_| next());
+        let b = std::array::from_fn::<u32, 7, _>(|_| next());
+        let sum = a.iter().zip(&b).fold(0u64, |t, (&x, &y)| t.wrapping_add(slow(x, y)));
+        check!(s, dot(&a, &b) == sum);
+        let (p, q) = ([a[0] as i32, a[1] as i32], [b[0] as i32, b[1] as i32]);
+        let signed = |x: i32, y: i32| {
+            let m = slow(x.unsigned_abs(), y.unsigned_abs()) as i64;
+            if (x < 0) != (y < 0) { m.wrapping_neg() } else { m }
+        };
+        check!(s, cross(p, q) == signed(p[0], q[1]).wrapping_sub(signed(p[1], q[0])));
+    }
+}
+
 fn main() {
     let sections: &[(&str, fn(&mut Section))] = &[
         ("threads", threads),
         ("atomics", atomics),
+        ("mac", mac),
         ("tls", tls),
         ("float", float),
         ("panic", panics),

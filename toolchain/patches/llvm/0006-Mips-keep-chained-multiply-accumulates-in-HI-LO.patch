@@ -1,0 +1,250 @@
+Mips: keep chained multiply-accumulates in HI/LO
+
+- (mtlohi (mflo X), (mfhi X)) is X: a sum of products no longer moves the
+  accumulator to two registers and back between two madd.
+- Recognise a 32x32 to 64-bit product from the known bits and sign bits of its
+  operands instead of two extension nodes: constants and masked values count.
+- Take the other operand when the first multiplication does not fit, and allow
+  a multiplication on the left of a subtraction.
+
+Applies to llvm-project 23.1.7, after 0005.
+
+diff --git a/llvm/lib/Target/Mips/MipsISelLowering.cpp b/llvm/lib/Target/Mips/MipsISelLowering.cpp
+index 062d8fe..c3bc668 100644
+--- a/llvm/lib/Target/Mips/MipsISelLowering.cpp
++++ b/llvm/lib/Target/Mips/MipsISelLowering.cpp
+@@ -923,20 +923,6 @@ static SDValue performORCombine(SDNode *N, SelectionDAG &DAG,
+ 
+ static SDValue performMADD_MSUBCombine(SDNode *ROOTNode, SelectionDAG &CurDAG,
+                                        const MipsSubtarget &Subtarget) {
+-  // ROOTNode must have a multiplication as an operand for the match to be
+-  // successful.
+-  if (ROOTNode->getOperand(0).getOpcode() != ISD::MUL &&
+-      ROOTNode->getOperand(1).getOpcode() != ISD::MUL)
+-    return SDValue();
+-
+-  // In the case where we have a multiplication as the left operand of
+-  // of a subtraction, we can't combine into a MipsISD::MSub node as the
+-  // the instruction definition of msub(u) places the multiplication on
+-  // on the right.
+-  if (ROOTNode->getOpcode() == ISD::SUB &&
+-      ROOTNode->getOperand(0).getOpcode() == ISD::MUL)
+-    return SDValue();
+-
+   // We don't handle vector types here.
+   if (ROOTNode->getValueType(0).isVector())
+     return SDValue();
+@@ -963,34 +949,37 @@ static SDValue performMADD_MSUBCombine(SDNode *ROOTNode, SelectionDAG &CurDAG,
+   if (Subtarget.hasMips64())
+     return SDValue();
+ 
+-  SDValue Mult = ROOTNode->getOperand(0).getOpcode() == ISD::MUL
+-                     ? ROOTNode->getOperand(0)
+-                     : ROOTNode->getOperand(1);
+-
+-  SDValue AddOperand = ROOTNode->getOperand(0).getOpcode() == ISD::MUL
+-                     ? ROOTNode->getOperand(1)
+-                     : ROOTNode->getOperand(0);
+-
+-  // Transform this to a MADD only if the user of this node is the add.
+-  // If there are other users of the mul, this function returns here.
+-  if (!Mult.hasOneUse())
+-    return SDValue();
+-
+   // maddu and madd are unusual instructions in that on MIPS64 bits 63..31
+   // must be in canonical form, i.e. sign extended. For MIPS32, the operands
+-  // of the multiply must have 32 or more sign bits, otherwise we cannot
+-  // perform this optimization. We have to check this here as we're performing
+-  // this optimization pre-legalization.
+-  SDValue MultLHS = Mult->getOperand(0);
+-  SDValue MultRHS = Mult->getOperand(1);
+-
+-  bool IsSigned = MultLHS->getOpcode() == ISD::SIGN_EXTEND &&
+-                  MultRHS->getOpcode() == ISD::SIGN_EXTEND;
+-  bool IsUnsigned = MultLHS->getOpcode() == ISD::ZERO_EXTEND &&
+-                    MultRHS->getOpcode() == ISD::ZERO_EXTEND;
+-
+-  if (!IsSigned && !IsUnsigned)
+-    return SDValue();
++  // of the multiply must be the extension of a 32-bit value, otherwise we
++  // cannot perform this optimization. We have to check this here as we're
++  // performing this optimization pre-legalization.
++  bool IsSigned = false, IsUnsigned = false;
++  auto IsWideningMul = [&](SDValue V) {
++    // Transform this to a MADD only if the user of the multiplication is the
++    // add.
++    if (V.getOpcode() != ISD::MUL || !V.hasOneUse())
++      return false;
++    SDValue LHS = V.getOperand(0), RHS = V.getOperand(1);
++    APInt HighBits = APInt::getHighBitsSet(64, 32);
++    IsUnsigned = CurDAG.MaskedValueIsZero(LHS, HighBits) &&
++                 CurDAG.MaskedValueIsZero(RHS, HighBits);
++    IsSigned = !IsUnsigned && CurDAG.ComputeNumSignBits(LHS) > 32 &&
++               CurDAG.ComputeNumSignBits(RHS) > 32;
++    return IsUnsigned || IsSigned;
++  };
++
++  // The multiplication is on the right of msub(u): it can't be the left operand
++  // of a subtraction.
++  SDValue Mult = ROOTNode->getOperand(1);
++  SDValue AddOperand = ROOTNode->getOperand(0);
++  if (!IsWideningMul(Mult)) {
++    if (ROOTNode->getOpcode() == ISD::SUB)
++      return SDValue();
++    std::swap(Mult, AddOperand);
++    if (!IsWideningMul(Mult))
++      return SDValue();
++  }
+ 
+   // Initialize accumulator.
+   SDLoc DL(ROOTNode);
+@@ -1016,6 +1005,26 @@ static SDValue performMADD_MSUBCombine(SDNode *ROOTNode, SelectionDAG &CurDAG,
+   return Combined;
+ }
+ 
++// (mtlohi (mflo X), (mfhi X)) => X
++//
++// Chained multiply-accumulates are built one by one, each one reading the
++// accumulator into two registers and writing it back. Keep the value in HI/LO
++// when nothing else reads these registers; otherwise the accumulator might
++// have to be copied, which costs more.
++static SDValue performMTLOHICombine(SDNode *N) {
++  SDValue Lo = N->getOperand(0);
++  SDValue Hi = N->getOperand(1);
++  if (Lo.getOpcode() != MipsISD::MFLO || Hi.getOpcode() != MipsISD::MFHI ||
++      Lo.getOperand(0) != Hi.getOperand(0) || !Lo.hasOneUse() ||
++      !Hi.hasOneUse())
++    return SDValue();
++
++  SDValue Acc = Lo.getOperand(0);
++  if (Acc.getValueType() != N->getValueType(0) || !Acc->hasNUsesOfValue(2, 0))
++    return SDValue();
++  return Acc;
++}
++
+ static SDValue performSUBCombine(SDNode *N, SelectionDAG &DAG,
+                                  TargetLowering::DAGCombinerInfo &DCI,
+                                  const MipsSubtarget &Subtarget) {
+@@ -1176,6 +1185,8 @@ SDValue  MipsTargetLowering::PerformDAGCombine(SDNode *N, DAGCombinerInfo &DCI)
+     return performADDCombine(N, DAG, DCI, Subtarget);
+   case ISD::SHL:
+     return performSHLCombine(N, DAG, DCI, Subtarget);
++  case MipsISD::MTLOHI:
++    return performMTLOHICombine(N);
+   case ISD::SUB:
+     return performSUBCombine(N, DAG, DCI, Subtarget);
+   case ISD::SIGN_EXTEND:
+diff --git a/llvm/test/CodeGen/Mips/madd-chain.ll b/llvm/test/CodeGen/Mips/madd-chain.ll
+new file mode 100644
+index 0000000..3d57f6c
+--- /dev/null
++++ b/llvm/test/CodeGen/Mips/madd-chain.ll
+@@ -0,0 +1,108 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; The accumulator of chained multiply-accumulates stays in HI/LO.
++; RUN: llc < %s -mtriple=mipsel-linux-gnu -mcpu=mips32 -relocation-model=static \
++; RUN:     -verify-machineinstrs | FileCheck %s
++
++define i64 @unsigned_chain(i32 %a, i32 %b, i32 %c, i32 %d) nounwind {
++; CHECK-LABEL: unsigned_chain:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    multu $4, $5
++; CHECK-NEXT:    maddu $6, $7
++; CHECK-NEXT:    maddu $4, $7
++; CHECK-NEXT:    mflo $2
++; CHECK-NEXT:    jr $ra
++; CHECK-NEXT:    mfhi $3
++;
++  %a64 = zext i32 %a to i64
++  %b64 = zext i32 %b to i64
++  %c64 = zext i32 %c to i64
++  %d64 = zext i32 %d to i64
++  %ab = mul i64 %a64, %b64
++  %cd = mul i64 %c64, %d64
++  %ad = mul i64 %a64, %d64
++  %s = add i64 %ab, %cd
++  %r = add i64 %s, %ad
++  ret i64 %r
++}
++
++define i64 @signed_add_sub(i32 %a, i32 %b, i32 %c, i32 %d) nounwind {
++; CHECK-LABEL: signed_add_sub:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    mult $4, $5
++; CHECK-NEXT:    msub $6, $7
++; CHECK-NEXT:    mflo $2
++; CHECK-NEXT:    jr $ra
++; CHECK-NEXT:    mfhi $3
++;
++  %a64 = sext i32 %a to i64
++  %b64 = sext i32 %b to i64
++  %c64 = sext i32 %c to i64
++  %d64 = sext i32 %d to i64
++  %ab = mul i64 %a64, %b64
++  %cd = mul i64 %c64, %d64
++  %r = sub i64 %ab, %cd
++  ret i64 %r
++}
++
++; An operand may be a constant or a masked value.
++define i64 @constant(i64 %acc, i32 %a) nounwind {
++; CHECK-LABEL: constant:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    addiu $1, $zero, 977
++; CHECK-NEXT:    mtlo $4
++; CHECK-NEXT:    mthi $5
++; CHECK-NEXT:    maddu $6, $1
++; CHECK-NEXT:    mflo $2
++; CHECK-NEXT:    jr $ra
++; CHECK-NEXT:    mfhi $3
++;
++  %a64 = zext i32 %a to i64
++  %m = mul i64 %a64, 977
++  %r = add i64 %acc, %m
++  ret i64 %r
++}
++
++define i64 @masked(i64 %acc, i64 %a, i64 %b) nounwind {
++; CHECK-LABEL: masked:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    lui $1, 1023
++; CHECK-NEXT:    ori $1, $1, 65535
++; CHECK-NEXT:    lw $2, 16($sp)
++; CHECK-NEXT:    and $2, $2, $1
++; CHECK-NEXT:    and $1, $6, $1
++; CHECK-NEXT:    mtlo $4
++; CHECK-NEXT:    mthi $5
++; CHECK-NEXT:    maddu $1, $2
++; CHECK-NEXT:    mflo $2
++; CHECK-NEXT:    jr $ra
++; CHECK-NEXT:    mfhi $3
++;
++  %x = and i64 %a, 67108863
++  %y = and i64 %b, 67108863
++  %m = mul i64 %x, %y
++  %r = add i64 %acc, %m
++  ret i64 %r
++}
++
++; Not the product of two 32-bit values.
++define i64 @mixed_signs(i64 %acc, i32 %a, i32 %b) nounwind {
++; CHECK-LABEL: mixed_signs:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    multu $6, $7
++; CHECK-NEXT:    mflo $1
++; CHECK-NEXT:    mfhi $2
++; CHECK-NEXT:    sra $3, $7, 31
++; CHECK-NEXT:    mul $3, $6, $3
++; CHECK-NEXT:    addu $2, $2, $3
++; CHECK-NEXT:    addu $3, $5, $2
++; CHECK-NEXT:    addu $2, $4, $1
++; CHECK-NEXT:    sltu $1, $2, $4
++; CHECK-NEXT:    jr $ra
++; CHECK-NEXT:    addu $3, $3, $1
++;
++  %x = zext i32 %a to i64
++  %y = sext i32 %b to i64
++  %m = mul i64 %x, %y
++  %r = add i64 %acc, %m
++  ret i64 %r
++}

@@ -9,6 +9,11 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      openwrt:
+        description: OpenWrt and the assets as well as the toolchain, the boot stages and Linux
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -83,6 +88,7 @@ jobs:
           retention-days: 1
 
   openwrt:
+    if: github.event_name != 'workflow_dispatch' || inputs.openwrt
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     steps:
