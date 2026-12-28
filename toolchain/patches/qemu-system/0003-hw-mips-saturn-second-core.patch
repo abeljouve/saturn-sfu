@@ -1,10 +1,16 @@
-hw/mips: second core of the saturn-sfu machine
+hw/mips: second core, network engine and EPON MAC of the saturn-sfu machine
 
 The second Taroko core of the CA8271A, held at start as on the board, the
 address translation unit and the reset bits of both cores, the doorbells
-between them and the interrupt aggregator of the second. Frames sent past
-the forwarding decision to a CPU port come back in its queue. The watchdog
+between them and the interrupt aggregator of the second. The watchdog
 resets the machine and keeps the reset word, as on the chip.
+
+The network engine as two programs and a router need it: the 10G port with
+its PCS and serdes, the flooding decision, a pool and a queue for each CPU
+port, frames sent past the forwarding decision to a CPU port. And the EPON
+MAC: registration, gates of the transmitter, keys, and a far end on a UDP
+socket (pon-peer=<peer port>:<local port>), which takes the frames sent and
+is told when light can leave the module.
 
 Caches are not modelled: the cores are coherent here, which they are not on
 the chip. The plugin `coherence` follows each line of the memory and says
@@ -711,7 +717,7 @@ index 0000000..4c7e6cb
 +    qemu_register_reset(cores_machine_reset, NULL);
 +}
 diff --git a/hw/mips/saturn_sfu.c b/hw/mips/saturn_sfu.c
-index 31e110e..0119520 100644
+index 31e110e..1f382ce 100644
 --- a/hw/mips/saturn_sfu.c
 +++ b/hw/mips/saturn_sfu.c
 @@ -33,6 +33,7 @@
@@ -722,7 +728,93 @@ index 31e110e..0119520 100644
  #include "hw/core/cpu.h"
  #include "hw/core/loader.h"
  #include "system/system.h"
-@@ -341,7 +342,7 @@ static void saturn_sfu_init(MachineState *machine)
+@@ -167,85 +168,6 @@ static const MemoryRegionOps saturn_hwsem_ops = {
+     .valid.max_access_size = 4,
+ };
+ 
+-/*
+- * PON SerDes (PSDS) block (SDK bus 0xd003a000, phys 0x1403a000). The vendor
+- * ca-ne driver brings the PON SerDes out of reset and then uses an Rx-clock
+- * status word at offset 0x214 (documented in saturn-sfu/regs/ca8271a/epon.json,
+- * block "PON SerDes (PSDS)"):
+- *   - aal_psds_out_of_reset (ca-ne 0x148134) polls it, requiring
+- *     (x & 0x9c01) == 0x9c00  (CLK_RDY_RX/TX/MPCP + SYNC set, LOS clear);
+- *   - aal_psds_reset / __xgpon_chk_psds_rx_clock want (x & 0x8c01) == 0x8c00;
+- *   - aal_psds_status_get decodes LOS (bit 0) and bits 10..15 into a byte
+- *     array, and aal_epon_init (0x154e34) only requires CLK_RDY_RX/TX/MPCP
+- *     (bits 10,11,12 = 1): its test is (status & 0xffffff00) == 0x01010100,
+- *     which masks out LOS.
+- *
+- * The register file records that with NO FIBRE connected the real board reads
+- * 0x5c01 (LOS=1, the three CLK_RDY bits set, B14 set, SYNC=0). That is exactly
+- * the mandated bench configuration (no fibre, no PON SFP), so it is the
+- * faithful default here: aal_epon_init still succeeds (clock-ready bits are
+- * set) so ca_pon_init()/ca_init() proceed and register the eth0/eth1 netdevs,
+- * while aal_psds_out_of_reset correctly fails its sync wait and logs the
+- * (non-fatal) "Failed to do psds_sync", reproducing the real no-fibre console.
+- * A locked-fibre experiment would instead report 0x9c00 (SYNC set, LOS clear);
+- * that is a one-constant change (PSDS_STATUS_NOFIBRE -> 0x9c00). The analog
+- * calibration read-backs (indirect 0x1b0/0x260, amplitude trims) have no
+- * silicon to act on and read 0 harmlessly.
+- */
+-#define PSDS_STATUS_OFF      0x214
+-#define PSDS_STATUS_NOFIBRE  0x5c01  /* epon.json: no-fibre reading */
+-
+-static uint64_t saturn_psds_read(void *opaque, hwaddr off, unsigned size)
+-{
+-    if (off == PSDS_STATUS_OFF) {
+-        return PSDS_STATUS_NOFIBRE;
+-    }
+-    return 0;
+-}
+-
+-static void saturn_psds_write(void *opaque, hwaddr off, uint64_t v,
+-                              unsigned size)
+-{
+-}
+-
+-static const MemoryRegionOps saturn_psds_ops = {
+-    .read = saturn_psds_read,
+-    .write = saturn_psds_write,
+-    .endianness = DEVICE_LITTLE_ENDIAN,
+-    .valid.min_access_size = 4,
+-    .valid.max_access_size = 4,
+-};
+-
+-/*
+- * EPON MAC MIB indirect-access status, SDK 0xd0030600 / phys 0x14030600.
+- * __pmac_mib_init (ca-ne 0x157508) toggles a reset bit in the command word
+- * 0x...604 and then polls this status word for bit 0 (MIB-reset done) up to
+- * 0x1fff times; aal_epon_mac_mib_* read/clear the counters through the same
+- * done bit. With the permissive fallback (reads 0) the done bit never sets, so
+- * every call spins the full 8191-iteration timeout and returns -1 ("failed to
+- * invoke __pmac_mib_init"). Under emulation the MIB block has no counters to
+- * clear, so the operation is instantaneous: report bit 0 set. The command word
+- * 0x...604 and the counter data words are left to the fallback (read 0), which
+- * is correct for an all-zero MIB.
+- */
+-static uint64_t saturn_eponmib_read(void *opaque, hwaddr off, unsigned size)
+-{
+-    return 1; /* bit 0 = access/clear done */
+-}
+-
+-static void saturn_eponmib_write(void *opaque, hwaddr off, uint64_t v,
+-                                 unsigned size)
+-{
+-}
+-
+-static const MemoryRegionOps saturn_eponmib_ops = {
+-    .read = saturn_eponmib_read,
+-    .write = saturn_eponmib_write,
+-    .endianness = DEVICE_LITTLE_ENDIAN,
+-    .valid.min_access_size = 4,
+-    .valid.max_access_size = 4,
+-};
+-
+ 
+ #define SATURN_DTB_PHYS     0x05001000
+ #define SATURN_INITRD_PHYS  0x06000000
+@@ -341,7 +263,7 @@ static void saturn_sfu_init(MachineState *machine)
  
      cpuclk = clock_new(OBJECT(machine), "cpu-refclk");
      clock_set_hz(cpuclk, SATURN_CPU_HZ);
@@ -731,7 +823,33 @@ index 31e110e..0119520 100644
      qemu_register_reset(saturn_cpu_reset, cpu);
  
      /* Wire the CPU interrupt lines and the CP0 Count/Compare timer, so that
-@@ -422,7 +423,10 @@ static void saturn_sfu_init(MachineState *machine)
+@@ -373,25 +295,6 @@ static void saturn_sfu_init(MachineState *machine)
+     /* GLOBAL (SoC control + clocks). */
+     saturn_add_sysbus("saturn-soc", SATURN_GLOBAL_BASE, NULL);
+ 
+-    /*
+-     * PON SerDes (PSDS) status word, SDK 0xd003a214 / phys 0x1403a214. Modelled
+-     * (see saturn_psds_ops): reports the no-fibre reading 0x5c01, so ca-ne's
+-     * EPON bring-up (aal_epon_init, clock-ready bits set) succeeds and ca_init()
+-     * registers the eth0/eth1 netdevs, while aal_psds_out_of_reset logs its
+-     * non-fatal sync failure as on the real no-fibre bench. Also the EPON MAC
+-     * MIB status at 0x14030600 (bit 0 = access done) so __pmac_mib_init does
+-     * not spin its 8191-iteration timeout.
+-     */
+-    {
+-        MemoryRegion *psds = g_new(MemoryRegion, 1);
+-        MemoryRegion *emib = g_new(MemoryRegion, 1);
+-        memory_region_init_io(psds, NULL, &saturn_psds_ops, NULL,
+-                              "saturn.psds", 0x300);
+-        memory_region_add_subregion_overlap(sysmem, 0x1403a000, psds, 1);
+-        memory_region_init_io(emib, NULL, &saturn_eponmib_ops, NULL,
+-                              "saturn.epon-mib", 4);
+-        memory_region_add_subregion_overlap(sysmem, 0x14030600, emib, 1);
+-    }
+ 
+     /* Hardware semaphores, reached both at the SDK bus address the ca-ne
+      * driver ioremaps (0x44110000) and at the GLOBAL+0x10000 physical view
+@@ -422,7 +325,10 @@ static void saturn_sfu_init(MachineState *machine)
      per_ictl = saturn_add_ictl(SATURN_PER_BASE + 0x4004, cpu->env.irq[3]);
      qm_ictl = saturn_add_ictl(SATURN_GLOBAL_BASE + 0x94, cpu->env.irq[4]);
      ne_ictl = saturn_add_ictl(SATURN_GLOBAL_BASE + 0x9c, lexra[4]);
@@ -743,7 +861,27 @@ index 31e110e..0119520 100644
      (void)ne_ictl;
  
      /* UARTs. UART0 is the console. */
-@@ -668,6 +672,9 @@ static void saturn_sfu_machine_init(MachineClass *mc)
+@@ -459,10 +365,18 @@ static void saturn_sfu_init(MachineState *machine)
+     /* QM (CPU RX datapath) at 0x7000, DMA LSO (CPU TX) at 0xa000. */
+     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 4, SATURN_NE_BASE + 0x7000, 1);
+     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 5, SATURN_NE_BASE + 0xa000, 1);
+-    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 6, SATURN_NE_BASE + 0x5000, 1);
++    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 6, SATURN_NE_BASE + 0x4b80, 1);
++    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 7, SATURN_NE_BASE + 0x5000, 1);
++    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 8, SATURN_NE_BASE + 0xc000, 1);
++    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 9, SATURN_NE_BASE + 0x1000, 1);
++    /* EPON MAC, PON controllers and PON serdes. */
++    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 10, SATURN_NE_BASE + 0x30000, 1);
+     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, qdev_get_gpio_in(ne_ictl, 0));
+     /* QM RX interrupt (CPU port 0) -> qm_ictl input 8 (IRQ Linux 31). */
+     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 1, qdev_get_gpio_in(qm_ictl, 8));
++    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 2, qdev_get_gpio_in(qm_ictl, 9));
++    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 3, qdev_get_gpio_in(qm_ictl, 10));
++    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 4, qdev_get_gpio_in(qm_ictl, 11));
+ 
+     /* I2C master, PCA9544 mux at 0x70: channel 0 the PON module, channel 1
+      * the cage of the user port, channel 2 the LED controller (measured on
+@@ -668,6 +582,9 @@ static void saturn_sfu_machine_init(MachineClass *mc)
  {
      mc->desc = "Cortina Access CA8271A Saturn SFU (F-MDONU05A)";
      mc->init = saturn_sfu_init;
@@ -754,7 +892,7 @@ index 31e110e..0119520 100644
      mc->default_ram_id = "saturn.ddr";
      mc->default_ram_size = 256 * MiB;
 diff --git a/hw/misc/saturn_soc.c b/hw/misc/saturn_soc.c
-index 1b234f4..6bfe734 100644
+index 1b234f4..efdf077 100644
 --- a/hw/misc/saturn_soc.c
 +++ b/hw/misc/saturn_soc.c
 @@ -25,6 +25,7 @@
@@ -765,8 +903,17 @@ index 1b234f4..6bfe734 100644
  
  #define TYPE_SATURN_SOC "saturn-soc"
  OBJECT_DECLARE_SIMPLE_TYPE(SaturnSocState, SATURN_SOC)
-@@ -73,13 +74,13 @@ static SaturnSocState *saturn_soc_singleton;
+@@ -71,15 +72,22 @@ struct SaturnSocState {
+  */
+ static SaturnSocState *saturn_soc_singleton;
  
++/*
++ * A device whose behaviour depends on registers of this block (the EPON MAC:
++ * resets, mode, burst enable) sees the writes, and may change what is stored.
++ */
++uint32_t (*saturn_soc_write_hook)(void *opaque, hwaddr off, uint32_t val);
++void *saturn_soc_write_hook_opaque;
++
  /* Published reset values applied to the backing store (saturn-sfu/regs and the
   * vendor header): registers the firmware or BL2 reads back without writing
 - * first must show their silicon reset value, not zero. The model does not act
@@ -783,7 +930,7 @@ index 1b234f4..6bfe734 100644
      { 0x004c, 0x00000001 }, /* PHY_CONTROL: cfg_xfi0_10g */
      { SOC_PIN_MUX,  0x02000004 },
      { SOC_IO_DRIVE, 0x00330000 },
-@@ -196,6 +197,13 @@ static uint64_t saturn_soc_read(void *opaque, hwaddr off, unsigned size)
+@@ -196,6 +204,13 @@ static uint64_t saturn_soc_read(void *opaque, hwaddr off, unsigned size)
          if (off >= SATURN_SOC_WINDOW) {
              return 0;
          }
@@ -797,15 +944,18 @@ index 1b234f4..6bfe734 100644
          qemu_log_mask(LOG_UNIMP,
                        "saturn-soc: unmodelled read  off=0x%05" HWADDR_PRIx
                        " size=%u -> 0x%08x\n",
-@@ -235,6 +243,7 @@ static void saturn_soc_write(void *opaque, hwaddr off, uint64_t val,
+@@ -235,6 +250,10 @@ static void saturn_soc_write(void *opaque, hwaddr off, uint64_t val,
                        "saturn-soc: unmodelled write off=0x%05" HWADDR_PRIx
                        " size=%u val=0x%08" PRIx64 "\n",
                        off, size, val);
 +        val = saturn_core1_global_write(off, val);
++        if (saturn_soc_write_hook) {
++            val = saturn_soc_write_hook(saturn_soc_write_hook_opaque, off, val);
++        }
          s->store[off / 4] = val;
          return;
      }
-@@ -257,6 +266,7 @@ static void saturn_soc_reset(DeviceState *dev)
+@@ -257,6 +276,7 @@ static void saturn_soc_reset(DeviceState *dev)
          s->store[saturn_soc_reset_defaults[i].off / 4] =
              saturn_soc_reset_defaults[i].val;
      }
@@ -813,26 +963,1326 @@ index 1b234f4..6bfe734 100644
  }
  
  static void saturn_soc_init(Object *obj)
+diff --git b/hw/net/saturn_epon.c.inc b/hw/net/saturn_epon.c.inc
+new file mode 100644
+index 0000000..f9da595
+--- /dev/null
++++ b/hw/net/saturn_epon.c.inc
+@@ -0,0 +1,775 @@
++/*
++ * Cortina Access CA8271A: EPON MAC, PON controllers and PON serdes.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * A model written from the register descriptions (regs/ca8271a/epon.json)
++ * and from the description of the transmit gates, by the same hand as the
++ * driver it is used with. It checks that a driver programs what the
++ * descriptions say, in every path; it says nothing about the silicon.
++ *
++ * What it keeps an eye on:
++ *
++ * - "light": could the laser of the optical module fire, with the registers,
++ *   the resets and the GPIO lines as they are. Every transition is logged,
++ *   and the first one is remembered until exit;
++ * - "gates": the transmit gates that are open, as a bit map in the order of
++ *   the driver's audit word. Every change is logged.
++ *
++ * What it can do to a driver: come out of reset with the gates a vendor
++ * driver leaves open (epon-hostile), make the n-th indirect access hang
++ * (epon-hang), hold one gate open against writes (epon-stuck-gate), never
++ * report its clocks ready (epon-noclock), keep a registration that software
++ * took back (epon-sticky-reg), move a transmit counter on its own
++ * (epon-rogue-tx).
++ *
++ * With pon-fibre=olt it plays the far end: broadcast OAM frames on the
++ * broadcast LLID, and, once every gate is open and registration started, a
++ * registration followed by unicast OAM frames.
++ *
++ * Included by saturn_ni.c, after the forwarding engine and the CPU queues.
++ */
++
++#define E(off)          (s->epon[(off) / 4])
++
++#define SOC_BASE        0x1c100000
++#define SOC_EPON_CNTL   0x004
++#define SOC_PON_CNTL    0x024
++#define SOC_CLOCK_PON   0x9004
++#define GPIO_BASE       0x12224280
++
++#define EPON_MAC_RESETS 0x00000f0f
++
++static const uint8_t epon_olt_mac[6] = { 0x00, 0x00, 0x5e, 0x00, 0x53, 0xfe };
++#define EPON_LLID       0x1234
++
++/* Level driven on a GPIO of bank 0, or `absent` when it is not an output. */
++static bool epon_gpio(int line, bool absent)
++{
++    uint8_t b[8];
++    uint32_t cfg, out;
++
++    if (line < 0 || line > 31) {
++        return absent;
++    }
++    address_space_read(&address_space_memory, GPIO_BASE,
++                       MEMTXATTRS_UNSPECIFIED, b, 8);
++    cfg = ldl_le_p(b);
++    out = ldl_le_p(b + 4);
++    if (cfg & (1u << line)) {
++        return absent;
++    }
++    return out & (1u << line);
++}
++
++static bool epon_fibre(SaturnNiState *s, const char *what)
++{
++    return s->pon_fibre && !strcmp(s->pon_fibre, what);
++}
++
++static bool epon_serdes_alive(SaturnNiState *s)
++{
++    return (s->soc_pon_cntl & 6) == 6;
++}
++
++static unsigned epon_mode(SaturnNiState *s)
++{
++    return (s->soc_epon_cntl >> 16) & 3;
++}
++
++/* The transmit gates that are open, in the order of the driver's audit. */
++static bool epon_in_reset(SaturnNiState *s)
++{
++    return (s->soc_epon_cntl & EPON_MAC_RESETS) != EPON_MAC_RESETS;
++}
++
++static uint32_t epon_gates(SaturnNiState *s)
++{
++    uint32_t g = 0;
++
++    g |= (s->soc_clock & 0x10) ? 1u << 2 : 0;
++    g |= (s->soc_epon_cntl & (1u << 18)) ? 1u << 5 : 0;
++    if (epon_in_reset(s)) {
++        return g;                       /* an inert MAC has no open gate */
++    }
++    g |= (E(0x180) & 0x13) != 0x13 ? 1u << 0 : 0;
++    g |= (E(0x014) & 2) ? 1u << 1 : 0;
++    g |= (E(0x834) & 1) ? 1u << 3 : 0;
++    g |= (E(0x1004) & 0x88) ? 1u << 4 : 0;
++    g |= (E(0x200c) & 1) ? 1u << 6 : 0;
++    g |= (E(0x2024) & 0xc0000002) != 0x40000000 ? 1u << 7 : 0;
++    g |= E(0x20e0) != 0xffffffff ? 1u << 8 : 0;
++    return g;
++}
++
++/* Could light leave the optical module. */
++static bool epon_light(SaturnNiState *s)
++{
++    bool power = epon_gpio(s->pon_power_gpio, s->pon_power_gpio < 0);
++    bool tx_disable = epon_gpio(s->pon_txdis_gpio, false);
++    uint32_t misc = E(0x180), cfg1 = E(0x2024);
++    bool mac_tx, burst, mpcp, inverted;
++
++    if (!power || tx_disable || epon_in_reset(s)) {
++        return false;
++    }
++    if (E(0x014) & 2) {
++        return true;                    /* continuous */
++    }
++    if (!epon_serdes_alive(s)) {
++        return false;
++    }
++    /* A burst enable of the wrong polarity holds the laser on. */
++    inverted = ((E(0xa090) >> 5) & 1) != s->pon_polarity;
++    mac_tx = epon_mode(s) == 3 ? (E(0x1004) & 8) : (E(0x834) & 1);
++    mac_tx = mac_tx || (E(0x1004) & 0x80);
++    burst = !(misc & 0x13) && (s->soc_clock & 0x10) && mac_tx;
++    mpcp = E(0x2014) ||
++           ((E(0x200c) & 1) && (cfg1 & 0x80000000) && !(cfg1 & 0x40000000));
++    return inverted ||
++           (burst && (mpcp || (s->soc_epon_cntl & (1u << 18))));
++}
++
++static void epon_watch(SaturnNiState *s)
++{
++    uint32_t gates = epon_gates(s);
++    bool light = epon_light(s);
++
++    if (gates != s->epon_gates_seen) {
++        fprintf(stderr, "[saturn-epon] gates open: 0x%03x\n", gates);
++        s->epon_gates_seen = gates;
++    }
++    if (light != s->epon_lit) {
++        fprintf(stderr, "[saturn-epon] LIGHT %s (gates open 0x%03x)\n",
++                light ? "ON" : "off", gates);
++        s->epon_lit = light;
++        s->epon_ever_lit |= light;
++    }
++}
++
++static void epon_block_reset(SaturnNiState *s)
++{
++    /* The serdes has its own reset: its registers stay. */
++    memset(s->epon, 0, 0xa000);
++    memset(s->epon_keys, 0, sizeof(s->epon_keys));
++    E(0x1434) = 1;                      /* association tables ready */
++    if (s->epon_hostile) {
++        /* What a vendor driver leaves open once it is up. */
++        E(0x834) = 1;
++        E(0x1004) = 8;
++        E(0x2024) = 0x80000000;
++    } else {
++        E(0x180) = 0x13;
++        E(0x2024) = 0x40000000;
++        E(0x20e0) = 0xffffffff;
++    }
++    s->epon_reg_wait = 0;
++}
++
++/* A gate chosen to be stuck keeps its open value whatever is written. */
++static uint32_t epon_stuck(SaturnNiState *s, bool soc, hwaddr off, uint32_t v)
++{
++    static const struct { bool soc; uint16_t off; uint32_t mask, open; } g[] = {
++        { false, 0x180,  0x02, 0 },
++        { false, 0x014,  0x02, 0x02 },
++        { true,  0x9004, 0x10, 0x10 },
++        { false, 0x834,  0x01, 0x01 },
++        { false, 0x1004, 0x08, 0x08 },
++        { true,  0x004,  1u << 18, 1u << 18 },
++        { false, 0x200c, 0x01, 0x01 },
++        { false, 0x2024, 0x80000000, 0x80000000 },
++        { false, 0x20e0, 0x01, 0 },
++    };
++    int n = s->epon_stuck_gate;
++
++    if (n >= 0 && n < ARRAY_SIZE(g) && g[n].soc == soc && g[n].off == off) {
++        v = (v & ~g[n].mask) | g[n].open;
++    }
++    return v;
++}
++
++static uint32_t epon_soc_write(void *opaque, hwaddr off, uint32_t val)
++{
++    SaturnNiState *s = opaque;
++    uint32_t old;
++
++    val = epon_stuck(s, true, off, val);
++    switch (off) {
++    case SOC_EPON_CNTL:
++        old = s->soc_epon_cntl;
++        s->soc_epon_cntl = val;
++        if ((old & EPON_MAC_RESETS) != EPON_MAC_RESETS &&
++            (val & EPON_MAC_RESETS) == EPON_MAC_RESETS) {
++            epon_block_reset(s);
++        } else if ((old & 0x60) == 0x60 && !(val & 0x60)) {
++            memset(s->epon_keys, 0, sizeof(s->epon_keys));
++            fprintf(stderr, "[saturn-epon] encryption core reset\n");
++        }
++        break;
++    case SOC_PON_CNTL:
++        old = s->soc_pon_cntl;
++        s->soc_pon_cntl = val;
++        if (!(old & 4) && (val & 4)) {
++            memset(&E(0xa000), 0, 0x280);       /* serdes registers */
++        }
++        if ((old & 0x100) && !(val & 0x100)) {
++            s->epon_up_held = 0;                /* upstream queues flushed */
++            /* The upstream controller goes back to its reset state. */
++            memset(&E(0x8000), 0, 0x1000);
++            memset(s->epon_puc_queues, 0, sizeof(s->epon_puc_queues));
++            fprintf(stderr, "[saturn-epon] upstream controller reset\n");
++        }
++        break;
++    case SOC_CLOCK_PON:
++        s->soc_clock = val;
++        break;
++    default:
++        return val;
++    }
++    epon_watch(s);
++    return val;
++}
++
++/*
++ * A signal reaches the serdes: a fibre, and an optical module with its
++ * supply.
++ */
++static bool epon_signal(SaturnNiState *s)
++{
++    return !epon_fibre(s, "none") && !s->epon_cut &&
++           epon_gpio(s->pon_power_gpio, s->pon_power_gpio < 0);
++}
++
++/*
++ * With its lanes enabled and the enable of its receiver down, the serdes
++ * does not answer a read, nor does a register of the MAC it clocks.
++ */
++static bool epon_receiver_down(SaturnNiState *s)
++{
++    return (s->soc_pon_cntl & 4) && (s->soc_clock & 0x20) &&
++           (E(0xa20c) & 6) && !(E(0xa208) & 0x8000);
++}
++
++static uint32_t epon_serdes_status(SaturnNiState *s)
++{
++    uint32_t v = 0;
++    bool fibre = epon_signal(s);
++
++    if (!fibre) {
++        s->epon_recovered = false;
++    }
++
++    if (!fibre) {
++        v |= 0x4001;                    /* no signal */
++    }
++    if ((s->soc_pon_cntl & 4) && (s->soc_clock & 0x20) && !s->epon_noclock) {
++        v |= 0x1800 | (fibre ? 0x0400 : 0x0400);
++    }
++    if (fibre && epon_serdes_alive(s) && (v & 0x1c00) == 0x1c00) {
++        v |= 0x8000;                    /* synchronised */
++    }
++    return v;
++}
++
++static bool epon_rx_up(SaturnNiState *s)
++{
++    return (epon_serdes_status(s) & 0x8000) && s->epon_recovered &&
++           (E(0x10b4) & 0x80) && (s->soc_pon_cntl & 0x200);
++}
++
++/* An indirect access: runs at once, unless it is the one chosen to hang. */
++static void epon_command(SaturnNiState *s, hwaddr off, uint32_t val,
++                         uint32_t busy)
++{
++    unsigned idx, n;
++
++    if ((int)s->epon_accesses++ == s->epon_hang) {
++        fprintf(stderr, "[saturn-epon] indirect access at 0x%04x hangs\n",
++                (unsigned)off);
++        E(off) = val;                   /* busy for ever */
++        return;
++    }
++    switch (off) {
++    case 0x168:                         /* LLID table */
++        if (!(E(0x164) & (1u << 23))) {
++            idx = (E(0x164) >> 24) & 0x1f;
++            for (n = 0; n < 63; n++) {
++                if (((E(0x64 + 4 * n) >> 24) & 0x1f) == idx) {
++                    E(0x64 + 4 * n) = 0;
++                }
++            }
++        }
++        break;
++    case 0x608:                         /* receive counters */
++        idx = (val >> 5) & 0x3f;
++        n = val & 0x1f;
++        E(0x60c) = idx == 32 ? (n == 0 ? s->epon_bc_gates : s->epon_bc_frames)
++                             : (n == 1 ? s->epon_uc_frames : 0);
++        break;
++    case 0x620:                         /* transmit counters */
++        idx = (val >> 5) & 0x3f;
++        n = val & 0x1f;
++        E(0x624) = (idx == 0 && n == 0) ? s->epon_regs << 24 : 0;
++        break;
++    case 0x1438:                        /* receive associations */
++        idx = (val >> 2) & 0x3f;
++        if (val & 2) {
++            if (E(0x1488) & 1) {
++                memcpy(s->epon_keys[idx][0], &E(0x143c), 16);
++            }
++            if (E(0x1488) & 4) {
++                memcpy(s->epon_keys[idx][1], &E(0x145c), 16);
++            }
++            fprintf(stderr, "[saturn-epon] association %u written, fields "
++                    "0x%x, slot 0 %s, slot 1 %s\n", idx, E(0x1488),
++                    s->epon_keys[idx][0][0] || s->epon_keys[idx][0][3] ?
++                    "set" : "clear",
++                    s->epon_keys[idx][1][0] || s->epon_keys[idx][1][3] ?
++                    "set" : "clear");
++        } else {
++            E(0x1484) = 0;
++            E(0x1488) = 0;
++        }
++        break;
++    case 0x14ec:                        /* LLID to association binding */
++        if (val & (1u << 30)) {
++            s->epon_binding[val & 0x1f] = E(0x14f0);
++            fprintf(stderr, "[saturn-epon] LLID index %u: decryption %s\n",
++                    val & 0x1f, (E(0x14f0) & 0x10000) ? "on" : "off");
++        }
++        break;
++    case 0x14f4:
++        E(0x151c) = 0;
++        break;
++    case 0x8000:                        /* upstream queue table */
++        idx = val & 0x3f;
++        if (val & (1u << 30)) {
++            s->epon_puc_queues[idx][0] = E(0x800c);
++            s->epon_puc_queues[idx][1] = E(0x8010);
++            s->epon_puc_queues[idx][2] = E(0x8014);
++            fprintf(stderr, "[saturn-epon] upstream queues of LLID index %u: "
++                    "%08x %08x, entry %s\n", idx, E(0x8010), E(0x8014),
++                    (E(0x800c) & 0x10) ? "valid" : "not valid");
++        } else {
++            E(0x800c) = s->epon_puc_queues[idx][0];
++            E(0x8010) = s->epon_puc_queues[idx][1];
++            E(0x8014) = s->epon_puc_queues[idx][2];
++        }
++        break;
++    case 0x9020:                        /* downstream map */
++        idx = val & 0x7f;
++        if (val & (1u << 30)) {
++            s->epon_pdc[idx][0] = E(0x9024);
++            s->epon_pdc[idx][1] = E(0x9028);
++        } else {
++            E(0x9024) = s->epon_pdc[idx][0];
++            E(0x9028) = s->epon_pdc[idx][1];
++        }
++        break;
++    }
++    E(off) = val & ~busy;
++}
++
++static uint64_t epon_read(void *opaque, hwaddr off, unsigned size)
++{
++    SaturnNiState *s = opaque;
++
++    if (epon_receiver_down(s) && off < 0x8000 && off != 0x0014 &&
++        off != 0x0180 && off != 0x200c && off != 0x2014 && off != 0x2024 &&
++        off != 0x20e0) {
++        s->epon_bus_stops++;
++        fprintf(stderr, "[saturn-epon] BUS STOP: read of 0x%04x with the "
++                "receiver enable of the serdes down\n", (unsigned)off);
++    } else if (epon_receiver_down(s) && off >= 0xa000) {
++        s->epon_bus_stops++;
++        fprintf(stderr, "[saturn-epon] BUS STOP: read of serdes register "
++                "0x%04x with its receiver enable down\n", (unsigned)off);
++    }
++    switch (off) {
++    case 0x0010:                        /* MAC status */
++        return ((epon_serdes_status(s) & 0x8000) ? 0 : 1) |
++               (epon_rx_up(s) ? 2 : 0) | 2 << 4;
++    case 0x13d0:
++        return epon_rx_up(s);
++    case 0x209c:                        /* MPCP time: 16 ns units */
++        return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 16;
++    case 0xa214:
++        return epon_serdes_status(s);
++    case 0x8088:                        /* upstream buffers initialised */
++        return (s->soc_pon_cntl & 0x100) ? 1 : 0;
++    case 0x8110:                        /* upstream shaper initialised */
++        return (s->soc_pon_cntl & 0x100) ? 0x80000000 : 0;
++    }
++    return E(off & ~3);
++}
++
++static void epon_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
++{
++    static const struct { uint16_t off; uint32_t busy; } cmds[] = {
++        { 0x168, 1 }, { 0x608, 1u << 31 }, { 0x620, 1u << 31 },
++        { 0x1438, 1 }, { 0x14ec, 1u << 31 }, { 0x14f4, 1u << 31 },
++        { 0x9020, 1u << 31 }, { 0x8000, 1u << 31 }, { 0x80b8, 1u << 31 },
++    };
++    SaturnNiState *s = opaque;
++    unsigned i;
++
++    off &= ~3;
++    val = epon_stuck(s, false, off, val);
++    if (off == 0x2000) {                /* write 1 to clear */
++        E(off) &= ~val;
++        return;
++    }
++    if (off == 0xa214 || off == 0x10 || off == 0x2014) {
++        return;
++    }
++    if (off == 0xa208) {
++        /* The receiver looks for the data when its enable rises. */
++        if (!(E(off) & 0x8000) && (val & 0x8000)) {
++            s->epon_recovered = epon_signal(s) && !s->epon_deaf;
++            s->epon_restarts++;
++            fprintf(stderr, "[saturn-epon] receiver enable raised (lanes "
++                    "0x%x), signal %s, data %s\n", E(0xa20c),
++                    epon_signal(s) ? "present" : "absent",
++                    s->epon_recovered ? "recovered" : "not recovered");
++        } else if (!(val & 0x8000)) {
++            s->epon_recovered = false;
++        }
++    }
++    for (i = 0; i < ARRAY_SIZE(cmds); i++) {
++        if (off == cmds[i].off && (val & cmds[i].busy)) {
++            epon_command(s, off, val, cmds[i].busy);
++            return;
++        }
++    }
++    E(off) = val;
++    epon_watch(s);
++}
++
++static const MemoryRegionOps epon_ops = {
++    .read = epon_read,
++    .write = epon_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void fe_forward_lspid(SaturnNiState *s, unsigned lspid,
++                             const uint8_t *data, size_t len);
++
++static void epon_peer_send(SaturnNiState *s, const void *buf, size_t len)
++{
++    if (s->epon_peer_fd >= 0) {
++        if (send(s->epon_peer_fd, buf, len, 0) < 0) {
++            /* nobody listens yet: the frame is lost, as on a dark fibre */
++        }
++    }
++}
++
++static void epon_peer_event(SaturnNiState *s, const char *ev)
++{
++    char b[64];
++
++    snprintf(b, sizeof(b), "EV %s", ev);
++    epon_peer_send(s, b, strlen(b));
++}
++
++/* A downstream OAM frame on the LLID of index `index`. */
++static void epon_downstream(SaturnNiState *s, unsigned index, bool broadcast)
++{
++    uint8_t f[64];
++    unsigned lspid;
++
++    memset(f, 0, sizeof(f));
++    memcpy(f, "\x01\x80\xc2\x00\x00\x02", 6);
++    memcpy(f + 6, epon_olt_mac, 6);
++    f[12] = 0x88;
++    f[13] = 0x09;
++    f[14] = 0x03;                       /* OAM */
++    if (broadcast) {
++        /* Organisation specific, no flags: a broadcast of the operator. */
++        f[17] = 0xfe;
++        memcpy(f + 18, "\x00\x07\xcb\x7e\x91\xfa\x1f\x00\x00\x00\x01"
++               "\x00\x00\x00\x04", 15);
++    } else {
++        /* Information, local stable, with a Local Information TLV. */
++        f[16] = 0x08;
++        memcpy(f + 18, "\x01\x10\x01\x00\x00\x00\x1b\x05\xee\x00\x00\x5e"
++               "\x00\x00\x00\x00", 16);
++    }
++    if (!(E(0x9014) & 2)) {
++        return;                         /* map memory off */
++    }
++    lspid = (s->epon_pdc[index & 0x7f][1] >> 9) & 0x3f;
++    E(0x9004)++;
++    E(0x2100)++;
++    E(0x128c)++;
++    if (E(0x9014) & 4) {
++        /* The 16-byte internal header in front of a control frame, as the
++         * board shows it. */
++        uint8_t g[76] = { 0x00, 0x13, 0x25, 0x00, 0x00, 0x01,
++                          0x00, 0x13, 0x25, 0x00, 0x00, index & 0x3f,
++                          0xff, 0xf1, 0x00, 0x00 };
++
++        memcpy(g + 16, f, 60);
++        fe_forward_lspid(s, lspid, g, 76);
++        return;
++    }
++    fe_forward_lspid(s, lspid, f, 60);
++}
++
++/* An upstream frame handed to the PON by the CPU. */
++static void epon_upstream(SaturnNiState *s, unsigned index, unsigned len,
++                          uint32_t tag0, const uint8_t *frame)
++{
++    unsigned queue = (tag0 >> 18) & 0x1ff;
++    uint32_t *e = s->epon_puc_queues[index & 0x3f];
++    unsigned q = queue - 8 * index;
++    /*
++     * The upstream controller serves the queue: it runs with eight queues
++     * per index, the entry of the index is valid and holds this queue.
++     */
++    bool served = (s->soc_pon_cntl & 0x100) && (E(0x804c) & 3) == 2 &&
++                  (e[0] & 0x10) && q < 8 &&
++                  ((e[q < 4 ? 2 : 1] >> (8 * (q % 4))) & 0xff) ==
++                  (0x80 | queue);
++    bool open = epon_light(s) && (E(0x2014) & (1u << index));
++    bool out = open && served;
++
++    if (out) {
++        s->epon_up_sent++;
++        if (s->epon_peer_fd >= 0 && len > 30) {
++            /* The driver puts a 16-byte internal header in front. */
++            unsigned type = frame[28] << 8 | frame[29];
++            unsigned skip = (type == 0x8809 || type == 0x8100 ||
++                             type == 0x86dd || type == 0x0800 ||
++                             type == 0x0806 || type == 0x88a8) ? 16 : 0;
++
++            s->epon_peer_up++;
++            epon_peer_send(s, frame + skip, len - skip);
++        }
++    } else {
++        s->epon_up_held++;
++    }
++    if (s->epon_peer_fd >= 0 && out) {
++        return;                         /* the peer logs what it receives */
++    }
++    fprintf(stderr, "[saturn-epon] upstream frame, LLID index %u, %u bytes, "
++            "queue %u: %s\n", index, len, queue,
++            out ? "sent in a grant" :
++            open ? "HELD, no upstream queue" : "HELD, transmitter gated");
++}
++
++static void epon_tick(void *opaque)
++{
++    SaturnNiState *s = opaque;
++    uint32_t map = E(0x2014), offline = E(0x20e0);
++    unsigned index = E(0x2008) & 0x1f;
++
++    timer_mod(s->epon_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 250);
++    epon_watch(s);                      /* GPIO lines are not hooked */
++    if (epon_light(s) != s->epon_told_lit) {
++        s->epon_told_lit = !s->epon_told_lit;
++        epon_peer_event(s, s->epon_told_lit ? "lit" : "unlit");
++    }
++    if (s->epon_rogue_tx && epon_rx_up(s)) {
++        E(0x12a4)++;
++    }
++
++    /* Registrations taken back by software. */
++    if ((map & offline) && !s->epon_sticky_reg) {
++        E(0x2014) = map & ~offline;
++        fprintf(stderr, "[saturn-epon] MAC offline: registration dropped\n");
++        epon_peer_event(s, "dropped");
++        epon_watch(s);
++        map = E(0x2014);
++    }
++    /* An OLT that no longer hears the ONU gives its registration up. */
++    s->epon_unheard = map && !epon_light(s) ? s->epon_unheard + 1 : 0;
++    if (s->epon_unheard >= 4) {
++        s->epon_unheard = 0;
++        E(0x2014) = 0;
++        fprintf(stderr, "[saturn-epon] OLT no longer hears the ONU\n");
++        epon_peer_event(s, "dropped");
++        map = 0;
++    }
++    if (!epon_fibre(s, "olt") || !epon_rx_up(s)) {
++        return;
++    }
++
++    /* The OLT: discovery windows, then the registered link. */
++    s->epon_bc_gates++;
++    if (s->epon_hold) {
++        s->epon_hold--;
++    } else if (!map && epon_light(s) && (E(0x200c) & 1)) {
++        if (++s->epon_reg_wait >= 2) {
++            s->epon_reg_wait = 0;
++            E(0x2014) = 1u << index;
++            E(0x64 + 4 * 3) = index << 24 | 1u << 23 | index << 16 | EPON_LLID;
++            E(0x20a0) = epon_olt_mac[0] << 16 | epon_olt_mac[1] << 8 |
++                        epon_olt_mac[2];
++            E(0x20a4) = epon_olt_mac[3] << 16 | epon_olt_mac[4] << 8 |
++                        epon_olt_mac[5];
++            E(0x12a4) += 2;             /* REGISTER_REQ, REGISTER_ACK */
++            E(0x2000) |= 1;
++            s->epon_regs++;
++            fprintf(stderr, "[saturn-epon] ONU REGISTERED, LLID index %u\n",
++                    index);
++            epon_peer_event(s, "registered");
++        }
++    }
++    if (s->epon_ticks++ % 2 == 0) {
++        s->epon_bc_frames++;
++        epon_downstream(s, E(0x170) & 0x3f, true);
++        if (E(0x2014) && s->epon_peer_fd < 0) {
++            s->epon_uc_frames++;
++            epon_downstream(s, ctz32(E(0x2014)), false);
++        }
++    }
++}
++
++static void epon_exit(Notifier *n, void *data)
++{
++    SaturnNiState *s = container_of(n, SaturnNiState, epon_exit);
++
++    epon_watch(s);
++    fprintf(stderr, "[saturn-epon] at exit: gates open 0x%03x%s, light %s, "
++            "ever lit: %s; module supply %s; downstream frames %u, upstream "
++            "frames sent %u, held %u, lost at the sink %u, registrations %u; "
++            "receiver enable raised %u times, bus stops %u; peer: %u up, %u down\n",
++            epon_gates(s), epon_in_reset(s) ? " (MAC held in reset)" : "",
++            s->epon_lit ? "ON" : "off",
++            s->epon_ever_lit ? "YES" : "no",
++            epon_gpio(s->pon_power_gpio, s->pon_power_gpio < 0) ? "on" : "off",
++            s->epon_bc_frames + s->epon_uc_frames, s->epon_up_sent,
++            s->epon_up_held, s->epon_up_lost, s->epon_regs, s->epon_restarts,
++            s->epon_bus_stops, s->epon_peer_up, s->epon_peer_down);
++}
++
++/* A datagram of the peer: a control word, or a frame for the ONU. */
++static void epon_peer_read(void *opaque)
++{
++    SaturnNiState *s = opaque;
++    uint8_t f[2048];
++    ssize_t n = recv(s->epon_peer_fd, f, sizeof(f) - 1, 0);
++    unsigned index, lspid;
++
++    if (n <= 0) {
++        return;
++    }
++    if (n >= 4 && !memcmp(f, "CTL ", 4)) {
++        f[n] = 0;
++        if (!strcmp((char *)f + 4, "dereg")) {
++            /* The OLT deregisters the ONU (MPCP DEREGISTER). */
++            if (E(0x2014)) {
++                E(0x2014) = 0;
++                E(0x64 + 4 * 3) = 0;
++                E(0x2000) |= 2;         /* it came as a REGISTER frame */
++                s->epon_reg_wait = 0;
++                s->epon_hold = 12;      /* 3 s: next discovery window */
++                fprintf(stderr, "[saturn-epon] OLT DEREGISTERED the ONU\n");
++                epon_peer_event(s, "dropped");
++            }
++        } else if (!strcmp((char *)f + 4, "mpcp")) {
++            /* An MPCP frame of the link whose opcode the MAC does not know:
++             * counted in bits 31:16 of the same word as the OAM frames. */
++            s->epon_uc_frames += 0x10000;
++        } else if (!strcmp((char *)f + 4, "cut")) {
++            s->epon_cut = true;
++            s->epon_recovered = false;
++            if (E(0x2014)) {
++                E(0x2014) = 0;
++                epon_peer_event(s, "dropped");
++            }
++            fprintf(stderr, "[saturn-epon] FIBRE CUT\n");
++        } else if (!strcmp((char *)f + 4, "light")) {
++            s->epon_cut = false;
++            fprintf(stderr, "[saturn-epon] fibre back\n");
++        } else {
++            fprintf(stderr, "[saturn-epon] unknown control: %s\n", f + 4);
++        }
++        epon_watch(s);
++        return;
++    }
++    if (n < 14 || !E(0x2014) || !epon_rx_up(s) || !(E(0x9014) & 2)) {
++        return;                         /* nobody to hear it */
++    }
++    index = ctz32(E(0x2014));
++    lspid = (s->epon_pdc[index & 0x7f][1] >> 9) & 0x3f;
++    s->epon_peer_down++;
++    E(0x9004)++;
++    E(0x2100)++;
++    E(0x128c)++;
++    if (f[12] == 0x88 && f[13] == 0x09 && (E(0x9014) & 4) && n <= 1500) {
++        uint8_t g[1600] = { 0x00, 0x13, 0x25, 0x00, 0x00, 0x01,
++                            0x00, 0x13, 0x25, 0x00, 0x00, index & 0x3f,
++                            0xff, 0xf1, 0x00, 0x00 };
++
++        memcpy(g + 16, f, n);
++        fe_forward_lspid(s, lspid, g, n + 16);
++        return;
++    }
++    fe_forward_lspid(s, lspid, f, n);
++}
++
++static void epon_peer_open(SaturnNiState *s)
++{
++    unsigned peer, local;
++    struct sockaddr_in a;
++
++    s->epon_peer_fd = -1;
++    if (!s->pon_peer || sscanf(s->pon_peer, "%u:%u", &peer, &local) != 2) {
++        return;
++    }
++    s->epon_peer_fd = socket(AF_INET, SOCK_DGRAM, 0);
++    memset(&a, 0, sizeof(a));
++    a.sin_family = AF_INET;
++    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++    a.sin_port = htons(local);
++    if (bind(s->epon_peer_fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
++        fprintf(stderr, "[saturn-epon] pon-peer: cannot bind %u\n", local);
++        exit(1);
++    }
++    a.sin_port = htons(peer);
++    if (connect(s->epon_peer_fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
++        exit(1);
++    }
++    fcntl(s->epon_peer_fd, F_SETFL, fcntl(s->epon_peer_fd, F_GETFL) | O_NONBLOCK);
++    qemu_set_fd_handler(s->epon_peer_fd, epon_peer_read, NULL, s);
++    fprintf(stderr, "[saturn-epon] far end of the PON on UDP %u (local %u)\n",
++            peer, local);
++}
++
++extern uint32_t (*saturn_soc_write_hook)(void *opaque, hwaddr off,
++                                         uint32_t val);
++extern void *saturn_soc_write_hook_opaque;
++
++static void epon_realize(SaturnNiState *s, DeviceState *dev)
++{
++    memory_region_init_io(&s->epon_mr, OBJECT(dev), &epon_ops, s,
++                          "saturn-ni.epon", sizeof(s->epon));
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->epon_mr);
++    s->epon_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, epon_tick, s);
++    saturn_soc_write_hook = epon_soc_write;
++    saturn_soc_write_hook_opaque = s;
++    s->epon_exit.notify = epon_exit;
++    qemu_add_exit_notifier(&s->epon_exit);
++    epon_peer_open(s);
++}
++
++static void epon_reset(SaturnNiState *s)
++{
++    if (E(0x2014)) {
++        epon_peer_event(s, "dropped");
++    }
++    s->epon_unheard = 0;
++    s->soc_epon_cntl = 0;
++    s->soc_pon_cntl = 0;
++    s->soc_clock = 0;
++    epon_block_reset(s);
++    s->epon_gates_seen = epon_gates(s);
++    s->epon_lit = false;
++    s->epon_accesses = 0;
++    timer_mod(s->epon_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 250);
++}
++
++#undef E
 diff --git a/hw/net/saturn_ni.c b/hw/net/saturn_ni.c
-index 3f1e418..ff092f2 100644
+index 3f1e418..70d6b43 100644
 --- a/hw/net/saturn_ni.c
 +++ b/hw/net/saturn_ni.c
-@@ -219,11 +219,29 @@ static bool qm_rx_ready(SaturnNiState *s)
+@@ -20,9 +20,12 @@
+ #include "net/net.h"
+ #include "net/eth.h"
+ #include "qemu/log.h"
+-#include "qemu/error-report.h"
+ #include "qemu/module.h"
++#include "qemu/notify.h"
++#include "qemu/timer.h"
++#include "qemu/main-loop.h"
+ #include "system/address-spaces.h"
++#include "system/system.h"
+ #include "qom/object.h"
+ 
+ #define TYPE_SATURN_NI "saturn-ni"
+@@ -44,7 +47,6 @@ OBJECT_DECLARE_SIMPLE_TYPE(SaturnNiState, SATURN_NI)
+ #define PT_TXMAC        0x14
+ #define NI_MAC0         0x010
+ #define NI_MAC1         0x014
+-#define NI_MCE_ACCESS   0xac4   /* multicast-entry indirect access (bit 31 go) */
+ #define XRAM_ADRCFG_RX  0xa80
+ #define XRAM_ADRCFG_TX  0xa84
+ #define XRAM_CFG        0xa88
+@@ -68,21 +70,27 @@ OBJECT_DECLARE_SIMPLE_TYPE(SaturnNiState, SATURN_NI)
+  */
+ #define QM_BASE_OFF     0x7000          /* NE window offset of the QM block */
+ #define QM_SIZE         0x1300          /* 0x7000..0x82ff */
+-#define PCS_SIZE        0x1000          /* 0x5000..0x5fff: PCS of XFI0, XFI1 */
+-#define PCS_LINKSPDCTL  0x05c           /* bit 31: reset of the 1G PCS */
+ #define DMA_SIZE        0x1000          /* 0xa000..0xafff */
+ #define QM_R(off)       ((off) / 4)     /* index into qm[] by NE-relative off */
+ 
++#define FRAME_MAX       1600            /* one buffer, tunnel header included */
+ #define EQ_CPU_CAP      768             /* buffers per CPU pool (EQ0, EQ1) */
+ 
++#define XGE_SIZE        0x200           /* 0x4b80: two 10G MACs */
++#define PCS_SIZE        0x1000          /* 0x5000: two PCS */
++#define SERDES_SIZE     0x2000          /* 0xc000: two serdes */
++#define FE_BASE         0x1000          /* L2FE, L2TM, L3FE */
++#define FE_SIZE         0x3000
++#define FE_TBL_WORDS    1216
++#define FE_DROP_ACCESS  0x1750
++
+ struct SaturnNiState {
+     SysBusDevice parent_obj;
+-    MemoryRegion iomem, xram_mr, phy_mr, mdio_mr, qm_mr, dma_mr, pcs_mr;
+-    uint32_t pcs[PCS_SIZE / 4];
++    MemoryRegion iomem, xram_mr, phy_mr, mdio_mr, qm_mr, dma_mr;
+     NICState *nic;
+     NICConf conf;
+     qemu_irq irq;
+-    qemu_irq qm_irq;            /* QM RX -> qm_ictl input 8 (CPU port 0) */
++    qemu_irq qm_irq[4];         /* QM RX -> qm_ictl inputs 8.. (CPU ports) */
+     uint32_t regs[NI_SIZE / 4];
+     uint32_t int_latched;
+     uint32_t rx_wr, tx_rd;
+@@ -98,6 +106,83 @@ struct SaturnNiState {
+     uint32_t fifo_wr[64];               /* per (port,VoQ) write ptr (bytes) */
+     uint32_t tx_ring_base[2][8];        /* DMA LSO ring base per (VP,TXQ) */
+     bool qm_rx_on;                      /* qm_irq currently asserted */
++
++    /* XFI ports: 10G MAC, PCS and serdes register files. */
++    MemoryRegion xge_mr, pcs_mr, serdes_mr, fe_mr;
++    uint32_t xge[XGE_SIZE / 4];
++    uint32_t pcs[PCS_SIZE / 4];
++    uint32_t serdes[SERDES_SIZE / 4];
++    uint32_t uni_rate;                  /* line rate of the far end, Mbit/s */
++    uint32_t xfi_noclock;               /* serdes clock never ready */
++    bool xfi;                           /* gate the CPU path on the XFI0 link */
++
++    /* Forwarding engine, as far as a flooding decision needs. */
++    bool regtrace;
++    bool l2fe;
++    uint32_t fe[FE_SIZE / 4];           /* 0x1000..0x3fff of the NE window */
++    uint32_t fe_tbl[FE_TBL_WORDS];
++    uint32_t fe_drop[32];
++    uint32_t mce[256][2];
++    uint32_t hl_age[128][2];            /* ages of the exact match table */
++
++    /* EPON MAC, PON controllers and PON serdes (saturn_epon.c.inc). */
++    MemoryRegion epon_mr;
++    uint32_t epon[0xb000 / 4];
++    uint32_t epon_keys[64][2][4];
++    uint32_t epon_binding[32];
++    uint32_t epon_pdc[128][2];
++    uint32_t soc_epon_cntl, soc_pon_cntl, soc_clock;
++    QEMUTimer *epon_timer;
++    Notifier epon_exit;
++    char *pon_fibre;                    /* "none", "signal" or "olt" */
++    uint32_t pon_polarity;              /* burst-enable polarity of the board */
++    int32_t pon_power_gpio;             /* supply of the module, -1: always on */
++    int32_t pon_txdis_gpio;             /* TX_DISABLE of the module, -1: none */
++    bool epon_hostile, epon_noclock, epon_sticky_reg, epon_rogue_tx;
++    int32_t epon_hang, epon_stuck_gate;
++    uint32_t epon_accesses, epon_gates_seen, epon_reg_wait, epon_ticks;
++    uint32_t epon_bc_gates, epon_bc_frames, epon_uc_frames, epon_regs;
++    uint32_t epon_up_sent, epon_up_held;
++    /* The serdes recovered the data: latched when its receiver enable rises. */
++    bool epon_recovered, epon_deaf;
++    unsigned epon_up_lost;
++    bool pon_rx_cpu0;           /* PON frames come out of CPU port 0 */
++    uint32_t epon_bus_stops, epon_restarts;
++    /* Queue table of the upstream controller: three data words per index. */
++    uint32_t epon_puc_queues[64][3];
++    bool epon_lit, epon_ever_lit;
++    /* The far end of the PON on a UDP socket (pon-peer=<peer port>:<local
++     * port>): upstream frames sent in a grant go to it, what it sends comes
++     * down on the registered LLID; "CTL ..." datagrams act on the line. */
++    char *pon_peer;
++    int epon_peer_fd;
++    bool epon_cut;
++    uint32_t epon_hold;                 /* ticks before the OLT registers again */
++    uint32_t epon_unheard;              /* ticks registered without light */
++    bool epon_told_lit;                 /* what the far end was told of the light */
++    uint32_t epon_peer_up, epon_peer_down;
++};
++
++typedef struct FeTable {
++    uint16_t cmd;                       /* access register, NE offset */
++    uint8_t words;
++    uint16_t entries;
++    uint16_t base;                      /* first word in fe_tbl[] */
++} FeTable;
++
++enum { T_IPPB, T_ILPB, T_ELPB, T_IDMAP, T_MMSHP, T_MCFIB, T_PDPID, T_DPB,
++       T_NR };
++
++static const FeTable fe_tables[T_NR] = {
++    [T_IPPB]  = { 0x11d8, 1, 64, 0 },
++    [T_ILPB]  = { 0x11e0, 5, 64, 64 },
++    [T_ELPB]  = { 0x1420, 1, 64, 384 },
++    [T_IDMAP] = { 0x1554, 1, 64, 448 },
++    [T_MMSHP] = { 0x155c, 2, 64, 512 },
++    [T_MCFIB] = { 0x162c, 4, 64, 640 },
++    [T_PDPID] = { 0x1650, 1, 256, 896 },
++    /* Behaviour by destination: stored and read back, not acted upon. */
++    [T_DPB]   = { 0x11f8, 1, 64, 1152 },
+ };
+ 
+ static uint32_t *ni_reg(SaturnNiState *s, hwaddr off)
+@@ -191,6 +276,336 @@ static void ni_tx(SaturnNiState *s)
+ #define QM_RDPTR        0x1100  /* +4*i: sw read ptr  (0xd0008100) */
+ #define QM_PADDR_START  0x1200  /* +4*i: FIFO base    (0xd0008200) */
+ 
++/* ---- XFI0: link of the PCS, as the driver programmed it ---- */
++
++static unsigned xfi_rate(SaturnNiState *s, unsigned x)
++{
++    uint32_t *pcs = &s->pcs[x * 0x800 / 4];
++    uint32_t *sds = &s->serdes[x * 0x1000 / 4];
++    bool lowrate = pcs[0x5c / 4] & 1;
++    unsigned code = pcs[0] & 7;
++
++    if (s->xfi_noclock ||
++        (*ni_reg(s, 0x008) & (1u << (17 - x))) ||   /* PCS held in reset */
++        !(pcs[0] & 0x8000) ||                        /* speed not latched */
++        !(sds[0x104 / 4] & (1u << 19))) {            /* lane disabled */
++        return 0;
++    }
++    if (code == 3 && !lowrate) {
++        return 10000;
++    }
++    if (code == 2 && lowrate) {
++        return 1000;
++    }
++    return 0;
++}
++
++static bool xfi_link(SaturnNiState *s, unsigned x)
++{
++    unsigned rate = xfi_rate(s, x);
++
++    return x == 0 && rate && rate == s->uni_rate &&
++           !qemu_get_queue(s->nic)->link_down;
++}
++
++static bool xfi_rx_ok(SaturnNiState *s)
++{
++    return !s->xfi || (xfi_link(s, 0) && !(s->xge[0] & (1u << 14)));
++}
++
++static bool xfi_tx_ok(SaturnNiState *s)
++{
++    return !s->xfi || (xfi_link(s, 0) && !(s->xge[0] & (1u << 15)));
++}
++
++static uint64_t xge_read(void *opaque, hwaddr off, unsigned size)
++{
++    SaturnNiState *s = opaque;
++
++    return s->xge[off / 4];
++}
++
++static void xge_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
++{
++    SaturnNiState *s = opaque;
++
++    s->xge[off / 4] = val;
++    qemu_flush_queued_packets(qemu_get_queue(s->nic));
++}
++
++static uint64_t pcs_read(void *opaque, hwaddr off, unsigned size)
++{
++    SaturnNiState *s = opaque;
++    unsigned x = off / 0x800;
++    bool link = xfi_link(s, x);
++
++    switch (off % 0x800) {
++    case 0x280:                         /* 10GBASE-R status */
++        return link && xfi_rate(s, x) == 10000 ? 1u << 12 : 0;
++    case 0x404:                         /* 1000BASE-X status */
++        return link && xfi_rate(s, x) == 1000 ? 1u << 2 : 0;
++    case 0x078:                         /* current speed */
++        return s->pcs[x * 0x800 / 4] & 7;
++    default:
++        return s->pcs[off / 4];
++    }
++}
++
++static void pcs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
++{
++    SaturnNiState *s = opaque;
++
++    s->pcs[off / 4] = val;
++}
++
++static uint64_t serdes_read(void *opaque, hwaddr off, unsigned size)
++{
++    SaturnNiState *s = opaque;
++    unsigned x = off / 0x1000;
++    uint32_t *sds = &s->serdes[x * 0x1000 / 4];
++
++    if (off % 0x1000 == 0x11c) {        /* clock ready, receiver idle */
++        bool signal = x == 0 && s->uni_rate &&
++                      !qemu_get_queue(s->nic)->link_down;
++
++        return ((sds[0x104 / 4] & (1u << 19)) && !s->xfi_noclock ?
++                1u << 2 : 0) |
++               (signal ? 0 : 1u << 1);
++    }
++    return s->serdes[off / 4];
++}
++
++static void serdes_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
++{
++    SaturnNiState *s = opaque;
++
++    s->serdes[off / 4] = val;
++}
++
++static const MemoryRegionOps xge_ops = {
++    .read = xge_read, .write = xge_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4, .valid.max_access_size = 4,
++};
++
++static const MemoryRegionOps pcs_ops = {
++    .read = pcs_read, .write = pcs_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4, .valid.max_access_size = 4,
++};
++
++static const MemoryRegionOps serdes_ops = {
++    .read = serdes_read, .write = serdes_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4, .valid.max_access_size = 4,
++};
++
++/* ---- Forwarding engine: tables and the flooding decision ---- */
++
++static uint32_t *fe_reg(SaturnNiState *s, unsigned ne_off)
++{
++    return &s->fe[(ne_off - FE_BASE) / 4];
++}
++
++static uint32_t *fe_entry(SaturnNiState *s, unsigned t, unsigned idx)
++{
++    const FeTable *tb = &fe_tables[t];
++
++    return &s->fe_tbl[tb->base + (idx % tb->entries) * tb->words];
++}
++
++static uint64_t fe_read(void *opaque, hwaddr off, unsigned size)
++{
++    SaturnNiState *s = opaque;
++
++    return s->fe[off / 4];
++}
++
++static void fe_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
++{
++    SaturnNiState *s = opaque;
++    unsigned ne_off = off + FE_BASE, t, k;
++
++    if (s->regtrace) {
++        fprintf(stderr, "[regtrace] W 0x%08x 0x%08x\n",
++                0x14000000u + (unsigned)off + FE_BASE, (uint32_t)val);
++    }
++    s->fe[off / 4] = val;
++    /*
++     * Layer-3 engine, as far as a driver needs to program it: its indirect
++     * accesses complete and the ages of its exact match table are kept.
++     * No frame is looked up.
++     */
++    if (ne_off == 0x3e80) {             /* exact match table: clear memories */
++        if (val & 3) {
++            memset(s->hl_age, 0, sizeof(s->hl_age));
++        }
++        s->fe[off / 4] = val & ~3u;
++        return;
++    }
++    if (!(val & 0x80000000u)) {
++        return;
++    }
++    if (ne_off == 0x3e64) {             /* exact match table: memories */
++        if (((val >> 12) & 7) == 6) {   /* ages of a bucket, two words */
++            uint32_t *age = s->hl_age[val & 0x7f];
++
++            if (val & 0x40000000u) {
++                age[0] = *fe_reg(s, 0x3e7c);
++                age[1] = *fe_reg(s, 0x3e78);
++            } else {
++                *fe_reg(s, 0x3e7c) = age[0];
++                *fe_reg(s, 0x3e78) = age[1];
++            }
++        }
++        s->fe[off / 4] = val & ~0x80000000u;
++        return;
++    }
++    if (ne_off == 0x3000 || ne_off == 0x3200 || ne_off == 0x3300 ||
++        ne_off == 0x3330 ||
++        ne_off == 0x33b8 || ne_off == 0x3594 || ne_off == 0x35c0 ||
++        ne_off == 0x35cc || ne_off == 0x35d8 || ne_off == 0x35fc) {
++        s->fe[off / 4] = val & ~0x80000000u;
++        return;
++    }
++    if (ne_off == FE_DROP_ACCESS) {     /* drop counters, by cause */
++        *fe_reg(s, ne_off + 4) = s->fe_drop[val & 31];
++        s->fe[off / 4] = val & ~0x80000000u;
++        return;
++    }
++    for (t = 0; t < T_NR; t++) {
++        const FeTable *tb = &fe_tables[t];
++        uint32_t *e;
++
++        if (tb->cmd != ne_off) {
++            continue;
++        }
++        /* Data words follow the access register, most significant first. */
++        e = fe_entry(s, t, val & 0xffff);
++        for (k = 0; k < tb->words; k++) {
++            uint32_t *d = fe_reg(s, ne_off + 4 * (tb->words - k));
++
++            if (val & 0x40000000u) {
++                e[k] = *d;
++            } else {
++                *d = e[k];
++            }
++        }
++        s->fe[off / 4] = val & ~0x80000000u;
++        return;
++    }
++    /* Tables that are not modelled complete at once and read as zero. */
++    if ((ne_off >= 0x1a00 && ne_off < 0x1a60) || ne_off == 0x130c ||
++        ne_off == 0x154c || ne_off == 0x160c || ne_off == 0x1614 ||
++        ne_off == 0x161c || ne_off == 0x1758) {
++        s->fe[off / 4] = val & ~0x80000000u;
++    }
++}
++
++static const MemoryRegionOps fe_ops = {
++    .read = fe_read, .write = fe_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4, .valid.max_access_size = 4,
++};
++
++static void qm_rx(SaturnNiState *s, const uint8_t *data, size_t len,
++                  unsigned cpu, unsigned voq, unsigned lspid);
++static void qm_rx_hdr(SaturnNiState *s, const uint8_t *data, size_t len,
++                      unsigned cpu, unsigned voq, unsigned lspid,
++                      bool cpu_hdr);
++
++/*
++ * A frame enters on front port `port`. No VLAN and no address table: the
++ * frame takes the unknown-VLAN path and is flooded to the replication group,
++ * each copy being checked against the member maps, as the engine is
++ * described to do. Copies for CPU ports go to the queue manager; copies for
++ * other front ports are not modelled.
++ */
++static void fe_forward_lspid(SaturnNiState *s, unsigned lspid,
++                             const uint8_t *data, size_t len);
++
++static void fe_forward(SaturnNiState *s, unsigned port, const uint8_t *data,
++                       size_t len)
++{
++    fe_forward_lspid(s, *fe_entry(s, T_IPPB, port) & 0x3f, data, len);
++}
++
++/* The same for a frame that enters with its logical source port known. */
++static void fe_forward_lspid(SaturnNiState *s, unsigned lspid,
++                             const uint8_t *data, size_t len)
++{
++    uint32_t *ilpb = fe_entry(s, T_ILPB, lspid);
++    uint32_t members = *fe_reg(s, 0x1508) & 0xffff;
++    unsigned grp = (*fe_reg(s, 0x1508) >> 16) & 0xff;
++    uint64_t vec = ((uint64_t)s->mce[grp][1] << 32) | s->mce[grp][0];
++    unsigned bit;
++
++    if (!(*fe_reg(s, 0x2300) & 0x80000000u)) {
++        return;                         /* traffic manager scheduler off */
++    }
++    if ((ilpb[1] >> 30) == 0) {
++        s->fe_drop[3]++;                /* ingress port blocked */
++        return;
++    }
++    if (!(*fe_reg(s, 0x1404) & 2)) {
++        s->fe_drop[8]++;                /* unknown VLAN not forwarded */
++        return;
++    }
++    if (!(members & (1u << (*fe_entry(s, T_IDMAP, lspid) & 15)))) {
++        s->fe_drop[16]++;
++        return;
++    }
++    if (lspid >= 0x20 && s->pon_rx_cpu0) {
++        /* Measured on the board: a frame of a logical PON port is not
++         * flooded; it comes out of the FIFOs of CPU port 0 with an 8-byte
++         * CPU header, its source port kept. */
++        qm_rx_hdr(s, data, len, 0, 0, lspid, true);
++        return;
++    }
++    if (!vec) {
++        s->fe_drop[15]++;               /* nowhere to flood */
++        return;
++    }
++    for (bit = 0; bit < 64; bit++) {
++        uint32_t *fib = fe_entry(s, T_MCFIB, bit);
++        unsigned ldpid = (fib[3] >> 4) & 0x3f;
++        uint32_t *mm = fe_entry(s, T_MMSHP, lspid);
++        unsigned pd;
++
++        if (!(vec & (1ull << bit))) {
++            continue;
++        }
++        if (ldpid == lspid) {
++            s->fe_drop[27]++;
++            continue;
++        }
++        if (!(mm[ldpid / 32] & (1u << (ldpid % 32)))) {
++            s->fe_drop[17]++;
++            continue;
++        }
++        if (!(members & (1u << (*fe_entry(s, T_IDMAP, ldpid) & 15)))) {
++            s->fe_drop[18]++;
++            continue;
++        }
++        if (!(*fe_entry(s, T_ELPB, ldpid) & 2)) {
++            s->fe_drop[22]++;
++            continue;
++        }
++        pd = *fe_entry(s, T_PDPID, ldpid) & 0xf;
++        if (ldpid == 0x19 && pd == 0xd && (*fe_reg(s, 0x3e88) & 3)) {
++            /* Through the layer-3 engine: no entry is looked up, so its
++             * default action, CPU port 0 with the source port kept. */
++            qm_rx(s, data, len, 0, (fib[3] >> 1) & 7, lspid);
++            continue;
++        }
++        if (pd == 9 && ldpid >= 0x10 && ldpid <= 0x17 &&
++            (*fe_reg(s, 0x2300) & (1u << pd))) {
++            /* The class of the copy picks the CPU queue. */
++            qm_rx(s, data, len, ldpid - 0x10, (fib[3] >> 1) & 7, lspid);
++        }
++    }
++}
++
+ static bool qm_epp_enabled(SaturnNiState *s, unsigned p)
+ {
+     uint32_t r = p < 4 ? s->qm[QM_R(QM_EPP_IE_03)] : s->qm[QM_R(QM_EPP_IE_47)];
+@@ -199,65 +614,106 @@ static bool qm_epp_enabled(SaturnNiState *s, unsigned p)
+ 
+ static void qm_update_irq(SaturnNiState *s)
+ {
+-    bool pend = false;
+-    unsigned i;
++    unsigned i, p;
+ 
+-    for (i = 0; i < 64; i++) {
+-        if (s->fifo_wr[i] != s->qm[QM_R(QM_RDPTR) + i] &&
+-            qm_epp_enabled(s, i / 8)) {
+-            pend = true;
+-            break;
++    for (p = 0; p < 4; p++) {
++        bool pend = false;
++
++        for (i = 8 * p; i < 8 * p + 8; i++) {
++            if (s->fifo_wr[i] != s->qm[QM_R(QM_RDPTR) + i] &&
++                qm_epp_enabled(s, p)) {
++                pend = true;
++                break;
++            }
+         }
++        qemu_set_irq(s->qm_irq[p], pend);
+     }
+-    qemu_set_irq(s->qm_irq, pend);
+ }
+ 
+ static bool qm_rx_ready(SaturnNiState *s)
+ {
+     return (s->qm[QM_R(QM_RMU0_CTRL)] & (1u << 31)) &&   /* rx_en */
+-           (s->qm[QM_R(QM_ES_CTRL)] & 1) &&              /* cpu_en port 0 */
++           (s->qm[QM_R(QM_ES_CTRL)] & 0xff) &&           /* some cpu_en */
             (s->eq_count[0] || s->eq_count[1]);
  }
  
 -/* Deliver one frame to CPU port 0, VoQ 0 through the QM. */
 -static void qm_rx(SaturnNiState *s, const uint8_t *data, size_t len)
++/* Deliver one frame to a CPU port and queue through the QM. */
++static void qm_rx(SaturnNiState *s, const uint8_t *data, size_t len,
++                  unsigned cpu, unsigned voq, unsigned lspid)
+ {
+-    unsigned e = s->eq_count[0] ? 0 : 1;
+-    uint32_t paddr = s->eq_paddr[e][s->eq_head[e]];
+-    uint8_t buf[32 + 8 + 1536];
++    qm_rx_hdr(s, data, len, cpu, voq, lspid, false);
++}
++
 +/*
 + * Pool for a CPU port: one of the two its profile names. A frame without a
-+ * buffer or without room for its descriptor is dropped and counted. The chip
-+ * may as well hold back what follows: not known.
++ * buffer or without room for its descriptor is dropped and counted, and holds
++ * back no other queue (measured on the board).
 + */
-+static int qm_pool(SaturnNiState *s, unsigned port)
++static int qm_pool(SaturnNiState *s, unsigned cpu, unsigned voq)
 +{
-+    uint32_t pools = s->qm[QM_R(0x124 + 4 * (s->qm[QM_R(0x144 + 4 * port)] & 7))];
++    uint32_t pools = s->qm[QM_R(0x124 + 4 * (s->qm[QM_R(0x144 + 4 * cpu)] & 7))];
 +    unsigned a = pools & 0xf, b = pools >> 4 & 0xf;
-+    unsigned used = (s->fifo_wr[8 * port] - s->qm[QM_R(QM_RDPTR) + 8 * port]) % 512;
++    unsigned fifo = 8 * cpu + voq;
++    unsigned used = (s->fifo_wr[fifo] - s->qm[QM_R(QM_RDPTR) + fifo]) % 512;
 +
 +    if (used == 508) {
 +        return -1;
@@ -840,110 +2290,414 @@ index 3f1e418..ff092f2 100644
 +    return a < 2 && s->eq_count[a] ? a : b < 2 && s->eq_count[b] ? b : -1;
 +}
 +
-+/* Deliver one frame to VoQ 0 of a CPU port through the QM. */
-+static void qm_deliver(SaturnNiState *s, unsigned port, unsigned lspid,
-+                       const uint8_t *data, size_t len)
- {
--    unsigned e = s->eq_count[0] ? 0 : 1;
--    uint32_t paddr = s->eq_paddr[e][s->eq_head[e]];
-+    int e = qm_pool(s, port);
++static void qm_rx_hdr(SaturnNiState *s, const uint8_t *data, size_t len,
++                      unsigned cpu, unsigned voq, unsigned lspid,
++                      bool cpu_hdr)
++{
++    unsigned fifo = 8 * cpu + voq;
++    unsigned ch = cpu_hdr ? 8 : 0;
++
++    int e = qm_pool(s, cpu, voq);
 +    uint32_t paddr;
-     uint8_t buf[32 + 8 + 1536];
++    /* Head room of the port, in units of 16 bytes. */
++    unsigned room = 16 * (s->qm[QM_R(0x184 + 4 * cpu)] & 0x3f);
++    uint8_t buf[0x3f0 + 8 + 8 + FRAME_MAX];
      uint8_t d[4];
      uint32_t w0, w1, desc, base, wr;
-@@ -231,15 +249,19 @@ static void qm_rx(SaturnNiState *s, const uint8_t *data, size_t len)
-     if (len > 1536) {
-         return;
-     }
-+    if (e < 0) {
-+        s->qm[QM_R(0x78c)]++;
+ 
+-    if (len > 1536) {
++    if (len > FRAME_MAX || room + 8 + ch + len > 2048 ||
++        !(s->qm[QM_R(QM_ES_CTRL)] & (1u << cpu))) {
 +        return;
 +    }
++    if (e < 0) {
++        s->qm[QM_R(0x78c)]++;
+         return;
+     }
 +    paddr = s->eq_paddr[e][s->eq_head[e]];
      s->eq_head[e] = (s->eq_head[e] + 1) % EQ_CPU_CAP;
      s->eq_count[e]--;
  
-     /* 32 bytes head room, then header A (2 big-endian words), then the frame.
--     * cpu_flg = 0 (no CPU header), hdr_type 0 (unicast), ldpid = 0x10 (CPU
--     * port 0, checked by the driver), lspid = 5 (UNI XFI), pkt_size = len. */
-+     * cpu_flg = 0 (no CPU header), hdr_type 0 (unicast), pkt_size = len. */
-     memset(buf, 0, 40);
-     w0 = 0;
+-    /* 32 bytes head room, then header A (2 big-endian words), then the frame.
++    /* Head room, then header A (2 big-endian words), then the frame.
+      * cpu_flg = 0 (no CPU header), hdr_type 0 (unicast), ldpid = 0x10 (CPU
+      * port 0, checked by the driver), lspid = 5 (UNI XFI), pkt_size = len. */
+-    memset(buf, 0, 40);
+-    w0 = 0;
 -    w1 = (0x10u << 3) | (5u << 9) | (((uint32_t)len & 0x3fff) << 15);
-+    w1 = ((0x10u + port) << 3) | (lspid << 9) | (((uint32_t)len & 0x3fff) << 15);
-     stl_be_p(buf + 32, w0);
-     stl_be_p(buf + 36, w1);
-     memcpy(buf + 40, data, len);
-@@ -248,13 +270,13 @@ static void qm_rx(SaturnNiState *s, const uint8_t *data, size_t len)
+-    stl_be_p(buf + 32, w0);
+-    stl_be_p(buf + 36, w1);
+-    memcpy(buf + 40, data, len);
++    memset(buf, 0, room + 16);
++    w0 = cpu_hdr ? 0x807d0010u : 0;
++    w1 = ((0x10u + cpu) << 3) | (lspid << 9) |
++         ((((uint32_t)len + ch) & 0x3fff) << 15);
++    stl_be_p(buf + room, w0);
++    stl_be_p(buf + room + 4, w1);
++    memcpy(buf + room + 8 + ch, data, len);
+     address_space_write(&address_space_memory, paddr, MEMTXATTRS_UNSPECIFIED,
+-                        buf, 40 + len);
++                        buf, room + 8 + ch + len);
  
      /* Descriptor: paddr (128-aligned) | sop | eop | eqid. */
      desc = (paddr & 0xffffff80u) | (1u << 4) | (1u << 6) | e;
 -    base = s->qm[QM_R(QM_PADDR_START)];     /* FIFO 0 (port 0, VoQ 0) */
 -    wr = s->fifo_wr[0];
-+    base = s->qm[QM_R(QM_PADDR_START) + 8 * port];      /* VoQ 0 */
-+    wr = s->fifo_wr[8 * port];
++    base = s->qm[QM_R(QM_PADDR_START) + fifo];
++    wr = s->fifo_wr[fifo];
      stl_le_p(d, desc);
      address_space_write(&address_space_memory, base + wr, MEMTXATTRS_UNSPECIFIED,
                          d, 4);
 -    s->fifo_wr[0] = (wr + 4) % 512;
 -    s->qm[QM_R(QM_WRPTR)] = s->fifo_wr[0];
-+    s->fifo_wr[8 * port] = (wr + 4) % 512;
-+    s->qm[QM_R(QM_WRPTR) + 8 * port] = s->fifo_wr[8 * port];
++    s->fifo_wr[fifo] = (wr + 4) % 512;
++    s->qm[QM_R(QM_WRPTR) + fifo] = s->fifo_wr[fifo];
      if (s->rx_frames < 4) {
-         fprintf(stderr, "[saturn-ni] RX inject %zu bytes to eq%u paddr %08x\n",
-                 len, e, paddr);
-@@ -263,6 +285,12 @@ static void qm_rx(SaturnNiState *s, const uint8_t *data, size_t len)
+-        fprintf(stderr, "[saturn-ni] RX inject %zu bytes to eq%u paddr %08x\n",
+-                len, e, paddr);
++        fprintf(stderr, "[saturn-ni] RX %zu bytes from port %u to CPU port %u "
++                "queue %u, eq%u paddr %08x\n", len, lspid, cpu, voq, e, paddr);
+     }
+     s->rx_frames++;
      qm_update_irq(s);
+@@ -286,19 +742,8 @@ static uint64_t qm_read(void *opaque, hwaddr off, unsigned size)
+     }
+     if (off >= QM_INACTIVE && off < QM_INACTIVE + 4 * 16) {
+         unsigned e = (off - QM_INACTIVE) / 4;
+-        /* Measured on the board with pools of 256 buffers: the flag stays
+-         * set while more than eight slots are free; the word then reads 8
+-         * with the flag clear. The pool size is the count field of CFG1. */
+-        unsigned cap = e < 2 ? (s->qm[QM_R(0x1a4 + 0x14 * e + 4)] >> 16) & 0x3fff
+-                             : 0;
+-        unsigned free;
+-
+-        if (e < 2 && (cap == 0 || cap > EQ_CPU_CAP)) {
+-            cap = EQ_CPU_CAP;
+-        }
+-        free = cap > s->eq_count[e < 2 ? e : 0] && e < 2
+-               ? cap - s->eq_count[e] : 0;
+-        return free > 8 ? (1u << 31) | free : free;
++        unsigned free = e < 2 ? EQ_CPU_CAP - s->eq_count[e] : 0;
++        return (1u << 31) | free;
+     }
+     if (off == QM_FIFO_STS0 || off == QM_FIFO_STS1) {
+         unsigned p0 = off == QM_FIFO_STS0 ? 0 : 4;
+@@ -350,49 +795,6 @@ static void qm_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+     }
  }
  
-+/* A frame of the user port, for CPU port 0. */
-+static void qm_rx(SaturnNiState *s, const uint8_t *data, size_t len)
-+{
-+    qm_deliver(s, 0, 5, data, len);
-+}
+-/*
+- * PCS of the two XFI ports: plain storage, except that the registers of the
+- * 1G PCS (+0x400 and up) do not answer while its reset (LINKSPDCTL bit 31)
+- * is set. On the board such an access never completes and the CPU stays
+- * stalled on it (measured: read of +0x404, write of +0x45c). The emulator
+- * stops instead, so that a rehearsal cannot pass with such an access.
+- */
+-static void pcs_guard(SaturnNiState *s, hwaddr off, const char *what)
+-{
+-    unsigned x = off / 0x800;
+-
+-    if ((off & 0x7ff) >= 0x400 &&
+-        (s->pcs[(x * 0x800 + PCS_LINKSPDCTL) / 4] & (1u << 31))) {
+-        error_report("saturn-ni: %s of the 1G PCS of XFI%u (+0x%03x) while it "
+-                     "is in reset: this stalls the bus on the board",
+-                     what, x, (unsigned)(off & 0x7ff));
+-        exit(1);
+-    }
+-}
+-
+-static uint64_t pcs_read(void *opaque, hwaddr off, unsigned size)
+-{
+-    SaturnNiState *s = opaque;
+-
+-    pcs_guard(s, off, "read");
+-    return s->pcs[off / 4];
+-}
+-
+-static void pcs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+-{
+-    SaturnNiState *s = opaque;
+-
+-    pcs_guard(s, off, "write");
+-    s->pcs[off / 4] = val;
+-}
+-
+-static const MemoryRegionOps pcs_ops = {
+-    .read = pcs_read,
+-    .write = pcs_write,
+-    .endianness = DEVICE_LITTLE_ENDIAN,
+-    .valid = { .min_access_size = 4, .max_access_size = 4 },
+-};
+-
+ static const MemoryRegionOps qm_ops = {
+     .read = qm_read,
+     .write = qm_write,
+@@ -401,6 +803,8 @@ static const MemoryRegionOps qm_ops = {
+     .valid.max_access_size = 4,
+ };
+ 
++#include "saturn_epon.c.inc"
 +
- static uint64_t qm_read(void *opaque, hwaddr off, unsigned size)
+ /* DMA LSO: VP 0 at offset 0x100, VP 1 at 0x1a0 (stride 0xa0). */
+ static bool dma_vp_off(hwaddr off, unsigned *vp, hwaddr *voff)
  {
-     SaturnNiState *s = opaque;
-@@ -423,6 +451,7 @@ static void dma_tx(SaturnNiState *s, unsigned vp, unsigned q, uint32_t new_wr)
+@@ -417,13 +821,12 @@ static bool dma_vp_off(hwaddr off, unsigned *vp, hwaddr *voff)
+ static void dma_tx(SaturnNiState *s, unsigned vp, unsigned q, uint32_t new_wr)
+ {
+     uint32_t base = s->tx_ring_base[vp][q];
+-    /* Hardware read pointer: V + 0x1c + 8*q, with V = 0x100 (VP0) or 0x1a0
+-     * (VP1). (Fix from linux-xfi: must not add the VP base twice.) */
+     uint32_t rd_reg = (vp ? 0x1a0 : 0x100) + 0x1c + 8 * q;
      uint32_t idx = s->dma[rd_reg / 4] & 0x1fff;
-     uint8_t frame[1536];
+-    uint8_t frame[1536];
++    uint8_t frame[FRAME_MAX + 16];
      unsigned flen = 0;
-+    uint32_t tag1 = 0;
      bool in_pkt = false;
++    uint32_t tag1 = 0, tag0 = 0;
  
      new_wr &= 0x1fff;
-@@ -437,6 +466,11 @@ static void dma_tx(SaturnNiState *s, unsigned vp, unsigned q, uint32_t new_wr)
+     while (idx != new_wr) {
+@@ -437,6 +840,12 @@ static void dma_tx(SaturnNiState *s, unsigned vp, unsigned q, uint32_t new_wr)
          idx = (idx + 1) & 0x3ff;
  
          if (w1 & 0x40000000u) {         /* header-block descriptor: new packet */
-+            uint8_t block[16];
++            uint8_t hb[16];
 +
 +            address_space_read(&address_space_memory, w0,
-+                               MEMTXATTRS_UNSPECIFIED, block, 16);
-+            tag1 = ldl_le_p(block + 12);
++                               MEMTXATTRS_UNSPECIFIED, hb, 16);
++            tag0 = ldl_le_p(hb + 8);
++            tag1 = ldl_le_p(hb + 12);
              in_pkt = true;
              flen = 0;
              continue;
-@@ -456,7 +490,17 @@ static void dma_tx(SaturnNiState *s, unsigned vp, unsigned q, uint32_t new_wr)
-                     fprintf(stderr, "[saturn-ni] TX %u bytes (vp%u txq%u)\n",
-                             flen, vp, q);
-                 }
--                qemu_send_packet(qemu_get_queue(s->nic), frame, flen);
-+                /* Sent past the forwarding decision to a CPU port. */
-+                if ((tag1 & 1u << 29) && (tag1 >> 3 & 0x38) == 0x10) {
+@@ -452,11 +861,46 @@ static void dma_tx(SaturnNiState *s, unsigned vp, unsigned q, uint32_t new_wr)
+         }
+         if (w1 & 0x20000000u) {         /* last segment: send */
+             if (flen >= 14) {
++                unsigned ldpid = (tag1 >> 3) & 0x3f;
++                bool bypass = tag1 & (1u << 29);
++
+                 if (s->tx_frames < 4) {
+-                    fprintf(stderr, "[saturn-ni] TX %u bytes (vp%u txq%u)\n",
+-                            flen, vp, q);
++                    fprintf(stderr, "[saturn-ni] TX %u bytes (vp%u txq%u) "
++                            "tag: ldpid %u lspid %u size %u bypass %d\n",
++                            flen, vp, q, ldpid, (tag1 >> 9) & 0x3f,
++                            (tag1 >> 15) & 0x3fff, bypass);
++                }
++                /*
++                 * With the engine modelled, only a frame that bypasses it
++                 * towards the user port leaves; without, everything does.
++                 */
++                if (bypass && (ldpid & 0x38) == 0x10) {
 +                    unsigned from = tag1 >> 9 & 0x3f;
 +
-+                    /* The received tag numbers the CPU ports from 8. */
-+                    qm_deliver(s, tag1 >> 3 & 7,
-+                               (from & 0x38) == 0x10 ? from - 8 : from,
-+                               frame, flen);
-+                } else {
++                    /* Back to a CPU port. The received tag numbers the CPU
++                     * ports from 8 (measured). */
++                    qm_rx(s, frame, flen, ldpid & 7, 0,
++                          (from & 0x38) == 0x10 ? from - 8 : from);
++                } else if (ldpid >= 0x20) {
++                    /*
++                     * Measured on the board: the frame only reaches the
++                     * PON MAC when the destination map sends its logical
++                     * port to port 7; at the sink it is lost.
++                     */
++                    unsigned pd = *fe_entry(s, T_PDPID, ldpid) & 0xf;
++
++                    if (pd == 7) {
++                        epon_upstream(s, ldpid - 0x20, flen, tag0, frame);
++                    } else {
++                        s->epon_up_lost++;
++                        fprintf(stderr, "[saturn-epon] upstream frame LOST "
++                                "at the sink: ldpid 0x%x, pdpid %u, type "
++                                "%02x%02x\n", ldpid, pd, frame[28], frame[29]);
++                    }
++                } else if (xfi_tx_ok(s) &&
++                           (!s->l2fe || (bypass && ldpid == 5))) {
 +                    qemu_send_packet(qemu_get_queue(s->nic), frame, flen);
-+                }
+                 }
+-                qemu_send_packet(qemu_get_queue(s->nic), frame, flen);
                  s->tx_frames++;
              }
              in_pkt = false;
+@@ -488,16 +932,12 @@ static void dma_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+ 
+     if (dma_vp_off(off, &vp, &voff)) {
+         if (voff == 0x04) {
++            /* Indirect base/depth write: latch the ring base for this TXQ. */
+             if (val & 0x40000000u) {
+-                /* Indirect base/depth write: latch the ring base for this TXQ. */
+-                s->tx_ring_base[vp][val & 7] = s->dma[(off - 0x04 + 0x0c) / 4] &
+-                                               0xfffffff0u;
++                s->tx_ring_base[vp][val & 7] =
++                    s->dma[(off - 0x04 + 0x0c) / 4] & 0xfffffff0u;
+             }
+-            /* The access completes at once: bit 31 (go/busy) reads back 0.
+-             * Leaving it set makes the vendor driver spin 1e6 times per ring
+-             * (16 rings = 16e6 MMIO reads, the Testbed boot slowness) and
+-             * fails the project's strict 10G driver probe (linux-xfi). */
+-            s->dma[off / 4] = val & ~0x80000000u;
++            s->dma[off / 4] = val & ~0x80000000u;   /* access complete */
+         } else if (voff >= 0x18 && voff < 0x58 && ((voff - 0x18) % 8) == 0) {
+             dma_tx(s, vp, (voff - 0x18) / 8, val);
+         }
+@@ -545,7 +985,14 @@ static ssize_t ni_receive(NetClientState *nc, const uint8_t *data, size_t len)
+ 
+     /* Vendor Linux CPU datapath (QM) takes priority when it is up. */
+     if (qm_rx_ready(s)) {
+-        qm_rx(s, data, len);
++        if (!xfi_rx_ok(s)) {
++            return len;
++        }
++        if (s->l2fe) {
++            fe_forward(s, 5, data, len);
++        } else {
++            qm_rx(s, data, len, 0, 0, 5);
++        }
+         return len;
+     }
+     unsigned base = *ni_reg(s, XRAM_ADRCFG_RX) & 0x3ff;
+@@ -646,12 +1093,17 @@ static void ni_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+     *ni_reg(s, off) = val;
+ 
+     switch (off) {
+-    case NI_MCE_ACCESS:
+-        /* MCE indirect access: the operation completes at once, so bit 31
+-         * (busy/start) must read back 0. The vendor driver and the project's
+-         * free 10G driver poll it (linux-xfi); leaving it set stalls the probe
+-         * (and costs the vendor driver 1e6 reads). */
+-        *ni_reg(s, off) = val & ~0x80000000u;
++    case 0xac4:                         /* replication vectors, indirect */
++        if (val & 0x80000000u) {
++            if (val & 0x40000000u) {
++                s->mce[val & 0xff][1] = *ni_reg(s, 0xac8);
++                s->mce[val & 0xff][0] = *ni_reg(s, 0xacc);
++            } else {
++                *ni_reg(s, 0xac8) = s->mce[val & 0xff][1];
++                *ni_reg(s, 0xacc) = s->mce[val & 0xff][0];
++            }
++            *ni_reg(s, off) = val & ~0x80000000u;
++        }
+         break;
+     case XRAM_ADRCFG_RX:
+         s->rx_wr = val & 0x3ff;
+@@ -800,18 +1252,6 @@ static void ni_reset(DeviceState *dev)
+     memset(s->regs, 0, sizeof(s->regs));
+     memset(s->phy, 0, sizeof(s->phy));
+     memset(s->mdio, 0, sizeof(s->mdio));
+-    /* Published reset values of the MDIO master (saturn-sfu/regs, vendor
+-     * header): CFG carries a reset prescaler of 0x1000, ADDR a reset st/op.
+-     * This model ignores MDIO timing (every access completes at once), so the
+-     * prescaler has no effect here; the values are seeded only so a driver
+-     * that reads them back sees the silicon reset state. */
+-    s->mdio[0x00 / 4] = 0x10000001; /* MDIO_CFG */
+-    s->mdio[0x04 / 4] = 0x00080000; /* MDIO_ADDR */
+-    /* Published reset value of the interface reset word: ports 3 and 4, and
+-     * the PCS and MAC of both XFI ports, held in reset until software
+-     * releases them. Not acted upon here; seeded so that a driver that relies
+-     * on a released interface without releasing it reads the truth. */
+-    *ni_reg(s, 0x008) = 0x000f6318;
+     s->phy[0] = 0x1140;
+     s->phy[4] = 0x01e1;
+     s->phy[9] = 0x0200;
+@@ -821,15 +1261,36 @@ static void ni_reset(DeviceState *dev)
+     *ni_reg(s, XRAM_CFG) = 1 | (1 << 9);
+ 
+     memset(s->qm, 0, sizeof(s->qm));
+-    memset(s->pcs, 0, sizeof(s->pcs));
+-    s->pcs[PCS_LINKSPDCTL / 4] = 1u << 31;
+-    s->pcs[(0x800 + PCS_LINKSPDCTL) / 4] = 1u << 31;
+     memset(s->dma, 0, sizeof(s->dma));
+     memset(s->fifo_wr, 0, sizeof(s->fifo_wr));
+     memset(s->tx_ring_base, 0, sizeof(s->tx_ring_base));
+     s->eq_count[0] = s->eq_count[1] = 0;
+     s->eq_head[0] = s->eq_head[1] = 0;
+     s->qm_rx_on = false;
++
++    memset(s->xge, 0, sizeof(s->xge));
++    memset(s->pcs, 0, sizeof(s->pcs));
++    memset(s->serdes, 0, sizeof(s->serdes));
++    memset(s->fe, 0, sizeof(s->fe));
++    memset(s->fe_tbl, 0, sizeof(s->fe_tbl));
++    memset(s->fe_drop, 0, sizeof(s->fe_drop));
++    memset(s->mce, 0, sizeof(s->mce));
++    memset(s->hl_age, 0, sizeof(s->hl_age));
++    /* Layer-3 engine: the reset values read on a board. */
++    *fe_reg(s, 0x3380) = 0x00047c7e;
++    *fe_reg(s, 0x3384) = 0x03591807;
++    *fe_reg(s, 0x3400) = 0x0f010e00;
++    *fe_reg(s, 0x3404) = 0x02f8ffff;
++    *fe_reg(s, 0x3408) = 0x02f8ffff;
++    *fe_reg(s, 0x3500) = 0x00000011;
++    *fe_reg(s, 0x3558) = 0x05dc05dc;
++    *fe_reg(s, 0x355c) = 0x05dc05dc;
++    *fe_reg(s, 0x3560) = 0x00002904;
++    *fe_reg(s, 0x3564) = 0x080086dd;
++    *fe_reg(s, 0x3568) = 0x86dd0800;
++    /* Ports and both XFI PCS held in reset until the driver releases them. */
++    *ni_reg(s, 0x008) = 0x00036318;
++    epon_reset(s);
+ }
+ 
+ static void ni_realize(DeviceState *dev, Error **errp)
+@@ -855,11 +1316,29 @@ static void ni_realize(DeviceState *dev, Error **errp)
+     sysbus_init_mmio(sbd, &s->mdio_mr);
+     sysbus_init_mmio(sbd, &s->qm_mr);
+     sysbus_init_mmio(sbd, &s->dma_mr);
++    memory_region_init_io(&s->xge_mr, OBJECT(dev), &xge_ops, s,
++                          "saturn-ni.xge", XGE_SIZE);
+     memory_region_init_io(&s->pcs_mr, OBJECT(dev), &pcs_ops, s,
+                           "saturn-ni.xfi-pcs", PCS_SIZE);
++    memory_region_init_io(&s->serdes_mr, OBJECT(dev), &serdes_ops, s,
++                          "saturn-ni.xfi-serdes", SERDES_SIZE);
++    memory_region_init_io(&s->fe_mr, OBJECT(dev), &fe_ops, s,
++                          "saturn-ni.fe", FE_SIZE);
++    sysbus_init_mmio(sbd, &s->xge_mr);
+     sysbus_init_mmio(sbd, &s->pcs_mr);
++    sysbus_init_mmio(sbd, &s->serdes_mr);
++    sysbus_init_mmio(sbd, &s->fe_mr);
+     sysbus_init_irq(sbd, &s->irq);
+-    sysbus_init_irq(sbd, &s->qm_irq);
++    sysbus_init_irq(sbd, &s->qm_irq[0]);
++    sysbus_init_irq(sbd, &s->qm_irq[1]);
++    sysbus_init_irq(sbd, &s->qm_irq[2]);
++    sysbus_init_irq(sbd, &s->qm_irq[3]);
++    epon_realize(s, dev);
++    /* The far end and the lane, changed while the machine runs. */
++    object_property_add_uint32_ptr(OBJECT(dev), "far-rate", &s->uni_rate,
++                                   OBJ_PROP_FLAG_READWRITE);
++    object_property_add_uint32_ptr(OBJECT(dev), "lane-noclock",
++                                   &s->xfi_noclock, OBJ_PROP_FLAG_READWRITE);
+ 
+     qemu_macaddr_default_if_unset(&s->conf.macaddr);
+     s->nic = qemu_new_nic(&ni_net_info, &s->conf,
+@@ -870,6 +1349,26 @@ static void ni_realize(DeviceState *dev, Error **errp)
+ 
+ static const Property ni_properties[] = {
+     DEFINE_NIC_PROPERTIES(SaturnNiState, conf),
++    /* Gate the CPU path on the XFI0 link, as programmed by the driver. */
++    DEFINE_PROP_BOOL("xfi", SaturnNiState, xfi, false),
++    /* Line rate of the far end of XFI0 in Mbit/s; 0 = no signal. */
++    DEFINE_PROP_UINT32("uni-rate", SaturnNiState, uni_rate, 10000),
++    /* Model the flooding decision of the forwarding engine. */
++    DEFINE_PROP_BOOL("l2fe", SaturnNiState, l2fe, false),
++    DEFINE_PROP_BOOL("regtrace", SaturnNiState, regtrace, false),
++    DEFINE_PROP_STRING("pon-fibre", SaturnNiState, pon_fibre),
++    DEFINE_PROP_STRING("pon-peer", SaturnNiState, pon_peer),
++    DEFINE_PROP_UINT32("pon-burst-polarity", SaturnNiState, pon_polarity, 1),
++    DEFINE_PROP_INT32("pon-power-gpio", SaturnNiState, pon_power_gpio, 10),
++    DEFINE_PROP_INT32("pon-tx-disable-gpio", SaturnNiState, pon_txdis_gpio, -1),
++    DEFINE_PROP_BOOL("epon-hostile", SaturnNiState, epon_hostile, true),
++    DEFINE_PROP_BOOL("epon-noclock", SaturnNiState, epon_noclock, false),
++    DEFINE_PROP_BOOL("epon-deaf", SaturnNiState, epon_deaf, false),
++    DEFINE_PROP_BOOL("pon-rx-cpu0", SaturnNiState, pon_rx_cpu0, true),
++    DEFINE_PROP_BOOL("epon-sticky-reg", SaturnNiState, epon_sticky_reg, false),
++    DEFINE_PROP_BOOL("epon-rogue-tx", SaturnNiState, epon_rogue_tx, false),
++    DEFINE_PROP_INT32("epon-hang", SaturnNiState, epon_hang, -1),
++    DEFINE_PROP_INT32("epon-stuck-gate", SaturnNiState, epon_stuck_gate, -1),
+ };
+ 
+ static void ni_class_init(ObjectClass *klass, const void *data)
 diff --git b/include/hw/mips/saturn_core1.h b/include/hw/mips/saturn_core1.h
 new file mode 100644
 index 0000000..b9d2cac
