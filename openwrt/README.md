@@ -20,8 +20,6 @@ The kernel is the one of the [kernel series](../linux) of this repository: Linux
 | `Dockerfile` | Build environment |
 | `build-image.sh`, `recipe/` | Build of the images from nothing, with the revisions and the configuration it uses |
 
-`target/linux/saturn/config-6.18`, `patches-6.18/`, `dts/ca8271a.dtsi`, `dts/ca8271a_freebox_f-mdonu05a.dts` and `image/saturn-bank.py` belong to a Linux 6.18 build of the target and are not used by the 7.4 build.
-
 ## Build
 
 ```sh
