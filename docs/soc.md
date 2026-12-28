@@ -31,7 +31,13 @@ The kernel first identifies the machine as `Sheipa Platform`, then as `Cortina A
 
 The CPU clock comes from the straps (`STRAP` in [`regs/ca8271a/global.json`](../regs/ca8271a/global.json)). Each core can also be moved, while it runs, to 4000 MHz divided by a number written to its `FREQ_CONF` register: measured on the second core at 200, 333, 667 and 800 MHz, and on the first at 800 MHz.
 
-Between 800 and 1000 MHz there is no divider, but the CPLL itself moves: a core runs at twice the CPLL divided by its divider, and the CPLL at 12.5 MHz × (`PLL_MULT` + 3), once the mode override bit of `CLK_DIV1` is set (without it the register is ignored). Everything the CPLL feeds follows, buses and peripherals included. **Measured** at the boot loader prompt, `PLL_MULT` raised by steps of 2 while the board runs: the second core, with the divider 5, computes without an error up to 900 MHz (40 seconds of a cipher checked at every packet, in its cache) and makes errors at 910 MHz. The first core was then at 750 MHz. The memory, the network engine and the flash were not exercised at these clocks: this is a measure of the margin of the core, not a setting to use.
+Between 800 and 1000 MHz there is no divider, but the CPLL itself moves: a core runs at twice the CPLL divided by its divider, and the CPLL at 12.5 MHz × (`PLL_MULT` + 3), once the mode override bit of `CLK_DIV1` is set (without it the register is ignored). Everything the CPLL feeds follows, buses and peripherals included. **Measured** at the boot loader prompt, while the board runs:
+
+- the second core, with the divider 5, computes without an error at 850 MHz, makes rare errors at 900 MHz (none in 40 seconds of one trial, one packet in 99 000 in another) and frequent ones at 910 MHz;
+- the first core hangs within seconds at 900 MHz, and runs at 850 MHz;
+- the dividers of the engine, EAXI, I/O and Ethernet reference clocks can be changed as well, so that the cores alone run faster. With both cores at 850 MHz (`PLL_MULT` 0xa7, `CLK_DIV0` `0x088d0000`, `CLK_DIV1` `0xab169101`), copies in the DDR and reads of the flash match those made at the usual clocks.
+
+These trials last about two minutes and leave out Linux, the network engine and the PON: they measure the margin of the cores, not a setting to use.
 
 The UART base baud rate is 7812500, which is the peripheral clock divided by 16.
 
