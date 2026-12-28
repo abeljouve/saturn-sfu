@@ -40,17 +40,19 @@ define Device/freebox_f-mdonu05a
   # Configuration names as the boot loader of the board knows them:
   # management port, user port following its SFP cage, user port forced
   # to 10GBASE-R, user port and PON port with its module unpowered, the
-  # same with the module supplied, listening, the same allowed to transmit.
+  # same with the module supplied, listening, the same allowed to transmit,
+  # and that one with the core of Linux at 800 MHz.
   DEVICE_DTS := f-mdonu05a f-mdonu05a-uni f-mdonu05a-uni-10g f-mdonu05a-pon \
-	f-mdonu05a-pon-listen f-mdonu05a-pon-line
+	f-mdonu05a-pon-listen f-mdonu05a-pon-line f-mdonu05a-pon-line-800
   # No spanning tree: the bridge of the LAN has one port.
   DEVICE_PACKAGES := kmod-ip6-tunnel kmod-nft-offload map oamd -ustp
   # The boot loader reads the kernel at the start of the "kernel" partition
   # and, when that one cannot start, the initramfs image at the start of the
   # "recovery" partition. Default configuration: the user port, which
-  # carries the LAN, and the PON port on its line.
+  # carries the LAN, and the PON port on its line. The recovery image keeps
+  # the clock of the straps.
   KERNEL_SIZE := 24576k
-  KERNEL := kernel-bin | saturn-fit f-mdonu05a-pon-line $(KDIR)/vmlinux.elf | \
+  KERNEL := kernel-bin | saturn-fit f-mdonu05a-pon-line-800 $(KDIR)/vmlinux.elf | \
 	check-size $$(KERNEL_SIZE)
   KERNEL_INSTALL := 1
   KERNEL_INITRAMFS := kernel-bin | \

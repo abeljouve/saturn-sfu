@@ -51,7 +51,7 @@ copies `files/` into the tree and applies `patches/` in order. The two never tou
 | Path in `files/` | Content |
 | --- | --- |
 | `arch/mips/mm/c-taroko.c`, `arch/mips/include/asm/lexra.h` | Cache driver of the core, and accessors of the Lexra registers |
-| `arch/mips/cortina-saturn/`, `arch/mips/include/asm/mach-cortina-saturn/` | The platform: device tree boot (UHI or built-in), CP0 timer on IP7 at the CPU clock, early console, write buffer drain, CPU feature overrides; the restart, which holds the second core in reset, as the reset bits survive it and its address translation does not |
+| `arch/mips/cortina-saturn/`, `arch/mips/include/asm/mach-cortina-saturn/` | The platform: device tree boot (UHI or built-in), CP0 timer on IP7 at the CPU clock, that clock itself (see [Clock of the core](#clock-of-the-core)), early console, write buffer drain, CPU feature overrides; the restart, which holds the second core in reset, as the reset bits survive it and its address translation does not |
 | `arch/mips/boot/dts/cortina/` | The SoC and the `f-mdonu05a` board in four variants (see [Device trees](#device-trees)), every used pin given its function: supply failure line, LEDs limited to the average current of the vendor settings, 2 MiB at `0x02000000` for the second core, a `ramoops` region at the end of the RAM for the last messages of the kernel |
 | `arch/mips/configs/cortina_saturn_defconfig` | The configuration, for a unit on its line: transmit side of the PON port and its fault injection, VLAN devices, IPv6 and its tunnels, UBIFS |
 
@@ -151,6 +151,10 @@ docker run --rm -v <kernel tree>:/linux -v <output>:/out -v "$PWD":/saturn \
 ### Instruction set
 
 The kernel stays within the instructions the vendor software runs on this core: MIPS I, `ll/sc`, `movn/movz`, the `cache` operations, `wait`, `rfe`, the TLB instructions and the Lexra coprocessor 0 registers. It contains no `sync`: barriers drain the write buffer with an uncached read, as the vendor kernel does (`CONFIG_CPU_TAROKO_SYNC` brings `sync` back). It contains no `eret` or `deret`, no multiply-to-register, count-leading-zeros, bit-field, byte-swap, branch-likely or trap-on-condition instruction, and no FPU instruction (`CONFIG_MIPS_FP_SUPPORT` is off: the platform has no FPU and its user space is soft-float). What `isacheck` still reports is `wait`, which the vendor kernel also contains and which is not used for idle, and coprocessor 0 accesses in code that is never reached on this core: `mfc0`/`mtc0` with a non-zero select (watch and memory attribute registers), one `mftr` and two MSA control register moves in exception handlers that are never installed.
+
+### Clock of the core
+
+The core starts at the clock of the straps, 666 MHz on this board. With `clock-frequency` in the node of the CPU, the kernel moves it to 4000 MHz divided by the integer that gives that clock or the next one below: 800 MHz is the step above 666 MHz. The CP0 counter follows the clock of the core, so the change is made once, before the counter keeps the time (`arch/mips/cortina-saturn/cpuclk.c`), and undone at a restart, for the boot loaders. `cortina,start-count` is the address of the word where the boot loader counts the starts nobody confirmed: past the first one the core stays at 666 MHz, so a unit that does not stand the faster clock starts all the same. The rule and 800 MHz itself are measured on the second core, whose computations are right at 800 MHz and wrong at 1000 MHz; the first core has only been moved under emulation. No device tree of this directory asks for another clock.
 
 ### Rust
 

@@ -15,6 +15,8 @@
 #include <asm/addrspace.h>
 #include <asm/reboot.h>
 
+#include "cpuclk.h"
+
 /*
  * SoC control (GLOBAL) configuration register. A watchdog reset reaches the
  * subsystems (bit 4), every block (6) and the remap logic (7), and drives the
@@ -47,6 +49,7 @@ static void saturn_restart(char *command)
 
 	local_irq_disable();
 
+	saturn_cpuclk_default();
 	__raw_writel(__raw_readl(reset) | RESET_SECOND_CORE, reset);
 	__raw_writel(GLOBAL_CONFIG_RESTART, config);
 	__raw_writel(1, wdt + WDT_LD);

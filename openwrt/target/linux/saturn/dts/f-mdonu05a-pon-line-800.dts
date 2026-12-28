@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Free F-MDONU05A under OpenWrt, on a PON line, with the core of Linux at
+ * 800 MHz in place of the 666 MHz of its straps. A start that the last one
+ * did not confirm stays at 666 MHz: the word is the count of the boot loader.
+ */
+
+#include "f-mdonu05a-pon-line.dts"
+
+/ {
+	cpus {
+		cpu@0 {
+			clock-frequency = <800000000>;
+			cortina,start-count = <0x0fff0100>;
+		};
+	};
+};

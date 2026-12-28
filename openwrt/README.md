@@ -142,7 +142,7 @@ The device trees are the board files of the series, `f-mdonu05a`, `f-mdonu05a-un
 
 ## Image
 
-`*-initramfs-fit.itb` and `*-kernel-fit.itb` are FIT images with the same layout as `build-fit.sh` of the kernel series: the kernel, gzip-compressed, with its initramfs in the first one and without in the second, and the six device trees, each with a CRC32 and a SHA-256, one configuration per device tree, named after it; the default one is `f-mdonu05a-pon-line`. They are padded to a flash page.
+`*-initramfs-fit.itb` and `*-kernel-fit.itb` are FIT images with the same layout as `build-fit.sh` of the kernel series: the kernel, gzip-compressed, with its initramfs in the first one and without in the second, and the seven device trees, each with a CRC32 and a SHA-256, one configuration per device tree, named after it; the default one is `f-mdonu05a-pon-line` in the first and `f-mdonu05a-pon-line-800` in the second. They are padded to a flash page.
 
 The kernel is uncompressed at `0x80010000`, below the image: the image build fails if the raw kernel does not end below `0x81000000`, if the kernel image does not fit the `kernel` partition, or if the initramfs image does not fit the `recovery` partition.
 
@@ -189,6 +189,7 @@ Nearly all of the time between the kernel and the first packet to the Internet i
 - the service of the PON line starts right after the network, before the web interface and the statistics;
 - the `lw4o6` tunnel looks for its address at once, instead of always sleeping five seconds, and waits only while the address is missing (`patches/0004`);
 - the DHCPv6 client sends its first router solicitation again after one second when the interface was not ready for it, and no longer waits ten seconds for a router advertisement that came before the lease (`patches/0005`);
+- the core of Linux runs at 800 MHz in place of 666 (`f-mdonu05a-pon-line-800`, the default configuration of the `kernel` image; see [Clock of the core](../linux/README.md#clock-of-the-core)). The recovery image stays at 666 MHz, and so does a start that follows one that did not reach its end. To go back, start the configuration `f-mdonu05a-pon-line` (`fit_conf` of the boot loader), or build with it as the default of `KERNEL`;
 - there is no `ustp`, the bridge of the LAN having one port, and `packet_steering` and `gpio_switch` are disabled at the first boot (`/etc/uci-defaults/90_saturn_services`): Linux runs on one core and no GPIO is a switch. After a change of settings that needs one, `/etc/init.d/<service> enable`.
 
 ## Boot
