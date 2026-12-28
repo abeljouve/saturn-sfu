@@ -37,7 +37,7 @@ Offsets from the network engine base (physical `0x14000000`, vendor SDK bus addr
 
 | Port | Nature | Attachment | Use on the F-MDONU05A |
 | --- | --- | --- | --- |
-| 3 | GE | Integrated PHY, MDIO address 1, GMII | No socket on the board; see [hardware.md](hardware.md#test-point-row) |
+| 3 | GE | Integrated PHY, MDIO address 1, GMII | No socket on the board; see [measurements.md](measurements.md#test-point-row-next-to-the-soc) |
 | 4 | GE | External PHY at MDIO address 5, RGMII | Absent on this board (inferred) |
 | 5 | XGE, XFI0 | PCS and SerDes instance 0 | User port SFP+ cage |
 | 6 | XGE, XFI1 | PCS and SerDes instance 1 | Wiring not determined |

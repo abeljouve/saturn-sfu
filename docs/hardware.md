@@ -8,6 +8,10 @@ Parts are identified from their markings, functions from measurements ([measurem
 
 PCB marking: `E010510-0`.
 
+![Top side of the board: the SoC in the middle, the DDR3 on its left, the flash and the console header on its right, the PON cage and the user port cage at the ends, the two barrel jacks at the bottom](img/board-top.jpg)
+
+*Top side. The labels with the numbers of the unit are masked.*
+
 | Ref | Part | Function |
 | --- | --- | --- |
 | U1 | Cortina Access CA8271A | PON SFU SoC, see [soc.md](soc.md) |
@@ -66,6 +70,14 @@ No GPIO drives the TX_DISABLE pin of the PON module, and the loss of signal and 
 
 The voltages and resistances of the other test points are in [measurements.md](measurements.md#test-point-row-next-to-the-soc).
 
+![Close view of the six test points in a row above the SoC](img/testpoints-diffpairs.jpg)
+
+*The row next to the SoC: `TP74`, `TP71`, `TP72`, `TP69`, `TP70`, `TP73`. Each label is on the right of its pad.*
+
+![Close view of the test points TP6 and TP7 next to the coil L401](img/testpoints-gpio.jpg)
+
+*`TP6` and `TP7`, between the coil `L401` and a cage.*
+
 ## Serial console
 
 3.3 V UART, 115200 8N1, on the unpopulated 5-pin header. Pin 1 is marked with a triangle.
@@ -78,9 +90,17 @@ The voltages and resistances of the other test points are in [measurements.md](m
 | 4 | TP67 | RX (board input) |
 | 5 | TP68 | TX (board output) |
 
+![Close view of the five holes of the console header, above the flash chip](img/console-header-flash.jpg)
+
+*The header, pin 1 on the right, above the flash (U1800).*
+
 The header is not connected to the flash. The second UART of the SoC is not known to reach the board edge.
 
 ## Reset and watchdog
+
+![Close view of the supervisor U500 and of the transistors of the power input](img/power-supervisor.jpg)
+
+*The supervisor U500, pin 1 at the triangle, and Q300 to Q303.*
 
 - Pin 1 of U500 is the manual reset input (`/MR`), the pin next to the silkscreen triangle. Tying it to ground keeps the SoC in reset for as long as the link stays in place; the neighbouring pin 2 is the 3.3 V supply. **Measured**
 - The vendor device tree connects GPIO3 to the watchdog input as a toggled GPIO watchdog with a 100 ms margin, driven by Linux from early boot and impossible to stop.

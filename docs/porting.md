@@ -30,7 +30,7 @@ The project also has a full-system QEMU machine for the platform, described in [
 | 4 | Shell on an initramfs | Interrupt aggregators, Lexra vectored interrupts, UART, GPIO watchdog; on the board | Whether the external watchdog can reset the board ([hardware.md](hardware.md#reset-and-watchdog)) | Low |
 | 5 | Flash and UBI | spi-mem driver of the flash controller, read-only use of the vendor bad block table, I2C; on the board, OpenWrt runs from UBI and `sysupgrade` writes the flash of a cloned chip | Nothing. Never write the original chip | Low |
 | 6 | Both SFP cages visible | `sff,sfp` cage of the user port through the I2C multiplexer; on the board an empty cage is reported as such and a passive cable is identified from its EEPROM | An optical module; the cage of the PON side | Low |
-| 7 | First frame on Ethernet | Port 3 through the XRAM path, emulated | Confirmation on the board; port 3 has no socket on this board ([hardware.md](hardware.md#test-point-row)) | Medium |
+| 7 | First frame on Ethernet | Port 3 through the XRAM path, emulated | Confirmation on the board; port 3 has no socket on this board ([measurements.md](measurements.md#test-point-row-next-to-the-soc)) | Medium |
 | 8 | User port at 10G | Network engine driver ([`linux/`](../linux/README.md#user-port)): forwarding engine, queue manager, transmit DMA, PCS and SerDes bring-up, phylink. On the board, with the analogue settings carried by the device trees of the [OpenWrt target](../openwrt/README.md#serdes-settings), it links at 10GBASE-R and 1000BASE-X over a passive cable and carries traffic both ways without loss | An optical module | Medium: undocumented analogue settings |
 | 9 | Switching between the user port and the PON | Routing in hardware by the layer-3 engine between the two ports: IPv6, IPv4 through NAT and through an IPv4-in-IPv6 tunnel ([`linux/`](../linux/README.md#routing-in-hardware)); table formats of the forwarding engine | Bridging between two front ports in hardware; the forwarding engine as a DSA switch using the CPU tag | Medium |
 | 10 | 10G-EPON link | MAC driver, part of the network engine driver ([`linux/`](../linux/README.md#pon-port)): listening, then transmission behind explicit permissions, independent gates and a laser watch; OAM frames on network devices; registration, keys, queues and traffic commands for the daemon | The classification rules and the queues the OLT provisions, applied in hardware | High |
@@ -65,7 +65,7 @@ Done in [`linux/`](../linux/README.md), on the R3000 code path of mainline: a `C
 
 ### Device tree
 
-The vendor device tree uses KSEG1 virtual addresses, overlapping nodes and a wrong address for one interrupt aggregator. The one in [`linux/dts/`](../linux/dts) is written with physical addresses, from [`regs/`](../regs/README.md).
+The vendor device tree uses KSEG1 virtual addresses, overlapping nodes and a wrong address for one interrupt aggregator. Those of [the kernel series](../linux/README.md#device-trees) are written with physical addresses, from [`regs/`](../regs/README.md).
 
 ### Rust
 
