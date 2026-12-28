@@ -13,7 +13,7 @@ cargo=${CARGO:-cargo +nightly}
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here"
 out="$here/out"
-mkdir -p "$out" "$here/histograms"
+mkdir -p "$out/histograms"
 
 cargo_target() {
     # shellcheck disable=SC2086
@@ -36,11 +36,11 @@ printf '\001\020\000\000' | dd of="$out/sfu-probe" bs=1 seek=36 conv=notrunc 2>/
 
 cargo build --release -p sfu-payload-host
 host="$here/target/release/sfu-payload"
-"$host" isa --out "$here/histograms" \
+"$host" isa --out "$out/histograms" \
     "$elf/hello" "$elf/cpuinfo" "$elf/isaprobe" "$elf/dump" "$elf/wdt" "$elf/memwin" "$elf/smpprobe" "$elf/sfu-probe" >/dev/null
 
 cargo test --release -p sfu-payload-common -p sfu-payload-host
-SFU_HIST_DIR="$here/histograms" cargo test --release -p taroko-sim
+SFU_HIST_DIR="$out/histograms" cargo test --release -p taroko-sim
 
 if [ "${1:-}" = "--qemu" ]; then
     img=${QEMU_IMAGE:-qemu-user}

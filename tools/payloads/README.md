@@ -31,7 +31,6 @@ or to the one-time-programmable memory (OTP): see [What the programs write](#wha
 | `host/` | The `sfu-payload` tool and its library: instruction decoder and checks, dump decoder, backup receiver, XMODEM sender |
 | `second-core/` | Two programs that start the second core of the SoC from the boot loader prompt and identify it, and `heartbeat`, a test program for the Linux remoteproc driver ([README](second-core/README.md)); `smpprobe` goes further from the same start |
 | `sim/` | Test bench: a Unicorn MIPS core with the Taroko exception model and simulated peripherals, and the tests of every bare-metal program |
-| `histograms/` | Instruction histogram of each image (`<name>.txt`) and of each simulated run (`<name>.executed.txt`) |
 | `build.sh` | Builds, checks and tests everything |
 
 ## Build
@@ -41,7 +40,7 @@ with Rust), `llvm-objcopy`. The tests also build Unicorn (CMake and a C
 compiler).
 
 ```sh
-./build.sh           # images in out/, histograms, all tests
+./build.sh           # images and histograms in out/, all tests
 ./build.sh --qemu    # also runs sfu-probe under qemu-mipsel in Docker
 ```
 
@@ -51,8 +50,9 @@ named with `QEMU_IMAGE`.
 
 `out/` then holds `hello.bin`, `cpuinfo.bin`, `isaprobe.bin`, `dump.bin`,
 `wdt.bin`, `memwin.bin`, `smpprobe.bin` (raw images for `go`) and `sfu-probe`
-(static ELF for Linux).
-`sfu-payload info out/*` prints the size, CRC-32 and SHA-256 of each image, and the
+(static ELF for Linux), and in `out/histograms/` the instruction histogram of
+each image (`<name>.txt`) and of each simulated run (`<name>.executed.txt`).
+`sfu-payload info out/*.bin out/sfu-probe` prints the size, CRC-32 and SHA-256 of each image, and the
 U-Boot `crc32` command that checks it once loaded.
 
 ### Target and instruction set
