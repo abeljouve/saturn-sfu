@@ -167,6 +167,8 @@ hardware did.
 
 ```sh
 cargo run --release -p oamd --example ponctl -- status
+cargo run --release -p oamd --example ponctl -- json
+cargo run --release -p oamd --example ponctl -- hold 30 <pid of oamd>
 cargo run --release -p oamd --example ponctl -- run open key=0 close
 ```
 

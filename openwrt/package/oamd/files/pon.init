@@ -1,7 +1,9 @@
 #!/bin/sh /etc/rc.common
 # SPDX-License-Identifier: GPL-2.0-only
 
-START=95
+# Right after the network (20): the line waits for nothing else, and what comes
+# later takes the best part of a boot.
+START=21
 STOP=10
 USE_PROCD=1
 

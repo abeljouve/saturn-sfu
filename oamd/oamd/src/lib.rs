@@ -11,6 +11,7 @@
 //!   or to a stand-in;
 //! - [`epon`] is the control interface of that driver, over [`genl`];
 //! - [`replay`] replays recorded frames;
+//! - [`report`] tells the state of the line as JSON;
 //! - [`log`] writes the log.
 
 pub mod config;
@@ -21,3 +22,4 @@ pub mod log;
 pub mod packet;
 pub mod platform;
 pub mod replay;
+pub mod report;

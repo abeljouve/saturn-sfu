@@ -4,6 +4,9 @@
 //! ponctl status                 the state of the port and of its gates
 //! ponctl stats                  the counters
 //! ponctl dark                   exit 0 if every transmit gate is closed
+//! ponctl json                   the line as the members of a JSON object
+//! ponctl hold <seconds> <pid>   waits while the port carries the user
+//!                               traffic and the process runs, then the status
 //! ponctl run <step>...          one control session, the steps in order
 //! ```
 //!
@@ -27,6 +30,8 @@
 
 use oamd::epon::socket::Netlink;
 use oamd::epon::{Client, Error, GATE_NAMES, Module, STAT_NAMES, Status};
+use oamd::report;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -77,32 +82,69 @@ fn gates(word: u32) -> String {
     GATE_NAMES.iter().filter(|g| word & (1 << g.0) != 0).map(|g| g.1).collect::<Vec<_>>().join(", ")
 }
 
-fn print_status(st: &Status) {
+/// What `status` prints, one line each.
+fn status_text(st: &Status) -> String {
     let port = match (st.up, st.module) {
         (false, _) => "DOWN",
         (true, Module::HeldOff | Module::Cut) => "up, optical module without supply: nothing is received",
         (true, _) => "up, receiving",
     };
-    out!("port: {port}");
-    out!("signal: {}, link: {}, serdes status {:#06x}", st.signal, st.link, st.serdes);
-    out!("transmit gates open: {} ({:#x})", gates(st.audit), st.audit);
-    out!("gates found open without cause: {} ({:#x})", gates(st.tripped), st.tripped);
-    print_board(st);
-    out!("transmit support: kernel {}, device tree {}", st.tx_built, st.tx_allowed);
-    out!("session: {}, unlocked: {}", st.session, st.unlocked);
-    out!("armed: {}, transmitter released: {}, registered: {}", st.armed, st.laser, st.registered);
+    let mut lines = vec![
+        format!("port: {port}"),
+        format!("signal: {}, link: {}, serdes status {:#06x}", st.signal, st.link, st.serdes),
+        format!("transmit gates open: {} ({:#x})", gates(st.audit), st.audit),
+        format!("gates found open without cause: {} ({:#x})", gates(st.tripped), st.tripped),
+        board_text(st),
+        format!("transmit support: kernel {}, device tree {}", st.tx_built, st.tx_allowed),
+        format!("session: {}, unlocked: {}", st.session, st.unlocked),
+        format!("armed: {}, transmitter released: {}, registered: {}", st.armed, st.laser, st.registered),
+    ];
     if st.registered {
-        out!("LLID {:#06x}", st.llid);
+        lines.push(format!("LLID {:#06x}", st.llid));
     }
-    out!("decryption {:#x}, user traffic {:#x}", st.encrypted, st.traffic);
-    out!("FEC: upstream {}, downstream {}; upstream queues: {}", st.fec_up, st.fec_down, st.up_queues);
-    out!("dark: {}", st.dark());
+    lines.push(format!("decryption {:#x}, user traffic {:#x}", st.encrypted, st.traffic));
+    lines.push(format!("FEC: upstream {}, downstream {}; upstream queues: {}", st.fec_up, st.fec_down, st.up_queues));
+    lines.push(format!("dark: {}", st.dark()));
+    lines.join("\n")
 }
 
 /// What the gates of the SoC cannot vouch for.
-fn print_board(st: &Status) {
-    out!("gates that depend on the board, not counted: {} ({:#x})", gates(st.board_gates), st.board_gates);
-    out!("module supply: {}, laser detector: {}", st.module, st.detector);
+fn board_text(st: &Status) -> String {
+    format!(
+        "gates that depend on the board, not counted: {} ({:#x})\nmodule supply: {}, laser detector: {}",
+        gates(st.board_gates),
+        st.board_gates,
+        st.module,
+        st.detector
+    )
+}
+
+/// What the kernel samples the light of the optical module with.
+const LASER_WATCH: &str = "/sys/kernel/debug/saturn_ne/pon_laser";
+
+/// Whether process `pid` runs: one that ended and that its parent has not
+/// waited for does not.
+fn runs(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| s.rsplit_once(") ").map(|(_, rest)| !rest.starts_with(['Z', 'X'])))
+        .unwrap_or(false)
+}
+
+/// Looks at the port once a second for as long as it carries the user traffic,
+/// the laser is watched and process `pid` runs, `seconds` at most. The caller
+/// then looks by itself: this only spares it the looks that show nothing.
+fn hold(client: &mut Client<Netlink>, seconds: u64, pid: u32) -> Result<Status, Error> {
+    let until = Instant::now() + Duration::from_secs(seconds);
+    loop {
+        let st = client.status()?;
+        let watched = std::fs::read_to_string(LASER_WATCH).is_ok_and(|s| s.starts_with("watch: sampling"));
+        let good = st.link && st.registered && st.traffic != 0 && st.tripped == 0;
+        if !good || !watched || !runs(pid) || Instant::now() >= until {
+            return Ok(st);
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
 }
 
 fn step(client: &mut Client<Netlink>, text: &str) -> Result<(), String> {
@@ -133,7 +175,7 @@ fn step(client: &mut Client<Netlink>, text: &str) -> Result<(), String> {
         "dying-gasp" if value == "off" => client.set_dying_gasp(0, None),
         "dying-gasp" => client.set_dying_gasp(0, Some(&dying_gasp(mac(value).ok_or_else(bad)?))),
         "close" => client.close(),
-        "status" => client.status().map(|st| print_status(&st)),
+        "status" => client.status().map(|st| out!("{}", status_text(&st))),
         "sleep" => {
             let until = Instant::now() + Duration::from_millis(value.parse().map_err(|_| bad())?);
             let mut result = Ok(());
@@ -164,7 +206,7 @@ fn main() -> ExitCode {
     };
     match args.first().map(String::as_str) {
         Some("status") => match client.status() {
-            Ok(st) => print_status(&st),
+            Ok(st) => out!("{}", status_text(&st)),
             Err(e) => {
                 eprintln!("ponctl: {e}");
                 return ExitCode::FAILURE;
@@ -173,7 +215,7 @@ fn main() -> ExitCode {
         Some("dark") => match client.status() {
             Ok(st) if st.dark() => {
                 out!("dark");
-                print_board(&st);
+                out!("{}", board_text(&st));
             }
             Ok(st) => {
                 out!("NOT DARK: gates open: {}", gates(st.audit));
@@ -195,6 +237,30 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
+        Some("hold") => {
+            let (Some(seconds), Some(pid)) =
+                (args.get(1).and_then(|a| a.parse().ok()), args.get(2).and_then(|a| a.parse().ok()))
+            else {
+                eprintln!("usage: ponctl hold <seconds> <pid>");
+                return ExitCode::from(100);
+            };
+            match hold(&mut client, seconds, pid) {
+                Ok(st) => out!("{}", status_text(&st)),
+                Err(e) => {
+                    eprintln!("ponctl: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        Some("json") => {
+            let status = client.status().map(|st| (status_text(&st), st)).map_err(|e| format!("ponctl: {e}"));
+            let stats = client.stats().unwrap_or_default();
+            let status = match &status {
+                Ok((text, st)) => Ok((st, text.as_str())),
+                Err(e) => Err(e.as_str()),
+            };
+            out!("{}", report::members(status, &stats, Path::new("/")));
+        }
         Some("run") => {
             let mut refused = 0u8;
             for text in &args[1..] {
@@ -209,7 +275,7 @@ fn main() -> ExitCode {
             return ExitCode::from(refused);
         }
         _ => {
-            eprintln!("usage: ponctl status | stats | dark | run <step>...");
+            eprintln!("usage: ponctl status | stats | dark | json | hold <seconds> <pid> | run <step>...");
             return ExitCode::from(100);
         }
     }

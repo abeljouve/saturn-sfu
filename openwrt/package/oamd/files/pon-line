@@ -149,6 +149,7 @@ pause() {
 # --- Configuration ---------------------------------------------------------
 load() {
 	config_load pon
+	config_get_bool ENABLED line enabled 0
 	config_get_bool TRANSMIT line transmit 0
 	config_get_bool LED line led 1
 	config_get IFACE line interface pon
@@ -272,6 +273,17 @@ write_conf() {
 ST=
 read_port() {
 	ST=$(ponctl status 2>&1) || return 1
+}
+# The same after a time in which the port carried the user traffic, the laser
+# was watched and the daemon ran, HOLD_FOR seconds at most; at once when one of
+# them fails. A signal ends the wait.
+HOLD_FOR=30
+hold_port() {
+	ponctl hold "$HOLD_FOR" "$OAMD_PID" > "$RUN/port" 2>&1 &
+	HOLD_PID=$!
+	wait "$HOLD_PID"
+	HOLD_PID=
+	ST=$(cat "$RUN/port")
 }
 port_has() {
 	case "$ST" in
@@ -428,6 +440,18 @@ iface_known() {
 	ubus -S list "network.interface.$1" > /dev/null 2>&1
 }
 
+# The service starts as soon as the network does: netifd may still be reading
+# its settings, and an interface it does not know yet would be skipped.
+net_ready() {
+	local i
+
+	for i in $WAN_IFACES; do
+		[ -n "$(uci -q get "network.$i.proto")" ] || continue
+		iface_known "$i" || ubus -t 30 wait_for "network.interface.$i" 2> /dev/null ||
+			say "interface $i is in the settings and netifd does not know it"
+	done
+}
+
 iface_up() {
 	network_flush_cache
 	network_is_up "$1"
@@ -466,6 +490,7 @@ wan_down() {
 # --- A session -------------------------------------------------------------
 OAMD_PID=
 OAMD_LOG_PID=
+HOLD_PID=
 WAN_UP=0
 SERVICE_SINCE=
 
@@ -567,7 +592,13 @@ session() {
 	closed_since=
 	unwatched=0
 	while :; do
-		pause "$POLL"
+		# Nothing to do but to watch: leave it to one program.
+		if [ "$phase" = service ] && [ "$WAN_UP" = 1 ] &&
+			[ -z "$closed_since" ] && [ "$unwatched" = 0 ]; then
+			hold_port
+		else
+			pause "$POLL"
+		fi
 		t=$(now)
 		if ! kill -0 "$OAMD_PID" 2> /dev/null; then
 			wait "$OAMD_LOG_PID" 2> /dev/null # its last line is on its way
@@ -674,6 +705,7 @@ locked() {
 }
 
 on_signal() {
+	[ -z "$HOLD_PID" ] || kill "$HOLD_PID" 2> /dev/null
 	say "stop asked"
 	teardown
 	note stop
@@ -713,6 +745,7 @@ service() {
 	fi
 	say "service started"
 	note start
+	net_ready
 	backoff=$BACKOFF_MIN
 	n=0
 	while :; do
@@ -812,13 +845,8 @@ soc_temperature() {
 	done
 }
 
-# The value of a line "<name>: ..., <key>: <value>, ..." of ponctl status.
-port_value() {
-	echo "$ST" | sed -n "s/^\(.*[ ,]\)\{0,1\}$1: \([^,;]*\).*\$/\2/p" | head -n 1
-}
-
 json_bool() {
-	if [ "$2" = true ] || [ "$2" = 1 ]; then json_add_boolean "$1" 1; else json_add_boolean "$1" 0; fi
+	if [ "$1" = 1 ]; then echo true; else echo false; fi
 }
 
 # The history, each event dated from the last event of its boot, and those
@@ -840,100 +868,29 @@ history_json() {
 }
 
 DDM=/sys/bus/i2c/devices/1-0051/eeprom
-MODULE_ID=/sys/bus/i2c/devices/1-0050/eeprom
 
+# The state of the service and of the WAN here, the port and what surrounds it
+# by ponctl, which reads all of it in one go.
 json() {
-	local st since why i name value rest tx rx
+	local st since why i held=0 wan=
 
-	. /usr/share/libubox/jshn.sh
 	load
-	json_init
-	json_add_int time "$(date +%s)"
-	json_add_int uptime "$(now)"
-	json_add_string boot "$(cut -c 1-8 /proc/sys/kernel/random/boot_id)"
 	st="not started"; since=$(now); why=
 	[ -r "$STATE" ] && read -r st since why < "$STATE"
-	json_add_object service
-	json_add_string state "$st"
-	json_add_int for "$(($(now) - since))"
-	json_add_string why "$why"
-	json_bool enabled "$(uci -q get pon.line.enabled)"
-	json_bool transmit "$TRANSMIT"
-	if held; then json_add_boolean held 1; else json_add_boolean held 0; fi
-	json_close_object
-
-	json_add_object port
-	if read_port; then
-		json_bool signal "$(port_value signal)"
-		json_bool link "$(port_value link)"
-		json_bool armed "$(port_value armed)"
-		json_bool registered "$(port_value registered)"
-		json_bool dark "$(port_value dark)"
-		if port_tripped; then json_add_boolean tripped 1; else json_add_boolean tripped 0; fi
-		if port_traffic; then json_add_boolean traffic 1; else json_add_boolean traffic 0; fi
-		json_add_string fec "$(echo "$ST" | sed -n 's/^FEC: \([^;]*\).*$/\1/p')"
-		json_add_string module_supply "$(port_value 'module supply')"
-		json_add_string text "$ST"
-	else
-		json_add_string error "$ST"
-	fi
-	json_close_object
-
-	json_add_object module
-	if [ -r "$MODULE_ID" ]; then
-		json_add_string vendor "$(dd if="$MODULE_ID" bs=1 skip=20 count=16 2> /dev/null | tr -cd ' -~' | sed 's/ *$//')"
-		json_add_string model "$(dd if="$MODULE_ID" bs=1 skip=40 count=16 2> /dev/null | tr -cd ' -~' | sed 's/ *$//')"
-	fi
-	if [ -r "$DDM" ]; then
-		# Internally calibrated diagnostics: 1/256 degree, 100 uV, 2 uA,
-		# 0.1 uW. A module that has no supply answers nothing.
-		json_add_string temperature "$(scaled "$(signed "$(ddm 96)")" 256 1)"
-		json_add_string supply "$(scaled "$(ddm 98)" 10000 2)"
-		json_add_string bias "$(scaled "$(ddm 100)" 500 2)"
-		tx=$(ddm 102); rx=$(ddm 104)
-		json_add_string tx_dbm "$(dbm "$tx")"
-		json_add_string rx_dbm "$(dbm "$rx")"
-	fi
-	json_close_object
-
-	json_add_object soc
-	value=$(soc_temperature)
-	[ -n "$value" ] && json_add_string temperature "$value"
-	json_close_object
-
-	json_add_object counters
-	ponctl stats 2> /dev/null | while read -r name value rest; do
-		echo "${name%:} $value"
-	done > "$RUN/stats.txt"
-	while read -r name value; do
-		case "$value" in
-		'' | *[!0-9]*) ;;
-		*) json_add_string "$name" "$value" ;;
-		esac
-	done < "$RUN/stats.txt"
-	rm -f "$RUN/stats.txt"
-	json_close_object
-
-	json_add_object devices
-	for i in $PON_DEVS; do
-		[ -d "/sys/class/net/$i" ] || continue
-		json_add_object "$i"
-		json_add_string rx_bytes "$(cat "/sys/class/net/$i/statistics/rx_bytes")"
-		json_add_string tx_bytes "$(cat "/sys/class/net/$i/statistics/tx_bytes")"
-		json_add_string rx_packets "$(cat "/sys/class/net/$i/statistics/rx_packets")"
-		json_add_string tx_packets "$(cat "/sys/class/net/$i/statistics/tx_packets")"
-		json_close_object
-	done
-	json_close_object
-
-	json_add_object wan
+	held && held=1
+	network_flush_cache
 	for i in $WAN_IFACES; do
-		if iface_up "$i"; then json_add_boolean "$i" 1; else json_add_boolean "$i" 0; fi
+		wan="$wan${wan:+,}\"$(esc "$i")\":"
+		if network_is_up "$i"; then wan="${wan}true"; else wan="${wan}false"; fi
 	done
-	json_close_object
-
-	json_add_string laser_watch "$(cat "$LASER_WATCH" 2>&1)"
-	echo "{\"line\":$(json_dump),\"history\":$(history_json 200)}"
+	printf '{"line":{"time":%d,"uptime":%d,"boot":"%s",' "$(date +%s)" "$(now)" \
+		"$(cut -c 1-8 /proc/sys/kernel/random/boot_id)"
+	printf '"service":{"state":"%s","for":%d,"why":"%s","enabled":%s,"transmit":%s,"held":%s},' \
+		"$(esc "$st")" "$(($(now) - since))" "$(esc "$why" | tr -cd ' -~')" \
+		"$(json_bool "$ENABLED")" "$(json_bool "$TRANSMIT")" "$(json_bool "$held")"
+	printf '"wan":{%s},%s},"history":%s}\n' "$wan" \
+		"$(ponctl json 2> /dev/null || echo '"port":{"error":"ponctl does not answer"}')" \
+		"$(history_json 200)"
 }
 
 case "$1" in
