@@ -190,6 +190,7 @@ Nearly all of the time between the kernel and the first packet to the Internet i
 - the `lw4o6` tunnel looks for its address at once, instead of always sleeping five seconds, and waits only while the address is missing (`patches/0004`);
 - the DHCPv6 client sends its first router solicitation again after one second when the interface was not ready for it, and no longer waits ten seconds for a router advertisement that came before the lease (`patches/0005`);
 - the core of Linux runs at 800 MHz in place of 666 (`f-mdonu05a-pon-line-800`, the default configuration of the `kernel` image; see [Clock of the core](../linux/README.md#clock-of-the-core)). The recovery image stays at 666 MHz, and so does a start that follows one that did not reach its end. To go back, start the configuration `f-mdonu05a-pon-line` (`fit_conf` of the boot loader), or build with it as the default of `KERNEL`;
+- there is no `urngd`: the kernel gathers the entropy of its random source from the same clock by itself and is done before that service would start, which then takes more than a second of the processor ahead of the network;
 - there is no `ustp`, the bridge of the LAN having one port, and `packet_steering` and `gpio_switch` are disabled at the first boot (`/etc/uci-defaults/90_saturn_services`): Linux runs on one core and no GPIO is a switch. After a change of settings that needs one, `/etc/init.d/<service> enable`.
 
 ## Boot

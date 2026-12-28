@@ -44,8 +44,9 @@ define Device/freebox_f-mdonu05a
   # and that one with the core of Linux at 800 MHz.
   DEVICE_DTS := f-mdonu05a f-mdonu05a-uni f-mdonu05a-uni-10g f-mdonu05a-pon \
 	f-mdonu05a-pon-listen f-mdonu05a-pon-line f-mdonu05a-pon-line-800
-  # No spanning tree: the bridge of the LAN has one port.
-  DEVICE_PACKAGES := kmod-ip6-tunnel kmod-nft-offload map oamd -ustp
+  # No spanning tree: the bridge of the LAN has one port. No urngd: the
+  # kernel seeds its random source by itself, before urngd would start.
+  DEVICE_PACKAGES := kmod-ip6-tunnel kmod-nft-offload map oamd -ustp -urngd
   # The boot loader reads the kernel at the start of the "kernel" partition
   # and, when that one cannot start, the initramfs image at the start of the
   # "recovery" partition. Default configuration: the user port, which
