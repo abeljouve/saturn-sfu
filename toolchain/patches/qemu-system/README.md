@@ -7,7 +7,7 @@ Three patches on QEMU 11.2.0 that add the platform to `qemu-system-mipsel`. The 
 | --- | --- |
 | `0001-target-mips-rlx5281-system-CPU.patch` | The `rlx5281` CPU: the Taroko core on the MIPS R3000 exception base, 64-entry TLB, `rfe`, Lexra vectored interrupts and coprocessor 0 registers. |
 | `0002-hw-mips-saturn-sfu-machine.patch` | The `saturn-sfu` machine and the CA8271A device models (UART, GPIO, GLOBAL block, I2C with the PCA9544 multiplexer, serial NAND, network interface CPU path). |
-| `0003-hw-mips-saturn-second-core.patch` | The second core of the machine: held at start until bits 19 and 21 of `GLOBAL` + `0x28` are cleared, its address translation unit, the doorbells between the cores, its interrupt aggregator. |
+| `0003-hw-mips-saturn-second-core.patch` | The second core of the machine: held at start until bits 19 and 21 of `GLOBAL` + `0x28` are cleared, the address translation units of both cores, the doorbells between them, its interrupt aggregator. Bits 18 and 20 hold the first core, after their names in the vendor header (not measured). Frames the transmit DMA sends past the forwarding decision to a CPU port come back in the queue of that port. |
 
 ## Build
 
