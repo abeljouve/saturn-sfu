@@ -95,6 +95,15 @@ impl Napi {
         }
     }
 
+    /// Allocates a receive buffer with `len` bytes of room, and `front` more
+    /// before its data for what is put in front of the frame on its way out.
+    pub fn alloc_skb_with_front(&self, len: usize, front: usize) -> Option<SkBuff> {
+        let skb = self.alloc_skb(len + front)?;
+        // SAFETY: an empty buffer with that much room.
+        unsafe { bindings::skb_reserve(skb.as_raw(), front as i32) };
+        Some(skb)
+    }
+
     /// Hands a received buffer to the stack. This consumes the buffer.
     pub fn gro_receive(&self, skb: SkBuff) {
         // SAFETY: valid context; `napi_gro_receive` takes ownership of the

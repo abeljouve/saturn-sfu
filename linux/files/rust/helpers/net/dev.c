@@ -223,6 +223,16 @@ __rust_helper struct sk_buff *rust_helper_napi_alloc_skb(struct napi_struct *nap
 	return napi_alloc_skb(napi, length);
 }
 
+__rust_helper void rust_helper_skb_reserve(struct sk_buff *skb, int len)
+{
+	skb_reserve(skb, len);
+}
+
+__rust_helper int rust_helper_skb_tailroom(const struct sk_buff *skb)
+{
+	return skb_tailroom(skb);
+}
+
 __rust_helper void *rust_helper_skb_put(struct sk_buff *skb, unsigned int len)
 {
 	return skb_put(skb, len);

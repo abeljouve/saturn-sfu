@@ -52,7 +52,7 @@ copies `files/` into the tree and applies `patches/` in order. The two never tou
 | --- | --- |
 | `arch/mips/mm/c-taroko.c`, `arch/mips/include/asm/lexra.h` | Cache driver of the core, and accessors of the Lexra registers |
 | `arch/mips/cortina-saturn/`, `arch/mips/include/asm/mach-cortina-saturn/` | The platform: device tree boot (UHI or built-in), CP0 timer on IP7 at the CPU clock, early console, write buffer drain, CPU feature overrides; the restart, which holds the second core in reset, as the reset bits survive it and its address translation does not |
-| `arch/mips/boot/dts/cortina/` | The SoC and the `f-mdonu05a` board in four variants (see [Device trees](#device-trees)), every used pin given its function: supply failure line, LEDs limited to the average current of the vendor settings, 2 MiB at `0x02000000` for the second core |
+| `arch/mips/boot/dts/cortina/` | The SoC and the `f-mdonu05a` board in four variants (see [Device trees](#device-trees)), every used pin given its function: supply failure line, LEDs limited to the average current of the vendor settings, 2 MiB at `0x02000000` for the second core, a `ramoops` region at the end of the RAM for the last messages of the kernel |
 | `arch/mips/configs/cortina_saturn_defconfig` | The configuration, for a unit on its line: transmit side of the PON port and its fault injection, VLAN devices, IPv6 and its tunnels, UBIFS |
 
 ### Drivers of the SoC
@@ -64,7 +64,7 @@ copies `files/` into the tree and applies `patches/` in order. The two never tou
 | `irqchip/irq-lexra-vec.c` | `lexra,vectored-intc`: IP8 to IP15 through ESTATUS, ECAUSE and INTVEC |
 | `pinctrl/pinctrl-cortina-saturn.c` | `cortina,ca8271a-pinctrl`: the words that hand pins to the GPIO controller and the function enables of the SoC control block (see [Pin multiplexing](#pin-multiplexing)) |
 | `gpio/gpio-cortina-saturn.c` | Four banks of 32 lines, handed over by the pin controller when requested; interrupts on a level or an edge, one parent line per bank, every line masked at start and its latched status cleared when its trigger is set |
-| `spi/spi-cortina-sflash.c` | `cortina,ca8271a-sflash`, spi-mem; quad accesses when a pin state routes data lines 2 and 3 |
+| `spi/spi-cortina-sflash.c` | `cortina,ca8271a-sflash`, spi-mem; quad accesses when a pin state routes data lines 2 and 3; the data phase without the read of the memory that precedes each access of the kernel accessors on this core, and a wait for the page load that does not sleep |
 | `i2c/busses/i2c-cortina.c` | `cortina,ca8271a-i2c` |
 | `soc/cortina/` | The SoC control block, in C (identification) and in Rust: identification, die temperature as a monitoring device (`ca8271_soc`, `temp1_input`), and the fuse bank as the nvmem device `ca8271-efuse`, to whose controller it only ever writes a read command |
 | `watchdog/saturn_wdt.rs` | The peripheral watchdog of the SoC, with the scope of its reset; it keeps a watchdog that the boot loader started running, under its own timeout |
@@ -81,7 +81,7 @@ copies `files/` into the tree and applies `patches/` in order. The two never tou
 | `saturn_ne.rs` | Probe, module parameters, files of debugfs |
 | `regs.rs` | Register map |
 | `engine.rs` | What the ports share: forwarding engine, traffic manager, CPU queue manager, buffer pools in cached memory, the hardware-managed pool of the frames forwarded between ports, and the switch of what is routed to the PON (see [Switches towards the PON](#switches-towards-the-pon)) |
-| `port.rs` | A front port: receive and transmit rings of the CPU, link through phylink, MTU of 68 to 1946 changed with the port up (`tx_too_long` counts what is dropped for its length; `saturn_ne.max_mtu` raises the bound to frames spread over several buffers, which no path of the engine has been seen to carry), and the dying gasp: on the interrupt named `dying-gasp`, three copies of the OAMPDU the session stored, only while the LLID index may transmit |
+| `port.rs`, `frame.rs` | A front port: receive and transmit rings of the CPU, which leave the payload of a frame where it is (see [User port](#user-port)), link through phylink, MTU of 68 to 1946 changed with the port up (`tx_too_long` counts what is dropped for its length; `saturn_ne.max_mtu` raises the bound to frames spread over several buffers, which no path of the engine has been seen to carry), and the dying gasp: on the interrupt named `dying-gasp`, three copies of the OAMPDU the session stored, only while the LLID index may transmit |
 | `xfi.rs` | The 10G MAC, its PCS and its serdes. Asked for 10GBASE-R and without a link, the user port tries 1000BASE-X, and alternates until one of the two links |
 | `l3fe_core.rs` | Formats of the layer-3 engine: keys, hash, actions, classifier results, egress interfaces and tunnels |
 | `l3fe.rs`, `offload.rs` | Routing in hardware: the flows of a netfilter flow table with `flags offload`, tunnels included, between VLANs or an untagged network of the user port and the PON (see [Routing in hardware](#routing-in-hardware)). An entry compares the FIN, SYN and RST flags, so that a segment that opens or ends a connection goes to the stack, and the port the frame came in by; its action writes every address and port, so that a frame that only meets its signature leaves as a packet of its flow. Entries age, and a device may be held by several flow tables at a time |
@@ -101,8 +101,9 @@ copies `files/` into the tree and applies `patches/` in order. The two never tou
 | File | Content |
 | --- | --- |
 | `net/dev.rs` | Network device: naming, station address, MTU and its range, statistics, interrupt lines, phylib attachment, a system controller handle |
-| `net/napi.rs`, `net/poll.rs`, `net/skb.rs` | NAPI, a poll timer, socket buffers |
+| `net/napi.rs`, `net/poll.rs`, `net/skb.rs` | NAPI, a poll timer and a poll asked for once, socket buffers |
 | `net/dmabuf.rs` | DMA buffers, coherent, or cached and handed over explicitly |
+| `net/frag.rs` | Receive buffers that go to the stack; `net/skb.rs` maps a frame for the device piece by piece |
 | `net/phylink.rs` | A MAC with a built-in PCS managed by phylink: interface mode changes, PCS link state, SFP cages |
 | `net/flow.rs` | The flows of a netfilter flow table: the block, the rule and its actions, tunnels, the binding of a table, the use of a flow |
 | `gpio.rs`, `reset.rs`, `reboot.rs` | One output line and reset controls described in a firmware node, a callback when the machine goes down |
@@ -211,7 +212,7 @@ After reset the forwarding engine drops everything: its port tables read zero an
 
 The front ports are therefore independent interfaces, isolated from each other. Frames sent by the CPU carry a tag with the egress port and the bypass flag, and skip the forwarding decision. The pairing is the only forwarding rule: letting the hardware bridge two front ports is a change of the member maps (and of learning), which the driver does not do yet.
 
-On the CPU side each port has the eight receive FIFOs and the interrupt of its CPU port, and one transmit ring. Both directions copy the frame, into and out of coherent memory: this path carries the traffic of the device itself, not the forwarded traffic. Checksum and segmentation offload of the DMA engine are not used.
+On the CPU side each port has the eight receive FIFOs and the interrupt of its CPU port, and one transmit ring. A frame of up to 256 bytes is copied. Of a longer one, received, the headers are copied to where the addresses of the packet are aligned; the buffer the hardware filled goes to the stack with the payload, and the pool gets a new one, as the queue manager takes buffers at any address aligned on 128 bytes. Of a longer one, sent, the DMA engine reads each piece where the stack has it, one descriptor per piece behind the header block; a frame in more than four pieces, or without room in front for the internal header of the PON, is copied. The hardware does not signal the end of a transmission: the frames that are over are freed at the next one, at each poll, and at a poll that a timer asks for, 1 ms after a frame was queued and 0.1 ms after the queue was stopped. `/sys/kernel/debug/saturn_ne/cpu_path` counts the frames that were not copied, and `echo copy` or `echo in-place` into it changes the way at run time. Checksum and segmentation offload of the DMA engine are not used.
 
 `ethtool -S` shows, beside the counters of the driver, where frames die on the way: frames entering the forwarding engine and leaving it for the traffic manager, drop counters by cause, frames into the CPU queue manager and its drops, free buffers of the traffic manager, and the raw status words of the serdes and of the PCS.
 

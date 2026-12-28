@@ -55,6 +55,7 @@ use kernel::{device, platform};
 mod engine;
 mod epon_core;
 mod flow_ctl;
+mod frame;
 mod l3fe;
 mod l3fe_core;
 mod l3fe_ctl;
@@ -81,6 +82,7 @@ struct Debug {
     _l3fe: Pin<KBox<debugfs::File<Arc<Engine>>>>,
     _counters: Pin<KBox<debugfs::File<Arc<Engine>>>>,
     _pon: Pin<KBox<debugfs::File<Arc<Engine>>>>,
+    _cpu: Pin<KBox<debugfs::File<Arc<Engine>>>>,
     _laser: Option<Pin<KBox<debugfs::File<Arc<LaserSampler>>>>>,
     _dir: debugfs::Dir,
 }
@@ -141,6 +143,8 @@ const COMMAND_MAX: usize = 512;
 impl Debug {
     /// `l3fe` shows the state of the layer-3 engine and takes the commands
     /// of `l3fe_ctl.rs`; `l3fe_counters` tells where routed frames are lost.
+    /// `cpu_path` tells whether the frames of the CPU ports are copied, and
+    /// how many were not; it takes `copy` and `in-place`.
     /// `pon_laser` shows the sampler of the transmit-detect line of the PON
     /// optical module and takes its test commands (`laser.rs`).
     fn new(engine: &Arc<Engine>, laser: Option<&Arc<LaserSampler>>) -> Result<Self> {
@@ -192,6 +196,20 @@ impl Debug {
             ),
             GFP_KERNEL,
         )?;
+        let cpu = KBox::pin_init(
+            dir.read_write_callback_file(
+                c"cpu_path",
+                engine.clone(),
+                &|ne: &Arc<Engine>, f: &mut kernel::fmt::Formatter<'_>| ne.cpu_path_show(f),
+                &|ne: &Arc<Engine>, reader: &mut UserSliceReader| {
+                    let mut text = [0u8; 16];
+                    let text = text.get_mut(..reader.len()).ok_or(E2BIG)?;
+                    reader.read_slice(text)?;
+                    ne.cpu_path_set(core::str::from_utf8(text).map_err(|_| EINVAL)?)
+                },
+            ),
+            GFP_KERNEL,
+        )?;
         let laser = match laser {
             Some(l) => Some(KBox::pin_init(
                 dir.read_write_callback_file(
@@ -208,6 +226,7 @@ impl Debug {
             _l3fe: l3fe,
             _counters: counters,
             _pon: pon,
+            _cpu: cpu,
             _laser: laser,
             _dir: dir,
         })

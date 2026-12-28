@@ -52,6 +52,20 @@
 			reg = <0x02000000 0x200000>;
 			no-map;
 		};
+
+		/*
+		 * The last messages of the kernel, for the next start. The
+		 * boot loader keeps the last 64 KiB of the RAM out of the
+		 * memory it describes and counts the starts at its beginning;
+		 * the rest goes through a reset.
+		 */
+		ramoops@fff1000 {
+			compatible = "ramoops";
+			reg = <0x0fff1000 0xf000>;
+			record-size = <0x4000>;
+			console-size = <0x2000>;
+			ecc-size = <16>;
+		};
 	};
 
 	ext_wdt: watchdog {

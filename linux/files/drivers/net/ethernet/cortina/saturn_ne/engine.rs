@@ -68,7 +68,9 @@ use kernel::io::mem::DevresIoMem;
 use kernel::io::Io;
 use kernel::net::dev::{Device, RxTarget, Syscon};
 use kernel::net::dmabuf::DmaBuf;
+use kernel::net::frag::FragPool;
 use kernel::prelude::*;
+use kernel::sync::atomic::{Atomic, Relaxed};
 use kernel::sync::{new_mutex, new_spinlock_irq, Mutex, SpinLockIrq};
 use kernel::time::{delay::fsleep, Delta};
 
@@ -80,6 +82,8 @@ use crate::regs::*;
 pub(crate) const POOL_BUFS: usize = 256;
 /// Size of one receive buffer.
 pub(crate) const BUF_SIZE: usize = 2048;
+/// The descriptors and the push registers leave out the low bits of an address.
+const BUF_ALIGN: usize = 128;
 /// Bytes the hardware leaves unused at the start of every buffer.
 pub(crate) const HEAD_ROOM: usize = 32;
 const POOLS: usize = 2;
@@ -256,7 +260,19 @@ pub(crate) struct Engine {
     /// The system controller, which tells whether the layer-3 engine may be
     /// accessed at all.
     pub(crate) soc: Option<Syscon>,
-    pools: [DmaBuf; POOLS],
+    /// The buffers of the pools that feed the CPU ports. The hardware takes
+    /// any address, so that a buffer given to the stack is replaced by a new
+    /// one.
+    #[pin]
+    pub(crate) rx: FragPool,
+    /// Frames of the CPU ports are copied, both ways, as asked for in
+    /// debugfs: to compare, or to do without the rest.
+    copy_frames: Atomic<u32>,
+    /// Frames received by giving their buffer to the stack, frames sent from
+    /// where the stack had them, and long frames sent by a copy.
+    pub(crate) rx_given: Atomic<u32>,
+    pub(crate) tx_direct: Atomic<u32>,
+    pub(crate) tx_copied: Atomic<u32>,
     /// Memory of the forwarding pool. The hardware alone reads and writes
     /// it.
     fwd_pool: Option<DmaBuf>,
@@ -284,10 +300,7 @@ impl Engine {
         soc: Option<Syscon>,
         fwd_buffers: usize,
     ) -> Result<impl PinInit<Self, Error>> {
-        let pools = [
-            DmaBuf::alloc_cached(dev, POOL_BUFS * BUF_SIZE, false)?,
-            DmaBuf::alloc_cached(dev, POOL_BUFS * BUF_SIZE, false)?,
-        ];
+        let rx = FragPool::new(dev, BUF_SIZE, BUF_ALIGN, POOLS * POOL_BUFS)?;
         let fwd_buffers = core::cmp::min(fwd_buffers, FWD_POOL_MAX);
         let fwd_pool = if fwd_buffers == 0 {
             None
@@ -309,7 +322,11 @@ impl Engine {
         Ok(try_pin_init!(Self {
             io,
             soc,
-            pools,
+            rx <- rx,
+            copy_frames: Atomic::new(0),
+            rx_given: Atomic::new(0),
+            tx_direct: Atomic::new(0),
+            tx_copied: Atomic::new(0),
             fwd_pool,
             qm_lock <- new_spinlock_irq!(()),
             l2 <- new_mutex!(L2State {
@@ -687,7 +704,7 @@ impl Engine {
 
     /// Hands the buffers of both pools to the hardware, eight at a time for
     /// as long as it asks for more. It stops asking a few buffers short of
-    /// the size of the pool; those stay with the driver, unused.
+    /// the size of the pool.
     fn fill_pools(&self) -> Result {
         for e in 0..POOLS {
             let mut room = 0;
@@ -702,7 +719,7 @@ impl Engine {
                     }
                     break;
                 }
-                let addr = self.pools[e].dma_addr32(i * BUF_SIZE)?;
+                let addr = self.rx.lend(self.rx.alloc()?)?;
                 if !self.push_buffer(0, addr, e as u32)? {
                     pr_err!("buffer pool {} does not take buffers\n", e);
                     return Err(ETIMEDOUT);
@@ -729,16 +746,28 @@ impl Engine {
         Ok(false)
     }
 
-    /// Finds the pool and the offset of the buffer at bus address `addr`.
-    pub(crate) fn buffer(&self, addr: u32) -> Option<(&DmaBuf, usize)> {
-        for pool in &self.pools {
-            if let Some(off) = pool.offset_of(addr) {
-                if off % BUF_SIZE == 0 {
-                    return Some((pool, off));
-                }
-            }
-        }
-        None
+    /// Whether the frames of the CPU ports are to be copied.
+    pub(crate) fn copies(&self) -> bool {
+        self.copy_frames.load(Relaxed) != 0
+    }
+
+    /// The `cpu_path` file of debugfs.
+    pub(crate) fn cpu_path_show(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        writeln!(f, "frames: {}", if self.copies() { "copied" } else { "in place" })?;
+        writeln!(f, "received in place: {}", self.rx_given.load(Relaxed))?;
+        writeln!(f, "sent in place: {}", self.tx_direct.load(Relaxed))?;
+        writeln!(f, "long frames sent by a copy: {}", self.tx_copied.load(Relaxed))
+    }
+
+    /// `copy` copies every frame, `in-place` only the short ones.
+    pub(crate) fn cpu_path_set(&self, line: &str) -> Result {
+        let copy = match line.trim() {
+            "copy" => 1,
+            "in-place" => 0,
+            _ => return Err(EINVAL),
+        };
+        self.copy_frames.store(copy, Relaxed);
+        Ok(())
     }
 
     // ---- Ports ----

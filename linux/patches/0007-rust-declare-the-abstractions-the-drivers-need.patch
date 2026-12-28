@@ -12,10 +12,10 @@ nvmem providers and watchdog devices.
 ---
  net/Kconfig                     | 18 ++++++++++++++++++
  rust/bindings/bindings_helper.h | 16 ++++++++++++++++
- rust/helpers/helpers.c          |  6 ++++++
+ rust/helpers/helpers.c          |  7 +++++++
  rust/kernel/lib.rs              | 11 +++++++++++
- rust/kernel/net/mod.rs          | 15 +++++++++++++++
- 5 files changed, 66 insertions(+)
+ rust/kernel/net/mod.rs          | 17 +++++++++++++++++
+ 5 files changed, 69 insertions(+)
 
 diff --git a/net/Kconfig b/net/Kconfig
 index 76ab44aa4..ec906d5f6 100644
@@ -111,22 +111,23 @@ index 3791af0aa..1ec392408 100644
  #include <net/netlink.h>
  #include <trace/events/rust_sample.h>
 diff --git a/rust/helpers/helpers.c b/rust/helpers/helpers.c
-index d62c7be1c..a3db9129c 100644
+index d62c7be1c..117e76e7b 100644
 --- a/rust/helpers/helpers.c
 +++ b/rust/helpers/helpers.c
-@@ -77,7 +77,11 @@
+@@ -77,7 +77,12 @@
  #include "math.c"
  #include "mm.c"
  #include "mutex.c"
 +#include "net/dev.c"
 +#include "net/dmabuf.c"
 +#include "net/flow.c"
++#include "net/frag.c"
  #include "net/genetlink.c"
 +#include "net/phylink.c"
  #include "of.c"
  #include "page.c"
  #include "pci.c"
-@@ -91,7 +95,9 @@
+@@ -91,7 +96,9 @@
  #include "rbtree.c"
  #include "rcu.c"
  #include "refcount.c"
@@ -181,10 +182,10 @@ index 960d4b79e..15f6d2d85 100644
  pub mod xarray;
  
 diff --git a/rust/kernel/net/mod.rs b/rust/kernel/net/mod.rs
-index 8ecae7577..3da31cb65 100644
+index 8ecae7577..059f564d6 100644
 --- a/rust/kernel/net/mod.rs
 +++ b/rust/kernel/net/mod.rs
-@@ -5,4 +5,19 @@
+@@ -5,4 +5,21 @@
  #[cfg(CONFIG_RUST_PHYLIB_ABSTRACTIONS)]
  pub mod phy;
  
@@ -194,6 +195,8 @@ index 8ecae7577..3da31cb65 100644
 +pub mod dmabuf;
 +#[cfg(CONFIG_RUST_NETDEV_ABSTRACTIONS)]
 +pub mod flow;
++#[cfg(CONFIG_RUST_NETDEV_ABSTRACTIONS)]
++pub mod frag;
 +#[cfg(CONFIG_RUST_NETDEV_ABSTRACTIONS)]
 +pub mod napi;
 +#[cfg(CONFIG_RUST_PHYLINK_ABSTRACTIONS)]

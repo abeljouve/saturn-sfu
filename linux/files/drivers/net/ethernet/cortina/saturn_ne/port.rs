@@ -7,12 +7,20 @@
 //!
 //! Receive: the hardware stores a frame in one or more 2 KiB buffers taken
 //! from the shared pools and pushes one descriptor per buffer in a FIFO. The
-//! driver copies the frame into a socket buffer and hands the buffers back at
-//! once. Transmit: the frame is copied into a slot of a bounce area behind a
-//! 16-byte header block that carries the CPU tag, and two descriptors (header
-//! block, frame) are queued. The CPU path only carries the traffic of the
-//! device itself, so both directions trade a copy for simplicity: no buffer
-//! is ever shared between the stack and the hardware.
+//! driver copies the headers of the frame into a socket buffer, where the
+//! addresses of the packet are aligned, gives the buffer itself to the stack
+//! for the payload, and a new buffer to the pool. A short frame is copied
+//! whole and its buffer goes back at once. Transmit: a descriptor names a
+//! 16-byte header block that carries the CPU tag, and one more each piece of
+//! the frame, which the hardware reads where the stack put it. A short frame,
+//! and one the hardware could not read there, is copied into a slot of a
+//! bounce area behind its header block.
+//!
+//! Nothing tells that the hardware is done with a frame it sent but its read
+//! pointer. The frames that are over are freed when the next one is sent and
+//! at each poll, and a timer asks for a poll soon after a frame was queued:
+//! the receive interrupt of a port says nothing of its transmissions, and
+//! that of a PON port never fires.
 //!
 //! A port is an XFI port, or one LLID index of the PON. The latter receives
 //! what the PON MAC hands to the forwarding engine as logical port
@@ -36,17 +44,20 @@ use kernel::net::dev::{
 };
 use kernel::net::dmabuf::DmaBuf;
 use kernel::net::flow::{self, Rule};
+use kernel::net::frag::Frag;
 use kernel::net::napi::Napi;
 use kernel::net::phylink::{self, Caps, Interface, LinkState, Phylink};
-use kernel::net::poll::PollTimer;
-use kernel::net::skb::SkBuff;
+use kernel::net::poll::{PollOnce, PollTimer};
+use kernel::net::skb::{SkBuff, TxFrame, TX_PIECES};
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
+use kernel::sync::atomic::Relaxed;
 use kernel::sync::{new_spinlock_irq, Arc, SpinLockIrq};
-use kernel::time::{Delta, Instant, Monotonic};
+use kernel::time::{delay::fsleep, Delta, Instant, Monotonic};
 use kernel::{bindings, device};
 
 use crate::engine::{Engine, Pairing, BUF_SIZE, FIFO_BYTES, HEAD_ROOM, VOQS};
+use crate::frame;
 use crate::l3fe::Owner;
 use crate::offload;
 use crate::pon::Ctl;
@@ -59,11 +70,27 @@ const VLAN_HLEN: usize = 4;
 const ETH_FCS_LEN: usize = 4;
 const ETH_MIN_MTU: u32 = 68;
 
-/// Transmit ring: 1024 descriptors, two per frame.
+/// Transmit ring: 1024 descriptors, one for the header block of a frame and
+/// one per piece of the frame.
 const TX_RING_ORDER: u32 = 10;
 const TX_RING: u32 = 1 << TX_RING_ORDER;
 /// Frames in flight at most, each with a slot of the bounce area.
 const TX_SLOTS: u32 = 64;
+// The ring never fills up.
+const _: () = assert!(TX_SLOTS * (1 + TX_PIECES as u32) < TX_RING);
+/// Frames up to this long are copied: it costs less than what it saves.
+const COPY_MAX: usize = 256;
+/// What is copied of a longer frame it receives, at most: the headers.
+const RX_HEAD: usize = 128;
+/// Room left in front of a received frame for the headers of a tunnel, a VLAN
+/// tag and the internal header of the PON.
+const RX_FRONT: usize = 64;
+/// When to look for frames that are over after one was queued: soon when the
+/// queue is stopped, else in time to give the memory back.
+const TX_LOOK_STOPPED_US: i64 = 100;
+const TX_LOOK_US: i64 = 1000;
+/// Time a port that goes down gives the frames it queued.
+const TX_FINISH_MS: u32 = 20;
 /// Slots are a whole number of this.
 const TX_SLOT_UNIT: usize = 2048;
 /// Offset of the frame in its slot, after the header block.
@@ -154,7 +181,8 @@ const TX_USER_CLOSED: usize = 12;
 const TX_TOO_LONG: usize = 13;
 const GASP_IRQS: usize = 14;
 const GASP_SENT: usize = 15;
-const SW_STATS: usize = 16;
+const RX_NO_MEMORY: usize = 16;
+const SW_STATS: usize = 17;
 
 /// Copies of the dying gasp frame queued when the supply fails.
 const GASP_COPIES: usize = 3;
@@ -167,6 +195,16 @@ const PON_HEADER_TYPE_HI: u8 = 0xff;
 const PON_HEADER_TYPE_TX: u8 = 0xf0;
 /// EtherType of the slow protocols, which carry the OAM of the link.
 const ETH_P_SLOW: [u8; 2] = [0x88, 0x09];
+
+/// The internal header in front of a frame for LLID index `index`.
+fn pon_header(index: u32) -> [u8; PON_HEADER] {
+    let p = PON_HEADER_PREFIX;
+    [
+        p[0], p[1], p[2], 0, 0, index as u8 & 0x3f,
+        p[0], p[1], p[2], 0, 0, 1,
+        PON_HEADER_TYPE_HI, PON_HEADER_TYPE_TX, 0, 0,
+    ]
+}
 
 /// What a port is.
 pub(crate) enum Kind {
@@ -197,6 +235,14 @@ const ENGINE_STATS: &[(usize, bool)] = &[
     (27, true),
 ];
 
+/// A frame of the transmit ring the hardware may not be done with.
+struct TxSlot {
+    /// Its descriptors.
+    descs: u32,
+    /// The frame, unless it was copied.
+    frame: Option<TxFrame>,
+}
+
 struct State {
     stats: [u64; SW_STATS],
     irq: Option<NapiIrq>,
@@ -204,7 +250,17 @@ struct State {
     poll: Option<PollTimer>,
     /// Next free descriptor of the transmit ring.
     tx_wr: u32,
+    /// First descriptor of the oldest frame of `tx_slots`.
+    tx_rd: u32,
+    /// Frames queued and frames over, since ever: the slot of a frame is its
+    /// number modulo `TX_SLOTS`.
+    tx_head: u32,
+    tx_tail: u32,
+    tx_slots: KVec<TxSlot>,
     tx_stopped: bool,
+    /// Asks for a poll after a transmission, and whether it is about to.
+    tx_look: Option<PollOnce>,
+    tx_looking: bool,
     ret: [u32; RET_MAX],
     ret_n: usize,
     rate: Option<Rate>,
@@ -218,6 +274,7 @@ struct State {
 /// Private data of one port.
 #[pin_data]
 pub(crate) struct PortData {
+    dev: ARef<device::Device>,
     ne: Arc<Engine>,
     /// Logical port number in the forwarding engine.
     port: u32,
@@ -337,13 +394,13 @@ impl PortData {
 
         loop {
             let addr = desc & RXD_ADDR;
-            match self.ne.buffer(addr) {
+            match self.ne.rx.take(addr) {
                 None => bad = bad.or(Some(RX_BAD_ADDR)),
-                Some((pool, off)) => {
-                    let mut data = off + HEAD_ROOM;
+                Some(mut buf) => {
+                    let mut data = HEAD_ROOM;
                     // What was read of this buffer, to hand it back.
                     let mut end = data;
-                    pool.sync_for_cpu(off, BUF_SIZE)?;
+                    buf.sync_for_cpu(0, BUF_SIZE)?;
                     if first {
                         end = data + RX_PEEK;
                         if desc & RXD_SOP == 0 {
@@ -351,7 +408,7 @@ impl PortData {
                         } else {
                             // The CPU tag: two big-endian words.
                             let mut tag = [0u8; 8];
-                            pool.copy_to(data, &mut tag)?;
+                            buf.copy_to(data, &mut tag)?;
                             let w0 = u32::from_be_bytes([tag[0], tag[1], tag[2], tag[3]]);
                             let w1 = u32::from_be_bytes([tag[4], tag[5], tag[6], tag[7]]);
                             data += 8;
@@ -373,32 +430,46 @@ impl PortData {
                                 // A copy made by flooding, or a frame of
                                 // the PON without a port that is up.
                                 bad = bad.or(Some(RX_OTHER_PORT));
-                            } else if Self::internal_header(lspid, pool, data)? {
+                            } else if Self::internal_header(lspid, &buf, data)? {
                                 data += PON_HEADER;
                                 want = want.saturating_sub(PON_HEADER);
                                 self.bump(RX_INTERNAL_HEADER);
                                 if deliver {
-                                    skb = napi.alloc_skb(want);
+                                    skb = self.rx_skb(napi, want);
                                 }
                             } else if want > max_rx(other.as_ref().map_or(dev.mtu(), |o| o.mtu())) {
                                 bad = bad.or(Some(RX_TOO_LONG));
                             } else if deliver {
-                                skb = napi.alloc_skb(want);
+                                skb = self.rx_skb(napi, want);
                             }
                         }
                     }
                     if bad.is_none() {
                         if let Some(skb) = skb.as_mut() {
-                            let n = core::cmp::min(want - got, off + BUF_SIZE - data);
-                            if n > 0 {
-                                pool.copy_to(data, skb.put(n))?;
-                                got += n;
-                                end = core::cmp::max(end, data + n);
+                            let n = core::cmp::min(want - got, BUF_SIZE - data);
+                            let copied = self.rx_copy(skb, &buf, data, n, want, first)?;
+                            end = core::cmp::max(end, data + copied);
+                            if copied < n {
+                                // The rest stays where it is, and the pool
+                                // gets a new buffer in place of this one.
+                                match self.ne.rx.alloc() {
+                                    Ok(new) => {
+                                        let old = core::mem::replace(&mut buf, new);
+                                        end = 0;
+                                        match old.attach(skb, data + copied, n - copied) {
+                                            Ok(()) => self.ne.rx_given.add(1, Relaxed),
+                                            Err(_) => bad = Some(RX_TRUNCATED),
+                                        }
+                                    }
+                                    Err(_) => bad = Some(RX_NO_MEMORY),
+                                }
                             }
+                            got += n;
                         }
                     }
                     // The cache keeps nothing of a buffer the hardware owns.
-                    pool.sync_for_device(off, core::cmp::min(end - off, BUF_SIZE))?;
+                    buf.sync_for_device(0, core::cmp::min(end, BUF_SIZE))?;
+                    let addr = self.ne.rx.lend(buf)?;
                     self.give_back(addr, desc & RXD_EQID);
                 }
             }
@@ -447,6 +518,45 @@ impl PortData {
         Ok(true)
     }
 
+    /// Whether a frame of `len` bytes is copied whole.
+    fn copied_whole(&self, len: usize) -> bool {
+        len <= COPY_MAX || self.ne.copies()
+    }
+
+    /// A socket buffer for what is copied of a frame of `want` bytes.
+    fn rx_skb(&self, napi: &Napi, want: usize) -> Option<SkBuff> {
+        let len = if self.copied_whole(want) { want } else { RX_HEAD };
+        napi.alloc_skb_with_front(len, RX_FRONT)
+    }
+
+    /// Copies what has to be of the `n` bytes at `data` of `buf`, a part of a
+    /// frame of `want` bytes, and returns how many: all of them for a frame
+    /// that is copied whole, else the headers, in the first buffer.
+    fn rx_copy(
+        &self,
+        skb: &mut SkBuff,
+        buf: &Frag<'_>,
+        data: usize,
+        n: usize,
+        want: usize,
+        first: bool,
+    ) -> Result<usize> {
+        // The answer of `rx_skb`: the room is what it allocated.
+        if skb.tailroom() >= want - skb.as_ref().len() as usize {
+            buf.copy_to(data, skb.put(n))?;
+            return Ok(n);
+        }
+        if !first {
+            return Ok(0);
+        }
+        let len = core::cmp::min(n, RX_HEAD);
+        let head = skb.put(len);
+        buf.copy_to(data, head)?;
+        let headers = frame::header_len(head).unwrap_or(len);
+        skb.trim(headers);
+        Ok(headers)
+    }
+
     /// Whether `lspid` is a logical PON port.
     fn from_pon(lspid: u32) -> bool {
         (PORT_PON_LLID0..PORT_COUNT).contains(&lspid)
@@ -454,12 +564,12 @@ impl PortData {
 
     /// Whether a frame received from logical port `lspid` is one of the PON
     /// that starts with the internal header of the PON controllers.
-    fn internal_header(lspid: u32, pool: &DmaBuf, data: usize) -> Result<bool> {
+    fn internal_header(lspid: u32, buf: &Frag<'_>, data: usize) -> Result<bool> {
         if !Self::from_pon(lspid) {
             return Ok(false);
         }
         let mut h = [0u8; 14];
-        pool.copy_to(data, &mut h)?;
+        buf.copy_to(data, &mut h)?;
         Ok(h[..3] == PON_HEADER_PREFIX && h[6..9] == PON_HEADER_PREFIX && h[12] == PON_HEADER_TYPE_HI)
     }
 
@@ -504,13 +614,39 @@ impl PortData {
 
     // ---- Transmit ----
 
-    /// Frames queued and not yet read by the hardware.
-    fn tx_in_flight(&self, wr: u32) -> Result<u32> {
-        let rd = self.ne.rd(self.txq() + LSO_VP_TXQ_RDPTR)? & (TX_RING - 1);
-        Ok((wr.wrapping_sub(rd) & (TX_RING - 1)) / 2)
+    /// Frees the frames the hardware is done with. Returns whether some are
+    /// left in the ring.
+    fn tx_free(&self) -> Result<bool> {
+        const BATCH: usize = 4;
+        loop {
+            // Freed outside the lock.
+            let mut over: [Option<TxFrame>; BATCH] = [const { None }; BATCH];
+            let mut n = 0;
+            let left = {
+                let mut st = self.state.lock();
+                if st.tx_head != st.tx_tail {
+                    let rd = self.ne.rd(self.txq() + LSO_VP_TXQ_RDPTR)? & (TX_RING - 1);
+                    while n < BATCH && st.tx_head != st.tx_tail {
+                        let i = (st.tx_tail % TX_SLOTS) as usize;
+                        let descs = st.tx_slots[i].descs;
+                        if rd.wrapping_sub(st.tx_rd) & (TX_RING - 1) < descs {
+                            break;
+                        }
+                        over[n] = st.tx_slots[i].frame.take();
+                        n += 1;
+                        st.tx_rd = (st.tx_rd + descs) % TX_RING;
+                        st.tx_tail = st.tx_tail.wrapping_add(1);
+                    }
+                }
+                st.tx_head != st.tx_tail
+            };
+            if n < BATCH {
+                return Ok(left);
+            }
+        }
     }
 
-    fn xmit(&self, dev: &Device, skb: SkBuff) -> Result<TxResult> {
+    fn xmit(&self, dev: &Device, mut skb: SkBuff) -> Result<TxResult> {
         let len = skb.as_ref().len() as usize;
         if len > max_frame(dev.mtu()) || len > max_frame(self.max_mtu) {
             self.bump(TX_TOO_LONG);
@@ -529,46 +665,131 @@ impl PortData {
             dev.add_tx_dropped(1);
             return Ok(TxResult::Ok);
         }
-        let queued = self.tx_queue(llid, len, |buf, at| {
-            buf.copy_from_skb(at, skb.as_ref(), 0, len)
-        })?;
-        if !queued {
-            dev.stop_queue();
-            return Ok(TxResult::Busy(skb));
+        self.tx_free()?;
+        {
+            let mut st = self.state.lock();
+            if !Self::tx_room(&mut st) {
+                self.tx_hold(dev, &mut st);
+                return Ok(TxResult::Busy(skb));
+            }
         }
 
-        dev.add_tx_packets(1);
-        dev.add_tx_bytes(len as u64);
-        dev.trans_update();
-        skb.consume();
+        // The end of a transmission is not told at once: nobody waits for it.
+        skb.orphan();
+        let header = llid.map(pon_header);
+        let header: &[u8] = header.as_ref().map_or(&[], |h| h);
+        let queued = if self.copied_whole(len) {
+            self.tx_copy(llid, len, |buf, at| buf.copy_from_skb(at, skb.as_ref(), 0, len))
+        } else {
+            match skb.map(&self.dev, header) {
+                Ok(frame) => {
+                    self.ne.tx_direct.add(1, Relaxed);
+                    self.tx_direct(llid, len, frame)
+                }
+                Err(skb) => {
+                    self.ne.tx_copied.add(1, Relaxed);
+                    self.tx_copy(llid, len, |buf, at| buf.copy_from_skb(at, skb.as_ref(), 0, len))
+                }
+            }
+        }?;
+        if queued {
+            dev.add_tx_packets(1);
+            dev.add_tx_bytes(len as u64);
+            dev.trans_update();
+        } else {
+            // The dying gasp took the room.
+            dev.add_tx_dropped(1);
+        }
+
+        let mut st = self.state.lock();
+        if st.tx_head.wrapping_sub(st.tx_tail) >= TX_SLOTS - 1 {
+            self.tx_hold(dev, &mut st);
+        } else if !st.tx_looking {
+            self.tx_look(&mut st, TX_LOOK_US);
+        }
         Ok(TxResult::Ok)
+    }
+
+    /// Whether one more frame can be queued.
+    fn tx_room(st: &mut State) -> bool {
+        st.tx_head.wrapping_sub(st.tx_tail) < TX_SLOTS - 1
+    }
+
+    /// Stops the queue until some frames are over.
+    fn tx_hold(&self, dev: &Device, st: &mut State) {
+        st.stats[TX_RING_FULL] += 1;
+        st.tx_stopped = true;
+        dev.stop_queue();
+        self.tx_look(st, TX_LOOK_STOPPED_US);
+    }
+
+    /// Asks for a poll in `us` microseconds.
+    fn tx_look(&self, st: &mut State, us: i64) {
+        if let Some(timer) = &st.tx_look {
+            timer.again(Delta::from_micros(us));
+            st.tx_looking = true;
+        }
     }
 
     /// Queues one frame of `len` bytes, which `copy` writes into the
     /// transmit buffer at the offset it is given, towards LLID index `llid`
     /// on a PON port. Returns false, and queues nothing, when the ring is
     /// full. Callable in interrupt context.
-    fn tx_queue(
+    fn tx_copy(
         &self,
         llid: Option<u32>,
         len: usize,
         copy: impl FnOnce(&DmaBuf, usize) -> Result,
     ) -> Result<bool> {
-        let head = if llid.is_some() { PON_HEADER } else { 0 };
-
         let mut st = self.state.lock();
-        let wr = st.tx_wr;
-        if self.tx_in_flight(wr)? >= TX_SLOTS - 1 {
-            st.stats[TX_RING_FULL] += 1;
-            st.tx_stopped = true;
+        if !Self::tx_room(&mut st) {
             return Ok(false);
         }
+        let header = llid.map(pon_header);
+        let header: &[u8] = header.as_ref().map_or(&[], |h| h);
+        let flen = core::cmp::max(len, ETH_ZLEN) + header.len();
+        let slot = self.tx_header_block(&st, llid, flen)?;
+        let at = slot + TX_DATA;
+        self.tx_buf.copy_from(at, header)?;
+        copy(&self.tx_buf, at + header.len())?;
+        let end = header.len() + len;
+        if flen > end {
+            self.tx_buf.zero(at + end, flen - end)?;
+        }
+        self.tx_buf.sync_for_device(slot, TX_DATA + flen)?;
+        self.tx_desc(&st, 1, self.tx_buf.dma_addr32(at)?, TXD_LAST | (flen as u32) << 8)?;
+        self.tx_start(&mut st, 2, None)?;
+        Ok(true)
+    }
 
+    /// Queues `frame`, of `len` bytes behind the internal header of the PON
+    /// it starts with on a PON port. Returns false, and drops it, when the
+    /// ring is full.
+    fn tx_direct(&self, llid: Option<u32>, len: usize, frame: TxFrame) -> Result<bool> {
+        let mut st = self.state.lock();
+        if !Self::tx_room(&mut st) {
+            return Ok(false);
+        }
+        let flen = len + if llid.is_some() { PON_HEADER } else { 0 };
+        let slot = self.tx_header_block(&st, llid, flen)?;
+        self.tx_buf.sync_for_device(slot, TX_DATA)?;
+        let n = frame.pieces().len() as u32;
+        for (i, (addr, len)) in (1..).zip(frame.pieces()) {
+            let last = if i == n { TXD_LAST } else { 0 };
+            let addr = u32::try_from(addr).map_err(|_| ERANGE)?;
+            self.tx_desc(&st, i, addr, last | len << 8)?;
+        }
+        self.tx_start(&mut st, 1 + n, Some(frame))?;
+        Ok(true)
+    }
+
+    /// Writes the header block of the next frame, of `flen` bytes, in its
+    /// slot, whose offset is returned, and the descriptor that names it.
+    fn tx_header_block(&self, st: &State, llid: Option<u32>, flen: usize) -> Result<usize> {
         // Header block: two segmentation words (none asked for, frame
         // length), then the CPU tag. The tag names this port as the egress
         // port and bypasses the forwarding decision.
-        let flen = core::cmp::max(len, ETH_ZLEN) + head;
-        let slot = ((wr / 2) % TX_SLOTS) as usize * self.tx_slot;
+        let slot = (st.tx_head % TX_SLOTS) as usize * self.tx_slot;
         let tag1 = self.port << TAG1_LDPID_SHIFT
             | (PORT_CPU0 + self.cpu) << TAG1_LSPID_SHIFT
             | (flen as u32) << TAG1_PKT_SIZE_SHIFT
@@ -584,35 +805,27 @@ impl PortData {
         self.tx_buf.write32(flen as u32, slot + 4)?;
         self.tx_buf.write32(tag0, slot + 8)?;
         self.tx_buf.write32(tag1, slot + 12)?;
-        if let Some(i) = llid {
-            let p = PON_HEADER_PREFIX;
-            let h = [
-                p[0], p[1], p[2], 0, 0, i as u8 & 0x3f,
-                p[0], p[1], p[2], 0, 0, 1,
-                PON_HEADER_TYPE_HI, PON_HEADER_TYPE_TX, 0, 0,
-            ];
-            self.tx_buf.copy_from(slot + TX_DATA, &h)?;
-        }
-        copy(&self.tx_buf, slot + TX_DATA + head)?;
-        if flen > len + head {
-            self.tx_buf
-                .zero(slot + TX_DATA + head + len, flen - len - head)?;
-        }
+        self.tx_desc(st, 0, self.tx_buf.dma_addr32(slot)?, TXD_HEADER_BLOCK)?;
+        Ok(slot)
+    }
 
-        self.tx_buf.sync_for_device(slot, TX_DATA + flen)?;
+    /// Writes descriptor `i` of the next frame.
+    fn tx_desc(&self, st: &State, i: u32, addr: u32, word: u32) -> Result {
+        let d = 8 * ((st.tx_wr + i) % TX_RING) as usize;
+        self.tx_ring.write32(addr, d)?;
+        self.tx_ring.write32(word, d + 4)
+    }
 
-        let d = 8 * wr as usize;
-        self.tx_ring.write32(self.tx_buf.dma_addr32(slot)?, d)?;
-        self.tx_ring.write32(TXD_HEADER_BLOCK, d + 4)?;
-        self.tx_ring
-            .write32(self.tx_buf.dma_addr32(slot + TX_DATA)?, d + 8)?;
-        self.tx_ring
-            .write32(TXD_LAST | (flen as u32) << 8, d + 12)?;
-
-        // Moving the write pointer starts the transmission.
-        st.tx_wr = (wr + 2) % TX_RING;
-        self.ne.wr(self.txq() + LSO_VP_TXQ_WRPTR, st.tx_wr)?;
-        Ok(true)
+    /// Hands the next frame, of `descs` descriptors, to the hardware: moving
+    /// the write pointer starts the transmission.
+    fn tx_start(&self, st: &mut State, descs: u32, frame: Option<TxFrame>) -> Result {
+        let wr = (st.tx_wr + descs) % TX_RING;
+        self.ne.wr(self.txq() + LSO_VP_TXQ_WRPTR, wr)?;
+        let i = (st.tx_head % TX_SLOTS) as usize;
+        st.tx_slots[i] = TxSlot { descs, frame };
+        st.tx_head = st.tx_head.wrapping_add(1);
+        st.tx_wr = wr;
+        Ok(())
     }
 
     /// The supply of the unit fails: queue the dying gasp frame the OAM
@@ -641,9 +854,11 @@ impl PortData {
         if len == 0 {
             return 0;
         }
+        // Slots of frames that are over but not freed yet.
+        let _ = self.tx_free();
         let mut sent = 0;
         for _ in 0..GASP_COPIES {
-            match self.tx_queue(Some(index), len, |buf, at| buf.copy_from(at, &frame[..len])) {
+            match self.tx_copy(Some(index), len, |buf, at| buf.copy_from(at, &frame[..len])) {
                 Ok(true) => sent += 1,
                 _ => break,
             }
@@ -651,30 +866,57 @@ impl PortData {
         sent
     }
 
-    /// Restarts a queue stopped on a full ring once half of it is free.
+    /// Frees the frames that are over, restarts a queue that was stopped once
+    /// half of the slots are free, and comes back for what is left.
     fn tx_reclaim(&self, dev: &Device) {
+        let left = self.tx_free().unwrap_or(false);
         let mut st = self.state.lock();
-        if !st.tx_stopped {
-            return;
+        st.tx_looking = false;
+        let wake = st.tx_stopped && st.tx_head.wrapping_sub(st.tx_tail) <= TX_SLOTS / 2;
+        if wake {
+            st.tx_stopped = false;
         }
-        if let Ok(n) = self.tx_in_flight(st.tx_wr) {
-            if n < TX_SLOTS / 2 {
-                st.tx_stopped = false;
-                drop(st);
-                dev.wake_queue();
-            }
+        if left {
+            let us = if st.tx_stopped { TX_LOOK_STOPPED_US } else { TX_LOOK_US };
+            self.tx_look(&mut st, us);
+        }
+        drop(st);
+        if wake {
+            dev.wake_queue();
         }
     }
 
     /// Aligns the software write pointer with the hardware read pointer,
     /// dropping whatever was queued.
     fn tx_resync(&self) -> Result {
-        let mut st = self.state.lock();
-        // Frames always take two descriptors.
-        let rd = self.ne.rd(self.txq() + LSO_VP_TXQ_RDPTR)? & (TX_RING - 1) & !1;
-        st.tx_wr = rd;
-        st.tx_stopped = false;
-        self.ne.wr(self.txq() + LSO_VP_TXQ_WRPTR, rd)
+        loop {
+            let frame = {
+                let mut st = self.state.lock();
+                if st.tx_head == st.tx_tail {
+                    let rd = self.ne.rd(self.txq() + LSO_VP_TXQ_RDPTR)? & (TX_RING - 1);
+                    st.tx_wr = rd;
+                    st.tx_rd = rd;
+                    st.tx_stopped = false;
+                    return self.ne.wr(self.txq() + LSO_VP_TXQ_WRPTR, rd);
+                }
+                let i = (st.tx_tail % TX_SLOTS) as usize;
+                st.tx_tail = st.tx_tail.wrapping_add(1);
+                st.tx_slots[i].frame.take()
+            };
+            drop(frame);
+        }
+    }
+
+    /// Waits for the hardware to be done with what was queued, a few
+    /// milliseconds at most, then drops the rest.
+    fn tx_finish(&self) {
+        for _ in 0..TX_FINISH_MS {
+            if !self.tx_free().unwrap_or(false) {
+                break;
+            }
+            fsleep(Delta::from_millis(1));
+        }
+        let _ = self.tx_resync();
     }
 
     fn table(&self, rate: Rate) -> &[u32] {
@@ -721,6 +963,10 @@ impl Port {
             } else if !ndev.read_fwnode_addr(&fwnode)? {
                 ndev.set_random_addr();
             }
+            ndev.set_gather(match &kind {
+                Kind::Xfi(_) => 0,
+                Kind::Pon { .. } => PON_HEADER as u32,
+            });
             let max_mtu = max_mtu();
             ndev.set_mtu_range(ETH_MIN_MTU, max_mtu);
             // SAFETY: HZ is a positive constant.
@@ -730,6 +976,12 @@ impl Port {
             let tx_ring = DmaBuf::alloc(dev, 8 * TX_RING as usize)?;
             let tx_slot = tx_slot_size(max_mtu);
             let tx_buf = DmaBuf::alloc_cached(dev, TX_SLOTS as usize * tx_slot, true)?;
+
+            let mut tx_slots = KVec::with_capacity(TX_SLOTS as usize, GFP_KERNEL)?;
+            for _ in 0..TX_SLOTS {
+                tx_slots.push(TxSlot { descs: 0, frame: None }, GFP_KERNEL)?;
+            }
+            let parent: ARef<device::Device> = dev.into();
 
             ne.rx_irq_enable(cpu, false);
             ne.cpu_enable(cpu, false);
@@ -779,6 +1031,7 @@ impl Port {
             }
 
             Ok(try_pin_init!(PortData {
+                dev: parent,
                 ne,
                 port,
                 kind,
@@ -800,7 +1053,13 @@ impl Port {
                     gasp: None,
                     poll: None,
                     tx_wr: 0,
+                    tx_rd: 0,
+                    tx_head: 0,
+                    tx_tail: 0,
+                    tx_slots,
                     tx_stopped: false,
+                    tx_look: None,
+                    tx_looking: false,
                     ret: [0; RET_MAX],
                     ret_n: 0,
                     rate: None,
@@ -835,6 +1094,7 @@ impl dev::Driver for Port {
         c"tx_too_long",
         c"dying_gasp_interrupts",
         c"dying_gasp_frames_queued",
+        c"rx_no_memory",
         c"engine_rx_frames",
         c"engine_to_tm_frames",
         c"cpu_queue_rx_frames",
@@ -882,6 +1142,15 @@ impl dev::Driver for Port {
                 return Err(e);
             }
         };
+        let look = match PollOnce::start(&data.napi, Delta::from_micros(TX_LOOK_US)) {
+            Ok(t) => t,
+            Err(e) => {
+                drop(timer);
+                drop(irq);
+                data.phylink.stop();
+                return Err(e);
+            }
+        };
         // The loss of the supply, on the port that carries the link.
         let gasp = data
             .gasp_irq
@@ -892,6 +1161,8 @@ impl dev::Driver for Port {
             st.irq = irq;
             st.gasp = gasp;
             st.poll = Some(timer);
+            st.tx_look = Some(look);
+            st.tx_looking = true;
         }
         data.ne.rx_claim(data.port, dev);
 
@@ -909,14 +1180,16 @@ impl dev::Driver for Port {
         data.ne.rx_irq_enable(data.cpu, false);
         data.ne.cpu_enable(data.cpu, false);
         // Release the interrupt and the timer outside the lock: both wait.
-        let (irq, timer, gasp) = {
+        let (irq, timer, gasp, look) = {
             let mut st = data.state.lock();
-            (st.irq.take(), st.poll.take(), st.gasp.take())
+            (st.irq.take(), st.poll.take(), st.gasp.take(), st.tx_look.take())
         };
         drop(gasp);
         drop(irq);
         drop(timer);
+        drop(look);
         data.napi.disable();
+        data.tx_finish();
         data.drain(dev);
         Ok(())
     }

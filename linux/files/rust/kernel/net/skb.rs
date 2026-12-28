@@ -14,8 +14,10 @@
 //! hands to a transmit callback is borrowed ([`SkBuffRef`]) and must not be
 //! freed by the driver.
 
+use crate::device;
 use crate::net::dev::Device;
 use crate::prelude::*;
+use crate::sync::aref::ARef;
 use core::ptr::NonNull;
 
 /// An owned socket buffer, typically allocated on the receive path.
@@ -64,6 +66,66 @@ impl SkBuff {
         unsafe { bindings::dev_consume_skb_any(self.into_raw()) };
     }
 
+    /// Room left after the data, for [`SkBuff::put`]: none once a fragment is
+    /// attached.
+    pub fn tailroom(&self) -> usize {
+        // SAFETY: owns a valid buffer.
+        unsafe { bindings::skb_tailroom(self.as_raw()) as usize }
+    }
+
+    /// Shortens the data in the head to its first `len` bytes. Before any
+    /// fragment is attached.
+    pub fn trim(&mut self, len: usize) {
+        // SAFETY: owns a valid buffer; the function does nothing when it is
+        // shorter already.
+        unsafe { bindings::skb_trim(self.as_raw(), len as u32) };
+    }
+
+    /// Lets go of the socket that sent the frame: it does not wait for the
+    /// buffer to be freed before it sends more. For a device that does not
+    /// say when it is done with a frame.
+    pub fn orphan(&mut self) {
+        // SAFETY: owns a valid buffer.
+        unsafe { bindings::skb_orphan(self.as_raw()) };
+    }
+
+    /// Maps the frame for `dev` to read where it is, after `header`, which is
+    /// put in front of it. Gives the buffer back as it was when it is in more
+    /// than [`TX_PIECES`] pieces, has no room for the header, or cannot be
+    /// mapped: the driver then copies it.
+    pub fn map(
+        self,
+        dev: &ARef<device::Device>,
+        header: &[u8],
+    ) -> core::result::Result<TxFrame, Self> {
+        let mut addr = [0; TX_PIECES];
+        let mut len = [0; TX_PIECES];
+        // SAFETY: valid device and owned buffer; the arrays have room for
+        // `TX_PIECES` pieces.
+        let n = unsafe {
+            bindings::net_skb_map(
+                dev.as_raw(),
+                self.as_raw(),
+                header.as_ptr().cast(),
+                header.len() as u32,
+                addr.as_mut_ptr(),
+                len.as_mut_ptr(),
+                TX_PIECES as u32,
+            )
+        };
+        if n == 0 {
+            return Err(self);
+        }
+        // INVARIANT: the first `n` pieces were just mapped for `dev`.
+        Ok(TxFrame {
+            skb: core::mem::ManuallyDrop::new(self),
+            dev: dev.clone(),
+            addr,
+            len,
+            n: n as usize,
+        })
+    }
+
     /// Extends the buffer by `len` bytes and returns the new region as a
     /// writable slice for the driver to fill.
     pub fn put(&mut self, len: usize) -> &mut [u8] {
@@ -91,6 +153,52 @@ impl Drop for SkBuff {
         // SAFETY: by the invariant this owns a valid, unconsumed buffer; the
         // helper frees it safely from any context.
         unsafe { bindings::dev_kfree_skb_any(self.0.as_ptr()) };
+    }
+}
+
+/// Pieces a frame may be in to be sent without a copy: its head, and what a
+/// segment of a stream usually takes from the pages it comes from.
+pub const TX_PIECES: usize = 4;
+
+/// A frame the device reads where the stack put it. Dropping it, once the
+/// device is done, frees the socket buffer as one that was sent.
+///
+/// # Invariants
+///
+/// The first `n` entries of `addr` and `len` are live mappings of the data of
+/// `skb` for `dev`.
+pub struct TxFrame {
+    skb: core::mem::ManuallyDrop<SkBuff>,
+    dev: ARef<device::Device>,
+    addr: [bindings::dma_addr_t; TX_PIECES],
+    len: [u32; TX_PIECES],
+    n: usize,
+}
+
+impl TxFrame {
+    /// The pieces, in order: bus address and length.
+    pub fn pieces(&self) -> impl ExactSizeIterator<Item = (bindings::dma_addr_t, u32)> + '_ {
+        self.addr
+            .iter()
+            .copied()
+            .zip(self.len.iter().copied())
+            .take(self.n)
+    }
+}
+
+impl Drop for TxFrame {
+    fn drop(&mut self) {
+        // SAFETY: live mappings by the invariant.
+        unsafe {
+            bindings::net_skb_unmap(
+                self.dev.as_raw(),
+                self.addr.as_ptr(),
+                self.len.as_ptr(),
+                self.n as u32,
+            )
+        };
+        // SAFETY: taken once, here.
+        unsafe { core::mem::ManuallyDrop::take(&mut self.skb) }.consume();
     }
 }
 

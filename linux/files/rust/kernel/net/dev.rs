@@ -206,6 +206,13 @@ impl Device {
         unsafe { bindings::netdev_set_mtu_range(self.as_raw(), min, max) };
     }
 
+    /// Says that the device gathers a frame from several pieces and wants
+    /// `headroom` bytes of room in front of it. Before the registration.
+    pub fn set_gather(&self, headroom: u32) {
+        // SAFETY: valid device.
+        unsafe { bindings::netdev_set_gather(self.as_raw(), headroom) };
+    }
+
     /// Sets the transmit watchdog timeout, in jiffies.
     pub fn set_watchdog_timeo(&self, timeo: i32) {
         // SAFETY: valid device.
