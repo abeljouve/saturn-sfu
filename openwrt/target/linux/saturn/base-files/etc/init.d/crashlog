@@ -31,7 +31,7 @@ boot() {
 		n=$((${n:-0} + 1))
 		dir=$KEPT/$n
 		mkdir -p "$dir" && cp "$STORE"/* "$dir/" && echo "$n" > "$KEPT/last"
-		rm -rf "$KEPT/$((n - MAX))"
+		rm -rf "/etc/crash/$((n - MAX))"
 		logger -t crashlog -p daemon.crit \
 			"the system did not end its last run by itself: its last messages are in $dir"
 		cat "$STORE"/dmesg-* "$STORE"/console-* 2> /dev/null | grep -aE 'panic|Oops|BUG|epc|ra  ' |
