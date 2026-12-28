@@ -29,7 +29,11 @@ The kernel first identifies the machine as `Sheipa Platform`, then as `Cortina A
 | I/O | 100 MHz |
 | OTP | 62 MHz |
 
-The CPU clock comes from the straps (`STRAP` in [`regs/ca8271a/global.json`](../regs/ca8271a/global.json)). Each core can also be moved, while it runs, to 4000 MHz divided by a number written to its `FREQ_CONF` register: measured on the second core at 200, 333, 667 and 800 MHz, and on the first at 800 MHz. The UART base baud rate is 7812500, which is the peripheral clock divided by 16.
+The CPU clock comes from the straps (`STRAP` in [`regs/ca8271a/global.json`](../regs/ca8271a/global.json)). Each core can also be moved, while it runs, to 4000 MHz divided by a number written to its `FREQ_CONF` register: measured on the second core at 200, 333, 667 and 800 MHz, and on the first at 800 MHz.
+
+Between 800 and 1000 MHz there is no divider, but the CPLL itself moves: a core runs at twice the CPLL divided by its divider, and the CPLL at 12.5 MHz × (`PLL_MULT` + 3), once the mode override bit of `CLK_DIV1` is set (without it the register is ignored). Everything the CPLL feeds follows, buses and peripherals included. **Measured** at the boot loader prompt, `PLL_MULT` raised by steps of 2 while the board runs: the second core, with the divider 5, computes without an error up to 900 MHz (40 seconds of a cipher checked at every packet, in its cache) and makes errors at 910 MHz. The first core was then at 750 MHz. The memory, the network engine and the flash were not exercised at these clocks: this is a measure of the margin of the core, not a setting to use.
+
+The UART base baud rate is 7812500, which is the peripheral clock divided by 16.
 
 ## Address map
 

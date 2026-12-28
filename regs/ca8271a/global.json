@@ -287,8 +287,8 @@
       "confidence": "confirmed", "sources": ["vendor-device-tree", "vendor-kernel", "boot-firmware"],
       "registers": [
         {
-          "offset": "0x8", "name": "CPLL", "width": 32, "access": "R",
-          "description": "Core PLL setting. With PLL_MODE set, F = (PLL_MULT + 3) x 25 MHz; otherwise F = 25 MHz / (PLL_PREDIV + 2) x (PLL_MULT + 3). 2000 MHz on the reference board. 25 MHz is the reference clock assumed by the vendor kernel.",
+          "offset": "0x8", "name": "CPLL", "width": 32, "access": "RW",
+          "description": "Core PLL setting. With PLL_MODE set, F = (PLL_MULT + 3) x 25 MHz; otherwise F = 25 MHz / (PLL_PREDIV + 2) x (PLL_MULT + 3). 2000 MHz on the reference board. 25 MHz is the reference clock assumed by the vendor kernel. Ignored while bit 0 of CLK_DIV1 is clear: the straps then set the PLL. With that bit set, a write moves the PLL while the board runs (measured from PLL_MULT 0x9d to 0xb3, by steps of 2), and with it every clock derived from it.",
           "confidence": "observed", "sources": ["vendor-kernel", "console"],
           "fields": [
             {"name": "PLL_MULT", "hi": 7, "lo": 0},
@@ -302,9 +302,10 @@
           "confidence": "confirmed", "sources": ["vendor-kernel", "boot-firmware"]
         },
         {
-          "offset": "0x14", "name": "CLK_DIV1", "width": 32, "access": "R",
-          "description": "Dividers of the EAXI, I/O and Ethernet reference clocks. Field positions not described.",
-          "confidence": "confirmed", "sources": ["vendor-kernel", "boot-firmware"]
+          "offset": "0x14", "name": "CLK_DIV1", "width": 32, "access": "RW",
+          "description": "Dividers of the EAXI, I/O and Ethernet reference clocks, and the bit that hands the CPLL to its register. CPLL_MODE_OVERRIDE is clear at start: the CPLL register is then ignored (measured).",
+          "confidence": "confirmed", "sources": ["vendor-kernel", "boot-firmware", "published-vendor-header"],
+          "fields": [{"name": "CPLL_MODE_OVERRIDE", "hi": 0, "lo": 0}, {"name": "ETH_REF_2_DIVSEL", "hi": 13, "lo": 8}, {"name": "ETH_REF_2_DIV_OVERRIDE", "hi": 15, "lo": 15}, {"name": "EAXI_DIVSEL", "hi": 22, "lo": 16}, {"name": "IO_DIVSEL", "hi": 30, "lo": 24}, {"name": "IO_DIV_OVERRIDE", "hi": 31, "lo": 31}]
         },
         {
           "offset": "0x28", "name": "CPU0_FREQ_CONF", "width": 32, "access": "RW",
