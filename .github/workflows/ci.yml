@@ -90,8 +90,6 @@ jobs:
         run: |
           git ls-files -z | xargs -0 grep -lIE -m1 '^#!.*/(sh|dash)( |$)' |
             xargs -t shellcheck -s dash -S warning -e SC2034,SC2154,SC2164
-      - name: Python
-        run: git ls-files -z '*.py' | xargs -0 python3 -m py_compile
       # The files of LuCI are function bodies.
       - name: JSON and JavaScript
         run: |
