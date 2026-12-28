@@ -211,7 +211,7 @@ Register detail: [`regs/ca8271a/epon.json`](../regs/ca8271a/epon.json).
 
 ### Frames between CPU ports
 
-A frame sent by the transmit DMA with the bypass bit and a CPU port as destination comes back in the receive queue of that port, without leaving the chip. No front port has to be up. **Measured** with a program on each core, each with its own CPU port (0 and 6), buffer pool and transmit ring (virtual ports 0 and 1), alone and both at once: 7640 frames of 64 to 1513 bytes, none lost, none wrong. The received tag gives `8 + n` as the source of a frame sent for CPU port `n`, not `0x10 + n`. The receive interrupt of a port shows in the aggregators of both cores.
+A frame sent by the transmit DMA with the bypass bit and a CPU port as destination comes back in the receive queue of that port, without leaving the chip. No front port has to be up. **Measured** with a program on each core, each with its own CPU port (0 and 6), buffer pool and transmit ring (virtual ports 0 and 1), alone and both at once: 7640 frames of 64 to 1513 bytes, none lost, none wrong. The source in the received tag is the number of the transmit ring (virtual port) the frame was sent from, whatever source the sender wrote in its own tag: `0x10` plus that number once the forwarding engine is set up, `8` plus that number with nothing but the queues set up. The receive interrupt of a port shows in the aggregators of both cores.
 
 **A queue nobody empties does not hold back the others** (measured): of 1000 frames sent to it, 248 wait, one for each buffer of its pool, 752 are counted in `QM_NO_BUF_DROP_CNT`, and the other port receives all of its own meanwhile. Emptied, the queue works again.
 

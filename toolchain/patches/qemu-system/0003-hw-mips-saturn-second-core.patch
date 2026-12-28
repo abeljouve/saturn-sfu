@@ -12,6 +12,10 @@ MAC: registration, gates of the transmitter, keys, and a far end on a UDP
 socket (pon-peer=<peer port>:<local port>), which takes the frames sent and
 is told when light can leave the module.
 
+A made-up optical module answers in the cage of the PON, the far end of the
+fibre can make GPIO 1 fall as a failing supply does, and the flash says each
+program and erase on request (tell-writes=on).
+
 Caches are not modelled: the cores are coherent here, which they are not on
 the chip. The plugin `coherence` follows each line of the memory and says
 where a core would not see what the other one wrote.
@@ -290,6 +294,77 @@ index e7fc4d6..4ef1534 100644
  'drcov.c',
  'execlog.c',
  'hotblocks.c',
+diff --git a/hw/block/saturn_spinand.c b/hw/block/saturn_spinand.c
+index 71bf5bf..5f043ef 100644
+--- a/hw/block/saturn_spinand.c
++++ b/hw/block/saturn_spinand.c
+@@ -77,6 +77,7 @@ struct SaturnSpinandState {
+ 
+     char *dump;             /* path to the data-only flash dump */
+     bool neutral_serial;    /* blank the fbxserial partition (no identity) */
++    bool tell_writes;       /* say each program and erase on stderr */
+     bool strict_pinmux;     /* a quad read needs PIN_MUX bit 24 set */
+     bool quad_bad;          /* the current cache read used unrouted quad lines */
+     uint8_t *data;          /* private RAM copy, NAND_SIZE bytes */
+@@ -224,6 +225,9 @@ static void spinand_exec(SaturnSpinandState *s)
+     case OP_PROGRAM_EXEC: {
+         /* Commit the cache to the addressed page in the RAM copy. */
+         uint32_t page = s->addr38 & 0xffff;
++        if (s->tell_writes) {
++            fprintf(stderr, "[saturn-spinand] program page %u\n", page);
++        }
+         if (page < NAND_PAGES) {
+             memcpy(s->data + (uint64_t)page * NAND_PAGE, s->cache, NAND_PAGE);
+         }
+@@ -232,6 +236,9 @@ static void spinand_exec(SaturnSpinandState *s)
+     case OP_BLOCK_ERASE: {
+         /* Erase the 64-page (128 KiB) block of the row address in the copy. */
+         uint32_t page = (s->addr38 & 0xffff) & ~0x3f;
++        if (s->tell_writes) {
++            fprintf(stderr, "[saturn-spinand] erase block %u\n", page / 64);
++        }
+         if (page < NAND_PAGES) {
+             memset(s->data + (uint64_t)page * NAND_PAGE, 0xff,
+                    64 * NAND_PAGE);
+@@ -412,6 +419,7 @@ static const Property spinand_properties[] = {
+                      false),
+     /* Off by default so ordinary runs are unaffected; set it to catch a quad
+      * read issued without routing the quad pin group (PIN_MUX bit 24). */
++    DEFINE_PROP_BOOL("tell-writes", SaturnSpinandState, tell_writes, false),
+     DEFINE_PROP_BOOL("strict-pinmux", SaturnSpinandState, strict_pinmux,
+                      false),
+ };
+diff --git a/hw/gpio/saturn_gpio.c b/hw/gpio/saturn_gpio.c
+index 5303782..0932976 100644
+--- a/hw/gpio/saturn_gpio.c
++++ b/hw/gpio/saturn_gpio.c
+@@ -67,6 +67,18 @@ struct SaturnGpioState {
+     uint8_t mux_sense; /* GPIO_MUX bit value that means "pin is GPIO": 1 or 0 */
+ };
+ 
++/* The only one of the machine, for what the far end of a cable does to it. */
++static SaturnGpioState *saturn_gpio_only;
++
++/* Drives an input of bank 0 from outside the chip. */
++void saturn_gpio_drive(unsigned bit, bool level);
++void saturn_gpio_drive(unsigned bit, bool level)
++{
++    if (saturn_gpio_only) {
++        saturn_gpio_only->in0 = deposit32(saturn_gpio_only->in0, bit, 1, level);
++    }
++}
++
+ /* GPIO_MUX word of a bank, from the GLOBAL block (hw/misc/saturn_soc.c). */
+ uint32_t saturn_soc_gpio_mux(unsigned bank);
+ 
+@@ -222,6 +234,7 @@ static void saturn_gpio_init(Object *obj)
+     SaturnGpioState *s = SATURN_GPIO(obj);
+     SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
+ 
++    saturn_gpio_only = s;
+     memory_region_init_io(&s->iomem, obj, &saturn_gpio_ops, s,
+                           TYPE_SATURN_GPIO, SATURN_GPIO_SIZE);
+     sysbus_init_mmio(sbd, &s->iomem);
 diff --git a/hw/mips/meson.build b/hw/mips/meson.build
 index 52ddfb9..a04420a 100644
 --- a/hw/mips/meson.build
@@ -717,7 +792,7 @@ index 0000000..4c7e6cb
 +    qemu_register_reset(cores_machine_reset, NULL);
 +}
 diff --git a/hw/mips/saturn_sfu.c b/hw/mips/saturn_sfu.c
-index 31e110e..1f382ce 100644
+index 31e110e..1ca9b2e 100644
 --- a/hw/mips/saturn_sfu.c
 +++ b/hw/mips/saturn_sfu.c
 @@ -33,6 +33,7 @@
@@ -814,7 +889,53 @@ index 31e110e..1f382ce 100644
  
  #define SATURN_DTB_PHYS     0x05001000
  #define SATURN_INITRD_PHYS  0x06000000
-@@ -341,7 +263,7 @@ static void saturn_sfu_init(MachineState *machine)
+@@ -329,6 +251,45 @@ static DeviceState *saturn_add_sysbus(const char *type, hwaddr base,
+     return dev;
+ }
+ 
++/*
++ * A made-up optical module in the cage of the PON (SFF-8472): who it is, then
++ * its measures: 45.5 degrees, 3.3 V, 12 mA, 2 mW sent, 10 uW received.
++ */
++static const uint8_t *saturn_module_identity(void)
++{
++    static uint8_t b[256];
++    uint8_t sum = 0;
++
++    memset(b + 20, ' ', 75);
++    b[0] = 0x03;
++    b[1] = 0x04;
++    b[2] = 0x01;
++    memcpy(b + 20, "EMULATED", 8);
++    memcpy(b + 40, "PON-MODULE", 10);
++    b[92] = 0x68;               /* measures itself, in the usual units */
++    for (int i = 0; i < 63; i++) {
++        sum += b[i];
++    }
++    b[63] = sum;
++    sum = 0;
++    for (int i = 64; i < 95; i++) {
++        sum += b[i];
++    }
++    b[95] = sum;
++    return b;
++}
++
++static const uint8_t *saturn_module_measures(void)
++{
++    static uint8_t b[256];
++    static const uint16_t v[] = { 45 * 256 + 128, 33000, 6000, 20000, 100 };
++
++    for (int i = 0; i < ARRAY_SIZE(v); i++) {
++        stw_be_p(b + 96 + 2 * i, v[i]);
++    }
++    return b;
++}
++
+ static void saturn_sfu_init(MachineState *machine)
+ {
+     MemoryRegion *sysmem = get_system_memory();
+@@ -341,7 +302,7 @@ static void saturn_sfu_init(MachineState *machine)
  
      cpuclk = clock_new(OBJECT(machine), "cpu-refclk");
      clock_set_hz(cpuclk, SATURN_CPU_HZ);
@@ -823,7 +944,7 @@ index 31e110e..1f382ce 100644
      qemu_register_reset(saturn_cpu_reset, cpu);
  
      /* Wire the CPU interrupt lines and the CP0 Count/Compare timer, so that
-@@ -373,25 +295,6 @@ static void saturn_sfu_init(MachineState *machine)
+@@ -373,25 +334,6 @@ static void saturn_sfu_init(MachineState *machine)
      /* GLOBAL (SoC control + clocks). */
      saturn_add_sysbus("saturn-soc", SATURN_GLOBAL_BASE, NULL);
  
@@ -849,7 +970,7 @@ index 31e110e..1f382ce 100644
  
      /* Hardware semaphores, reached both at the SDK bus address the ca-ne
       * driver ioremaps (0x44110000) and at the GLOBAL+0x10000 physical view
-@@ -422,7 +325,10 @@ static void saturn_sfu_init(MachineState *machine)
+@@ -422,7 +364,10 @@ static void saturn_sfu_init(MachineState *machine)
      per_ictl = saturn_add_ictl(SATURN_PER_BASE + 0x4004, cpu->env.irq[3]);
      qm_ictl = saturn_add_ictl(SATURN_GLOBAL_BASE + 0x94, cpu->env.irq[4]);
      ne_ictl = saturn_add_ictl(SATURN_GLOBAL_BASE + 0x9c, lexra[4]);
@@ -861,7 +982,7 @@ index 31e110e..1f382ce 100644
      (void)ne_ictl;
  
      /* UARTs. UART0 is the console. */
-@@ -459,10 +365,18 @@ static void saturn_sfu_init(MachineState *machine)
+@@ -459,10 +404,18 @@ static void saturn_sfu_init(MachineState *machine)
      /* QM (CPU RX datapath) at 0x7000, DMA LSO (CPU TX) at 0xa000. */
      sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 4, SATURN_NE_BASE + 0x7000, 1);
      sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 5, SATURN_NE_BASE + 0xa000, 1);
@@ -881,7 +1002,20 @@ index 31e110e..1f382ce 100644
  
      /* I2C master, PCA9544 mux at 0x70: channel 0 the PON module, channel 1
       * the cage of the user port, channel 2 the LED controller (measured on
-@@ -668,6 +582,9 @@ static void saturn_sfu_machine_init(MachineClass *mc)
+@@ -476,8 +429,10 @@ static void saturn_sfu_init(MachineState *machine)
+         I2CBus *i2c = I2C_BUS(qdev_get_child_bus(dev, "i2c"));
+         I2CSlave *mux = i2c_slave_create_simple(i2c, "pca9544", 0x70);
+ 
+-        at24c_eeprom_init(pca954x_i2c_get_bus(mux, 0), 0x50, 256);
+-        at24c_eeprom_init(pca954x_i2c_get_bus(mux, 0), 0x51, 256);
++        at24c_eeprom_init_rom(pca954x_i2c_get_bus(mux, 0), 0x50, 256,
++                              saturn_module_identity(), 256);
++        at24c_eeprom_init_rom(pca954x_i2c_get_bus(mux, 0), 0x51, 256,
++                              saturn_module_measures(), 256);
+         at24c_eeprom_init(pca954x_i2c_get_bus(mux, 1), 0x50, 256);
+         at24c_eeprom_init(pca954x_i2c_get_bus(mux, 1), 0x51, 256);
+     }
+@@ -668,6 +623,9 @@ static void saturn_sfu_machine_init(MachineClass *mc)
  {
      mc->desc = "Cortina Access CA8271A Saturn SFU (F-MDONU05A)";
      mc->init = saturn_sfu_init;
@@ -965,10 +1099,10 @@ index 1b234f4..efdf077 100644
  static void saturn_soc_init(Object *obj)
 diff --git b/hw/net/saturn_epon.c.inc b/hw/net/saturn_epon.c.inc
 new file mode 100644
-index 0000000..f9da595
+index 0000000..8ca2d6e
 --- /dev/null
 +++ b/hw/net/saturn_epon.c.inc
-@@ -0,0 +1,775 @@
+@@ -0,0 +1,781 @@
 +/*
 + * Cortina Access CA8271A: EPON MAC, PON controllers and PON serdes.
 + *
@@ -1010,6 +1144,8 @@ index 0000000..f9da595
 +#define GPIO_BASE       0x12224280
 +
 +#define EPON_MAC_RESETS 0x00000f0f
++
++void saturn_gpio_drive(unsigned bit, bool level);
 +
 +static const uint8_t epon_olt_mac[6] = { 0x00, 0x00, 0x5e, 0x00, 0x53, 0xfe };
 +#define EPON_LLID       0x1234
@@ -1652,6 +1788,10 @@ index 0000000..f9da595
 +                epon_peer_event(s, "dropped");
 +            }
 +            fprintf(stderr, "[saturn-epon] FIBRE CUT\n");
++        } else if (!strcmp((char *)f + 4, "supply-off") ||
++                   !strcmp((char *)f + 4, "supply-on")) {
++            /* GPIO 1 falls some milliseconds before the board stops. */
++            saturn_gpio_drive(1, f[n - 1] == 'n');
 +        } else if (!strcmp((char *)f + 4, "light")) {
 +            s->epon_cut = false;
 +            fprintf(stderr, "[saturn-epon] fibre back\n");
@@ -1745,7 +1885,7 @@ index 0000000..f9da595
 +
 +#undef E
 diff --git a/hw/net/saturn_ni.c b/hw/net/saturn_ni.c
-index 3f1e418..70d6b43 100644
+index 3f1e418..59c3943 100644
 --- a/hw/net/saturn_ni.c
 +++ b/hw/net/saturn_ni.c
 @@ -20,9 +20,12 @@
@@ -2470,7 +2610,7 @@ index 3f1e418..70d6b43 100644
              in_pkt = true;
              flen = 0;
              continue;
-@@ -452,11 +861,46 @@ static void dma_tx(SaturnNiState *s, unsigned vp, unsigned q, uint32_t new_wr)
+@@ -452,11 +861,45 @@ static void dma_tx(SaturnNiState *s, unsigned vp, unsigned q, uint32_t new_wr)
          }
          if (w1 & 0x20000000u) {         /* last segment: send */
              if (flen >= 14) {
@@ -2490,12 +2630,11 @@ index 3f1e418..70d6b43 100644
 +                 * towards the user port leaves; without, everything does.
 +                 */
 +                if (bypass && (ldpid & 0x38) == 0x10) {
-+                    unsigned from = tag1 >> 9 & 0x3f;
-+
-+                    /* Back to a CPU port. The received tag numbers the CPU
-+                     * ports from 8 (measured). */
-+                    qm_rx(s, frame, flen, ldpid & 7, 0,
-+                          (from & 0x38) == 0x10 ? from - 8 : from);
++                    /* Back to a CPU port. Whatever source it was sent with,
++                     * it comes with 0x10 plus the number of the transmit ring
++                     * (measured, the forwarding engine set up; 8 plus that
++                     * number with nothing but the queues set up). */
++                    qm_rx(s, frame, flen, ldpid & 7, 0, 0x10 + vp);
 +                } else if (ldpid >= 0x20) {
 +                    /*
 +                     * Measured on the board: the frame only reaches the
@@ -2520,7 +2659,7 @@ index 3f1e418..70d6b43 100644
                  s->tx_frames++;
              }
              in_pkt = false;
-@@ -488,16 +932,12 @@ static void dma_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+@@ -488,16 +931,12 @@ static void dma_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
  
      if (dma_vp_off(off, &vp, &voff)) {
          if (voff == 0x04) {
@@ -2541,7 +2680,7 @@ index 3f1e418..70d6b43 100644
          } else if (voff >= 0x18 && voff < 0x58 && ((voff - 0x18) % 8) == 0) {
              dma_tx(s, vp, (voff - 0x18) / 8, val);
          }
-@@ -545,7 +985,14 @@ static ssize_t ni_receive(NetClientState *nc, const uint8_t *data, size_t len)
+@@ -545,7 +984,14 @@ static ssize_t ni_receive(NetClientState *nc, const uint8_t *data, size_t len)
  
      /* Vendor Linux CPU datapath (QM) takes priority when it is up. */
      if (qm_rx_ready(s)) {
@@ -2557,7 +2696,7 @@ index 3f1e418..70d6b43 100644
          return len;
      }
      unsigned base = *ni_reg(s, XRAM_ADRCFG_RX) & 0x3ff;
-@@ -646,12 +1093,17 @@ static void ni_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+@@ -646,12 +1092,17 @@ static void ni_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
      *ni_reg(s, off) = val;
  
      switch (off) {
@@ -2581,7 +2720,7 @@ index 3f1e418..70d6b43 100644
          break;
      case XRAM_ADRCFG_RX:
          s->rx_wr = val & 0x3ff;
-@@ -800,18 +1252,6 @@ static void ni_reset(DeviceState *dev)
+@@ -800,18 +1251,6 @@ static void ni_reset(DeviceState *dev)
      memset(s->regs, 0, sizeof(s->regs));
      memset(s->phy, 0, sizeof(s->phy));
      memset(s->mdio, 0, sizeof(s->mdio));
@@ -2600,7 +2739,7 @@ index 3f1e418..70d6b43 100644
      s->phy[0] = 0x1140;
      s->phy[4] = 0x01e1;
      s->phy[9] = 0x0200;
-@@ -821,15 +1261,36 @@ static void ni_reset(DeviceState *dev)
+@@ -821,15 +1260,36 @@ static void ni_reset(DeviceState *dev)
      *ni_reg(s, XRAM_CFG) = 1 | (1 << 9);
  
      memset(s->qm, 0, sizeof(s->qm));
@@ -2640,7 +2779,7 @@ index 3f1e418..70d6b43 100644
  }
  
  static void ni_realize(DeviceState *dev, Error **errp)
-@@ -855,11 +1316,29 @@ static void ni_realize(DeviceState *dev, Error **errp)
+@@ -855,11 +1315,29 @@ static void ni_realize(DeviceState *dev, Error **errp)
      sysbus_init_mmio(sbd, &s->mdio_mr);
      sysbus_init_mmio(sbd, &s->qm_mr);
      sysbus_init_mmio(sbd, &s->dma_mr);
@@ -2671,7 +2810,7 @@ index 3f1e418..70d6b43 100644
  
      qemu_macaddr_default_if_unset(&s->conf.macaddr);
      s->nic = qemu_new_nic(&ni_net_info, &s->conf,
-@@ -870,6 +1349,26 @@ static void ni_realize(DeviceState *dev, Error **errp)
+@@ -870,6 +1348,26 @@ static void ni_realize(DeviceState *dev, Error **errp)
  
  static const Property ni_properties[] = {
      DEFINE_NIC_PROPERTIES(SaturnNiState, conf),
