@@ -19,7 +19,8 @@ PCB marking: `E010510-0`.
 | U1800 | Winbond W25N01GVZEIR | SPI NAND flash, 1 Gbit (128 MB), WSON-8 8x6 mm; the `R` suffix matters for a replacement, see [serial-nand.md](serial-nand.md#read-modes-and-the-package-variants) |
 | U700 | Texas Instruments, marking `PW544A` | 4-channel I2C multiplexer, PCA9544 compatible, address `0x70` |
 | U500 | SGMICRO SGM706, SOIC-8 | Supply supervisor and watchdog, generates the SoC reset |
-| U2100 | Marking not read, QFN | Power stage, presumably the main regulator |
+| U2100 | ST LED1202, marking `LED 1202`, QFN | LED controller, address `0x59` |
+| U401, U402 | MPS MP2325, marking `AKE`, SOT-23-8 | Step-down converters, 3 A. U401, with the inductor L401 (1.8 µH), presumably makes the core supply of the SoC, at the test point TP7 (TP8 next to it is presumably ground); U402, on the bottom side, presumably that of the DDR3. Voltages not measured |
 | U1900 | Marking `CHT`, SOIC-8 | Not identified, next to one SFP cage |
 | U800, U801 | Markings not read | Not identified, next to the right-hand SFP cage |
 | Q301, Q302, Q303 | SOT-23 | Transistors of the power input stage |
