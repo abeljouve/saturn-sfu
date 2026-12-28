@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+# The recovery image runs from the RAM and would start with the settings of a
+# new unit: another address on the LAN and nothing on the PON line. Give it
+# those of the installed system, read from its overlay, which is not written.
+# The failsafe mode is there for settings that are themselves the trouble.
+saturn_recovery_settings() {
+	local volume device from f
+
+	[ "$INITRAMFS" = 1 ] && [ "$FAILSAFE" != true ] || return 0
+	for volume in /sys/class/ubi/ubi0_*; do
+		[ "$(cat "$volume/name" 2> /dev/null)" = rootfs_data ] || continue
+		device=/dev/${volume##*/}
+	done
+	[ -n "$device" ] || return 0
+	mkdir -p /tmp/installed
+	mount -t ubifs -o ro,noatime "$device" /tmp/installed 2> /dev/null || return 0
+	from=/tmp/installed/upper/etc
+	if [ -d "$from/config" ]; then
+		echo "- settings of the installed system -"
+		for f in config dropbear pon passwd group shadow uhttpd.crt uhttpd.key; do
+			[ -e "$from/$f" ] && cp -a "$from/$f" /etc/
+		done
+		# What the package manager and the overlay leave behind.
+		rm -f /etc/config/*.apk-new
+		find /etc/config /etc/dropbear /etc/pon -type c -exec rm -f {} + 2> /dev/null
+	fi
+	umount /tmp/installed
+}
+
+# The stages of the start end here for a system in RAM (70_initramfs_test).
+boot_hook_add initramfs saturn_recovery_settings

@@ -169,11 +169,17 @@ The last four blocks of the device hold the bad block table and stay outside eve
 
 `sysupgrade` is `nand_do_upgrade`: it clears the head of `kernel`, replaces the `rootfs` volume, creates `rootfs_data` again with the saved configuration, writes `kernel`, and restarts. The configuration files kept are the OpenWrt ones (`/etc/config`, the `conffiles` of the packages, `/etc/sysupgrade.conf`). It never touches `recovery`.
 
+The recovery image runs from the RAM. Before its services start, `/lib/preinit/75_saturn_recovery` mounts the overlay of the installed system read-only and copies its settings: `/etc/config`, the SSH keys, the accounts, the state of the PON line and the certificate of the web interface. The unit then has its usual address and registers on its line, and `sysupgrade` from there keeps the settings. Nothing is copied when there is no overlay, or in failsafe mode. A setting changed in the recovery image is lost at the next start.
+
 ## Starts counted by the boot loader
 
 The boot loader starts the `kernel` partition under the watchdog of the SoC (60 seconds) and counts the starts in a word of the RAM; after three starts in a row that nobody confirms, it starts the `recovery` partition ([the boot loader](../u-boot/README.md#starts-that-nobody-confirms)). `/etc/init.d/bootcount`, the OpenWrt place for this (`START=99`, run once the other start scripts have run, as in the `ath79` or `mediatek` targets), confirms: it clears the count, only when the memory described to the kernel ends at `0x0fff0000`, which is the sign of a boot loader that keeps the count. The recovery image runs the same script.
 
 The watchdog keeps running: its driver hands it to procd, which feeds it as `/dev/watchdog` for as long as the system runs. A kernel without that driver has the script stop it. The count has no kernel interface: it is written through `/dev/mem` with `devmem`, hence `CONFIG_KERNEL_DEVMEM` and the `devmem` applet of BusyBox. Without them the start is never confirmed: each power-on then costs three watchdog periods before the recovery image runs.
+
+## Last messages of the kernel
+
+The kernel writes its messages to the end of the RAM as well (`ramoops`, the 60 KiB above the count of the starts), which a restart leaves alone. At the next start `/etc/init.d/crashlog` looks at them: after a panic, or when they do not end with a restart that was asked for, as when the watchdog ends a hang, it copies them to `/etc/crash/<n>`, keeps the last five, and says so in the system log at level `crit`. A power cut loses them.
 
 ## Boot
 
@@ -296,7 +302,7 @@ Everything it needs is in `/etc/config/pon`, kept by `sysupgrade`. The shipped f
 With `transmit '1'` the service runs sessions:
 
 1. it waits for a synchronised downstream signal, and for the laser watch of the driver to be sampling;
-2. it starts the daemon with transmission allowed and follows the port (`ponctl status`): registration, then user traffic opened by the OLT;
+2. it starts the daemon with transmission allowed and follows the port (`ponctl status`, then `ponctl hold` once the WAN is up, which looks every second and answers when something changed): registration, then user traffic opened by the OLT;
 3. it hands the VLAN `broadcast_vlan` of the broadcast channel `pon-bc` to `pon` (a `tc` filter), where the WAN listens, and brings the `wan` interfaces up in order;
 4. when the registration, the link or the user traffic is lost, or the daemon ends, it takes the WAN down, stops the daemon, checks that the port reads dark, and starts again after a delay that doubles at every failure;
 5. a port that tripped stays dark until the next boot: the service says so and tries nothing more.
@@ -328,7 +334,7 @@ The package `luci-app-pon` (`CONFIG_PACKAGE_luci-app-pon`) adds *Network → PON
 - *History*: the events above, newest first, how long each connection and each cut lasted, the cuts of the last 24 hours, 7 days and 30 days, and the longest;
 - *Settings*: every option of `/etc/config/pon`. Applying a change restarts the service.
 
-The pages read one JSON document, `pon-line json`, through the `file` object of rpcd; the access list of the package allows that command, the three actions of `/etc/init.d/pon` and the `pon` configuration.
+The pages read one JSON document, `pon-line json`, most of which comes from `ponctl json`, through the `file` object of rpcd; the access list of the package allows that command, the three actions of `/etc/init.d/pon` and the `pon` configuration.
 
 The router of the line is netifd configuration, like [the router of the bench](#router). The WAN is a VLAN of `pon`, DHCPv6 with a delegated prefix; the IPv4 tunnel is the `map` protocol in `lw4o6` mode, whose local end may be an address of the delegated prefix: given as a `/128` rule, `map` finds it in the prefix and puts it on the WAN device. Both interfaces have `auto '0'`: the service brings them up. At the first boot the package adds the part that is the same on every line, all of the example below but `wan`, when the configuration has no WAN; the IPv4 tunnel takes the addresses of the subscriber.
 

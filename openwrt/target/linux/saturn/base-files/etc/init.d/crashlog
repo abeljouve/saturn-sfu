@@ -1,0 +1,41 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+
+# After the log service.
+START=13
+
+STORE=/sys/fs/pstore
+KEPT=/etc/crash
+MAX=5
+
+# The kernel writes its last messages to a part of the RAM that a restart
+# leaves alone (ramoops). Keep them in the flash after a panic, or after a
+# start that nobody asked for: the console then ends without the message of a
+# restart, as when the watchdog ends a hang. A restart by hand leaves nothing.
+crashlog_wanted() {
+	local f
+
+	for f in "$STORE"/dmesg-*; do
+		[ -e "$f" ] && return 0
+	done
+	[ -s "$STORE/console-ramoops-0" ] || return 1
+	! tail -c 400 "$STORE/console-ramoops-0" | grep -qE 'reboot: (Restarting system|Power down|System halted)'
+}
+
+boot() {
+	local dir n
+
+	[ -n "$(ls "$STORE" 2> /dev/null)" ] || return 0
+	if crashlog_wanted; then
+		n=$(cat "$KEPT/last" 2> /dev/null)
+		n=$((${n:-0} + 1))
+		dir=$KEPT/$n
+		mkdir -p "$dir" && cp "$STORE"/* "$dir/" && echo "$n" > "$KEPT/last"
+		rm -rf "$KEPT/$((n - MAX))"
+		logger -t crashlog -p daemon.crit \
+			"the system did not end its last run by itself: its last messages are in $dir"
+		cat "$STORE"/dmesg-* "$STORE"/console-* 2> /dev/null | grep -aE 'panic|Oops|BUG|epc|ra  ' |
+			head -n 8 | logger -t crashlog -p daemon.crit
+	fi
+	rm -f "$STORE"/*
+}
