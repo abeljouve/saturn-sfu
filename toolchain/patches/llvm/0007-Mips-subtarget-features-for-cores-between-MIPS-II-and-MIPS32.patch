@@ -1,0 +1,850 @@
+Mips: subtarget features for cores between MIPS II and MIPS32
+
+Some MIPS II cores have a few instructions of MIPS32 and lack a few of
+MIPS II. Describe them one by one instead of enabling mips32:
+
+- hilo-madd: madd, maddu, msub, msubu, in the assembler and in code generation;
+- hilo-interlock: no distance between mfhi/mflo and the next multiplication or
+  division, and mflo allowed in the delay slot of a return;
+- cacheop, waitop: cache and wait without the rest of mips3_32;
+- no-branch-likely, no-cond-trap, no-rdhwr, no-cop2-cop3: the assembler and
+  the disassembler reject these instructions; with no-cond-trap, divisions are
+  not checked and the division macros use break.
+
+".set <isa>" clears them, as it does for the other architecture features.
+
+Add rfe, the return from exception of the R3000, for MIPS I and MIPS II.
+
+Applies to llvm-project 23.1.7, after 0006.
+
+diff --git a/llvm/lib/Target/Mips/AsmParser/MipsAsmParser.cpp b/llvm/lib/Target/Mips/AsmParser/MipsAsmParser.cpp
+index daf0334..1370513 100644
+--- a/llvm/lib/Target/Mips/AsmParser/MipsAsmParser.cpp
++++ b/llvm/lib/Target/Mips/AsmParser/MipsAsmParser.cpp
+@@ -128,7 +128,9 @@ const FeatureBitset MipsAssemblerOptions::AllArchRelatedMask = {
+     Mips::FeatureMips64, Mips::FeatureMips64r2, Mips::FeatureMips64r3,
+     Mips::FeatureMips64r5, Mips::FeatureMips64r6, Mips::FeatureCnMips,
+     Mips::FeatureCnMipsP, Mips::FeatureFP64Bit, Mips::FeatureGP64Bit,
+-    Mips::FeatureNaN2008
++    Mips::FeatureNaN2008, Mips::FeatureHiLoMadd, Mips::FeatureHiLoInterlock,
++    Mips::FeatureCacheOp, Mips::FeatureWaitOp, Mips::FeatureNoBranchLikely,
++    Mips::FeatureNoCondTrap, Mips::FeatureNoRdhwr, Mips::FeatureNoCop2Cop3
+ };
+ 
+ namespace {
+@@ -705,7 +707,8 @@ public:
+   }
+ 
+   bool useTraps() const {
+-    return getSTI().hasFeature(Mips::FeatureUseTCCInDIV);
++    return getSTI().hasFeature(Mips::FeatureUseTCCInDIV) &&
++           !getSTI().hasFeature(Mips::FeatureNoCondTrap);
+   }
+ 
+   bool useSoftFloat() const {
+diff --git a/llvm/lib/Target/Mips/Disassembler/MipsDisassembler.cpp b/llvm/lib/Target/Mips/Disassembler/MipsDisassembler.cpp
+index e79cc62..e922135 100644
+--- a/llvm/lib/Target/Mips/Disassembler/MipsDisassembler.cpp
++++ b/llvm/lib/Target/Mips/Disassembler/MipsDisassembler.cpp
+@@ -50,6 +50,7 @@ public:
+ 
+   bool hasMips2() const { return STI.hasFeature(Mips::FeatureMips2); }
+   bool hasMips3() const { return STI.hasFeature(Mips::FeatureMips3); }
++  bool hasMips3_32() const { return STI.hasFeature(Mips::FeatureMips3_32); }
+   bool hasMips32() const { return STI.hasFeature(Mips::FeatureMips32); }
+ 
+   bool hasMips32r6() const {
+@@ -2068,6 +2069,14 @@ DecodeStatus MipsDisassembler::getInstruction(MCInst &Instr, uint64_t &Size,
+       return Result;
+   }
+ 
++  if (!hasMips3_32()) {
++    LLVM_DEBUG(dbgs() << "Trying R3000 table (32-bit opcodes):\n");
++    Result =
++        decodeInstruction(DecoderTableR300032, Instr, Insn, Address, this, STI);
++    if (Result != MCDisassembler::Fail)
++      return Result;
++  }
++
+   if (hasCOP3()) {
+     LLVM_DEBUG(dbgs() << "Trying COP3_ table (32-bit opcodes):\n");
+     Result =
+diff --git a/llvm/lib/Target/Mips/Mips.td b/llvm/lib/Target/Mips/Mips.td
+index 820e17f..0196fc2 100644
+--- a/llvm/lib/Target/Mips/Mips.td
++++ b/llvm/lib/Target/Mips/Mips.td
+@@ -199,6 +199,42 @@ def FeatureLexraTLS : SubtargetFeature<"lexra-tls", "UseLexraTLS", "true",
+                                        "rdhwr $29",
+                                        [FeatureLexra]>;
+ 
++// Parts of MIPS III and MIPS32 found on cores that implement neither ISA.
++def FeatureHiLoMadd : SubtargetFeature<"hilo-madd", "HasHiLoMadd", "true",
++                                       "MIPS32 madd, maddu, msub and msubu "
++                                       "without the rest of MIPS32">;
++
++def FeatureHiLoInterlock : SubtargetFeature<"hilo-interlock",
++                                            "HasHiLoInterlock", "true",
++                                            "HI/LO are interlocked: mfhi and "
++                                            "mflo need no distance to the next "
++                                            "multiplication or division">;
++
++def FeatureCacheOp : SubtargetFeature<"cacheop", "HasCacheOp", "true",
++                                      "The cache instruction without the rest "
++                                      "of MIPS III or MIPS32">;
++
++def FeatureWaitOp : SubtargetFeature<"waitop", "HasWaitOp", "true",
++                                     "The wait instruction without the rest "
++                                     "of MIPS III or MIPS32">;
++
++// Parts of MIPS II, or instructions this back end accepts for every ISA, that
++// some cores lack.
++def FeatureNoBranchLikely : SubtargetFeature<"no-branch-likely",
++                                             "HasBranchLikely", "false",
++                                             "No branch likely instructions">;
++
++def FeatureNoCondTrap : SubtargetFeature<"no-cond-trap", "HasCondTrap", "false",
++                                         "No conditional trap instructions; "
++                                         "divisions are not checked for a zero "
++                                         "divisor">;
++
++def FeatureNoRdhwr : SubtargetFeature<"no-rdhwr", "HasRdhwr", "false",
++                                      "No rdhwr instruction">;
++
++def FeatureNoCop2Cop3 : SubtargetFeature<"no-cop2-cop3", "HasCop2Cop3", "false",
++                                         "No coprocessor 2 and 3 instructions">;
++
+ def FeatureR5900 : SubtargetFeature<"r5900", "IsR5900", "true",
+                                     "R5900 (PS2 Emotion Engine) Support",
+                                     [FeatureMips3, FeatureSingleFloat,
+diff --git a/llvm/lib/Target/Mips/MipsBranchExpansion.cpp b/llvm/lib/Target/Mips/MipsBranchExpansion.cpp
+index 7fcacb3..8d993c2 100644
+--- a/llvm/lib/Target/Mips/MipsBranchExpansion.cpp
++++ b/llvm/lib/Target/Mips/MipsBranchExpansion.cpp
+@@ -820,7 +820,7 @@ bool MipsBranchExpansion::handleSlot(Pred Predicate, Safe SafeInSlot) {
+ bool MipsBranchExpansion::handleMFLO() {
+   // mips1-4 require a minimum of 2 instructions between a mflo/mfhi
+   // and the next mul/div instruction.
+-  if (STI->hasMips32() || STI->hasMips5())
++  if (STI->hasHiLoInterlock())
+     return false;
+ 
+   return handleMFLOSlot(
+diff --git a/llvm/lib/Target/Mips/MipsDelaySlotFiller.cpp b/llvm/lib/Target/Mips/MipsDelaySlotFiller.cpp
+index bcfaa7c..9eaf005 100644
+--- a/llvm/lib/Target/Mips/MipsDelaySlotFiller.cpp
++++ b/llvm/lib/Target/Mips/MipsDelaySlotFiller.cpp
+@@ -894,8 +894,7 @@ bool MipsDelaySlotFiller::searchRange(MachineBasicBlock &MBB, IterTy Begin,
+     unsigned Opcode = (*Slot).getOpcode();
+ 
+     // In mips1-4, should not put mflo into the delay slot for the return.
+-    if ((IsMFLOMFHI(CurrI->getOpcode())) &&
+-        (!STI.hasMips32() && !STI.hasMips5()))
++    if (IsMFLOMFHI(CurrI->getOpcode()) && !STI.hasHiLoInterlock())
+       continue;
+ 
+     // This is complicated by the tail call optimization. For non-PIC code
+diff --git a/llvm/lib/Target/Mips/MipsISelLowering.cpp b/llvm/lib/Target/Mips/MipsISelLowering.cpp
+index c3bc668..dcc1eb0 100644
+--- a/llvm/lib/Target/Mips/MipsISelLowering.cpp
++++ b/llvm/lib/Target/Mips/MipsISelLowering.cpp
+@@ -1030,7 +1030,7 @@ static SDValue performSUBCombine(SDNode *N, SelectionDAG &DAG,
+                                  const MipsSubtarget &Subtarget) {
+   // (sub v0 (mul v1, v2)) => (msub v1, v2, v0)
+   if (DCI.isBeforeLegalizeOps()) {
+-    if (Subtarget.hasMips32() && !Subtarget.hasMips32r6() &&
++    if (Subtarget.hasHiLoMadd() && !Subtarget.hasMips32r6() &&
+         !Subtarget.inMips16Mode() && N->getValueType(0) == MVT::i64)
+       return performMADD_MSUBCombine(N, DAG, Subtarget);
+ 
+@@ -1045,7 +1045,7 @@ static SDValue performADDCombine(SDNode *N, SelectionDAG &DAG,
+                                  const MipsSubtarget &Subtarget) {
+   // (add v0 (mul v1, v2)) => (madd v1, v2, v0)
+   if (DCI.isBeforeLegalizeOps()) {
+-    if (Subtarget.hasMips32() && !Subtarget.hasMips32r6() &&
++    if (Subtarget.hasHiLoMadd() && !Subtarget.hasMips32r6() &&
+         !Subtarget.inMips16Mode() && N->getValueType(0) == MVT::i64)
+       return performMADD_MSUBCombine(N, DAG, Subtarget);
+ 
+@@ -1295,7 +1295,9 @@ static MachineBasicBlock *insertDivByZeroTrap(MachineInstr &MI,
+                                               MachineBasicBlock &MBB,
+                                               const TargetInstrInfo &TII,
+                                               bool Is64Bit, bool IsMicroMips) {
+-  if (NoZeroDivCheck)
++  // Cores without conditional traps have no cheap check to offer.
++  if (NoZeroDivCheck ||
++      !MBB.getParent()->getSubtarget<MipsSubtarget>().hasCondTrap())
+     return &MBB;
+ 
+   // Insert instruction "teq $divisor_reg, $zero, 7".
+diff --git a/llvm/lib/Target/Mips/MipsInstrInfo.td b/llvm/lib/Target/Mips/MipsInstrInfo.td
+index 5054888..a7352b9 100644
+--- a/llvm/lib/Target/Mips/MipsInstrInfo.td
++++ b/llvm/lib/Target/Mips/MipsInstrInfo.td
+@@ -228,6 +228,25 @@ def NotCnMipsP   :    Predicate<"!Subtarget->hasCnMipsP()">,
+                       AssemblerPredicate<(all_of (not FeatureCnMipsP))>;
+ def HasLexra     :    Predicate<"Subtarget->hasLexra()">,
+                       AssemblerPredicate<(all_of FeatureLexra)>;
++def HasHiLoMadd  :    Predicate<"Subtarget->hasHiLoMadd()">,
++                      AssemblerPredicate<(any_of FeatureMips32,
++                                                 FeatureHiLoMadd)>;
++def HasCacheOp   :    Predicate<"Subtarget->hasCacheOp()">,
++                      AssemblerPredicate<(any_of FeatureMips3_32,
++                                                 FeatureCacheOp)>;
++def HasWaitOp    :    Predicate<"Subtarget->hasWaitOp()">,
++                      AssemblerPredicate<(any_of FeatureMips3_32,
++                                                 FeatureWaitOp)>;
++def NotMips3_32  :    Predicate<"!Subtarget->hasMips3_32()">,
++                      AssemblerPredicate<(all_of (not FeatureMips3_32))>;
++def HasBranchLikely : Predicate<"Subtarget->hasBranchLikely()">,
++                      AssemblerPredicate<(all_of (not FeatureNoBranchLikely))>;
++def HasCondTrap  :    Predicate<"Subtarget->hasCondTrap()">,
++                      AssemblerPredicate<(all_of (not FeatureNoCondTrap))>;
++def HasRdhwr     :    Predicate<"Subtarget->hasRdhwr()">,
++                      AssemblerPredicate<(all_of (not FeatureNoRdhwr))>;
++def HasCop2Cop3  :    Predicate<"Subtarget->hasCop2Cop3()">,
++                      AssemblerPredicate<(all_of (not FeatureNoCop2Cop3))>;
+ def IsSym32     :     Predicate<"Subtarget->hasSym32()">,
+                       AssemblerPredicate<(all_of FeatureSym32)>;
+ def IsSym64     :     Predicate<"!Subtarget->hasSym32()">,
+@@ -466,6 +485,51 @@ class INSN_MIPS5_32R2_NOT_32R6_64R6 {
+   list<Predicate> EncodingPredicates = [HasStdEnc];
+ }
+ 
++// The return from exception of the R3000, replaced by eret in MIPS III.
++class INSN_MIPS1_NOT_3_32 {
++  list<Predicate> InsnPredicates = [NotMips3_32];
++  list<Predicate> EncodingPredicates = [HasStdEnc];
++}
++
++// Multiply-accumulate on HI/LO: MIPS32 up to revision 5, or the instructions
++// alone.
++class INSN_HILO_MADD {
++  list<Predicate> InsnPredicates = [HasHiLoMadd, NotMips32r6, NotMips64r6];
++  list<Predicate> EncodingPredicates = [HasStdEnc];
++}
++
++class INSN_CACHEOP {
++  list<Predicate> InsnPredicates = [HasCacheOp, NotMips32r6, NotMips64r6];
++  list<Predicate> EncodingPredicates = [HasStdEnc];
++}
++
++class INSN_WAITOP {
++  list<Predicate> InsnPredicates = [HasWaitOp];
++  list<Predicate> EncodingPredicates = [HasStdEnc];
++}
++
++// Instructions of an ISA that some of its cores lack. Used next to the ISA
++// adjective.
++class OPT_BRANCH_LIKELY {
++  list<Predicate> ASEPredicate = [HasBranchLikely];
++}
++
++class OPT_COND_TRAP {
++  list<Predicate> ASEPredicate = [HasCondTrap];
++}
++
++class OPT_RDHWR {
++  list<Predicate> ASEPredicate = [HasRdhwr];
++}
++
++class OPT_COP2_COP3 {
++  list<Predicate> ASEPredicate = [HasCop2Cop3];
++}
++
++class OPT_COP3_NOT_CNMIPS {
++  list<Predicate> ASEPredicate = [HasCop2Cop3, NotCnMips];
++}
++
+ class ASE_CNMIPS {
+   list<Predicate> ASEPredicate = [HasCnMips];
+ }
+@@ -2174,32 +2238,32 @@ def SWR : MMRel, StoreLeftRight<"swr", MipsSWR, GPR32Opnd>, LW_FM<0x2e>,
+ 
+ // COP2 Memory Instructions
+ def LWC2 : StdMMR6Rel, LW_FT2<"lwc2", COP2Opnd, load>, LW_FM<0x32>,
+-           ISA_MIPS1_NOT_32R6_64R6;
++           ISA_MIPS1_NOT_32R6_64R6, OPT_COP2_COP3;
+ def SWC2 : StdMMR6Rel, SW_FT2<"swc2", COP2Opnd, store>,
+-           LW_FM<0x3a>, ISA_MIPS1_NOT_32R6_64R6;
++           LW_FM<0x3a>, ISA_MIPS1_NOT_32R6_64R6, OPT_COP2_COP3;
+ def LDC2 : StdMMR6Rel, LW_FT2<"ldc2", COP2Opnd, load>, LW_FM<0x36>,
+-           ISA_MIPS2_NOT_32R6_64R6;
++           ISA_MIPS2_NOT_32R6_64R6, OPT_COP2_COP3;
+ def SDC2 : StdMMR6Rel, SW_FT2<"sdc2", COP2Opnd, store>,
+-           LW_FM<0x3e>, ISA_MIPS2_NOT_32R6_64R6;
++           LW_FM<0x3e>, ISA_MIPS2_NOT_32R6_64R6, OPT_COP2_COP3;
+ 
+ // COP3 Memory Instructions
+ let DecoderNamespace = "COP3_" in {
+   def LWC3 : LW_FT3<"lwc3", COP3Opnd, load>,
+              LW_FM<0x33>,
+              ISA_MIPS1_NOT_32R6_64R6_R5900,
+-             NOT_ASE_CNMIPS;
++             OPT_COP3_NOT_CNMIPS;
+   def SWC3 : SW_FT3<"swc3", COP3Opnd, store>,
+              LW_FM<0x3b>,
+              ISA_MIPS1_NOT_32R6_64R6_R5900,
+-             NOT_ASE_CNMIPS;
++             OPT_COP3_NOT_CNMIPS;
+   def LDC3 : LW_FT3<"ldc3", COP3Opnd, load>,
+              LW_FM<0x37>,
+              ISA_MIPS2_NOT_R5900,
+-             NOT_ASE_CNMIPS;
++             OPT_COP3_NOT_CNMIPS;
+   def SDC3 : SW_FT3<"sdc3", COP3Opnd, store>,
+              LW_FM<0x3f>,
+              ISA_MIPS2_NOT_R5900,
+-             NOT_ASE_CNMIPS;
++             OPT_COP3_NOT_CNMIPS;
+ }
+ 
+   def SYNC : MMRel, StdMMR6Rel, SYNC_FT<"sync">, SYNC_FM, ISA_MIPS2;
+@@ -2209,30 +2273,30 @@ let DecoderNamespace = "COP3_" in {
+ 
+ let AdditionalPredicates = [NotInMicroMips] in {
+   def TEQ : MMRel, TEQ_FT<"teq", GPR32Opnd, uimm10>, TEQ_FM<0x34>,
+-            ISA_MIPS2;
++            ISA_MIPS2, OPT_COND_TRAP;
+   def TGE : MMRel, TEQ_FT<"tge", GPR32Opnd, uimm10>, TEQ_FM<0x30>,
+-            ISA_MIPS2;
++            ISA_MIPS2, OPT_COND_TRAP;
+   def TGEU : MMRel, TEQ_FT<"tgeu", GPR32Opnd, uimm10>, TEQ_FM<0x31>,
+-             ISA_MIPS2;
++             ISA_MIPS2, OPT_COND_TRAP;
+   def TLT : MMRel, TEQ_FT<"tlt", GPR32Opnd, uimm10>, TEQ_FM<0x32>,
+-            ISA_MIPS2;
++            ISA_MIPS2, OPT_COND_TRAP;
+   def TLTU : MMRel, TEQ_FT<"tltu", GPR32Opnd, uimm10>, TEQ_FM<0x33>,
+-            ISA_MIPS2;
++            ISA_MIPS2, OPT_COND_TRAP;
+   def TNE : MMRel, TEQ_FT<"tne", GPR32Opnd, uimm10>, TEQ_FM<0x36>,
+-            ISA_MIPS2;
++            ISA_MIPS2, OPT_COND_TRAP;
+ 
+   def TEQI : MMRel, TEQI_FT<"teqi", GPR32Opnd>, TEQI_FM<0xc>,
+-             ISA_MIPS2_NOT_32R6_64R6;
++             ISA_MIPS2_NOT_32R6_64R6, OPT_COND_TRAP;
+   def TGEI : MMRel, TEQI_FT<"tgei", GPR32Opnd>, TEQI_FM<0x8>,
+-             ISA_MIPS2_NOT_32R6_64R6;
++             ISA_MIPS2_NOT_32R6_64R6, OPT_COND_TRAP;
+   def TGEIU : MMRel, TEQI_FT<"tgeiu", GPR32Opnd>, TEQI_FM<0x9>,
+-              ISA_MIPS2_NOT_32R6_64R6;
++              ISA_MIPS2_NOT_32R6_64R6, OPT_COND_TRAP;
+   def TLTI : MMRel, TEQI_FT<"tlti", GPR32Opnd>, TEQI_FM<0xa>,
+-             ISA_MIPS2_NOT_32R6_64R6;
++             ISA_MIPS2_NOT_32R6_64R6, OPT_COND_TRAP;
+   def TTLTIU : MMRel, TEQI_FT<"tltiu", GPR32Opnd>, TEQI_FM<0xb>,
+-               ISA_MIPS2_NOT_32R6_64R6;
++               ISA_MIPS2_NOT_32R6_64R6, OPT_COND_TRAP;
+   def TNEI : MMRel, TEQI_FT<"tnei", GPR32Opnd>, TEQI_FM<0xe>,
+-             ISA_MIPS2_NOT_32R6_64R6;
++             ISA_MIPS2_NOT_32R6_64R6, OPT_COND_TRAP;
+ }
+ 
+ let AdditionalPredicates = [NotInMicroMips] in {
+@@ -2244,6 +2308,12 @@ let AdditionalPredicates = [NotInMicroMips] in {
+               ISA_MIPS32_NOT_32R6_64R6;
+ 
+   def ERET : MMRel, ER_FT<"eret">, ER_FM<0x18, 0x0>, INSN_MIPS3_32;
++  // Return from exception of MIPS I and II cores with the R3000 exception
++  // model: restores the KU/IE stack of Status, the jump is a separate jr. The
++  // virtualization ASE uses the same encoding for tlbgp.
++  let DecoderNamespace = "R3000" in
++  def RFE : InstSE<(outs), (ins), "rfe", [], FrmOther, "rfe">,
++            COP0_TLB_FM<0x10>, INSN_MIPS1_NOT_3_32;
+   def ERETNC : MMRel, ER_FT<"eretnc">, ER_FM<0x18, 0x1>,
+                ISA_MIPS32R5;
+   def DERET : MMRel, ER_FT<"deret">, ER_FM<0x1f, 0x0>, ISA_MIPS32;
+@@ -2253,7 +2323,7 @@ let AdditionalPredicates = [NotInMicroMips] in {
+   def DI : MMRel, StdMMR6Rel, DEI_FT<"di", GPR32Opnd>, EI_FM<0>,
+            ISA_MIPS32R2;
+ 
+-  def WAIT : MMRel, StdMMR6Rel, WAIT_FT<"wait">, WAIT_FM, INSN_MIPS3_32;
++  def WAIT : MMRel, StdMMR6Rel, WAIT_FT<"wait">, WAIT_FM, INSN_WAITOP;
+ }
+ 
+ let AdditionalPredicates = [NotInMicroMips] in {
+@@ -2278,27 +2348,27 @@ def JR      : MMRel, IndirectBranch<"jr", GPR32Opnd>, MTLO_FM<8>,
+ def BEQ     : MMRel, CBranch<"beq", brtarget, seteq, GPR32Opnd>, BEQ_FM<4>,
+               ISA_MIPS1;
+ def BEQL    : MMRel, CBranchLikely<"beql", brtarget, GPR32Opnd>,
+-              BEQ_FM<20>, ISA_MIPS2_NOT_32R6_64R6;
++              BEQ_FM<20>, ISA_MIPS2_NOT_32R6_64R6, OPT_BRANCH_LIKELY;
+ def BNE     : MMRel, CBranch<"bne", brtarget, setne, GPR32Opnd>, BEQ_FM<5>,
+               ISA_MIPS1;
+ def BNEL    : MMRel, CBranchLikely<"bnel", brtarget, GPR32Opnd>,
+-              BEQ_FM<21>, ISA_MIPS2_NOT_32R6_64R6;
++              BEQ_FM<21>, ISA_MIPS2_NOT_32R6_64R6, OPT_BRANCH_LIKELY;
+ def BGEZ    : MMRel, CBranchZero<"bgez", brtarget, setge, GPR32Opnd>,
+               BGEZ_FM<1, 1>, ISA_MIPS1;
+ def BGEZL   : MMRel, CBranchZeroLikely<"bgezl", brtarget, GPR32Opnd>,
+-              BGEZ_FM<1, 3>, ISA_MIPS2_NOT_32R6_64R6;
++              BGEZ_FM<1, 3>, ISA_MIPS2_NOT_32R6_64R6, OPT_BRANCH_LIKELY;
+ def BGTZ    : MMRel, CBranchZero<"bgtz", brtarget, setgt, GPR32Opnd>,
+               BGEZ_FM<7, 0>, ISA_MIPS1;
+ def BGTZL   : MMRel, CBranchZeroLikely<"bgtzl", brtarget, GPR32Opnd>,
+-              BGEZ_FM<23, 0>, ISA_MIPS2_NOT_32R6_64R6;
++              BGEZ_FM<23, 0>, ISA_MIPS2_NOT_32R6_64R6, OPT_BRANCH_LIKELY;
+ def BLEZ    : MMRel, CBranchZero<"blez", brtarget, setle, GPR32Opnd>,
+               BGEZ_FM<6, 0>, ISA_MIPS1;
+ def BLEZL   : MMRel, CBranchZeroLikely<"blezl", brtarget, GPR32Opnd>,
+-              BGEZ_FM<22, 0>, ISA_MIPS2_NOT_32R6_64R6;
++              BGEZ_FM<22, 0>, ISA_MIPS2_NOT_32R6_64R6, OPT_BRANCH_LIKELY;
+ def BLTZ    : MMRel, CBranchZero<"bltz", brtarget, setlt, GPR32Opnd>,
+               BGEZ_FM<1, 0>, ISA_MIPS1;
+ def BLTZL   : MMRel, CBranchZeroLikely<"bltzl", brtarget, GPR32Opnd>,
+-              BGEZ_FM<1, 2>, ISA_MIPS2_NOT_32R6_64R6;
++              BGEZ_FM<1, 2>, ISA_MIPS2_NOT_32R6_64R6, OPT_BRANCH_LIKELY;
+ def B       : UncondBranch<BEQ, brtarget>, ISA_MIPS1;
+ 
+ def JAL  : MMRel, JumpLink<"jal", calltarget>, FJ<3>, ISA_MIPS1;
+@@ -2316,11 +2386,11 @@ let AdditionalPredicates = [NotInMicroMips] in {
+   def BGEZAL : MMRel, BGEZAL_FT<"bgezal", brtarget, GPR32Opnd>, BGEZAL_FM<0x11>,
+                ISA_MIPS1_NOT_32R6_64R6;
+   def BGEZALL : MMRel, BGEZAL_FT<"bgezall", brtarget, GPR32Opnd>,
+-                BGEZAL_FM<0x13>, ISA_MIPS2_NOT_32R6_64R6;
++                BGEZAL_FM<0x13>, ISA_MIPS2_NOT_32R6_64R6, OPT_BRANCH_LIKELY;
+   def BLTZAL : MMRel, BGEZAL_FT<"bltzal", brtarget, GPR32Opnd>, BGEZAL_FM<0x10>,
+                ISA_MIPS1_NOT_32R6_64R6;
+   def BLTZALL : MMRel, BGEZAL_FT<"bltzall", brtarget, GPR32Opnd>,
+-                BGEZAL_FM<0x12>, ISA_MIPS2_NOT_32R6_64R6;
++                BGEZAL_FM<0x12>, ISA_MIPS2_NOT_32R6_64R6, OPT_BRANCH_LIKELY;
+   def BAL_BR : BAL_BR_Pseudo<BGEZAL, brtarget>, ISA_MIPS1;
+ }
+ let AdditionalPredicates = [NotInMips16Mode, NotInMicroMips] in {
+@@ -2437,13 +2507,13 @@ let AdditionalPredicates = [NotInMicroMips] in {
+ 
+   // MADD*/MSUB*
+   def MADD  : MMRel, MArithR<"madd", 1>, MULT_FM<0x1c, 0>,
+-              ISA_MIPS32_NOT_32R6_64R6;
++              INSN_HILO_MADD;
+   def MADDU : MMRel, MArithR<"maddu", 1>, MULT_FM<0x1c, 1>,
+-              ISA_MIPS32_NOT_32R6_64R6;
++              INSN_HILO_MADD;
+   def MSUB  : MMRel, MArithR<"msub">, MULT_FM<0x1c, 4>,
+-              ISA_MIPS32_NOT_32R6_64R6;
++              INSN_HILO_MADD;
+   def MSUBU : MMRel, MArithR<"msubu">, MULT_FM<0x1c, 5>,
+-              ISA_MIPS32_NOT_32R6_64R6;
++              INSN_HILO_MADD;
+ }
+ 
+ let AdditionalPredicates = [NotDSP] in {
+@@ -2455,13 +2525,13 @@ def PseudoMFHI : PseudoMFLOHI<GPR32, ACC64, MipsMFHI>, ISA_MIPS1_NOT_32R6_64R6;
+ def PseudoMFLO : PseudoMFLOHI<GPR32, ACC64, MipsMFLO>, ISA_MIPS1_NOT_32R6_64R6;
+ def PseudoMTLOHI : PseudoMTLOHI<ACC64, GPR32>, ISA_MIPS1_NOT_32R6_64R6;
+ def PseudoMADD  : MAddSubPseudo<MADD, MipsMAdd>,
+-                  ISA_MIPS32_NOT_32R6_64R6;
++                  INSN_HILO_MADD;
+ def PseudoMADDU : MAddSubPseudo<MADDU, MipsMAddu>,
+-                  ISA_MIPS32_NOT_32R6_64R6;
++                  INSN_HILO_MADD;
+ def PseudoMSUB  : MAddSubPseudo<MSUB, MipsMSub>,
+-                  ISA_MIPS32_NOT_32R6_64R6;
++                  INSN_HILO_MADD;
+ def PseudoMSUBU : MAddSubPseudo<MSUBU, MipsMSubu>,
+-                  ISA_MIPS32_NOT_32R6_64R6;
++                  INSN_HILO_MADD;
+ }
+ 
+ let AdditionalPredicates = [NotInMicroMips] in {
+@@ -2469,7 +2539,7 @@ let AdditionalPredicates = [NotInMicroMips] in {
+                                  0, 1, 1>, ISA_MIPS1_NOT_32R6_64R6;
+   def PseudoUDIV : MultDivPseudo<UDIV, ACC64, GPR32Opnd, MipsDivRemU,
+                                  0, 1, 1>, ISA_MIPS1_NOT_32R6_64R6;
+-  def RDHWR : MMRel, ReadHardware<GPR32Opnd, HWRegsOpnd>, RDHWR_FM, ISA_MIPS1;
++  def RDHWR : MMRel, ReadHardware<GPR32Opnd, HWRegsOpnd>, RDHWR_FM, ISA_MIPS1, OPT_RDHWR;
+   // TODO: Add '0 < pos+size <= 32' constraint check to ext instruction
+   def EXT : MMRel, StdMMR6Rel, ExtBase<"ext", GPR32Opnd, uimm5, uimm5_plus1,
+                                        immZExt5, immZExt5Plus1, MipsExt>,
+@@ -2486,9 +2556,9 @@ let AdditionalPredicates = [NotInMicroMips] in {
+   def MFC0 : MFC3OP<"mfc0", GPR32Opnd, COP0Opnd>,
+              MFC3OP_FM<0x10, 0, 0>, ISA_MIPS1;
+   def MFC2 : MFC3OP<"mfc2", GPR32Opnd, COP2Opnd>,
+-             MFC3OP_FM<0x12, 0, 0>, ISA_MIPS1;
++             MFC3OP_FM<0x12, 0, 0>, ISA_MIPS1, OPT_COP2_COP3;
+   def MTC2 : MTC3OP<"mtc2", COP2Opnd, GPR32Opnd>,
+-             MFC3OP_FM<0x12, 4, 0>, ISA_MIPS1;
++             MFC3OP_FM<0x12, 4, 0>, ISA_MIPS1, OPT_COP2_COP3;
+ }
+ 
+ /// Lexra LX coprocessor 0 registers: <|010000|rs|rt|rd|00000000000|>,
+@@ -2600,7 +2670,7 @@ class CacheOp<string instr_asm, Operand MemOpnd> :
+ 
+ let AdditionalPredicates = [NotInMicroMips] in {
+   def CACHE : MMRel, CacheOp<"cache", mem>, CACHEOP_FM<0b101111>,
+-              INSN_MIPS3_32_NOT_32R6_64R6;
++              INSN_CACHEOP;
+   def PREF :  MMRel, CacheOp<"pref", mem>, CACHEOP_FM<0b110011>,
+               INSN_MIPS3_32_NOT_32R6_64R6;
+ }
+@@ -2906,9 +2976,9 @@ let AdditionalPredicates = [NotInMicroMips] in {
+   def : MipsInstAlias<"mtc0 $rt, $rd", (MTC0 COP0Opnd:$rd, GPR32Opnd:$rt, 0), 0>,
+         ISA_MIPS1;
+   def : MipsInstAlias<"mfc2 $rt, $rd", (MFC2 GPR32Opnd:$rt, COP2Opnd:$rd, 0), 0>,
+-        ISA_MIPS1;
++        ISA_MIPS1, OPT_COP2_COP3;
+   def : MipsInstAlias<"mtc2 $rt, $rd", (MTC2 COP2Opnd:$rd, GPR32Opnd:$rt, 0), 0>,
+-        ISA_MIPS1;
++        ISA_MIPS1, OPT_COP2_COP3;
+ 
+   def : MipsInstAlias<"b $offset", (BEQ ZERO, ZERO, brtarget:$offset), 0>,
+         ISA_MIPS1;
+@@ -2918,13 +2988,13 @@ let AdditionalPredicates = [NotInMicroMips] in {
+         ISA_MIPS1;
+   def : MipsInstAlias<"bnezl $rs, $offset",
+                       (BNEL GPR32Opnd:$rs, ZERO, brtarget:$offset), 1>,
+-        ISA_MIPS2;
++        ISA_MIPS2, OPT_BRANCH_LIKELY;
+   def : MipsInstAlias<"beqz $rs,$offset",
+                       (BEQ GPR32Opnd:$rs, ZERO, brtarget:$offset), 0>,
+         ISA_MIPS1;
+   def : MipsInstAlias<"beqzl $rs, $offset",
+                       (BEQL GPR32Opnd:$rs, ZERO, brtarget:$offset), 1>,
+-        ISA_MIPS2;
++        ISA_MIPS2, OPT_BRANCH_LIKELY;
+ 
+   def : MipsInstAlias<"syscall", (SYSCALL 0), 1>, ISA_MIPS1;
+ 
+@@ -2934,19 +3004,26 @@ let AdditionalPredicates = [NotInMicroMips] in {
+   def : MipsInstAlias<"di", (DI ZERO), 1>, ISA_MIPS32R2;
+ 
+   def : MipsInstAlias<"teq $rs, $rt",
+-                      (TEQ GPR32Opnd:$rs, GPR32Opnd:$rt, 0), 1>, ISA_MIPS2;
++                      (TEQ GPR32Opnd:$rs, GPR32Opnd:$rt, 0), 1>, ISA_MIPS2,
++        OPT_COND_TRAP;
+   def : MipsInstAlias<"tge $rs, $rt",
+-                      (TGE GPR32Opnd:$rs, GPR32Opnd:$rt, 0), 1>, ISA_MIPS2;
++                      (TGE GPR32Opnd:$rs, GPR32Opnd:$rt, 0), 1>, ISA_MIPS2,
++        OPT_COND_TRAP;
+   def : MipsInstAlias<"tgeu $rs, $rt",
+-                      (TGEU GPR32Opnd:$rs, GPR32Opnd:$rt, 0), 1>, ISA_MIPS2;
++                      (TGEU GPR32Opnd:$rs, GPR32Opnd:$rt, 0), 1>, ISA_MIPS2,
++        OPT_COND_TRAP;
+   def : MipsInstAlias<"tlt $rs, $rt",
+-                      (TLT GPR32Opnd:$rs, GPR32Opnd:$rt, 0), 1>, ISA_MIPS2;
++                      (TLT GPR32Opnd:$rs, GPR32Opnd:$rt, 0), 1>, ISA_MIPS2,
++        OPT_COND_TRAP;
+   def : MipsInstAlias<"tltu $rs, $rt",
+-                      (TLTU GPR32Opnd:$rs, GPR32Opnd:$rt, 0), 1>, ISA_MIPS2;
++                      (TLTU GPR32Opnd:$rs, GPR32Opnd:$rt, 0), 1>, ISA_MIPS2,
++        OPT_COND_TRAP;
+   def : MipsInstAlias<"tne $rs, $rt",
+-                      (TNE GPR32Opnd:$rs, GPR32Opnd:$rt, 0), 1>, ISA_MIPS2;
++                      (TNE GPR32Opnd:$rs, GPR32Opnd:$rt, 0), 1>, ISA_MIPS2,
++        OPT_COND_TRAP;
+   def : MipsInstAlias<"rdhwr $rt, $rs",
+-                      (RDHWR GPR32Opnd:$rt, HWRegsOpnd:$rs, 0), 1>, ISA_MIPS1;
++                      (RDHWR GPR32Opnd:$rt, HWRegsOpnd:$rs, 0), 1>, ISA_MIPS1,
++        OPT_RDHWR;
+ 
+ }
+ def : MipsInstAlias<"sub, $rd, $rs, $imm",
+@@ -3048,22 +3125,22 @@ def BLTU : CondBranchPseudo<"bltu">;
+ def BLEU : CondBranchPseudo<"bleu">;
+ def BGEU : CondBranchPseudo<"bgeu">;
+ def BGTU : CondBranchPseudo<"bgtu">;
+-def BLTL : CondBranchPseudo<"bltl">, ISA_MIPS2_NOT_32R6_64R6;
+-def BLEL : CondBranchPseudo<"blel">, ISA_MIPS2_NOT_32R6_64R6;
+-def BGEL : CondBranchPseudo<"bgel">, ISA_MIPS2_NOT_32R6_64R6;
+-def BGTL : CondBranchPseudo<"bgtl">, ISA_MIPS2_NOT_32R6_64R6;
+-def BLTUL: CondBranchPseudo<"bltul">, ISA_MIPS2_NOT_32R6_64R6;
+-def BLEUL: CondBranchPseudo<"bleul">, ISA_MIPS2_NOT_32R6_64R6;
+-def BGEUL: CondBranchPseudo<"bgeul">, ISA_MIPS2_NOT_32R6_64R6;
+-def BGTUL: CondBranchPseudo<"bgtul">, ISA_MIPS2_NOT_32R6_64R6;
++def BLTL : CondBranchPseudo<"bltl">, ISA_MIPS2_NOT_32R6_64R6, OPT_BRANCH_LIKELY;
++def BLEL : CondBranchPseudo<"blel">, ISA_MIPS2_NOT_32R6_64R6, OPT_BRANCH_LIKELY;
++def BGEL : CondBranchPseudo<"bgel">, ISA_MIPS2_NOT_32R6_64R6, OPT_BRANCH_LIKELY;
++def BGTL : CondBranchPseudo<"bgtl">, ISA_MIPS2_NOT_32R6_64R6, OPT_BRANCH_LIKELY;
++def BLTUL: CondBranchPseudo<"bltul">, ISA_MIPS2_NOT_32R6_64R6, OPT_BRANCH_LIKELY;
++def BLEUL: CondBranchPseudo<"bleul">, ISA_MIPS2_NOT_32R6_64R6, OPT_BRANCH_LIKELY;
++def BGEUL: CondBranchPseudo<"bgeul">, ISA_MIPS2_NOT_32R6_64R6, OPT_BRANCH_LIKELY;
++def BGTUL: CondBranchPseudo<"bgtul">, ISA_MIPS2_NOT_32R6_64R6, OPT_BRANCH_LIKELY;
+ 
+ let isCTI = 1 in
+ class CondBranchImmPseudo<string instr_asm> :
+   MipsAsmPseudoInst<(outs), (ins GPR32Opnd:$rs, ConstantImm64:$imm, brtarget:$offset),
+                     !strconcat(instr_asm, "\t$rs, $imm, $offset")>;
+ 
+-def BEQLImmMacro : CondBranchImmPseudo<"beql">, ISA_MIPS2_NOT_32R6_64R6;
+-def BNELImmMacro : CondBranchImmPseudo<"bnel">, ISA_MIPS2_NOT_32R6_64R6;
++def BEQLImmMacro : CondBranchImmPseudo<"beql">, ISA_MIPS2_NOT_32R6_64R6, OPT_BRANCH_LIKELY;
++def BNELImmMacro : CondBranchImmPseudo<"bnel">, ISA_MIPS2_NOT_32R6_64R6, OPT_BRANCH_LIKELY;
+ 
+ def BLTImmMacro  : CondBranchImmPseudo<"blt">;
+ def BLEImmMacro  : CondBranchImmPseudo<"ble">;
+@@ -3073,14 +3150,14 @@ def BLTUImmMacro : CondBranchImmPseudo<"bltu">;
+ def BLEUImmMacro : CondBranchImmPseudo<"bleu">;
+ def BGEUImmMacro : CondBranchImmPseudo<"bgeu">;
+ def BGTUImmMacro : CondBranchImmPseudo<"bgtu">;
+-def BLTLImmMacro : CondBranchImmPseudo<"bltl">, ISA_MIPS2_NOT_32R6_64R6;
+-def BLELImmMacro : CondBranchImmPseudo<"blel">, ISA_MIPS2_NOT_32R6_64R6;
+-def BGELImmMacro : CondBranchImmPseudo<"bgel">, ISA_MIPS2_NOT_32R6_64R6;
+-def BGTLImmMacro : CondBranchImmPseudo<"bgtl">, ISA_MIPS2_NOT_32R6_64R6;
+-def BLTULImmMacro : CondBranchImmPseudo<"bltul">, ISA_MIPS2_NOT_32R6_64R6;
+-def BLEULImmMacro : CondBranchImmPseudo<"bleul">, ISA_MIPS2_NOT_32R6_64R6;
+-def BGEULImmMacro : CondBranchImmPseudo<"bgeul">, ISA_MIPS2_NOT_32R6_64R6;
+-def BGTULImmMacro : CondBranchImmPseudo<"bgtul">, ISA_MIPS2_NOT_32R6_64R6;
++def BLTLImmMacro : CondBranchImmPseudo<"bltl">, ISA_MIPS2_NOT_32R6_64R6, OPT_BRANCH_LIKELY;
++def BLELImmMacro : CondBranchImmPseudo<"blel">, ISA_MIPS2_NOT_32R6_64R6, OPT_BRANCH_LIKELY;
++def BGELImmMacro : CondBranchImmPseudo<"bgel">, ISA_MIPS2_NOT_32R6_64R6, OPT_BRANCH_LIKELY;
++def BGTLImmMacro : CondBranchImmPseudo<"bgtl">, ISA_MIPS2_NOT_32R6_64R6, OPT_BRANCH_LIKELY;
++def BLTULImmMacro : CondBranchImmPseudo<"bltul">, ISA_MIPS2_NOT_32R6_64R6, OPT_BRANCH_LIKELY;
++def BLEULImmMacro : CondBranchImmPseudo<"bleul">, ISA_MIPS2_NOT_32R6_64R6, OPT_BRANCH_LIKELY;
++def BGEULImmMacro : CondBranchImmPseudo<"bgeul">, ISA_MIPS2_NOT_32R6_64R6, OPT_BRANCH_LIKELY;
++def BGTULImmMacro : CondBranchImmPseudo<"bgtul">, ISA_MIPS2_NOT_32R6_64R6, OPT_BRANCH_LIKELY;
+ 
+ // FIXME: Predicates are removed because instructions are matched regardless of
+ // predicates, because PredicateControl was not in the hierarchy. This was
+diff --git a/llvm/lib/Target/Mips/MipsSEISelDAGToDAG.cpp b/llvm/lib/Target/Mips/MipsSEISelDAGToDAG.cpp
+index 8875c55..a7f9b9c 100644
+--- a/llvm/lib/Target/Mips/MipsSEISelDAGToDAG.cpp
++++ b/llvm/lib/Target/Mips/MipsSEISelDAGToDAG.cpp
+@@ -1014,6 +1014,10 @@ bool MipsSEDAGToDAGISel::trySelect(SDNode *Node) {
+       return true;
+     }
+ 
++    if (!Subtarget->hasRdhwr())
++      reportFatalUsageError("no way to read the thread pointer: the processor "
++                            "lacks rdhwr and lexra-tls is disabled");
++
+     if (PtrVT == MVT::i32) {
+       RdhwrOpc = Mips::RDHWR;
+       DestReg = Mips::V1;
+diff --git a/llvm/lib/Target/Mips/MipsScheduleGeneric.td b/llvm/lib/Target/Mips/MipsScheduleGeneric.td
+index 8b78792..7909703 100644
+--- a/llvm/lib/Target/Mips/MipsScheduleGeneric.td
++++ b/llvm/lib/Target/Mips/MipsScheduleGeneric.td
+@@ -451,6 +451,7 @@ def : InstRW<[GenericWriteCOP0], (instrs MTC0)>;
+ 
+ def : InstRW<[GenericReadCOP0], (instrs MFLXC0)>;
+ def : InstRW<[GenericWriteCOP0], (instrs MTLXC0)>;
++def : InstRW<[GenericWriteCOP0], (instrs RFE)>;
+ 
+ def : InstRW<[GenericWriteCOP0], (instrs EVP, DVP)>;
+ 
+diff --git a/llvm/lib/Target/Mips/MipsScheduleP5600.td b/llvm/lib/Target/Mips/MipsScheduleP5600.td
+index a10776c..8b17256 100644
+--- a/llvm/lib/Target/Mips/MipsScheduleP5600.td
++++ b/llvm/lib/Target/Mips/MipsScheduleP5600.td
+@@ -21,7 +21,7 @@ def MipsP5600Model : SchedMachineModel {
+                                          InMicroMips, InMips16Mode,
+                                          HasCnMips, HasCnMipsP,
+                                          HasDSP, HasDSPR2, HasMips3D, HasMT,
+-                                         HasCRC, HasLexra];
++                                         HasCRC, HasLexra, NotMips3_32];
+ }
+ 
+ let SchedModel = MipsP5600Model in {
+diff --git a/llvm/lib/Target/Mips/MipsSubtarget.cpp b/llvm/lib/Target/Mips/MipsSubtarget.cpp
+index 89ee644..484a0ea 100644
+--- a/llvm/lib/Target/Mips/MipsSubtarget.cpp
++++ b/llvm/lib/Target/Mips/MipsSubtarget.cpp
+@@ -86,7 +86,10 @@ MipsSubtarget::MipsSubtarget(const Triple &TT, StringRef CPU, StringRef FS,
+       IsFP64bit(false), UseOddSPReg(true), IsNaN2008bit(false),
+       IsGP64bit(false), HasVFPU(false), HasCnMips(false), HasCnMipsP(false),
+       IsR5900(false), FixR5900(false), HasLexra(false),
+-      UseLexraTLS(false), HasMips3_32(false), HasMips3_32r2(false),
++      UseLexraTLS(false), HasHiLoMadd(false), HasHiLoInterlock(false),
++      HasCacheOp(false), HasWaitOp(false), HasBranchLikely(true),
++      HasCondTrap(true), HasRdhwr(true), HasCop2Cop3(true), HasMips3_32(false),
++      HasMips3_32r2(false),
+       HasMips4_32(false), HasMips4_32r2(false), HasMips5_32r2(false),
+       InMips16Mode(false), InMips16HardFloat(Mips16HardFloat),
+       InMicroMipsMode(false), HasDSP(false), HasDSPR2(false), HasDSPR3(false),
+diff --git a/llvm/lib/Target/Mips/MipsSubtarget.h b/llvm/lib/Target/Mips/MipsSubtarget.h
+index f572915..79d5ae2 100644
+--- a/llvm/lib/Target/Mips/MipsSubtarget.h
++++ b/llvm/lib/Target/Mips/MipsSubtarget.h
+@@ -135,6 +135,23 @@ class MipsSubtarget : public MipsGenSubtargetInfo {
+   // UseLexraTLS - Read the thread pointer from Lexra TLPTR (LX CP0 $8).
+   bool UseLexraTLS;
+ 
++  // HasHiLoMadd - CPU has madd, maddu, msub and msubu outside MIPS32.
++  bool HasHiLoMadd;
++
++  // HasHiLoInterlock - mfhi/mflo need no distance to the next mult or div.
++  bool HasHiLoInterlock;
++
++  // HasCacheOp, HasWaitOp - CPU has cache, wait outside MIPS III and MIPS32.
++  bool HasCacheOp;
++  bool HasWaitOp;
++
++  // Instructions that some cores lack: branch likely, conditional traps,
++  // rdhwr, coprocessors 2 and 3.
++  bool HasBranchLikely;
++  bool HasCondTrap;
++  bool HasRdhwr;
++  bool HasCop2Cop3;
++
+   // isLinux - Target system is Linux. Is false we consider ELFOS for now.
+   bool IsLinux;
+ 
+@@ -276,6 +293,7 @@ public:
+   bool hasMips3() const { return MipsArchVersion >= Mips3; }
+   bool hasMips4() const { return MipsArchVersion >= Mips4; }
+   bool hasMips5() const { return MipsArchVersion >= Mips5; }
++  bool hasMips3_32() const { return HasMips3_32; }
+   bool hasMips4_32() const { return HasMips4_32; }
+   bool hasMips4_32r2() const { return HasMips4_32r2; }
+   bool hasMips32() const {
+@@ -310,6 +328,18 @@ public:
+   bool fixR5900() const { return FixR5900; }
+   bool hasLexra() const { return HasLexra; }
+   bool useLexraTLS() const { return UseLexraTLS; }
++  bool hasHiLoMadd() const { return HasHiLoMadd || hasMips32(); }
++  // MIPS I to MIPS IV require two instructions between mfhi/mflo and the next
++  // instruction that writes HI/LO.
++  bool hasHiLoInterlock() const {
++    return HasHiLoInterlock || hasMips32() || hasMips5();
++  }
++  bool hasCacheOp() const { return HasCacheOp || hasMips3_32(); }
++  bool hasWaitOp() const { return HasWaitOp || hasMips3_32(); }
++  bool hasBranchLikely() const { return HasBranchLikely; }
++  bool hasCondTrap() const { return HasCondTrap; }
++  bool hasRdhwr() const { return HasRdhwr; }
++  bool hasCop2Cop3() const { return HasCop2Cop3; }
+ 
+   bool isLittle() const { return IsLittle; }
+   bool isABICalls() const { return !NoABICalls; }
+diff --git a/llvm/test/CodeGen/Mips/madd-chain.ll b/llvm/test/CodeGen/Mips/madd-chain.ll
+index 3d57f6c..654ca9b 100644
+--- a/llvm/test/CodeGen/Mips/madd-chain.ll
++++ b/llvm/test/CodeGen/Mips/madd-chain.ll
+@@ -2,6 +2,9 @@
+ ; The accumulator of chained multiply-accumulates stays in HI/LO.
+ ; RUN: llc < %s -mtriple=mipsel-linux-gnu -mcpu=mips32 -relocation-model=static \
+ ; RUN:     -verify-machineinstrs | FileCheck %s
++; RUN: llc < %s -mtriple=mipsel-linux-gnu -mcpu=mips2 -mattr=+hilo-madd \
++; RUN:     -relocation-model=static -verify-machineinstrs \
++; RUN:   | FileCheck %s --check-prefix=MIPS2
+ 
+ define i64 @unsigned_chain(i32 %a, i32 %b, i32 %c, i32 %d) nounwind {
+ ; CHECK-LABEL: unsigned_chain:
+@@ -13,6 +16,15 @@ define i64 @unsigned_chain(i32 %a, i32 %b, i32 %c, i32 %d) nounwind {
+ ; CHECK-NEXT:    jr $ra
+ ; CHECK-NEXT:    mfhi $3
+ ;
++; MIPS2-LABEL: unsigned_chain:
++; MIPS2:       # %bb.0:
++; MIPS2-NEXT:    multu $4, $5
++; MIPS2-NEXT:    maddu $6, $7
++; MIPS2-NEXT:    maddu $4, $7
++; MIPS2-NEXT:    mflo $2
++; MIPS2-NEXT:    mfhi $3
++; MIPS2-NEXT:    jr $ra
++; MIPS2-NEXT:    nop
+   %a64 = zext i32 %a to i64
+   %b64 = zext i32 %b to i64
+   %c64 = zext i32 %c to i64
+@@ -34,6 +46,14 @@ define i64 @signed_add_sub(i32 %a, i32 %b, i32 %c, i32 %d) nounwind {
+ ; CHECK-NEXT:    jr $ra
+ ; CHECK-NEXT:    mfhi $3
+ ;
++; MIPS2-LABEL: signed_add_sub:
++; MIPS2:       # %bb.0:
++; MIPS2-NEXT:    mult $4, $5
++; MIPS2-NEXT:    msub $6, $7
++; MIPS2-NEXT:    mflo $2
++; MIPS2-NEXT:    mfhi $3
++; MIPS2-NEXT:    jr $ra
++; MIPS2-NEXT:    nop
+   %a64 = sext i32 %a to i64
+   %b64 = sext i32 %b to i64
+   %c64 = sext i32 %c to i64
+@@ -56,6 +76,16 @@ define i64 @constant(i64 %acc, i32 %a) nounwind {
+ ; CHECK-NEXT:    jr $ra
+ ; CHECK-NEXT:    mfhi $3
+ ;
++; MIPS2-LABEL: constant:
++; MIPS2:       # %bb.0:
++; MIPS2-NEXT:    addiu $1, $zero, 977
++; MIPS2-NEXT:    mtlo $4
++; MIPS2-NEXT:    mthi $5
++; MIPS2-NEXT:    maddu $6, $1
++; MIPS2-NEXT:    mflo $2
++; MIPS2-NEXT:    mfhi $3
++; MIPS2-NEXT:    jr $ra
++; MIPS2-NEXT:    nop
+   %a64 = zext i32 %a to i64
+   %m = mul i64 %a64, 977
+   %r = add i64 %acc, %m
+@@ -77,6 +107,20 @@ define i64 @masked(i64 %acc, i64 %a, i64 %b) nounwind {
+ ; CHECK-NEXT:    jr $ra
+ ; CHECK-NEXT:    mfhi $3
+ ;
++; MIPS2-LABEL: masked:
++; MIPS2:       # %bb.0:
++; MIPS2-NEXT:    lui $1, 1023
++; MIPS2-NEXT:    ori $1, $1, 65535
++; MIPS2-NEXT:    lw $2, 16($sp)
++; MIPS2-NEXT:    and $2, $2, $1
++; MIPS2-NEXT:    and $1, $6, $1
++; MIPS2-NEXT:    mtlo $4
++; MIPS2-NEXT:    mthi $5
++; MIPS2-NEXT:    maddu $1, $2
++; MIPS2-NEXT:    mflo $2
++; MIPS2-NEXT:    mfhi $3
++; MIPS2-NEXT:    jr $ra
++; MIPS2-NEXT:    nop
+   %x = and i64 %a, 67108863
+   %y = and i64 %b, 67108863
+   %m = mul i64 %x, %y
+@@ -100,6 +144,20 @@ define i64 @mixed_signs(i64 %acc, i32 %a, i32 %b) nounwind {
+ ; CHECK-NEXT:    jr $ra
+ ; CHECK-NEXT:    addu $3, $3, $1
+ ;
++; MIPS2-LABEL: mixed_signs:
++; MIPS2:       # %bb.0:
++; MIPS2-NEXT:    multu $6, $7
++; MIPS2-NEXT:    mflo $1
++; MIPS2-NEXT:    mfhi $2
++; MIPS2-NEXT:    sra $3, $7, 31
++; MIPS2-NEXT:    mult $6, $3
++; MIPS2-NEXT:    mflo $3
++; MIPS2-NEXT:    addu $2, $2, $3
++; MIPS2-NEXT:    addu $3, $5, $2
++; MIPS2-NEXT:    addu $2, $4, $1
++; MIPS2-NEXT:    sltu $1, $2, $4
++; MIPS2-NEXT:    jr $ra
++; MIPS2-NEXT:    addu $3, $3, $1
+   %x = zext i32 %a to i64
+   %y = sext i32 %b to i64
+   %m = mul i64 %x, %y
+diff --git a/llvm/test/MC/Mips/hilo-madd.s b/llvm/test/MC/Mips/hilo-madd.s
+new file mode 100644
+index 0000000..ca07781
+--- /dev/null
++++ b/llvm/test/MC/Mips/hilo-madd.s
+@@ -0,0 +1,16 @@
++# The features that stand for one part of MIPS32 or remove one of MIPS II.
++# RUN: llvm-mc %s -triple=mipsel-unknown-linux -mcpu=mips2 -show-encoding \
++# RUN:   -mattr=+hilo-madd,+cacheop,+waitop | FileCheck %s
++# RUN: not llvm-mc %s -triple=mipsel-unknown-linux -mcpu=mips2 \
++# RUN:   -filetype=obj -o /dev/null 2>&1 | FileCheck %s --check-prefix=MIPS2
++# RUN: not llvm-mc %s -triple=mipsel-unknown-linux -mcpu=mips32r6 \
++# RUN:   -mattr=+hilo-madd -filetype=obj -o /dev/null 2>&1 \
++# RUN:   | FileCheck %s --check-prefix=R6
++
++  maddu   $4, $5      # CHECK: maddu $4, $5      # encoding: [0x01,0x00,0x85,0x70]
++# MIPS2: :[[@LINE-1]]:3: error: instruction requires a CPU feature not currently enabled
++# R6:    :[[@LINE-2]]:3: error: instruction requires a CPU feature not currently enabled
++  cache   0x10, 0($4) # CHECK: cache 16, 0($4)
++# MIPS2: :[[@LINE-1]]:3: error: instruction requires a CPU feature not currently enabled
++  wait                # CHECK: wait
++# MIPS2: :[[@LINE-1]]:3: error: instruction requires a CPU feature not currently enabled
+diff --git a/llvm/test/MC/Mips/rfe.s b/llvm/test/MC/Mips/rfe.s
+new file mode 100644
+index 0000000..be1548d
+--- /dev/null
++++ b/llvm/test/MC/Mips/rfe.s
+@@ -0,0 +1,9 @@
++# RUN: llvm-mc %s -triple=mips-unknown-linux -mcpu=mips1 -show-encoding \
++# RUN:   | FileCheck %s
++# RUN: not llvm-mc %s -triple=mips-unknown-linux -mcpu=mips3 2>&1 \
++# RUN:   | FileCheck %s --check-prefix=INVALID
++# RUN: not llvm-mc %s -triple=mips-unknown-linux -mcpu=mips32 2>&1 \
++# RUN:   | FileCheck %s --check-prefix=INVALID
++
++  rfe   # CHECK: rfe    # encoding: [0x42,0x00,0x00,0x10]
++# INVALID: :[[@LINE-1]]:3: error: instruction requires a CPU feature not currently enabled

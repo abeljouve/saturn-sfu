@@ -1,0 +1,237 @@
+Mips: scheduling model of the Taroko processor
+
+Two instructions per cycle in order; the multiplication unit and HI/LO as
+timed on the core. What was not timed is marked as assumed. The llvm-mca test
+runs the timed sequences and finds the measured cycle counts.
+
+Applies to llvm-project 23.1.7, after 0008.
+
+diff --git a/llvm/lib/Target/Mips/Mips.td b/llvm/lib/Target/Mips/Mips.td
+index 80e8d7e..676415a 100644
+--- a/llvm/lib/Target/Mips/Mips.td
++++ b/llvm/lib/Target/Mips/Mips.td
+@@ -302,6 +302,7 @@ include "MipsCombine.td"
+ include "MipsScheduleI6400.td"
+ include "MipsScheduleP5600.td"
+ include "MipsScheduleGeneric.td"
++include "MipsScheduleTaroko.td"
+ 
+ defm : RemapAllTargetPseudoPointerOperands<mips_ptr_rc>;
+ 
+@@ -364,7 +365,7 @@ def : Proc<"octeon", [FeatureMips64r2, FeatureCnMips]>;
+ def : Proc<"octeon+", [FeatureMips64r2, FeatureCnMips, FeatureCnMipsP]>;
+ def : ProcessorModel<"p5600", MipsP5600Model, [ImplP5600]>;
+ def : Proc<"r5900", [FeatureR5900]>;
+-def : Proc<"taroko", [ImplTaroko]>;
++def : ProcessorModel<"taroko", MipsTarokoModel, [ImplTaroko]>;
+ def : ProcessorModel<"i6400", MipsI6400Model, [ImplI6400]>;
+ def : ProcessorModel<"i6500", MipsI6400Model, [ImplI6500]>;
+ 
+diff --git a/llvm/lib/Target/Mips/MipsScheduleTaroko.td b/llvm/lib/Target/Mips/MipsScheduleTaroko.td
+new file mode 100644
+index 0000000..8586b02
+--- /dev/null
++++ b/llvm/lib/Target/Mips/MipsScheduleTaroko.td
+@@ -0,0 +1,123 @@
++//=- MipsScheduleTaroko.td - Taroko Scheduling Definitions ----*- tablegen -*-=//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// This file describes the timing of the Realtek Taroko (RLX5281) core, from
++// loops of 16 copies of a sequence timed with the cycle counter, code and data
++// in the first level caches:
++//
++//   sequence                             cycles
++//   addu, addu    lw, lw    sll, srl       1.15    any two per cycle
++//   lw, addu                               1.15
++//   addu then xor of its result            1.15    latency of 1 at most
++//   lw then addu of its result             1.15    latency of 1 at most
++//   multu                                  1.07    one per cycle
++//   maddu                                  2.02    one every two cycles
++//   maddu, addu                            2.06    the addu is free
++//   multu, mflo                            6.1     result 5 cycles later
++//   multu, mflo, mfhi                      7.1     mflo and mfhi do not pair
++//   multu, 3 x maddu, mflo, mfhi          13.1
++//
++// The loop itself costs about 0.07 cycle per instruction. The model reproduces
++// the table (test/tools/llvm-mca/Mips/taroko.s). The figures below that do not
++// follow from it are marked "assumed".
++//
++//===----------------------------------------------------------------------===//
++
++def MipsTarokoModel : SchedMachineModel {
++  let IssueWidth = 2;
++  // Assumed: in-order issue.
++  let MicroOpBufferSize = 0;
++
++  // First level cache hit.
++  let LoadLatency = 1;
++
++  // Assumed, as in MipsGenericModel.
++  let MispredictPenalty = 4;
++
++  // Only common instructions are described. Every other one gets one micro-op,
++  // a latency of one cycle and no particular unit.
++  let CompleteModel = 0;
++  let PostRAScheduler = 1;
++}
++
++let SchedModel = MipsTarokoModel in {
++
++// addu, xor, sll, srl and lw were timed: no unit limits them, only the issue
++// width does. Longer chains of dependent instructions were not timed. The other
++// ALU operations and loads are assumed to be alike.
++def TarokoWriteALU : SchedWriteRes<[]>;
++def : InstRW<[TarokoWriteALU],
++             (instrs ADD, ADDi, ADDiu, ADDu, AND, ANDi, COPY, LEA_ADDiu, LUi,
++                     MOVN_I_I, MOVZ_I_I, NOP, NOR, OR, ORi, SLL, SLLV, SLT,
++                     SLTi, SLTiu, SLTu, SRA, SRAV, SRL, SRLV, SUB, SUBu, XOR,
++                     XORi)>;
++def : InstRW<[TarokoWriteALU],
++             (instrs LB, LBu, LH, LHu, LW, LWL, LWR, SB, SH, SW, SWL, SWR)>;
++
++// Assumed: branches and jumps issue like the other instructions.
++def : InstRW<[TarokoWriteALU],
++             (instrs B, BAL_BR, BEQ, BGEZ, BGEZAL, BGTZ, BLEZ, BLTZ, BLTZAL,
++                     BNE, J, JAL, JALR, JALRPseudo, JR, PseudoIndirectBranch,
++                     PseudoReturn, RetRA, TAILCALL, TAILCALLREG)>;
++
++// Multiplication unit, with HI and LO.
++def TarokoMDU : ProcResource<1> { let BufferSize = 0; }
++
++// mult, multu: mflo or mfhi 5 cycles later. The second write is for HI: it
++// costs nothing more. Later instructions complete in the meantime.
++def TarokoWriteMult : SchedWriteRes<[TarokoMDU]> {
++  let Latency = 5;
++  let RetireOOO = 1;
++}
++def TarokoWriteMAC : SchedWriteRes<[TarokoMDU]> {
++  let Latency = 5;
++  let RetireOOO = 1;
++  let ReleaseAtCycles = [2];
++}
++def TarokoWriteHI : SchedWriteRes<[]> {
++  let Latency = 5;
++  let RetireOOO = 1;
++  let NumMicroOps = 0;
++}
++
++// The accumulator is bypassed inside the unit: a multiply-accumulate starts 2
++// cycles after the multiplication or multiply-accumulate it depends on.
++def TarokoReadAcc : SchedReadAdvance<3, [TarokoWriteMult, TarokoWriteMAC,
++                                         TarokoWriteHI]>;
++
++def : InstRW<[TarokoWriteMult, TarokoWriteHI],
++             (instrs MULT, MULTu, PseudoMULT, PseudoMULTu)>;
++
++// Operands: rs, rt, then the accumulator (HI and LO for the real instructions).
++def : InstRW<[TarokoWriteMAC, TarokoWriteHI, ReadDefault, ReadDefault,
++              TarokoReadAcc, TarokoReadAcc],
++             (instrs MADD, MADDU, MSUB, MSUBU, PseudoMADD, PseudoMADDU,
++                     PseudoMSUB, PseudoMSUBU)>;
++
++def TarokoWriteMoveHILO : SchedWriteRes<[TarokoMDU]>;
++def : InstRW<[TarokoWriteMoveHILO], (instrs MFHI, MFLO, PseudoMFHI, PseudoMFLO)>;
++
++// Assumed: mthi and mtlo use the unit one cycle each.
++def TarokoWriteMTLOHI : SchedWriteRes<[TarokoMDU]> {
++  let Latency = 2;
++  let ReleaseAtCycles = [2];
++  let NumMicroOps = 2;
++}
++def : InstRW<[TarokoWriteMoveHILO], (instrs MTHI, MTLO)>;
++def : InstRW<[TarokoWriteMTLOHI], (instrs PseudoMTLOHI)>;
++
++// Not timed: the estimate of MipsGenericModel.
++def TarokoWriteDiv : SchedWriteRes<[TarokoMDU]> {
++  let Latency = 33;
++  let RetireOOO = 1;
++  let ReleaseAtCycles = [33];
++}
++def : InstRW<[TarokoWriteDiv, TarokoWriteDiv],
++             (instrs SDIV, UDIV, PseudoSDIV, PseudoUDIV)>;
++
++} // SchedModel = MipsTarokoModel
+diff --git a/llvm/test/tools/llvm-mca/Mips/taroko.s b/llvm/test/tools/llvm-mca/Mips/taroko.s
+new file mode 100644
+index 0000000..6a45a05
+--- /dev/null
++++ b/llvm/test/tools/llvm-mca/Mips/taroko.s
+@@ -0,0 +1,73 @@
++# The timing loops the scheduling model of the core comes from, see
++# MipsScheduleTaroko.td. Cycles per copy of the sequence, times 100.
++# RUN: llvm-mca -mtriple=mipsel -mcpu=taroko -iterations=100 -instruction-info=0 \
++# RUN:   -resource-pressure=0 %s | FileCheck %s
++
++  .set noreorder
++  .set noat
++# LLVM-MCA-BEGIN addu-addu
++  addu $2, $3, $4
++  addu $5, $3, $4
++# LLVM-MCA-END
++# LLVM-MCA-BEGIN lw-addu-dependent
++  lw $2, 0($4)
++  addu $3, $2, $5
++# LLVM-MCA-END
++# LLVM-MCA-BEGIN addu-xor-dependent
++  addu $2, $4, $5
++  xor $3, $2, $5
++# LLVM-MCA-END
++# LLVM-MCA-BEGIN multu
++  multu $4, $5
++# LLVM-MCA-END
++# LLVM-MCA-BEGIN maddu
++  maddu $4, $5
++# LLVM-MCA-END
++# LLVM-MCA-BEGIN maddu-addu
++  maddu $4, $5
++  addu $2, $4, $5
++# LLVM-MCA-END
++# LLVM-MCA-BEGIN multu-mflo
++  multu $4, $5
++  mflo $2
++# LLVM-MCA-END
++# LLVM-MCA-BEGIN multu-mflo-mfhi
++  multu $4, $5
++  mflo $2
++  mfhi $3
++# LLVM-MCA-END
++# LLVM-MCA-BEGIN multu-3maddu-mflo-mfhi
++  multu $4, $5
++  maddu $4, $5
++  maddu $4, $5
++  maddu $4, $5
++  mflo $2
++  mfhi $3
++# LLVM-MCA-END
++
++# CHECK:      [0] Code Region - addu-addu
++# CHECK:      Total Cycles:      101
++
++# CHECK:      [1] Code Region - lw-addu-dependent
++# CHECK:      Total Cycles:      102
++
++# CHECK:      [2] Code Region - addu-xor-dependent
++# CHECK:      Total Cycles:      102
++
++# CHECK:      [3] Code Region - multu
++# CHECK:      Total Cycles:      105
++
++# CHECK:      [4] Code Region - maddu
++# CHECK:      Total Cycles:      204
++
++# CHECK:      [5] Code Region - maddu-addu
++# CHECK:      Total Cycles:      204
++
++# CHECK:      [6] Code Region - multu-mflo
++# CHECK:      Total Cycles:      601
++
++# CHECK:      [7] Code Region - multu-mflo-mfhi
++# CHECK:      Total Cycles:      701
++
++# CHECK:      [8] Code Region - multu-3maddu-mflo-mfhi
++# CHECK:      Total Cycles:      1301

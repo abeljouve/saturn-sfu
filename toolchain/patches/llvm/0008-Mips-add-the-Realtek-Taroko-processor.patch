@@ -1,0 +1,715 @@
+Mips: add the Realtek Taroko processor
+
+-mcpu=taroko, and -march=taroko for clang: MIPS II with movn/movz and
+madd/maddu/msub/msubu, interlocked loads and HI/LO, cache, wait, rfe and the
+Lexra coprocessor 0 registers; no FPU, no branch likely, no conditional trap,
+no rdhwr. The thread pointer is read from TLPTR. rotr, rotrv, ins and teqi,
+which the core executes with another effect, are rejected by the assembler.
+
+clang defaults to soft float for this processor and defines _MIPS_ARCH_TAROKO.
+-mno-lexra-tls goes back to rdhwr, for a kernel that emulates it.
+
+Applies to llvm-project 23.1.7, after 0007.
+
+diff --git a/clang/lib/Basic/Targets/Mips.cpp b/clang/lib/Basic/Targets/Mips.cpp
+index c18fe78..6ff9427 100644
+--- a/clang/lib/Basic/Targets/Mips.cpp
++++ b/clang/lib/Basic/Targets/Mips.cpp
+@@ -56,8 +56,8 @@ static constexpr llvm::StringLiteral ValidCPUNames[] = {
+     {"mips1"},  {"mips2"},    {"mips3"},    {"mips4"},    {"mips5"},
+     {"mips32"}, {"mips32r2"}, {"mips32r3"}, {"mips32r5"}, {"mips32r6"},
+     {"mips64"}, {"mips64r2"}, {"mips64r3"}, {"mips64r5"}, {"mips64r6"},
+-    {"octeon"}, {"octeon+"},  {"p5600"},    {"r5900"},    {"i6400"},
+-    {"i6500"}};
++    {"octeon"}, {"octeon+"},  {"p5600"},    {"r5900"},    {"taroko"},
++    {"i6400"},  {"i6500"}};
+ 
+ bool MipsTargetInfo::isValidCPUName(StringRef Name) const {
+   return llvm::is_contained(ValidCPUNames, Name);
+diff --git a/clang/lib/Basic/Targets/Mips.h b/clang/lib/Basic/Targets/Mips.h
+index ae636ec..7b77948 100644
+--- a/clang/lib/Basic/Targets/Mips.h
++++ b/clang/lib/Basic/Targets/Mips.h
+@@ -172,6 +172,9 @@ public:
+       Features["mips64r2"] = Features["cnmips"] = true;
+     else if (CPU == "octeon+")
+       Features["mips64r2"] = Features["cnmips"] = Features["cnmipsp"] = true;
++    else if (CPU == "taroko")
++      Features["taroko"] = Features["soft-float"] = Features["lexra-tls"] =
++          true;
+     else
+       Features[CPU] = true;
+     return TargetInfo::initFeatureMap(Features, Diags, CPU, FeaturesVec);
+diff --git a/clang/lib/Driver/ToolChains/Arch/Mips.cpp b/clang/lib/Driver/ToolChains/Arch/Mips.cpp
+index c61743a..060bb1b 100644
+--- a/clang/lib/Driver/ToolChains/Arch/Mips.cpp
++++ b/clang/lib/Driver/ToolChains/Arch/Mips.cpp
+@@ -171,10 +171,13 @@ mips::FloatABI mips::getMipsFloatABI(const Driver &D, const ArgList &Args,
+       // For FreeBSD, assume "soft" on all flavors of MIPS.
+       ABI = mips::FloatABI::Soft;
+     } else {
++      // Processors without an FPU.
++      StringRef CPUName, ABIName;
++      getMipsCPUAndABI(Args, Triple, CPUName, ABIName);
+       // Assume "hard", because it's a default value used by gcc.
+       // When we start to recognize specific target MIPS processors,
+       // we will be able to select the default more correctly.
+-      ABI = mips::FloatABI::Hard;
++      ABI = CPUName == "taroko" ? mips::FloatABI::Soft : mips::FloatABI::Hard;
+     }
+   }
+ 
+@@ -282,6 +285,15 @@ void mips::getMIPSTargetFeatures(const Driver &D, const llvm::Triple &Triple,
+   }
+ 
+   mips::FloatABI FloatABI = mips::getMipsFloatABI(D, Args, Triple);
++  if (CPUName == "taroko") {
++    if (FloatABI == mips::FloatABI::Hard)
++      D.Diag(diag::err_opt_not_valid_with_opt) << "-mhard-float" << CPUName;
++    // Without TLPTR, the thread pointer is read with rdhwr, which the kernel
++    // has to emulate.
++    if (!Args.hasFlag(options::OPT_mlexra_tls, options::OPT_mno_lexra_tls,
++                      /*Default=*/true))
++      Features.push_back("-no-rdhwr");
++  }
+   if (FloatABI == mips::FloatABI::Soft) {
+     // FIXME: Note, this is a hack. We need to pass the selected float
+     // mode to the MipsTargetInfoBase to define appropriate macros there.
+@@ -434,6 +446,7 @@ mips::IEEE754Standard mips::getIEEE754Standard(StringRef &CPU) {
+       .Case("mips32r3", Legacy | Std2008)
+       .Case("mips32r5", Legacy | Std2008)
+       .Case("mips32r6", Std2008)
++      .Case("taroko", Legacy)
+       .Case("mips64", Legacy)
+       .Case("mips64r2", Legacy | Std2008)
+       .Case("mips64r3", Legacy | Std2008)
+diff --git a/clang/test/Driver/mips-taroko.c b/clang/test/Driver/mips-taroko.c
+new file mode 100644
+index 0000000..cc7daff
+--- /dev/null
++++ b/clang/test/Driver/mips-taroko.c
+@@ -0,0 +1,20 @@
++// The Taroko core has no FPU and keeps the thread pointer in TLPTR.
++// RUN: %clang --target=mipsel-linux-gnu -march=taroko -### -c %s 2>&1 \
++// RUN:   | FileCheck %s
++// RUN: %clang --target=mipsel-linux-gnu -mcpu=taroko -### -c %s 2>&1 \
++// RUN:   | FileCheck %s
++// CHECK-NOT: "+fpxx"
++// CHECK-NOT: "+nan2008"
++// CHECK: "-target-cpu" "taroko"
++// CHECK: "-target-feature" "+soft-float"
++// CHECK: "-mfloat-abi" "soft"
++// CHECK-NOT: "+fpxx"
++
++// RUN: not %clang --target=mipsel-linux-gnu -march=taroko -mhard-float -### -c %s 2>&1 \
++// RUN:   | FileCheck %s --check-prefix=HARD
++// HARD: error: option '-mhard-float' cannot be specified with 'taroko'
++
++// RUN: %clang --target=mipsel-linux-gnu -march=taroko -mno-lexra-tls -### -c %s 2>&1 \
++// RUN:   | FileCheck %s --check-prefix=RDHWR
++// RDHWR-DAG: "-target-feature" "-no-rdhwr"
++// RDHWR-DAG: "-target-feature" "-lexra-tls"
+diff --git a/clang/test/Misc/target-invalid-cpu-note/mips.c b/clang/test/Misc/target-invalid-cpu-note/mips.c
+index 738362e..c7be679 100644
+--- a/clang/test/Misc/target-invalid-cpu-note/mips.c
++++ b/clang/test/Misc/target-invalid-cpu-note/mips.c
+@@ -24,6 +24,7 @@
+ // CHECK-SAME: {{^}}, octeon+
+ // CHECK-SAME: {{^}}, p5600
+ // CHECK-SAME: {{^}}, r5900
++// CHECK-SAME: {{^}}, taroko
+ // CHECK-SAME: {{^}}, i6400
+ // CHECK-SAME: {{^}}, i6500
+ // CHECK-SAME: {{$}}
+diff --git a/clang/test/Preprocessor/mips-taroko.c b/clang/test/Preprocessor/mips-taroko.c
+new file mode 100644
+index 0000000..3cdd094
+--- /dev/null
++++ b/clang/test/Preprocessor/mips-taroko.c
+@@ -0,0 +1,13 @@
++// RUN: %clang --target=mipsel-linux-gnu -march=taroko -E -dM %s -o - \
++// RUN:   | FileCheck %s --match-full-lines
++// RUN: %clang_cc1 -triple mipsel-linux-gnu -target-cpu taroko -E -dM %s -o - \
++// RUN:   | FileCheck %s --match-full-lines --check-prefix=CC1
++
++// CHECK-DAG: #define _MIPS_ARCH "taroko"
++// CHECK-DAG: #define _MIPS_ARCH_TAROKO 1
++// CHECK-DAG: #define __mips_isa_rev 0
++// CHECK-DAG: #define __mips_lexra_tls 1
++// CHECK-DAG: #define __mips_soft_float 1
++
++// CC1-DAG: #define __mips_lexra_tls 1
++// CC1-DAG: #define __mips_soft_float 1
+diff --git a/llvm/lib/Target/Mips/AsmParser/MipsAsmParser.cpp b/llvm/lib/Target/Mips/AsmParser/MipsAsmParser.cpp
+index 1370513..958a864 100644
+--- a/llvm/lib/Target/Mips/AsmParser/MipsAsmParser.cpp
++++ b/llvm/lib/Target/Mips/AsmParser/MipsAsmParser.cpp
+@@ -130,7 +130,8 @@ const FeatureBitset MipsAssemblerOptions::AllArchRelatedMask = {
+     Mips::FeatureCnMipsP, Mips::FeatureFP64Bit, Mips::FeatureGP64Bit,
+     Mips::FeatureNaN2008, Mips::FeatureHiLoMadd, Mips::FeatureHiLoInterlock,
+     Mips::FeatureCacheOp, Mips::FeatureWaitOp, Mips::FeatureNoBranchLikely,
+-    Mips::FeatureNoCondTrap, Mips::FeatureNoRdhwr, Mips::FeatureNoCop2Cop3
++    Mips::FeatureNoCondTrap, Mips::FeatureNoRdhwr, Mips::FeatureNoCop2Cop3,
++    Mips::ImplTaroko
+ };
+ 
+ namespace {
+@@ -7539,6 +7540,7 @@ bool MipsAsmParser::parseSetArchDirective() {
+           .Case("octeon", "cnmips")
+           .Case("octeon+", "cnmipsp")
+           .Case("r4000", "mips3") // This is an implementation of Mips3.
++          .Case("taroko", "taroko")
+           .Default("");
+ 
+   if (ArchFeatureName.empty())
+diff --git a/llvm/lib/Target/Mips/Mips.td b/llvm/lib/Target/Mips/Mips.td
+index 0196fc2..80e8d7e 100644
+--- a/llvm/lib/Target/Mips/Mips.td
++++ b/llvm/lib/Target/Mips/Mips.td
+@@ -326,6 +326,20 @@ def ImplI6500
+     : SubtargetFeature<"i6500", "ProcImpl", "MipsSubtarget::CPU::I6500",
+                        "MIPS I6500 Processor", [FeatureMips64r6, FeatureMSA]>;
+ 
++// Realtek Taroko (RLX5281), a core of the Lexra LX lineage: MIPS II with the
++// exception model and TLB of the R3000, conditional moves, multiply-accumulate
++// on HI/LO, interlocked loads and HI/LO, no FPU. rotr, rotrv and ins execute
++// with a wrong result instead of trapping, teqi does not trap: code for
++// MIPS32r2 does not fail cleanly on this core.
++def ImplTaroko
++    : SubtargetFeature<"taroko", "ProcImpl", "MipsSubtarget::CPU::Taroko",
++                       "The Realtek Taroko (RLX5281) Processor",
++                       [FeatureMips2, FeatureMips4_32, FeatureHiLoMadd,
++                        FeatureHiLoInterlock, FeatureCacheOp, FeatureWaitOp,
++                        FeatureNoBranchLikely, FeatureNoCondTrap,
++                        FeatureNoRdhwr, FeatureNoCop2Cop3, FeatureLexraTLS,
++                        FeatureSoftFloat]>;
++
+ class Proc<string Name, list<SubtargetFeature> Features>
+  : ProcessorModel<Name, MipsGenericModel, Features>;
+ 
+@@ -350,6 +364,7 @@ def : Proc<"octeon", [FeatureMips64r2, FeatureCnMips]>;
+ def : Proc<"octeon+", [FeatureMips64r2, FeatureCnMips, FeatureCnMipsP]>;
+ def : ProcessorModel<"p5600", MipsP5600Model, [ImplP5600]>;
+ def : Proc<"r5900", [FeatureR5900]>;
++def : Proc<"taroko", [ImplTaroko]>;
+ def : ProcessorModel<"i6400", MipsI6400Model, [ImplI6400]>;
+ def : ProcessorModel<"i6500", MipsI6400Model, [ImplI6500]>;
+ 
+diff --git a/llvm/lib/Target/Mips/MipsSubtarget.h b/llvm/lib/Target/Mips/MipsSubtarget.h
+index 79d5ae2..514273f 100644
+--- a/llvm/lib/Target/Mips/MipsSubtarget.h
++++ b/llvm/lib/Target/Mips/MipsSubtarget.h
+@@ -52,7 +52,7 @@ class MipsSubtarget : public MipsGenSubtargetInfo {
+     Mips3, Mips4, Mips5, Mips64, Mips64r2, Mips64r3, Mips64r5, Mips64r6
+   };
+ 
+-  enum class CPU { Others, P5600, I6400, I6500 };
++  enum class CPU { Others, P5600, I6400, I6500, Taroko };
+ 
+   // Used to avoid printing dsp warnings multiple times.
+   static bool DspWarningPrinted;
+diff --git a/llvm/test/CodeGen/Mips/cpus.ll b/llvm/test/CodeGen/Mips/cpus.ll
+index 05d9a89..b12f505 100644
+--- a/llvm/test/CodeGen/Mips/cpus.ll
++++ b/llvm/test/CodeGen/Mips/cpus.ll
+@@ -63,6 +63,11 @@
+ ; R5900: ISA: MIPS3
+ ; R5900: ISA Extension: Toshiba R5900
+ 
++; RUN: llc -mtriple=mipsel -mcpu=taroko -filetype=obj < %s \
++; RUN:   | llvm-readelf -A - | FileCheck %s --check-prefix=TAROKO
++; TAROKO: ISA: MIPS2
++; TAROKO: FP ABI: Soft float
++
+ ; Check that we reject CPUs that are not implemented.
+ 
+ ; RUN: not llc < %s -o /dev/null -mtriple=mips64 -mcpu=mips5 2>&1 \
+diff --git a/llvm/test/CodeGen/Mips/taroko.ll b/llvm/test/CodeGen/Mips/taroko.ll
+new file mode 100644
+index 0000000..e55319d
+--- /dev/null
++++ b/llvm/test/CodeGen/Mips/taroko.ll
+@@ -0,0 +1,283 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; The Realtek Taroko core: MIPS II with movn/movz and madd/maddu/msub/msubu,
++; interlocked HI/LO, no conditional trap, no rotation, no mul, clz or ext.
++; RUN: llc < %s -mtriple=mipsel-linux-gnu -mcpu=taroko -relocation-model=static \
++; RUN:     -verify-machineinstrs | FileCheck %s
++; RUN: llc < %s -mtriple=mipsel-linux-gnu -mcpu=taroko -relocation-model=static \
++; RUN:     -filetype=obj -o %t
++; RUN: llvm-objdump -d --mcpu=taroko %t | FileCheck %s --check-prefix=OBJ
++; OBJ-NOT: <unknown>
++
++@tls = external thread_local(initialexec) global i32
++
++define i64 @maddu(i64 %acc, i32 %a, i32 %b) nounwind {
++; CHECK-LABEL: maddu:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    mtlo $4
++; CHECK-NEXT:    mthi $5
++; CHECK-NEXT:    maddu $6, $7
++; CHECK-NEXT:    mflo $2
++; CHECK-NEXT:    jr $ra
++; CHECK-NEXT:    mfhi $3
++  %x = zext i32 %a to i64
++  %y = zext i32 %b to i64
++  %m = mul i64 %x, %y
++  %r = add i64 %m, %acc
++  ret i64 %r
++}
++
++define i64 @madd(i64 %acc, i32 %a, i32 %b) nounwind {
++; CHECK-LABEL: madd:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    mtlo $4
++; CHECK-NEXT:    mthi $5
++; CHECK-NEXT:    madd $6, $7
++; CHECK-NEXT:    mflo $2
++; CHECK-NEXT:    jr $ra
++; CHECK-NEXT:    mfhi $3
++  %x = sext i32 %a to i64
++  %y = sext i32 %b to i64
++  %m = mul i64 %x, %y
++  %r = add i64 %m, %acc
++  ret i64 %r
++}
++
++define i64 @msubu(i64 %acc, i32 %a, i32 %b) nounwind {
++; CHECK-LABEL: msubu:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    mtlo $4
++; CHECK-NEXT:    mthi $5
++; CHECK-NEXT:    msubu $6, $7
++; CHECK-NEXT:    mflo $2
++; CHECK-NEXT:    jr $ra
++; CHECK-NEXT:    mfhi $3
++  %x = zext i32 %a to i64
++  %y = zext i32 %b to i64
++  %m = mul i64 %x, %y
++  %r = sub i64 %acc, %m
++  ret i64 %r
++}
++
++define i64 @msub(i64 %acc, i32 %a, i32 %b) nounwind {
++; CHECK-LABEL: msub:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    mtlo $4
++; CHECK-NEXT:    mthi $5
++; CHECK-NEXT:    msub $6, $7
++; CHECK-NEXT:    mflo $2
++; CHECK-NEXT:    jr $ra
++; CHECK-NEXT:    mfhi $3
++  %x = sext i32 %a to i64
++  %y = sext i32 %b to i64
++  %m = mul i64 %x, %y
++  %r = sub i64 %acc, %m
++  ret i64 %r
++}
++
++; The accumulator stays in HI/LO between two products.
++define i64 @sum_of_products(i32 %a, i32 %b, i32 %c, i32 %d) nounwind {
++; CHECK-LABEL: sum_of_products:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    multu $4, $5
++; CHECK-NEXT:    maddu $6, $7
++; CHECK-NEXT:    maddu $4, $7
++; CHECK-NEXT:    mflo $2
++; CHECK-NEXT:    jr $ra
++; CHECK-NEXT:    mfhi $3
++  %a64 = zext i32 %a to i64
++  %b64 = zext i32 %b to i64
++  %c64 = zext i32 %c to i64
++  %d64 = zext i32 %d to i64
++  %ab = mul i64 %a64, %b64
++  %cd = mul i64 %c64, %d64
++  %ad = mul i64 %a64, %d64
++  %s = add i64 %ab, %cd
++  %r = add i64 %s, %ad
++  ret i64 %r
++}
++
++; It cannot stay there when the partial sum is used elsewhere.
++define i64 @partial_sum(i64 %acc, i32 %a, i32 %b, ptr %p) nounwind {
++; CHECK-LABEL: partial_sum:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    mtlo $4
++; CHECK-NEXT:    mthi $5
++; CHECK-NEXT:    maddu $6, $7
++; CHECK-NEXT:    mfhi $1
++; CHECK-NEXT:    mflo $4
++; CHECK-NEXT:    mtlo $4
++; CHECK-NEXT:    mthi $1
++; CHECK-NEXT:    maddu $6, $6
++; CHECK-NEXT:    mflo $2
++; CHECK-NEXT:    mfhi $3
++; CHECK-NEXT:    lw $5, 16($sp)
++; CHECK-NEXT:    sw $1, 4($5)
++; CHECK-NEXT:    jr $ra
++; CHECK-NEXT:    sw $4, 0($5)
++  %a64 = zext i32 %a to i64
++  %b64 = zext i32 %b to i64
++  %ab = mul i64 %a64, %b64
++  %s = add i64 %ab, %acc
++  store i64 %s, ptr %p
++  %aa = mul i64 %a64, %a64
++  %r = add i64 %s, %aa
++  ret i64 %r
++}
++
++define i32 @mul(i32 %a, i32 %b) nounwind {
++; CHECK-LABEL: mul:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    mult $4, $5
++; CHECK-NEXT:    jr $ra
++; CHECK-NEXT:    mflo $2
++  %r = mul i32 %a, %b
++  ret i32 %r
++}
++
++; No distance is needed between mflo and the next multiplication.
++define i32 @mul_mul(i32 %a, i32 %b, i32 %c) nounwind {
++; CHECK-LABEL: mul_mul:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    mult $4, $5
++; CHECK-NEXT:    mflo $1
++; CHECK-NEXT:    mult $1, $6
++; CHECK-NEXT:    jr $ra
++; CHECK-NEXT:    mflo $2
++  %r = mul i32 %a, %b
++  %s = mul i32 %r, %c
++  ret i32 %s
++}
++
++define i32 @sdiv(i32 %a, i32 %b) nounwind {
++; CHECK-LABEL: sdiv:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    div $zero, $4, $5
++; CHECK-NEXT:    jr $ra
++; CHECK-NEXT:    mflo $2
++  %r = sdiv i32 %a, %b
++  ret i32 %r
++}
++
++define i32 @urem(i32 %a, i32 %b) nounwind {
++; CHECK-LABEL: urem:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    divu $zero, $4, $5
++; CHECK-NEXT:    jr $ra
++; CHECK-NEXT:    mfhi $2
++  %r = urem i32 %a, %b
++  ret i32 %r
++}
++
++define i64 @lshr64(i64 %a, i32 %n) nounwind {
++; CHECK-LABEL: lshr64:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    srlv $1, $4, $6
++; CHECK-NEXT:    xori $2, $6, 31
++; CHECK-NEXT:    sll $3, $5, 1
++; CHECK-NEXT:    sllv $2, $3, $2
++; CHECK-NEXT:    or $2, $2, $1
++; CHECK-NEXT:    srlv $3, $5, $6
++; CHECK-NEXT:    andi $1, $6, 32
++; CHECK-NEXT:    movn $2, $3, $1
++; CHECK-NEXT:    jr $ra
++; CHECK-NEXT:    movn $3, $zero, $1
++  %e = zext i32 %n to i64
++  %r = lshr i64 %a, %e
++  ret i64 %r
++}
++
++define i32 @select(i32 %c, i32 %a, i32 %b) nounwind {
++; CHECK-LABEL: select:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    movz $6, $5, $4
++; CHECK-NEXT:    jr $ra
++; CHECK-NEXT:    move $2, $6
++  %t = icmp eq i32 %c, 0
++  %r = select i1 %t, i32 %a, i32 %b
++  ret i32 %r
++}
++
++define i32 @rotl(i32 %a) nounwind {
++; CHECK-LABEL: rotl:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    srl $1, $4, 25
++; CHECK-NEXT:    sll $2, $4, 7
++; CHECK-NEXT:    jr $ra
++; CHECK-NEXT:    or $2, $2, $1
++  %r = call i32 @llvm.fshl.i32(i32 %a, i32 %a, i32 7)
++  ret i32 %r
++}
++
++define i32 @rotrv(i32 %a, i32 %n) nounwind {
++; CHECK-LABEL: rotrv:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    srlv $1, $4, $5
++; CHECK-NEXT:    negu $2, $5
++; CHECK-NEXT:    sllv $2, $4, $2
++; CHECK-NEXT:    jr $ra
++; CHECK-NEXT:    or $2, $1, $2
++  %r = call i32 @llvm.fshr.i32(i32 %a, i32 %a, i32 %n)
++  ret i32 %r
++}
++
++define i32 @insert_bits(i32 %a, i32 %b) nounwind {
++; CHECK-LABEL: insert_bits:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    addiu $1, $zero, -4081
++; CHECK-NEXT:    and $1, $4, $1
++; CHECK-NEXT:    sll $2, $5, 4
++; CHECK-NEXT:    andi $2, $2, 4080
++; CHECK-NEXT:    jr $ra
++; CHECK-NEXT:    or $2, $1, $2
++  %m = and i32 %a, -4081
++  %s = shl i32 %b, 4
++  %t = and i32 %s, 4080
++  %r = or i32 %m, %t
++  ret i32 %r
++}
++
++define i32 @bitfield(i32 %a) nounwind {
++; CHECK-LABEL: bitfield:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    srl $1, $4, 5
++; CHECK-NEXT:    jr $ra
++; CHECK-NEXT:    andi $2, $1, 1023
++  %s = lshr i32 %a, 5
++  %r = and i32 %s, 1023
++  ret i32 %r
++}
++
++define i32 @sext8(i32 %a) nounwind {
++; CHECK-LABEL: sext8:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    sll $1, $4, 24
++; CHECK-NEXT:    jr $ra
++; CHECK-NEXT:    sra $2, $1, 24
++  %t = trunc i32 %a to i8
++  %r = sext i8 %t to i32
++  ret i32 %r
++}
++
++define void @trap() nounwind noreturn {
++; CHECK-LABEL: trap:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    break
++  call void @llvm.trap()
++  unreachable
++}
++
++define i32 @get_tls() nounwind {
++; CHECK-LABEL: get_tls:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    lui $1, %hi(__gnu_local_gp)
++; CHECK-NEXT:    addiu $1, $1, %lo(__gnu_local_gp)
++; CHECK-NEXT:    lw $1, %gottprel(tls)($1)
++; CHECK-NEXT:    mflxc0 $2, $8
++; CHECK-NEXT:    addu $1, $2, $1
++; CHECK-NEXT:    lw $2, 0($1)
++; CHECK-NEXT:    jr $ra
++; CHECK-NEXT:    nop
++  %p = call ptr @llvm.threadlocal.address.p0(ptr @tls)
++  %v = load i32, ptr %p
++  ret i32 %v
++}
+diff --git a/llvm/test/MC/Disassembler/Mips/taroko/invalid.txt b/llvm/test/MC/Disassembler/Mips/taroko/invalid.txt
+new file mode 100644
+index 0000000..920d980
+--- /dev/null
++++ b/llvm/test/MC/Disassembler/Mips/taroko/invalid.txt
+@@ -0,0 +1,13 @@
++# RUN: llvm-mc --disassemble %s -triple=mipsel-unknown-linux -mcpu=taroko \
++# RUN:   2>&1 | FileCheck %s
++
++# CHECK-COUNT-8: invalid instruction encoding
++# CHECK-NOT:     invalid instruction encoding
++0xc2 0x11 0x23 0x00  # rotr $2, $3, 7
++0x04 0x59 0x62 0x7c  # ins $2, $3, 4, 8
++0x02 0x10 0x85 0x70  # mul $2, $4, $5
++0x20 0x10 0x62 0x70  # clz $2, $3
++0x34 0x00 0x43 0x00  # teq $2, $3
++0x02 0x00 0x43 0x50  # beql $2, $3
++0x3b 0xe8 0x03 0x7c  # rdhwr $3, $29
++0x00 0x00 0x80 0xcc  # pref 0, 0($4)
+diff --git a/llvm/test/MC/Disassembler/Mips/taroko/valid.txt b/llvm/test/MC/Disassembler/Mips/taroko/valid.txt
+new file mode 100644
+index 0000000..78df39e
+--- /dev/null
++++ b/llvm/test/MC/Disassembler/Mips/taroko/valid.txt
+@@ -0,0 +1,10 @@
++# RUN: llvm-mc --disassemble %s -triple=mipsel-unknown-linux -mcpu=taroko \
++# RUN:   | FileCheck %s
++
++0x01 0x00 0x85 0x70  # CHECK: maddu $4, $5
++0x05 0x00 0x85 0x70  # CHECK: msubu $4, $5
++0x0b 0x10 0x85 0x00  # CHECK: movn $2, $4, $5
++0x00 0x40 0x63 0x40  # CHECK: mflxc0 $3, $8
++0x10 0x00 0x00 0x42  # CHECK: rfe
++0x20 0x00 0x00 0x42  # CHECK: wait
++0x00 0x00 0x95 0xbc  # CHECK: cache 21, 0($4)
+diff --git a/llvm/test/MC/Mips/taroko/invalid.s b/llvm/test/MC/Mips/taroko/invalid.s
+new file mode 100644
+index 0000000..9fff4fc
+--- /dev/null
++++ b/llvm/test/MC/Mips/taroko/invalid.s
+@@ -0,0 +1,64 @@
++# RUN: not llvm-mc %s -triple=mipsel-unknown-linux -mcpu=taroko \
++# RUN:   -filetype=obj -o /dev/null 2>%t
++# RUN: FileCheck %s < %t
++
++  .set noreorder
++  .set noat
++
++# Executed with a wrong result, or without trapping.
++  rotr    $2, $3, 7          # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  rotrv   $2, $3, $4         # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  ins     $2, $3, 4, 8       # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  teqi    $2, 0              # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++
++# Reserved instructions: MIPS II.
++  teq     $2, $3             # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  tne     $2, $3             # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  tge     $2, $3, 1          # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  tltu    $2, $3             # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  tnei    $2, 0              # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  beql    $2, $3, 8          # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  bnel    $2, $3, 8          # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  beqzl   $2, 8              # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  bnezl   $2, 8              # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  bgezl   $2, 8              # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  bgtzl   $2, 8              # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  blezl   $2, 8              # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  bltzl   $2, 8              # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  bgezall $2, 8              # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  bltzall $2, 8              # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  bltl    $2, $3, 8          # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  bgtul   $2, $3, 8          # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++
++# Reserved instructions: MIPS32 and MIPS32r2.
++  clz     $2, $3             # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  clo     $2, $3             # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  ext     $2, $3, 4, 8       # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  seb     $2, $3             # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  seh     $2, $3             # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  wsbh    $2, $3             # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  di                         # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  ei                         # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  sdbbp                      # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  synci   0($4)              # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  jr.hb   $4                 # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  jalr.hb $4                 # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  mfc0    $2, $16, 1         # CHECK: :[[@LINE]]:{{[0-9]+}}: error: selector must be zero for pre-MIPS32 ISAs
++
++# The exception model of MIPS III, other parts of mips3_32.
++  eret                       # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  deret                      # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  pref    0, 0($4)           # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++
++# Decoded as another instruction by a core with Radiax.
++  rdhwr   $3, $29            # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++
++# Coprocessors.
++  lwc1    $f2, 0($4)         # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  cfc1    $2, $31            # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  movt    $2, $3, $fcc0      # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  lwc2    $2, 0($4)          # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  mfc2    $2, $3             # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  ldc2    $2, 0($4)          # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  lwc3    $2, 0($4)          # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
++  sdc3    $2, 0($4)          # CHECK: :[[@LINE]]:{{[0-9]+}}: error: instruction requires a CPU feature not currently enabled
+diff --git a/llvm/test/MC/Mips/taroko/macros.s b/llvm/test/MC/Mips/taroko/macros.s
+new file mode 100644
+index 0000000..21b8c0c
+--- /dev/null
++++ b/llvm/test/MC/Mips/taroko/macros.s
+@@ -0,0 +1,21 @@
++# Macros expand to instructions of the core: no teq, no rotr.
++# RUN: llvm-mc %s -triple=mipsel-unknown-linux -mcpu=taroko \
++# RUN:   -mattr=+use-tcc-in-div | FileCheck %s
++
++# CHECK-NOT: {{teq|tne|mul[[:space:]]|rotr}}
++  mul     $2, $4, 5
++# CHECK:     addiu $1, $zero, 5
++# CHECK:     mult  $4, $1
++# CHECK:     mflo  $2
++  div     $2, $4, $5
++# CHECK:     div   $zero, $4, $5
++# CHECK:     break 7
++# CHECK:     mflo  $2
++  ror     $2, $4, 7
++# CHECK:     srl   $1, $4, 7
++# CHECK:     sll   $2, $4, 25
++# CHECK:     or    $2, $2, $1
++  mulou   $2, $4, $5
++# CHECK:     multu $4, $5
++# CHECK:     break 6
++# CHECK-NOT: {{teq|tne|mul[[:space:]]|rotr}}
+diff --git a/llvm/test/MC/Mips/taroko/valid.s b/llvm/test/MC/Mips/taroko/valid.s
+new file mode 100644
+index 0000000..2abc35e
+--- /dev/null
++++ b/llvm/test/MC/Mips/taroko/valid.s
+@@ -0,0 +1,62 @@
++# RUN: llvm-mc %s -triple=mipsel-unknown-linux -mcpu=taroko -show-encoding \
++# RUN:   | FileCheck %s
++
++  .set noreorder
++  .set noat
++  lw      $2, 4($5)          # CHECK: lw $2, 4($5)
++  lwl     $2, 3($4)          # CHECK: lwl $2, 3($4)
++  swr     $2, 0($4)          # CHECK: swr $2, 0($4)
++  addu    $2, $3, $4         # CHECK: addu $2, $3, $4
++  srl     $2, $3, 7          # CHECK: srl $2, $3, 7          # encoding: [0xc2,0x11,0x03,0x00]
++  multu   $4, $5             # CHECK: multu $4, $5           # encoding: [0x19,0x00,0x85,0x00]
++  div     $zero, $4, $5      # CHECK: div $zero, $4, $5
++  mfhi    $2                 # CHECK: mfhi $2
++  break   7                  # CHECK: break 7
++  syscall                    # CHECK: syscall
++
++# MIPS II.
++  ll      $2, 0($4)          # CHECK: ll $2, 0($4)           # encoding: [0x00,0x00,0x82,0xc0]
++  sc      $2, 0($4)          # CHECK: sc $2, 0($4)           # encoding: [0x00,0x00,0x82,0xe0]
++  sync                       # CHECK: sync                   # encoding: [0x0f,0x00,0x00,0x00]
++
++# Taken from later ISAs.
++  movn    $2, $4, $5         # CHECK: movn $2, $4, $5        # encoding: [0x0b,0x10,0x85,0x00]
++  movz    $2, $4, $5         # CHECK: movz $2, $4, $5        # encoding: [0x0a,0x10,0x85,0x00]
++  madd    $4, $5             # CHECK: madd $4, $5            # encoding: [0x00,0x00,0x85,0x70]
++  maddu   $4, $5             # CHECK: maddu $4, $5           # encoding: [0x01,0x00,0x85,0x70]
++  msub    $4, $5             # CHECK: msub $4, $5            # encoding: [0x04,0x00,0x85,0x70]
++  msubu   $4, $5             # CHECK: msubu $4, $5           # encoding: [0x05,0x00,0x85,0x70]
++
++# Privileged.
++  cache   0x15, 0($4)        # CHECK: cache 21, 0($4)        # encoding: [0x00,0x00,0x95,0xbc]
++  wait                       # CHECK: wait                   # encoding: [0x20,0x00,0x00,0x42]
++  rfe                        # CHECK: rfe                    # encoding: [0x10,0x00,0x00,0x42]
++  tlbp                       # CHECK: tlbp
++  tlbr                       # CHECK: tlbr
++  tlbwi                      # CHECK: tlbwi
++  tlbwr                      # CHECK: tlbwr
++  mfc0    $26, $13           # CHECK: mfc0 $26, $13, 0
++  mtc0    $26, $20           # CHECK: mtc0 $26, $20, 0
++
++# Lexra.
++  mflxc0  $3, $8             # CHECK: mflxc0 $3, $8          # encoding: [0x00,0x40,0x63,0x40]
++  mtlxc0  $2, $0             # CHECK: mtlxc0 $2, $0          # encoding: [0x00,0x00,0xe2,0x40]
++
++# .set selects another ISA, then comes back.
++  .set push
++  .set mips32r2
++  rotr    $2, $3, 7          # CHECK: rotr $2, $3, 7
++  rdhwr   $3, $29            # CHECK: rdhwr $3, $29
++  teq     $2, $3             # CHECK: teq $2, $3
++  .set pop
++  .set push
++  .set mips32
++  maddu   $4, $5             # CHECK: maddu $4, $5
++  mul     $2, $4, $5         # CHECK: mul $2, $4, $5         # encoding: [0x02,0x10,0x85,0x70]
++  .set pop
++  .set push
++  .set mips1
++  .set arch=taroko           # CHECK: .set arch=taroko
++  maddu   $4, $5             # CHECK: maddu $4, $5
++  movn    $2, $4, $5         # CHECK: movn $2, $4, $5
++  .set pop

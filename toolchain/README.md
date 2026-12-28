@@ -15,13 +15,19 @@ A reproducible C and Rust toolchain for the Realtek Taroko core (RLX5281 family,
 
 ## Target
 
-The code generated for this core is **MIPS II plus `movn`/`movz`, o32, soft float, little endian**, with three restrictions:
+The code generated for this core is **MIPS II plus `movn`/`movz` and `madd`/`maddu`/`msub`/`msubu`, o32, soft float, little endian**, with three restrictions:
 
 - no branch likely (LLVM never emits them; GCC needs `-mno-branch-likely`);
-- no conditional trap for division by zero (`-mno-check-zero-division` for LLVM, `-mdivide-breaks` for GCC);
+- no conditional trap for division by zero (`-mdivide-breaks` for GCC);
 - the thread pointer is read from the Lexra register TLPTR with `mflxc0 $x, $8`, as the vendor C library does, instead of `rdhwr $29`.
 
-Every binary the toolchain produces is checked against this set by `isacheck` (profile `user`): MIPS I, `ll`/`sc`, `sync`, `movn`/`movz`, `mflxc0 $8`, nothing else.
+The patched LLVM knows the core as the processor `taroko` (`-march=taroko` for clang, `-mcpu=taroko` for `llc` and `llvm-mc`). It also:
+
+- keeps sums of 32x32-bit products in HI/LO (`maddu` chains), without the two `nop` that MIPS II needs between `mflo` and the next multiplication, which this core interlocks;
+- makes the assembler accept `cache`, `wait`, `rfe`, `mflxc0` and `mtlxc0`, and reject what the core lacks, `rotr`, `rotrv`, `ins` and `teqi` included, which it executes with another effect. `.set mips32r2` and the like still select another instruction set for a few lines;
+- has a scheduling model based on timings of the core, which `llvm-mca -mcpu=taroko` can use to estimate a loop.
+
+Every binary the toolchain produces is checked against this set by `isacheck` (profile `user`): MIPS I, `ll`/`sc`, `sync`, `movn`/`movz`, `madd`/`maddu`/`msub`/`msubu`, `mflxc0 $8`, nothing else.
 
 ## Build the image
 
@@ -44,9 +50,9 @@ The build compiles LLVM (Mips only), QEMU (user mode, mipsel only), compiler-rt,
 
 | Command | What it is |
 | --- | --- |
-| `mipsel-taroko-linux-musl-clang`, `-clang++` | clang with [mipsel-taroko-linux-musl.cfg](cc/mipsel-taroko-linux-musl.cfg): `-march=mips2 +mips4_32 -msoft-float -mno-check-zero-division -mlexra-tls`, musl sysroot, lld, compiler-rt, static |
+| `mipsel-taroko-linux-musl-clang`, `-clang++` | clang with [mipsel-taroko-linux-musl.cfg](cc/mipsel-taroko-linux-musl.cfg): `-march=taroko`, musl sysroot, lld, compiler-rt, static |
 | `mipsel-taroko-linux-musl-gcc` | [reference GCC chain](cc/mipsel-taroko-linux-musl-gcc): `-march=mips2 -mno-branch-likely -mdivide-breaks -msoft-float`, musl built by GCC (thread pointer through `rdhwr`), compiler-rt builtins |
-| `mipsel-taroko-linux-musl-{ar,nm,objdump,readelf,strip,...}` | LLVM binary tools; `llvm-objdump --mattr=+lexra` decodes `mflxc0`/`mtlxc0` |
+| `mipsel-taroko-linux-musl-{ar,nm,objdump,readelf,strip,...}` | LLVM binary tools; `llvm-objdump --mcpu=taroko` decodes `mflxc0`, `maddu`... |
 | `qemu-mipsel` | user mode emulator with the `Taroko` and `Taroko-rdhwr` CPU models |
 | `isacheck` | instruction set histogram and gate |
 | `cargo`, `rustc` | Rust with `RUSTC_BOOTSTRAP=1` and the targets of [rust/targets](rust/targets) |
@@ -63,12 +69,14 @@ On this core `rdhwr $29` is not known to work: its encoding coincides with a Rad
 | **No compiler TLS** | any LLVM, including the one inside `rustc`: Rust targets set `has-thread-local: false`, C code avoids `__thread` | musl with the TLPTR patch | same as above |
 | **rdhwr** | unpatched clang or GCC | stock musl (`sysroot-gcc`) | `rdhwr $29` emulated by the kernel in its fault path |
 
-The LLVM patch adds two subtarget features to the Mips back end, exposed by clang as `-mlexra` and `-mlexra-tls`:
+The processor `taroko` selects the first way; `-mno-lexra-tls` goes back to `rdhwr`.
+
+The LLVM patches add two subtarget features to the Mips back end, exposed by clang as `-mlexra` and `-mlexra-tls`:
 
 - `lexra`: the instructions `mflxc0 rt, rd` and `mtlxc0 rt, rd` (COP0 format, `rs` = 3 and 7) in the assembler and the disassembler;
 - `lexra-tls`: `llvm.thread.pointer` and the initial-exec and local-exec TLS models read the thread pointer with `mflxc0 $x, $8` instead of `rdhwr $3, $29`. clang then defines `__mips_lexra_tls`, which the musl patch keys on.
 
-The Rust compiler embeds its own LLVM, so the Rust targets use the second way: thread locals go through `pthread_getspecific`, and no `rdhwr` is emitted. A `rustc` built on the patched LLVM could use native thread locals with the feature `+lexra-tls`; the test suite shows the code it would produce by passing the LLVM IR of a `#[thread_local]` through the patched `llc`.
+The Rust targets use the second way by default: thread locals go through `pthread_getspecific`. With `"has-thread-local": true` in the target file, the patched lld emits native thread locals.
 
 ## Rust
 
@@ -79,11 +87,14 @@ Targets, in [rust/targets](rust/targets), installed in the image under `/opt/tar
 | `mipsel-taroko-linux-musl` | Linux user space | `std`, static musl, `panic=unwind` or `abort`, links through the clang driver |
 | `mipsel-taroko-none` | kernel, boot code, firmware | `core`/`alloc`, static relocation, no abicalls, `panic=abort`, `rust-lld` |
 
-Each project carries the `build-std` configuration in `.cargo/config.toml`:
+`rustc` embeds its own LLVM, which does not know the processor `taroko`. With `-Clinker-plugin-lto`, `rustc` hands LLVM bitcode to the linker and the patched lld generates the code, `std` included: no patched `rustc` is needed. `rustc` then prints `'taroko' is not a recognized processor for this target (ignoring processor)`: this is expected. Without the option, the code is generated by the LLVM of `rustc` for the subset in the `features` of the target file (MIPS II with `movn`/`movz`), which the core runs too.
+
+Each project carries this option and the `build-std` configuration in `.cargo/config.toml`:
 
 ```toml
 [build]
 target = "/opt/taroko/rust/targets/mipsel-taroko-linux-musl.json"
+rustflags = ["-Clinker-plugin-lto"]
 
 [unstable]
 build-std = ["std", "panic_abort"]
@@ -99,15 +110,19 @@ Examples:
 | [rust/bare](rust/bare) | `no_std` program for RAM, console on UART0; the `linux-user` feature builds the same code as a Linux executable for QEMU |
 | [tests/rust](tests/rust) | runtime tests of `std`: threads, atomics, thread locals, soft float, panics and unwinding, allocation, networking, time, files |
 
-Inline and global assembly for MIPS need `#![feature(asm_experimental_arch)]`, available through `RUSTC_BOOTSTRAP=1`.
+Inline and global assembly for MIPS need `#![feature(asm_experimental_arch)]`, available through `RUSTC_BOOTSTRAP=1`. Three limits:
 
-**Known issue.** The LLVM inside `rustc` aborts on `fetch_max` and `fetch_min` of atomic integers when compiling for MIPS II: its expansion for cores without `movn` ends with a `j` that the branch expansion pass does not handle, and it does not notice that `mips4_32` provides `movn`. [patches/llvm/0002](patches/llvm) fixes both for clang; in Rust, use `fetch_update` instead.
+- `global_asm!` is parsed by the LLVM of `rustc`: put `.set push`, `.set mips32` and `.set pop` around `maddu` and the like. `asm!` is only parsed by lld;
+- `asm!` has no way to declare that HI and LO are overwritten: put multiplications and divisions in a function of `global_asm!`, or in a file compiled by clang, not in `asm!`;
+- `clobber_abi` is not available for MIPS.
+
+**Known issue.** The LLVM inside `rustc` aborts on `fetch_max` and `fetch_min` of atomic integers when it generates code for MIPS II ([patches/llvm/0002](patches/llvm)). With `-Clinker-plugin-lto` they work.
 
 ## QEMU
 
 The patch of [patches/qemu](patches/qemu) is for the user-mode QEMU of this image; those of [patches/qemu-system](patches/qemu-system/README.md) build the full-system `saturn-sfu` machine, apart from the image. The user-mode patch adds two CPU models to `qemu-mipsel`:
 
-- `Taroko`: MIPS II with `movn`/`movz` and `mflxc0 $x, $8` readable in user mode (it returns the thread pointer set by `set_thread_area`). MIPS32 instructions (`mul`, `madd`, `clz`...), MIPS32r2 instructions (`ext`, `seb`, `synci`...), `pref`, the FPU and `rdhwr` raise a reserved instruction exception (`SIGILL`). A binary that runs on this model does not depend on instructions the core is known to lack. `rotr` and `rotrv` execute as `srl` and `srlv`, as on a pre-MIPS32r2 core.
+- `Taroko`: MIPS II with `movn`/`movz`, `madd`/`maddu`/`msub`/`msubu` and `mflxc0 $x, $8` readable in user mode (it returns the thread pointer set by `set_thread_area`). The other MIPS32 instructions (`mul`, `clz`...), MIPS32r2 instructions (`ext`, `seb`, `synci`...), `pref`, the FPU and `rdhwr` raise a reserved instruction exception (`SIGILL`). A binary that runs on this model does not depend on instructions the core is known to lack. `rotr` and `rotrv` execute as `srl` and `srlv`, as on a pre-MIPS32r2 core.
 - `Taroko-rdhwr`: the same, with `rdhwr $29` executed as a kernel emulating it would.
 
 Branch likely and conditional traps are MIPS II instructions and execute on both models; `isacheck` rejects them statically.
@@ -127,7 +142,7 @@ isacheck raw file start end vaddr
 
 Its decoder is its own: disassemblers that only know MIPS32r2 decode the Radiax words of major opcode `0x1f` as SPECIAL3 instructions. `check` exits with status 1 and lists each rejected instruction with up to five addresses and their symbols. `hist` also counts the load-use and HI/LO hazards that only an interlocked core tolerates. Two kinds of words in executable sections are counted as data: the padding lld writes between input sections (`0x04170001`), and the words that follow the delay slot of a short forward `bal` when they do not decode as MIPS I instructions (the position-independent start-up idiom `bal 1f; nop; .gpword ...; 1:` of musl).
 
-Profiles: `user` (MIPS I, `ll`/`sc`, `sync`, `movn`/`movz`, `mflxc0 $8`); `user-rdhwr` (adds `rdhwr $29`); `kernel` (adds `mfc0`/`mtc0` without select, `tlbr`/`tlbwi`/`tlbwr`/`tlbp`, `rfe`, `cache`, `mflxc0`/`mtlxc0`); `mips1`.
+Profiles: `user` (MIPS I, `ll`/`sc`, `sync`, `movn`/`movz`, `madd`/`maddu`/`msub`/`msubu`, `mflxc0 $8`); `user-rdhwr` (adds `rdhwr $29`); `kernel` (adds `mfc0`/`mtc0` without select, `tlbr`/`tlbwi`/`tlbwr`/`tlbp`, `rfe`, `cache`, `mflxc0`/`mtlxc0`); `mips1`.
 
 ## Tests
 
@@ -135,7 +150,7 @@ Profiles: `user` (MIPS I, `ll`/`sc`, `sync`, `movn`/`movz`, `mflxc0 $8`); `user-
 ./run.sh tests/run-tests.sh
 ```
 
-For each C program of [tests/c](tests/c) (threads, atomics, TLS, soft float, allocation, networking, unwinding, integer helpers), built by both chains, and for each Rust program: build, `isacheck`, run under `qemu-mipsel -cpu Taroko` (`Taroko-rdhwr` for the GCC chain), then run again with `QEMU_O32_SYSCALL_MAX=4359` and list the system calls that fell back. A negative control builds the TLS test with `-mno-lexra-tls` and expects both `isacheck` and the `Taroko` model to reject it. Results go to `build/tests/summary.txt`.
+For each C program of [tests/c](tests/c) (threads, atomics, TLS, soft float, allocation, networking, unwinding, integer helpers, multiply-accumulates), built by both chains, and for each Rust program: build, `isacheck`, run under `qemu-mipsel -cpu Taroko` (`Taroko-rdhwr` for the GCC chain), then run again with `QEMU_O32_SYSCALL_MAX=4359` and list the system calls that fell back. A negative control builds the TLS test with `-mno-lexra-tls` and expects both `isacheck` and the `Taroko` model to reject it. Results go to `build/tests/summary.txt`.
 
 ## Running on the vendor Linux
 
@@ -151,8 +166,17 @@ The binaries are static and need nothing from the vendor root file system. Copy 
 | --- | --- |
 | [patches/llvm/0001](patches/llvm) | Mips: `lexra` and `lexra-tls` features, `MFLXC0`/`MTLXC0` with their own decoder table (the `rs` = 3 encoding is shared with the virtualization ASE `mfgc0`), thread pointer selection, scheduling entries; clang: `-mlexra`, `-mlexra-tls`, `__mips_lexra_tls`; lit tests for code generation, assembler, disassembler, driver and preprocessor |
 | [patches/llvm/0002](patches/llvm) | Mips: atomic min/max loops use `movn`/`movz` whenever `mips4_32` is present, and an unconditional `b` instead of `j` on cores without them; regression test |
+| [patches/llvm/0003](patches/llvm) | Mips: coprocessor 0 registers are reserved, for the machine verifier |
+| [patches/llvm/0004](patches/llvm) | Mips: 64-bit right shifts use `movn`/`movz` with `mips4_32` instead of a branch |
+| [patches/llvm/0005](patches/llvm) | Mips: the assembler expands `rol` and `ror` below MIPS32; it dropped them without a message |
+| [patches/llvm/0006](patches/llvm) | Mips: chained multiply-accumulates stay in HI/LO; more products are recognised |
+| [patches/llvm/0007](patches/llvm) | Mips: subtarget features for cores between MIPS II and MIPS32 (`hilo-madd`, `hilo-interlock`, `cacheop`, `waitop`, `no-branch-likely`, `no-cond-trap`, `no-rdhwr`, `no-cop2-cop3`), instruction `rfe` |
+| [patches/llvm/0008](patches/llvm) | Mips: processor `taroko`; clang: `-march=taroko`, soft float by default |
+| [patches/llvm/0009](patches/llvm) | Mips: scheduling model of the processor, with an `llvm-mca` test that reproduces the timings |
 | [patches/musl](patches/musl) | `__get_tp` reads TLPTR with `mflxc0` when `__mips_lexra_tls` is defined |
 | [patches/qemu](patches/qemu) | `Taroko` and `Taroko-rdhwr` CPU models, `mflxc0 $8` in user mode, `mul` rejected on them, o32 system call limit |
+
+[scripts/apply-patches.sh](scripts/apply-patches.sh) applies a series and stops at the first patch that does not apply exactly, with its name. To move to another LLVM release, change the version and the checksum in the `Dockerfile` and build: either the whole series applies and its tests run, or the build stops there.
 
 ## Limits
 

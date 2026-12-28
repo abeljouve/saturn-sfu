@@ -1,6 +1,6 @@
 {
   "arch": "mips",
-  "cpu": "mips2",
+  "cpu": "taroko",
   "features": "+mips2,+mips4_32,+soft-float",
   "llvm-target": "mipsel-unknown-linux-musl",
   "llvm-abiname": "o32",
@@ -27,7 +27,7 @@
   "target-mcount": "_mcount",
   "supported-split-debuginfo": ["packed", "unpacked", "off"],
   "metadata": {
-    "description": "Realtek Taroko (RLX5281 family): MIPS II, movn/movz, soft float, Linux, static musl",
+    "description": "Realtek Taroko (RLX5281 family): MIPS II, movn/movz, madd/msub, soft float, Linux, static musl",
     "host_tools": false,
     "std": true,
     "tier": 3

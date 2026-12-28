@@ -17,23 +17,23 @@ pub struct Profile {
 pub const PROFILES: &[Profile] = &[
     Profile {
         name: "user",
-        summary: "Taroko user space: MIPS I, ll/sc, sync, movn/movz, mflxc0 $8 (TLS)",
+        summary: "Taroko user space: MIPS I, ll/sc, sync, movn/movz, madd/maddu/msub/msubu, mflxc0 $8 (TLS)",
         classes: &[Class::Mips1, Class::Mips2, Class::Mips4_32],
-        allow: &["mflxc0 $8"],
+        allow: &["mflxc0 $8", "madd", "maddu", "msub", "msubu"],
         deny: &["pref"],
     },
     Profile {
         name: "user-rdhwr",
         summary: "as user, plus rdhwr $29 (TLS through kernel emulation)",
         classes: &[Class::Mips1, Class::Mips2, Class::Mips4_32],
-        allow: &["mflxc0 $8", "rdhwr $29"],
+        allow: &["mflxc0 $8", "rdhwr $29", "madd", "maddu", "msub", "msubu"],
         deny: &["pref"],
     },
     Profile {
         name: "kernel",
         summary: "as user, plus R3000-style CP0 (mfc0/mtc0 without select, tlb*, rfe), cache and the Lexra LX registers",
         classes: &[Class::Mips1, Class::Mips2, Class::Mips4_32, Class::Cp0, Class::Lexra],
-        allow: &[],
+        allow: &["madd", "maddu", "msub", "msubu"],
         deny: &["pref", "sleep"],
     },
     Profile {

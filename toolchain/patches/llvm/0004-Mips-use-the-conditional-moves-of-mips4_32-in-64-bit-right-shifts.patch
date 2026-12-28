@@ -1,0 +1,79 @@
+Mips: use the conditional moves of mips4_32 in 64-bit right shifts
+
+The expansion of 64-bit right shifts tested hasMips4() || hasMips32() and
+branched on a MIPS II core that has movn and movz. Test hasMips4_32(), which
+is what the instructions themselves require.
+
+Applies to llvm-project 23.1.7, after 0003.
+
+diff --git a/llvm/lib/Target/Mips/MipsISelLowering.cpp b/llvm/lib/Target/Mips/MipsISelLowering.cpp
+index 6eb65aa..062d8fe 100644
+--- a/llvm/lib/Target/Mips/MipsISelLowering.cpp
++++ b/llvm/lib/Target/Mips/MipsISelLowering.cpp
+@@ -2754,7 +2754,7 @@ SDValue MipsTargetLowering::lowerShiftRightParts(SDValue Op, SelectionDAG &DAG,
+   SDValue Ext = DAG.getNode(ISD::SRA, DL, VT, Hi,
+                             DAG.getConstant(VT.getSizeInBits() - 1, DL, VT));
+ 
+-  if (!(Subtarget.hasMips4() || Subtarget.hasMips32())) {
++  if (!Subtarget.hasMips4_32()) {
+     SDVTList VTList = DAG.getVTList(VT, VT);
+     return DAG.getNode(Subtarget.isGP64bit() ? MipsISD::DOUBLE_SELECT_I64
+                                              : MipsISD::DOUBLE_SELECT_I,
+@@ -4766,7 +4766,7 @@ MachineBasicBlock *MipsTargetLowering::emitPseudoSELECT(MachineInstr &MI,
+                                                         MachineBasicBlock *BB,
+                                                         bool isFPCmp,
+                                                         unsigned Opc) const {
+-  assert(!(Subtarget.hasMips4() || Subtarget.hasMips32()) &&
++  assert(!Subtarget.hasMips4_32() &&
+          "Subtarget already supports SELECT nodes with the use of"
+          "conditional-move instructions.");
+ 
+@@ -4843,7 +4843,7 @@ MachineBasicBlock *MipsTargetLowering::emitPseudoSELECT(MachineInstr &MI,
+ MachineBasicBlock *
+ MipsTargetLowering::emitPseudoD_SELECT(MachineInstr &MI,
+                                        MachineBasicBlock *BB) const {
+-  assert(!(Subtarget.hasMips4() || Subtarget.hasMips32()) &&
++  assert(!Subtarget.hasMips4_32() &&
+          "Subtarget already supports SELECT nodes with the use of"
+          "conditional-move instructions.");
+ 
+diff --git a/llvm/test/CodeGen/Mips/shift-parts-mips4_32.ll b/llvm/test/CodeGen/Mips/shift-parts-mips4_32.ll
+new file mode 100644
+index 0000000..6bac599
+--- /dev/null
++++ b/llvm/test/CodeGen/Mips/shift-parts-mips4_32.ll
+@@ -0,0 +1,34 @@
++; The conditional moves of MIPS IV that MIPS32 kept (mips4_32) are enough for
++; the 64-bit right shifts: no branch is needed.
++; RUN: llc < %s -mtriple=mipsel-linux-gnu -mcpu=mips2 -mattr=+mips4_32,+soft-float \
++; RUN:     -relocation-model=static | FileCheck %s
++; RUN: llc < %s -mtriple=mipsel-linux-gnu -mcpu=mips2 -mattr=+soft-float \
++; RUN:     -relocation-model=static | FileCheck %s --check-prefix=MIPS2
++
++define i64 @lshr_i64(i64 %a, i64 %b) {
++; CHECK-LABEL: lshr_i64:
++; CHECK-NOT:     {{b(eq|ne)z?[[:space:]]}}
++; CHECK:         movn
++; CHECK-NOT:     {{b(eq|ne)z?[[:space:]]}}
++; CHECK:         .end lshr_i64
++; MIPS2-LABEL: lshr_i64:
++; MIPS2-NOT:     movn
++; MIPS2:         bnez
++; MIPS2:         .end lshr_i64
++  %r = lshr i64 %a, %b
++  ret i64 %r
++}
++
++define i64 @ashr_i64(i64 %a, i64 %b) {
++; CHECK-LABEL: ashr_i64:
++; CHECK-NOT:     {{b(eq|ne)z?[[:space:]]}}
++; CHECK:         movn
++; CHECK-NOT:     {{b(eq|ne)z?[[:space:]]}}
++; CHECK:         .end ashr_i64
++; MIPS2-LABEL: ashr_i64:
++; MIPS2-NOT:     movn
++; MIPS2:         bnez
++; MIPS2:         .end ashr_i64
++  %r = ashr i64 %a, %b
++  ret i64 %r
++}

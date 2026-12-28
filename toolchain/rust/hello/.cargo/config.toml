@@ -1,7 +1,8 @@
 [build]
 target = "/opt/taroko/rust/targets/mipsel-taroko-linux-musl.json"
+# Code generation in the patched lld, which knows the taroko processor.
 # No panic machinery at all: a panic stops the program at once.
-rustflags = ["-Zunstable-options", "-Cpanic=immediate-abort"]
+rustflags = ["-Clinker-plugin-lto", "-Zunstable-options", "-Cpanic=immediate-abort"]
 
 [unstable]
 build-std = ["std", "panic_abort"]
