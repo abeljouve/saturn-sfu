@@ -209,6 +209,12 @@ Register detail: [`regs/ca8271a/epon.json`](../regs/ca8271a/epon.json).
 | OAM frames sent | Userspace, through an ioctl that sends with the LLID index; the driver prepends a 16-byte internal header and queues the frame in the highest upstream queue of the LLID |
 | DPoE OAM, operator OAM, key choice | Userspace |
 
+### Frames between CPU ports
+
+A frame sent by the transmit DMA with the bypass bit and a CPU port as destination comes back in the receive queue of that port, without leaving the chip. No front port has to be up. **Measured** with a program on each core, each with its own CPU port (0 and 6), buffer pool and transmit ring (virtual ports 0 and 1), alone and both at once: 7640 frames of 64 to 1513 bytes, none lost, none wrong. The received tag gives `8 + n` as the source of a frame sent for CPU port `n`, not `0x10 + n`. The receive interrupt of a port shows in the aggregators of both cores.
+
+**A queue nobody empties does not hold back the others** (measured): of 1000 frames sent to it, 248 wait, one for each buffer of its pool, 752 are counted in `QM_NO_BUF_DROP_CNT`, and the other port receives all of its own meanwhile. Emptied, the queue works again.
+
 ## Packet engine
 
 The SoC has a second core of the same family, used by the vendor software as a packet engine. It boots from a 40-byte loader written into the on-chip SRAM, where an address translation unit sends its reset vector, then runs a firmware loaded into DDR at `0x02000000` through the same unit; the reset bits are in GLOBAL. The firmware images in the initramfs are built on Zephyr and offload SRv6 tunnels or software FDB learning. A shared-memory mailbox with doorbell registers and a hardware semaphore links it to Linux.

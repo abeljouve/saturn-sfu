@@ -53,9 +53,12 @@
             {"name": "SDRAM_RESET", "hi": 4, "lo": 4, "description": "Network engine buffer memory, named sdram_reset by the vendor device tree.", "confidence": "observed", "sources": ["vendor-device-tree"]},
             {"name": "TQM_RESET", "hi": 5, "lo": 5, "confidence": "observed", "sources": ["vendor-device-tree"]},
             {"name": "DMA_RESET", "hi": 16, "lo": 16, "confidence": "confirmed", "sources": ["vendor-device-tree", "console"]},
+            {"name": "CPU_AP_RESET", "hi": 18, "lo": 18, "description": "First core. Set by the second core, it stops the first one; cleared, the first core starts from its reset vector, through its own address translation unit. RCPU0_RESET does the same.", "confidence": "confirmed", "sources": ["published-vendor-header", "console"]},
             {"name": "PE_RESET", "hi": 19, "lo": 19, "description": "Packet engine core.", "confidence": "observed", "sources": ["vendor-device-tree"]},
+            {"name": "RCPU0_RESET", "hi": 20, "lo": 20, "description": "First core, like CPU_AP_RESET: either one holds it.", "confidence": "confirmed", "sources": ["published-vendor-header", "console"]},
             {"name": "RCPU_RESET", "hi": 21, "lo": 21, "description": "Set by the vendor kernel on restart.", "confidence": "observed", "sources": ["vendor-device-tree", "vendor-kernel"]},
             {"name": "PE_ATU_RESET", "hi": 24, "lo": 24, "confidence": "observed", "sources": ["vendor-device-tree"]},
+            {"name": "LDMA_RESET", "hi": 25, "lo": 25, "description": "Memory to memory DMA.", "confidence": "confirmed", "sources": ["published-vendor-header", "console"]},
             {"name": "FBM_RESET", "hi": 26, "lo": 26, "confidence": "observed", "sources": ["vendor-device-tree"]}
           ]
         },

@@ -116,6 +116,22 @@ User mode, measured with `sfu-probe isa` as a process of the kernel of [`linux/`
 - `mflxc0 $x, $8` is not privileged: it returns the thread pointer in about 4 ns, the time of a `nop` loop iteration.
 - `rdhwr` does not raise a reserved instruction exception. `rdhwr $29` returns the thread pointer through the emulation in the page fault path of the kernel, in about 390 ns per read; `rdhwr $0` and `rdhwr $2`, which the kernel does not emulate, end in `SIGSEGV`, not `SIGILL`.
 
+### Radiax
+
+Every encoding of major opcode `0x1f` was run with `rs`, `rt` and `rd` set, then with one of them left out: 39 values of the function field answer, the others are reserved instructions. **measured**
+
+| Function field | What was seen |
+| --- | --- |
+| `0x02`, `0x03`, `0x12`, `0x13`, `0x1a`, `0x1b`, `0x1d` to `0x1f` | Write HI and LO: multiplications of 16-bit halves, two at a time for some, moves to the accumulators |
+| `0x04`, `0x06`, `0x07`, `0x0c`, `0x0d`, `0x21`, `0x23`, `0x2a`, `0x2c` | Write `rd`: shifts, comparisons, selections and sums, on a word or on two halves according to bit 6 |
+| `0x0e`, `0x0f`, `0x28`, `0x29` | `cls`, `absr`, `min`, `max` |
+| `0x01` | Moves `rs` to `rd` or not, according to bits 10:6 |
+| `0x30`, `0x31`, `0x33` to `0x35`, `0x38`, `0x39`, `0x3b` | Loads and stores of a byte, a half, or a pair of words, that then move the pointer in `rs` by a step held in the instruction |
+| `0x32`, `0x36`, `0x3a`, `0x3e` | Same family, address error with the operands tried |
+| `0x16`, `0x1c`, `0x24`, `0x25` | Run, no effect seen on the general registers, HI or LO (`0x1c` clears `rd`) |
+
+The exact operation of each encoding is not established, nor its speed.
+
 ## Original toolchain and ABI
 
 | Item | Value | Evidence |

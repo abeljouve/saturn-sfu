@@ -65,7 +65,7 @@ The SRAM used here does not depend on the network engine: it is reachable with t
 
 ### Before a warm reset
 
-Set bits 19 and 21 before any `reset` or `reboot`. GLOBAL+0x28 keeps its value through a warm reset of the first core while the ATU goes back to its reset entries: a second core left running would restart on the boot ROM. Both facts are measured; the consequence has not been tried.
+Set bits 19 and 21 before any `reset` or `reboot`. GLOBAL+0x28 keeps its value through a warm reset of the first core while the ATU goes back to its reset entries: a second core left running would restart on the boot ROM. Measured: after a reset by the watchdog with the second core running, both cores run the boot ROM at once, their messages mix on the console and neither loads the second boot stage. Only a power cut ends it. With the second core held, by the first one or by itself, the same reset boots.
 
 ## Measured on the board
 
@@ -84,6 +84,20 @@ Set bits 19 and 21 before any `reset` or `reboot`. GLOBAL+0x28 keeps its value t
 - The cache sizes are the knees of the access time against the size walked, one access per 32-byte line: 3 counts a read up to 32 KiB and 30 beyond for data; 2 to 8 counts a line up to 64 KiB and 68 beyond for instructions.
 - Count is stopped at reset (the `Cause` bit that stops it is set) and starts when the stub clears `Cause`.
 - While the core runs, only GLOBAL+0x28 and the pending bits of the per-core interrupt word (GLOBAL+0xd8) change in the SoC control block.
+
+### Holding the first core
+
+Bits 18 and 20 of `GLOBAL+0x28` hold the first core as bits 19 and 21 hold the second. Measured with a program on each core: the second core points entry 7 of the translation unit of the first (`GLOBAL+0x1100`, same layout as its own) to the program, sets one of the bits, sees the counter of the first core stop, clears the bit, and the first core starts again from its reset vector. Either bit is enough.
+
+The first core can also change its own translation unit while it runs: a window declared in entry 5 (enable mask `0xbf`) shows the memory it names.
+
+### User mode and TLB
+
+On the second core, with a page of code entered through `rfe` with `KUp` set and coprocessor 0 closed: a system call, a load and a store in its own pages work; a store to a read-only page, a load without a translation, a load from KSEG0 or from a register in KSEG1, a read of `Status` and a jump to KSEG0 each raise the exception an R3000 raises. One load in each of 32 pages costs 8 cycles a load, in each of 512 pages 61: a refill by a handler of nine instructions costs about 50 cycles.
+
+### Attributes and secured regions
+
+Loads through an entry of the translation unit marked secure, not secure or without attribute (`DATA3` bits 25, 6:4, 2:0) all succeed, in GLOBAL, the clock generator, the UART, the flash controller and the DDR. So do loads and stores in a page declared as secured region 7 of the DDR scheduler (`GLOBAL+0x8838`, `+0x883c`), with each value of its two enables. No way to close a block or a part of the memory to one core was found this way.
 
 ## From a single `go`
 

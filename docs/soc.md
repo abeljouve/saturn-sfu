@@ -70,6 +70,12 @@ Physical addresses from `0x20000000` are out of reach of KSEG0 and KSEG1. Read t
 
 Presumably the memory controller decodes a 512 MiB window from `0x20000000`, of which a 2 Gbit device fills half; whether a 4 Gbit device makes the second half usable is not established.
 
+### Memory DMA
+
+The LDMA block (`0x1c103000`) copies from memory to memory without a core. **Measured**, with queue 0: 2048 bytes in 3650 cycles of the core at 666 MHz, about 370 MB/s, all right. Release `LDMA_RESET`; reset then enable the queue (`+0x210`, bits 28 and 31); write the source to `+0x20c`, the destination to `+0x208`, the length (12 bits) to `+0x204`, then bits 31 and 30 and the index of the descriptor to `+0x200`; advance the write pointer (`+0x220`). Addresses are physical, and the caches are not looked up.
+
+The direct read window of the flash (physical `0x1e000000`, bus `0x60000000`) stalls the bus when a core reads it, and gives nothing to the DMA. The flash chip is then left in a state where the boot ROM no longer reads it until the power is cut.
+
 ## Interrupts
 
 Three levels feed the CPU:
