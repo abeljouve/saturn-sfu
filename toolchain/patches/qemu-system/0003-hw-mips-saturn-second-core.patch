@@ -22,10 +22,10 @@ where a core would not see what the other one wrote.
 
 diff --git b/contrib/plugins/coherence.c b/contrib/plugins/coherence.c
 new file mode 100644
-index 0000000..26049df
+index 0000000..60f2e78
 --- /dev/null
 +++ b/contrib/plugins/coherence.c
-@@ -0,0 +1,256 @@
+@@ -0,0 +1,250 @@
 +/*
 + * Data shared by cores whose caches are not coherent.
 + *
@@ -43,6 +43,7 @@ index 0000000..26049df
 +#include <glib.h>
 +#include <inttypes.h>
 +#include <stdio.h>
++#include <stdlib.h>
 +#include <string.h>
 +#include "plugins/qemu-plugin.h"
 +
@@ -61,7 +62,7 @@ index 0000000..26049df
 +} Line;
 +
 +static GMutex lock;            /* the cores run in threads of their own */
-+static GHashTable *lines;
++static Line *lines;            /* one for each of the memory, given as touched */
 +static uint32_t epoch[CORES] = { 1, 1 };
 +static uint32_t window[CORES];          /* what address 0 is, for each core */
 +static uint32_t aside[CORES];           /* and what 0x1d000000 is */
@@ -72,14 +73,7 @@ index 0000000..26049df
 +
 +static Line *line_of(uint32_t phys)
 +{
-+    gpointer key = GUINT_TO_POINTER((phys >> LINE_SHIFT) + 1);
-+    Line *l = g_hash_table_lookup(lines, key);
-+
-+    if (!l) {
-+        l = g_new0(Line, 1);
-+        g_hash_table_insert(lines, key, l);
-+    }
-+    return l;
++    return &lines[phys >> LINE_SHIFT];
 +}
 +
 +static bool holds(const Line *l, unsigned c)
@@ -276,7 +270,7 @@ index 0000000..26049df
 +                                           const qemu_info_t *info,
 +                                           int argc, char **argv)
 +{
-+    lines = g_hash_table_new_full(NULL, NULL, NULL, g_free);
++    lines = calloc(DDR >> LINE_SHIFT, sizeof(Line));
 +    said = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 +    qemu_plugin_register_vcpu_tb_trans_cb(id, on_block, NULL);
 +    qemu_plugin_register_atexit_cb(id, on_exit_, NULL);
