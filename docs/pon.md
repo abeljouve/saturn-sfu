@@ -205,7 +205,7 @@ Three kinds of switch stand between the SoC and the fibre. They are not equivale
 > [!WARNING]
 > With every switch closed, the burst and transmit-disable lines are released, not driven. **No register guarantees darkness.** Whether the laser is dark in that state depends on the pull resistors of the board and has to be measured, module unpowered: the resting level of the burst and TX_DISABLE lines at the cage, then the optical output on a bench fibre.
 
-The last restraint is the module supply, GPIO 10. Low, nothing is transmitted and nothing is received.
+The last restraint is the module supply, GPIO 10. Low, nothing is transmitted and nothing is received. **unit:** the pin reaches the board only once bit 10 of GPIO_MUX_0 gives it to the GPIO block; before that, driving it changes nothing and it reads low.
 
 At the end of its initialisation the vendor driver opens the transmitter level and drives the outputs. **Only the MPCP block holds transmission back** until the OAM library arms the registration, and the kernel re-arms it after every deregistration.
 

@@ -329,7 +329,7 @@ index 71bf5bf..5f043ef 100644
                       false),
  };
 diff --git a/hw/gpio/saturn_gpio.c b/hw/gpio/saturn_gpio.c
-index 5303782..0932976 100644
+index 5303782..52135a4 100644
 --- a/hw/gpio/saturn_gpio.c
 +++ b/hw/gpio/saturn_gpio.c
 @@ -67,6 +67,18 @@ struct SaturnGpioState {
@@ -359,6 +359,17 @@ index 5303782..0932976 100644
      memory_region_init_io(&s->iomem, obj, &saturn_gpio_ops, s,
                            TYPE_SATURN_GPIO, SATURN_GPIO_SIZE);
      sysbus_init_mmio(sbd, &s->iomem);
+@@ -263,7 +276,9 @@ static const VMStateDescription vmstate_saturn_gpio = {
+ };
+ 
+ static const Property saturn_gpio_properties[] = {
+-    DEFINE_PROP_UINT32("in0", SaturnGpioState, in0, 0xffffffff),
++    /* Bit 10, the supply of the optical module, is low when nobody drives it
++     * (measured). */
++    DEFINE_PROP_UINT32("in0", SaturnGpioState, in0, 0xfffffbff),
+     DEFINE_PROP_UINT8("gpio6", SaturnGpioState, gpio6, 1),
+     DEFINE_PROP_UINT8("gpio7", SaturnGpioState, gpio7, 1),
+     /* 1 (default): a set GPIO_MUX bit routes the pin to the GPIO controller
 diff --git a/hw/mips/meson.build b/hw/mips/meson.build
 index 52ddfb9..a04420a 100644
 --- a/hw/mips/meson.build
@@ -1093,10 +1104,10 @@ index 1b234f4..efdf077 100644
  static void saturn_soc_init(Object *obj)
 diff --git b/hw/net/saturn_epon.c.inc b/hw/net/saturn_epon.c.inc
 new file mode 100644
-index 0000000..8ca2d6e
+index 0000000..e96c79e
 --- /dev/null
 +++ b/hw/net/saturn_epon.c.inc
-@@ -0,0 +1,781 @@
+@@ -0,0 +1,784 @@
 +/*
 + * Cortina Access CA8271A: EPON MAC, PON controllers and PON serdes.
 + *
@@ -1140,6 +1151,7 @@ index 0000000..8ca2d6e
 +#define EPON_MAC_RESETS 0x00000f0f
 +
 +void saturn_gpio_drive(unsigned bit, bool level);
++uint32_t saturn_soc_gpio_mux(unsigned bank);
 +
 +static const uint8_t epon_olt_mac[6] = { 0x00, 0x00, 0x5e, 0x00, 0x53, 0xfe };
 +#define EPON_LLID       0x1234
@@ -1157,7 +1169,9 @@ index 0000000..8ca2d6e
 +                       MEMTXATTRS_UNSPECIFIED, b, 8);
 +    cfg = ldl_le_p(b);
 +    out = ldl_le_p(b + 4);
-+    if (cfg & (1u << line)) {
++    /* What is written does not reach the board before the pin is given to
++     * the GPIO block (measured). */
++    if (cfg & (1u << line) || !(saturn_soc_gpio_mux(0) & (1u << line))) {
 +        return absent;
 +    }
 +    return out & (1u << line);
@@ -1879,7 +1893,7 @@ index 0000000..8ca2d6e
 +
 +#undef E
 diff --git a/hw/net/saturn_ni.c b/hw/net/saturn_ni.c
-index 3f1e418..59c3943 100644
+index 3f1e418..780bf5a 100644
 --- a/hw/net/saturn_ni.c
 +++ b/hw/net/saturn_ni.c
 @@ -20,9 +20,12 @@
@@ -1937,7 +1951,7 @@ index 3f1e418..59c3943 100644
      uint32_t regs[NI_SIZE / 4];
      uint32_t int_latched;
      uint32_t rx_wr, tx_rd;
-@@ -98,6 +106,83 @@ struct SaturnNiState {
+@@ -98,6 +106,85 @@ struct SaturnNiState {
      uint32_t fifo_wr[64];               /* per (port,VoQ) write ptr (bytes) */
      uint32_t tx_ring_base[2][8];        /* DMA LSO ring base per (VP,TXQ) */
      bool qm_rx_on;                      /* qm_irq currently asserted */
@@ -1982,6 +1996,8 @@ index 3f1e418..59c3943 100644
 +    bool epon_recovered, epon_deaf;
 +    unsigned epon_up_lost;
 +    bool pon_rx_cpu0;           /* PON frames come out of CPU port 0 */
++    uint32_t l3_ready;          /* what the layer-3 engine was told, by bit */
++    bool l3_said;
 +    uint32_t epon_bus_stops, epon_restarts;
 +    /* Queue table of the upstream controller: three data words per index. */
 +    uint32_t epon_puc_queues[64][3];
@@ -2021,7 +2037,7 @@ index 3f1e418..59c3943 100644
  };
  
  static uint32_t *ni_reg(SaturnNiState *s, hwaddr off)
-@@ -191,6 +276,336 @@ static void ni_tx(SaturnNiState *s)
+@@ -191,6 +278,360 @@ static void ni_tx(SaturnNiState *s)
  #define QM_RDPTR        0x1100  /* +4*i: sw read ptr  (0xd0008100) */
  #define QM_PADDR_START  0x1200  /* +4*i: FIFO base    (0xd0008200) */
  
@@ -2196,6 +2212,17 @@ index 3f1e418..59c3943 100644
 +        return;
 +    }
 +    if (ne_off == 0x3e64) {             /* exact match table: memories */
++        /* Default action 0, both halves: where goes what nothing matches. */
++        if ((val & 0x7000) == 0x5000 && (val & 0x40000000u) && !(val & 0x3ff)) {
++            uint32_t any = 0;
++
++            for (k = 0; k < 6; k++) {
++                any |= *fe_reg(s, 0x3e7c - 4 * k);
++            }
++            if (any) {
++                s->l3_ready |= val & 0x400 ? 2 : 1;
++            }
++        }
 +        if (((val >> 12) & 7) == 6) {   /* ages of a bucket, two words */
 +            uint32_t *age = s->hl_age[val & 0x7f];
 +
@@ -2304,6 +2331,19 @@ index 3f1e418..59c3943 100644
 +        s->fe_drop[16]++;
 +        return;
 +    }
++    if (lspid >= 0x20 && s->pon_rx_cpu0 &&
++        (s->l3_ready != 3 || !(*fe_reg(s, 0x3380) & 1) || !*fe_reg(s, 0x3e88))) {
++        /*
++         * Measured on the board: what comes from the PON goes through the
++         * layer-3 engine first. Left as at reset, it lets nothing out.
++         */
++        if (!s->l3_said) {
++            s->l3_said = true;
++            fprintf(stderr, "[saturn-epon] downstream frame LOST in the "
++                    "layer-3 engine: it was not set up\n");
++        }
++        return;
++    }
 +    if (lspid >= 0x20 && s->pon_rx_cpu0) {
 +        /* Measured on the board: a frame of a logical PON port is not
 +         * flooded; it comes out of the FIFOs of CPU port 0 with an 8-byte
@@ -2358,7 +2398,7 @@ index 3f1e418..59c3943 100644
  static bool qm_epp_enabled(SaturnNiState *s, unsigned p)
  {
      uint32_t r = p < 4 ? s->qm[QM_R(QM_EPP_IE_03)] : s->qm[QM_R(QM_EPP_IE_47)];
-@@ -199,65 +614,106 @@ static bool qm_epp_enabled(SaturnNiState *s, unsigned p)
+@@ -199,65 +640,106 @@ static bool qm_epp_enabled(SaturnNiState *s, unsigned p)
  
  static void qm_update_irq(SaturnNiState *s)
  {
@@ -2399,10 +2439,7 @@ index 3f1e418..59c3943 100644
 +/* Deliver one frame to a CPU port and queue through the QM. */
 +static void qm_rx(SaturnNiState *s, const uint8_t *data, size_t len,
 +                  unsigned cpu, unsigned voq, unsigned lspid)
- {
--    unsigned e = s->eq_count[0] ? 0 : 1;
--    uint32_t paddr = s->eq_paddr[e][s->eq_head[e]];
--    uint8_t buf[32 + 8 + 1536];
++{
 +    qm_rx_hdr(s, data, len, cpu, voq, lspid, false);
 +}
 +
@@ -2427,7 +2464,10 @@ index 3f1e418..59c3943 100644
 +static void qm_rx_hdr(SaturnNiState *s, const uint8_t *data, size_t len,
 +                      unsigned cpu, unsigned voq, unsigned lspid,
 +                      bool cpu_hdr)
-+{
+ {
+-    unsigned e = s->eq_count[0] ? 0 : 1;
+-    uint32_t paddr = s->eq_paddr[e][s->eq_head[e]];
+-    uint8_t buf[32 + 8 + 1536];
 +    unsigned fifo = 8 * cpu + voq;
 +    unsigned ch = cpu_hdr ? 8 : 0;
 +
@@ -2442,12 +2482,12 @@ index 3f1e418..59c3943 100644
 -    if (len > 1536) {
 +    if (len > FRAME_MAX || room + 8 + ch + len > 2048 ||
 +        !(s->qm[QM_R(QM_ES_CTRL)] & (1u << cpu))) {
-+        return;
-+    }
-+    if (e < 0) {
-+        s->qm[QM_R(0x78c)]++;
          return;
      }
++    if (e < 0) {
++        s->qm[QM_R(0x78c)]++;
++        return;
++    }
 +    paddr = s->eq_paddr[e][s->eq_head[e]];
      s->eq_head[e] = (s->eq_head[e] + 1) % EQ_CPU_CAP;
      s->eq_count[e]--;
@@ -2494,7 +2534,7 @@ index 3f1e418..59c3943 100644
      }
      s->rx_frames++;
      qm_update_irq(s);
-@@ -286,19 +742,8 @@ static uint64_t qm_read(void *opaque, hwaddr off, unsigned size)
+@@ -286,19 +768,8 @@ static uint64_t qm_read(void *opaque, hwaddr off, unsigned size)
      }
      if (off >= QM_INACTIVE && off < QM_INACTIVE + 4 * 16) {
          unsigned e = (off - QM_INACTIVE) / 4;
@@ -2516,7 +2556,7 @@ index 3f1e418..59c3943 100644
      }
      if (off == QM_FIFO_STS0 || off == QM_FIFO_STS1) {
          unsigned p0 = off == QM_FIFO_STS0 ? 0 : 4;
-@@ -350,49 +795,6 @@ static void qm_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+@@ -350,49 +821,6 @@ static void qm_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
      }
  }
  
@@ -2566,7 +2606,7 @@ index 3f1e418..59c3943 100644
  static const MemoryRegionOps qm_ops = {
      .read = qm_read,
      .write = qm_write,
-@@ -401,6 +803,8 @@ static const MemoryRegionOps qm_ops = {
+@@ -401,6 +829,8 @@ static const MemoryRegionOps qm_ops = {
      .valid.max_access_size = 4,
  };
  
@@ -2575,7 +2615,7 @@ index 3f1e418..59c3943 100644
  /* DMA LSO: VP 0 at offset 0x100, VP 1 at 0x1a0 (stride 0xa0). */
  static bool dma_vp_off(hwaddr off, unsigned *vp, hwaddr *voff)
  {
-@@ -417,13 +821,12 @@ static bool dma_vp_off(hwaddr off, unsigned *vp, hwaddr *voff)
+@@ -417,13 +847,12 @@ static bool dma_vp_off(hwaddr off, unsigned *vp, hwaddr *voff)
  static void dma_tx(SaturnNiState *s, unsigned vp, unsigned q, uint32_t new_wr)
  {
      uint32_t base = s->tx_ring_base[vp][q];
@@ -2591,7 +2631,7 @@ index 3f1e418..59c3943 100644
  
      new_wr &= 0x1fff;
      while (idx != new_wr) {
-@@ -437,6 +840,12 @@ static void dma_tx(SaturnNiState *s, unsigned vp, unsigned q, uint32_t new_wr)
+@@ -437,6 +866,12 @@ static void dma_tx(SaturnNiState *s, unsigned vp, unsigned q, uint32_t new_wr)
          idx = (idx + 1) & 0x3ff;
  
          if (w1 & 0x40000000u) {         /* header-block descriptor: new packet */
@@ -2604,7 +2644,7 @@ index 3f1e418..59c3943 100644
              in_pkt = true;
              flen = 0;
              continue;
-@@ -452,11 +861,45 @@ static void dma_tx(SaturnNiState *s, unsigned vp, unsigned q, uint32_t new_wr)
+@@ -452,11 +887,45 @@ static void dma_tx(SaturnNiState *s, unsigned vp, unsigned q, uint32_t new_wr)
          }
          if (w1 & 0x20000000u) {         /* last segment: send */
              if (flen >= 14) {
@@ -2653,7 +2693,7 @@ index 3f1e418..59c3943 100644
                  s->tx_frames++;
              }
              in_pkt = false;
-@@ -488,16 +931,12 @@ static void dma_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+@@ -488,16 +957,12 @@ static void dma_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
  
      if (dma_vp_off(off, &vp, &voff)) {
          if (voff == 0x04) {
@@ -2674,7 +2714,7 @@ index 3f1e418..59c3943 100644
          } else if (voff >= 0x18 && voff < 0x58 && ((voff - 0x18) % 8) == 0) {
              dma_tx(s, vp, (voff - 0x18) / 8, val);
          }
-@@ -545,7 +984,14 @@ static ssize_t ni_receive(NetClientState *nc, const uint8_t *data, size_t len)
+@@ -545,7 +1010,14 @@ static ssize_t ni_receive(NetClientState *nc, const uint8_t *data, size_t len)
  
      /* Vendor Linux CPU datapath (QM) takes priority when it is up. */
      if (qm_rx_ready(s)) {
@@ -2690,7 +2730,7 @@ index 3f1e418..59c3943 100644
          return len;
      }
      unsigned base = *ni_reg(s, XRAM_ADRCFG_RX) & 0x3ff;
-@@ -646,12 +1092,17 @@ static void ni_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+@@ -646,12 +1118,17 @@ static void ni_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
      *ni_reg(s, off) = val;
  
      switch (off) {
@@ -2714,7 +2754,7 @@ index 3f1e418..59c3943 100644
          break;
      case XRAM_ADRCFG_RX:
          s->rx_wr = val & 0x3ff;
-@@ -800,18 +1251,6 @@ static void ni_reset(DeviceState *dev)
+@@ -800,18 +1277,6 @@ static void ni_reset(DeviceState *dev)
      memset(s->regs, 0, sizeof(s->regs));
      memset(s->phy, 0, sizeof(s->phy));
      memset(s->mdio, 0, sizeof(s->mdio));
@@ -2733,7 +2773,7 @@ index 3f1e418..59c3943 100644
      s->phy[0] = 0x1140;
      s->phy[4] = 0x01e1;
      s->phy[9] = 0x0200;
-@@ -821,15 +1260,36 @@ static void ni_reset(DeviceState *dev)
+@@ -821,15 +1286,36 @@ static void ni_reset(DeviceState *dev)
      *ni_reg(s, XRAM_CFG) = 1 | (1 << 9);
  
      memset(s->qm, 0, sizeof(s->qm));
@@ -2773,7 +2813,7 @@ index 3f1e418..59c3943 100644
  }
  
  static void ni_realize(DeviceState *dev, Error **errp)
-@@ -855,11 +1315,29 @@ static void ni_realize(DeviceState *dev, Error **errp)
+@@ -855,11 +1341,29 @@ static void ni_realize(DeviceState *dev, Error **errp)
      sysbus_init_mmio(sbd, &s->mdio_mr);
      sysbus_init_mmio(sbd, &s->qm_mr);
      sysbus_init_mmio(sbd, &s->dma_mr);
@@ -2804,7 +2844,7 @@ index 3f1e418..59c3943 100644
  
      qemu_macaddr_default_if_unset(&s->conf.macaddr);
      s->nic = qemu_new_nic(&ni_net_info, &s->conf,
-@@ -870,6 +1348,26 @@ static void ni_realize(DeviceState *dev, Error **errp)
+@@ -870,6 +1374,26 @@ static void ni_realize(DeviceState *dev, Error **errp)
  
  static const Property ni_properties[] = {
      DEFINE_NIC_PROPERTIES(SaturnNiState, conf),
