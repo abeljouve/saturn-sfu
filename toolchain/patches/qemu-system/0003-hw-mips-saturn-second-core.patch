@@ -12,6 +12,10 @@ MAC: registration, gates of the transmitter, keys, and a far end on a UDP
 socket (pon-peer=<peer port>:<local port>), which takes the frames sent and
 is told when light can leave the module.
 
+The layer-3 engine routes: classifier rules of tunnels, exact match table
+with its key masks and its ages, actions, egress interfaces and their
+counters. A frame no entry matches goes to the CPU as it came.
+
 A made-up optical module answers in the cage of the PON, the far end of the
 fibre can make GPIO 1 fall as a failing supply does, and the flash says each
 program and erase on request (tell-writes=on).
@@ -1892,8 +1896,619 @@ index 0000000..e96c79e
 +}
 +
 +#undef E
+diff --git b/hw/net/saturn_l3fe.c.inc b/hw/net/saturn_l3fe.c.inc
+new file mode 100644
+index 0000000..a19bc1c
+--- /dev/null
++++ b/hw/net/saturn_l3fe.c.inc
+@@ -0,0 +1,605 @@
++/*
++ * Layer-3 engine of the CA8271A: a frame gets a profile from the port it came
++ * by, a rule of the classifier may take it out of an IPv4-in-IPv6 tunnel, and
++ * an entry of the exact match table rewrites it and names the interface it
++ * leaves by.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Bit positions are those of the register descriptions of saturn-sfu. The key
++ * and the entries are read back from what the driver wrote, the masks and the
++ * order of the masks included, so that a wrong word gives a frame that is not
++ * found. As on the chip, an entry is recognised by a hash of the key and not
++ * by the key, and its age brings it back or lets it die.
++ */
++
++#define L3_KEY_BITS     736
++#define L3_WAYS         16
++#define L3_AGE_START    14
++#define L3_AGE_STATIC   15
++#define L3_IFS          64              /* 48, then one for each tunnel */
++#define L3_PON_FWD      0x1c            /* destination that stands for the PON */
++
++struct SaturnL3 {
++    uint32_t mask[32][8];
++    uint32_t sig[2048];
++    uint32_t act[1024][12];
++    uint32_t egress[L3_IFS][3];
++    uint32_t cls_key[64][11];
++    uint32_t cls_fib[512][7];
++    uint32_t tunnel[16][10];
++    uint32_t profile[64];
++    uint32_t count[L3_IFS][7];
++    int64_t aged;                       /* virtual time of the last step */
++    uint32_t routed, missed;
++};
++
++static const uint16_t l3_group_bits[20] = {
++    150, 17, 17, 33, 97, 33, 97, 18, 20, 39, 49, 49, 20, 20, 20, 20, 22, 43,
++    19, 39,
++};
++
++static unsigned l3_bit(const uint32_t *w, unsigned b)
++{
++    return w[b / 32] >> (b % 32) & 1;
++}
++
++static uint32_t l3_bits(const uint32_t *w, unsigned lo, unsigned n)
++{
++    uint32_t v = 0;
++    unsigned i;
++
++    for (i = 0; i < n; i++) {
++        v |= l3_bit(w, lo + i) << i;
++    }
++    return v;
++}
++
++static void l3_put(uint32_t *w, unsigned lo, unsigned n, uint32_t v)
++{
++    unsigned i;
++
++    for (i = 0; i < n; i++) {
++        w[(lo + i) / 32] &= ~(1u << ((lo + i) % 32));
++        w[(lo + i) / 32] |= (v >> i & 1) << ((lo + i) % 32);
++    }
++}
++
++/* Addresses: the first byte on top. */
++static void l3_get_be(const uint32_t *w, unsigned lo, uint8_t *b, unsigned n)
++{
++    unsigned i;
++
++    for (i = 0; i < n; i++) {
++        b[n - 1 - i] = l3_bits(w, lo + 8 * i, 8);
++    }
++}
++
++static void l3_put_be(uint32_t *w, unsigned lo, const uint8_t *b, unsigned n)
++{
++    unsigned i;
++
++    for (i = 0; i < n; i++) {
++        l3_put(w, lo + 8 * i, 8, b[n - 1 - i]);
++    }
++}
++
++/* A field of an action made of `groups`; false when the group is not there. */
++static bool l3_field(const uint32_t *a, uint32_t groups, unsigned g,
++                     unsigned lo, unsigned n, uint32_t *v)
++{
++    unsigned at = 0, i;
++
++    if (!(groups >> g & 1)) {
++        *v = 0;
++        return false;
++    }
++    for (i = 0; i < g; i++) {
++        at += groups >> i & 1 ? l3_group_bits[i] : 0;
++    }
++    *v = l3_bits(a, at + lo, n);
++    return true;
++}
++
++static bool l3_field_be(const uint32_t *a, uint32_t groups, unsigned g,
++                        uint8_t *b, unsigned n)
++{
++    unsigned at = 0, i;
++
++    if (!(groups >> g & 1)) {
++        return false;
++    }
++    for (i = 0; i < g; i++) {
++        at += groups >> i & 1 ? l3_group_bits[i] : 0;
++    }
++    if (!l3_bit(a, at)) {
++        return false;                   /* not valid */
++    }
++    l3_get_be(a, at + 1, b, n);
++    return true;
++}
++
++static uint32_t l3_crc(const uint32_t *key, uint32_t poly, unsigned width)
++{
++    uint32_t top = 1u << (width - 1), full = ~0u >> (32 - width), crc = full;
++    int i;
++
++    for (i = L3_KEY_BITS - 1; i >= 0; i--) {
++        bool back = ((crc & top) != 0) != (l3_bit(key, i) != 0);
++
++        crc = (crc << 1) & full;
++        if (back) {
++            crc ^= poly;
++        }
++    }
++    return crc;
++}
++
++/*
++ * One step of the ages every eighteenth of the period, which counts units of
++ * 0xe000 cycles of 250 MHz (measured: three steps in ten seconds with
++ * 0x40000).
++ */
++static void l3_age(SaturnNiState *s)
++{
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    int64_t step = (int64_t)*fe_reg(s, 0x3e60) * 0xe000 * 4 / 18;
++    unsigned b, w;
++
++    if (step <= 0) {
++        s->l3->aged = now;
++        return;
++    }
++    if (now - s->l3->aged > 16 * step) {
++        s->l3->aged = now - 16 * step;
++    }
++    while (now - s->l3->aged >= step) {
++        s->l3->aged += step;
++        for (b = 0; b < 128; b++) {
++            for (w = 0; w < 16; w++) {
++                unsigned a = s->hl_age[b][w / 8] >> (4 * (w % 8)) & 15;
++
++                if (a && a != L3_AGE_STATIC) {
++                    s->hl_age[b][w / 8] -= 1u << (4 * (w % 8));
++                }
++            }
++        }
++    }
++}
++
++/* An access to one of the memories of the exact match table. */
++static void l3_memory(SaturnNiState *s, uint32_t val)
++{
++    bool write = val & 0x40000000u, second = val & 0x400;
++    unsigned index = val & 0x3ff, k;
++    uint32_t *w = NULL;
++    unsigned n = 0;
++
++    switch (val >> 12 & 7) {
++    case 0:                             /* key masks, four words then three */
++        w = &s->l3->mask[index & 31][second ? 4 : 0];
++        n = 4;
++        break;
++    case 1:                             /* signatures */
++        w = &s->l3->sig[val & 0x7ff];
++        n = 1;
++        break;
++    case 3:                             /* actions, by half */
++        w = &s->l3->act[index][second ? 6 : 0];
++        n = 6;
++        break;
++    case 5:                             /* default actions */
++        if (write && index == 0) {
++            uint32_t any = 0;
++
++            for (k = 0; k < 6; k++) {
++                any |= *fe_reg(s, 0x3e7c - 4 * k);
++            }
++            if (any) {
++                s->l3_ready |= second ? 2 : 1;
++            }
++        }
++        return;
++    case 6:                             /* ages of a bucket */
++        l3_age(s);
++        w = s->hl_age[val & 0x7f];
++        n = 2;
++        break;
++    default:
++        return;
++    }
++    for (k = 0; k < n; k++) {
++        if (write) {
++            w[k] = *fe_reg(s, 0x3e7c - 4 * k);
++        } else {
++            *fe_reg(s, 0x3e7c - 4 * k) = w[k];
++        }
++    }
++}
++
++/* The other tables: data words behind the access register, first one last. */
++static bool l3_table(SaturnNiState *s, unsigned ne_off, uint32_t val)
++{
++    unsigned i = val & 0xffff, n, k;
++    uint32_t *w;
++
++    switch (ne_off) {
++    case 0x3000: w = s->l3->egress[i % L3_IFS]; n = 3; break;
++    case 0x3300: w = s->l3->cls_key[i % 64]; n = 11; break;
++    case 0x3330: w = s->l3->cls_fib[i % 512]; n = 7; break;
++    case 0x33b8: w = &s->l3->profile[i % 64]; n = 1; break;
++    case 0x3594: w = s->l3->tunnel[i % 16]; n = 10; break;
++    case 0x35fc: w = s->l3->count[i % L3_IFS]; n = 7; break;
++    default:
++        return false;
++    }
++    for (k = 0; k < n; k++) {
++        uint32_t *d = fe_reg(s, ne_off + 4 * (n - k));
++
++        if (val & 0x40000000u) {
++            w[k] = *d;
++        } else {
++            *d = w[k];
++        }
++    }
++    return true;
++}
++
++typedef struct L3Packet {
++    uint8_t *ip;
++    unsigned len, l4;                   /* of the packet, of its header */
++    bool v6, ports;
++    uint8_t proto, flags;
++} L3Packet;
++
++static bool l3_parse(uint8_t *ip, unsigned room, L3Packet *p)
++{
++    memset(p, 0, sizeof(*p));
++    p->ip = ip;
++    if (room < 20) {
++        return false;
++    }
++    p->v6 = ip[0] >> 4 == 6;
++    if (p->v6) {
++        if (room < 40) {
++            return false;
++        }
++        p->len = 40 + lduw_be_p(ip + 4);
++        p->l4 = 40;
++        p->proto = ip[6];
++        p->ports = true;
++    } else if (ip[0] >> 4 == 4) {
++        p->len = lduw_be_p(ip + 2);
++        p->l4 = 4 * (ip[0] & 15);
++        p->proto = ip[9];
++        p->ports = !(lduw_be_p(ip + 6) & 0x3fff);
++    } else {
++        return false;
++    }
++    if (p->len > room || p->len < p->l4) {
++        return false;
++    }
++    p->ports = p->ports && ((p->proto == 6 && p->len >= p->l4 + 20) ||
++                            (p->proto == 17 && p->len >= p->l4 + 8));
++    p->flags = p->ports && p->proto == 6 ? ip[p->l4 + 13] : 0;
++    return true;
++}
++
++/* The entry of a packet with a profile of the table, or -1. */
++static int l3_find(SaturnNiState *s, const L3Packet *p, unsigned lspid,
++                   unsigned profile)
++{
++    unsigned masks = *fe_reg(s, 0x3d04 + 0xc * profile) & 15, m;
++    bool wide = !(*fe_reg(s, 0x3d00) & 1);
++    uint32_t groups = *fe_reg(s, 0x3dac + 4 * profile);
++
++    for (m = 0; m < masks && m < 8; m++) {
++        uint32_t order = *fe_reg(s, (m < 4 ? 0x3d0c : 0x3d08) + 0xc * profile);
++        unsigned id = order >> (8 * (m % 4)) & 31, w, bucket;
++        const uint32_t *k = s->l3->mask[id];
++        uint32_t key[L3_KEY_BITS / 32] = { 0 }, sig;
++        uint8_t a[16] = { 0 };
++
++        l3_put(key, 398, 1, p->v6);
++        l3_put(key, 399, 1, 1);
++        l3_put(key, 718, 6, id);
++        if (l3_bits(k, 58, 9)) {
++            memcpy(p->v6 ? a : a + 12, p->ip + (p->v6 ? 24 : 16),
++                   p->v6 ? 16 : 4);
++            l3_put_be(key, 123, a, 16);
++        }
++        if (l3_bits(k, 67, 9)) {
++            memset(a, 0, 16);
++            memcpy(p->v6 ? a : a + 12, p->ip + (p->v6 ? 8 : 12),
++                   p->v6 ? 16 : 4);
++            l3_put_be(key, 251, a, 16);
++        }
++        if (!l3_bit(k, 77)) {
++            l3_put(key, 382, 8, p->proto);
++        }
++        if (!l3_bit(k, 10) && p->ports) {
++            l3_put(key, 10, 16, lduw_be_p(p->ip + p->l4 + 2));
++        }
++        if (!l3_bit(k, 27) && p->ports) {
++            l3_put(key, 26, 16, lduw_be_p(p->ip + p->l4));
++        }
++        for (w = 0; w < 3; w++) {       /* FIN, SYN, RST */
++            if (!l3_bit(k, 1 + w)) {
++                l3_put(key, 1 + w, 1, p->flags >> w & 1);
++            }
++        }
++        if (!l3_bit(k, 216)) {
++            l3_put(key, 712, 6, lspid);
++        }
++        sig = l3_crc(key, 0x04c11db7, 32);
++        bucket = l3_crc(key, 0x1021, 16) >> 9 & (wide ? 0x3f : 0x7f);
++        for (w = 0; w < L3_WAYS; w++) {
++            unsigned i = bucket * L3_WAYS + w;
++            unsigned age = s->hl_age[bucket][w / 8] >> (4 * (w % 8)) & 15;
++            uint32_t of;
++
++            if (!age || s->l3->sig[i] != sig || !wide) {
++                continue;
++            }
++            /* The entry says which mask it was stored under. */
++            if (l3_field(s->l3->act[i], groups, 19, 0, 6, &of) && of != id) {
++                continue;
++            }
++            if (age != L3_AGE_STATIC) {
++                s->hl_age[bucket][w / 8] |= 15u << (4 * (w % 8));
++                s->hl_age[bucket][w / 8] -= 1u << (4 * (w % 8));
++            }
++            return i;
++        }
++    }
++    return -1;
++}
++
++/* Changes `n` bytes, an even number of them, and the checksums at `sum`. */
++static void l3_change(uint8_t *at, const uint8_t *to, unsigned n,
++                      uint8_t *sum, uint8_t *sum2)
++{
++    unsigned i, k;
++
++    for (k = 0; k < 2; k++) {
++        uint8_t *c = k ? sum2 : sum;
++        uint32_t v;
++
++        if (!c) {
++            continue;
++        }
++        v = (uint16_t)~lduw_be_p(c);
++        for (i = 0; i < n; i += 2) {
++            v += (uint16_t)~lduw_be_p(at + i);
++            v += lduw_be_p(to + i);
++        }
++        while (v >> 16) {
++            v = (v & 0xffff) + (v >> 16);
++        }
++        stw_be_p(c, ~v);
++    }
++    memcpy(at, to, n);
++}
++
++/* Whether a rule of the classifier takes the packet out of its tunnel; the
++ * profile of the lookup that follows either way. */
++static bool l3_classify(SaturnNiState *s, const L3Packet *p, unsigned lspid,
++                        unsigned *profile)
++{
++    unsigned of = s->l3->profile[lspid & 63] & 1, r;
++    uint32_t v;
++
++    for (r = 0; r < 16 && p->v6; r++) {
++        const uint32_t *a = s->l3->cls_key[32 * of + 2 * r], *b = a + 11;
++        const uint32_t *fib = s->l3->cls_fib[8 * (16 * of + r) + 4];
++        uint8_t dst[16], src[16];
++
++        if (l3_bits(a, 341, 4) != 1 || l3_bits(a, 338, 3) != 6 ||
++            l3_bits(a, 58, 9) != 128 || l3_bits(a, 195, 9) != 128) {
++            continue;
++        }
++        l3_get_be(a, 67, dst, 16);
++        l3_get_be(a, 204, src, 16);
++        if (memcmp(dst, p->ip + 24, 16) || memcmp(src, p->ip + 8, 16) ||
++            l3_bit(b, 0) || l3_bits(b, 1, 8) != p->proto) {
++            continue;
++        }
++        l3_field(fib, 0xf2300, 19, 25, 4, profile);
++        return l3_field(fib, 0xf2300, 19, 10, 1, &v) && v;
++    }
++    l3_field(s->l3->cls_fib[0x100 | of << 2], 0xf2300, 19, 25, 4, profile);
++    return false;
++}
++
++static void l3_count(SaturnNiState *s, unsigned i, const uint8_t *f,
++                     unsigned len)
++{
++    uint32_t *c = s->l3->count[i];
++    uint64_t bytes = ((uint64_t)c[1] << 32 | c[0]) + len;
++
++    c[0] = bytes;
++    c[1] = bytes >> 32;
++    c[f[0] & 1 ? 3 : 2]++;
++}
++
++static void epon_upstream(SaturnNiState *s, unsigned index, unsigned len,
++                          uint32_t tag0, const uint8_t *frame);
++
++/* A routed frame leaves the engine for logical port `to`. */
++static void l3_leave(SaturnNiState *s, unsigned to, const uint8_t *f,
++                     unsigned len)
++{
++    if (to == L3_PON_FWD) {
++        /* Handed back to the layer-2 engine, whose table of behaviours by
++         * destination says which LLID and which queue, or the sink. */
++        uint32_t d = *fe_entry(s, T_DPB, (L3_PON_FWD & 7) << 3);
++        unsigned port = d >> 3 & 0x3f;
++
++        if ((d & 1u << 9) && port >= 0x20 && *fe_entry(s, T_ELPB, port) &&
++            (*fe_entry(s, T_PDPID, port) & 15) == 7) {
++            epon_upstream(s, port - 0x20, len,
++                          (8 * (port - 0x20) + (d & 7)) << 18, f);
++        }
++        return;
++    }
++    /* Out of the user port, stored on the way in the pool its destination
++     * ports name: one the hardware cuts into buffers itself. */
++    if (to == 5) {
++        uint32_t pools = s->qm[QM_R(0x124 + 4 * (s->qm[QM_R(0x144 + 4 * 13)] &
++                                                 7))];
++        unsigned e = pools & 15;
++        const uint32_t *eq = &s->qm[QM_R(0x1a4 + 0x14 * e)];
++
++        if (!(eq[0] & 1) || !(eq[0] >> 7) || !(eq[1] >> 16) ||
++            (eq[2] & 1u << 3)) {
++            fprintf(stderr, "[saturn-l3fe] routed frame LOST: no pool of the "
++                    "hardware for the user port\n");
++            return;
++        }
++        if (xfi_tx_ok(s)) {
++            qemu_send_packet(qemu_get_queue(s->nic), f, len);
++        }
++        return;
++    }
++    fprintf(stderr, "[saturn-l3fe] routed frame LOST: port 0x%x\n", to);
++}
++
++/*
++ * One frame that came by logical port `lspid`. False when no entry matches
++ * it: it then goes to the CPU as it came.
++ */
++static bool l3_route(SaturnNiState *s, unsigned lspid, const uint8_t *data,
++                     size_t len)
++{
++    uint8_t buf[2048 + 128], *f = buf + 128, *ip, *l4sum = NULL, *ipsum;
++    unsigned at = 14, type, profile = 0, n = 0, tags = 0, vid = 0, size;
++    uint32_t groups, v, on, to = 0;
++    const uint32_t *act, *e = NULL;
++    uint8_t mac[2][6], a[16];
++    L3Packet p;
++    int i;
++
++    if (len < 34 || len > 2048) {
++        return false;
++    }
++    memcpy(f, data, len);
++    memcpy(mac, f, 12);
++    type = lduw_be_p(f + 12);
++    if (type == 0x8100) {
++        tags = 1;
++        vid = lduw_be_p(f + 14) & 0xfff;
++        at = 18;
++        type = lduw_be_p(f + 16);
++    }
++    if ((type != 0x0800 && type != 0x86dd) || !l3_parse(f + at, len - at, &p)) {
++        return false;
++    }
++    if (l3_classify(s, &p, lspid, &profile)) {
++        if (!l3_parse(p.ip + 40, p.len - 40, &p)) {
++            return false;
++        }
++    }
++    l3_age(s);
++    i = l3_find(s, &p, lspid, profile);
++    if (i < 0) {
++        s->l3->missed++;
++        return false;
++    }
++    act = s->l3->act[i];
++    groups = *fe_reg(s, 0x3dac + 4 * profile);
++    ip = p.ip;
++    ipsum = p.v6 ? NULL : ip + 10;
++    if (p.ports) {
++        l4sum = ip + p.l4 + (p.proto == 6 ? 16 : 6);
++        if (p.proto == 17 && !p.v6 && !lduw_be_p(l4sum)) {
++            l4sum = NULL;
++        }
++    }
++    if (l3_field(act, groups, 8, 0, 4, &v) && (v & 1) && v >> 2 == 1) {
++        uint8_t *ttl = ip + (p.v6 ? 7 : 8), w[2] = { ttl[0], ttl[1] };
++
++        if (w[0] <= 1) {
++            return true;                /* discarded */
++        }
++        w[0]--;
++        if (p.v6) {
++            ttl[0] = w[0];
++        } else {
++            l3_change(ttl, w, 2, ipsum, NULL);
++        }
++    }
++    if (l3_field_be(act, groups, 5, a, 4)) {
++        l3_change(ip + (p.v6 ? 20 : 12), a, 4, l4sum, ipsum);
++    }
++    if (p.v6 && l3_field_be(act, groups, 6, a, 12)) {
++        l3_change(ip + 8, a, 12, l4sum, NULL);
++    }
++    if (l3_field_be(act, groups, 3, a, 4)) {
++        l3_change(ip + (p.v6 ? 36 : 16), a, 4, l4sum, ipsum);
++    }
++    if (p.ports && l3_field_be(act, groups, 2, a, 2)) {
++        l3_change(ip + p.l4, a, 2, l4sum, NULL);
++    }
++    if (p.ports && l3_field_be(act, groups, 1, a, 2)) {
++        l3_change(ip + p.l4 + 2, a, 2, l4sum, NULL);
++    }
++    l3_field_be(act, groups, 11, mac[0], 6);
++    l3_field_be(act, groups, 10, mac[1], 6);
++
++    size = p.len;
++    type = p.v6 ? 0x86dd : 0x0800;
++    if (l3_field(act, groups, 8, 19, 1, &on) && on &&
++        l3_field(act, groups, 13, 0, 4, &v) && v == 3) {
++        l3_field(act, groups, 13, 4, 16, &v);
++        n = v % L3_IFS;
++        e = s->l3->egress[n];
++        if (n >= 48) {
++            const uint32_t *t = s->l3->tunnel[n - 48];
++
++            if (!l3_bit(t, 0)) {
++                fprintf(stderr, "[saturn-l3fe] routed frame LOST: tunnel %u "
++                        "is not set\n", n - 48);
++                return true;
++            }
++            ip -= 40;
++            stl_be_p(ip, 0x60000000);
++            stw_be_p(ip + 4, size);
++            ip[6] = 4;
++            ip[7] = l3_bits(t, 23, 8);
++            l3_get_be(t, 168, ip + 8, 16);
++            l3_get_be(t, 40, ip + 24, 16);
++            size += 40;
++            type = 0x86dd;
++        }
++        if (l3_bit(e, 16)) {
++            tags = l3_bits(e, 53, 2);
++            vid = l3_bits(e, 38, 12);
++        }
++        if (l3_bit(e, 85)) {
++            to = l3_bits(e, 86, 6);
++        }
++    }
++    if (l3_field(act, groups, 18, 4, 1, &on) && on) {
++        l3_field(act, groups, 18, 8, 10, &to);
++    }
++    ip -= 2;
++    stw_be_p(ip, type);
++    if (tags) {
++        ip -= 4;
++        stw_be_p(ip, 0x8100);
++        stw_be_p(ip + 2, vid);
++    }
++    ip -= 12;
++    memcpy(ip, mac, 12);
++    size += 14 + 4 * (tags ? 1 : 0);
++    if (size < 60) {
++        memset(ip + size, 0, 60 - size);
++        size = 60;
++    }
++    if (e) {
++        l3_count(s, n, ip, size);
++    }
++    s->l3->routed++;
++    l3_leave(s, to, ip, size);
++    return true;
++}
 diff --git a/hw/net/saturn_ni.c b/hw/net/saturn_ni.c
-index 3f1e418..780bf5a 100644
+index 3f1e418..9ed83cd 100644
 --- a/hw/net/saturn_ni.c
 +++ b/hw/net/saturn_ni.c
 @@ -20,9 +20,12 @@
@@ -1951,7 +2566,7 @@ index 3f1e418..780bf5a 100644
      uint32_t regs[NI_SIZE / 4];
      uint32_t int_latched;
      uint32_t rx_wr, tx_rd;
-@@ -98,6 +106,85 @@ struct SaturnNiState {
+@@ -98,6 +106,86 @@ struct SaturnNiState {
      uint32_t fifo_wr[64];               /* per (port,VoQ) write ptr (bytes) */
      uint32_t tx_ring_base[2][8];        /* DMA LSO ring base per (VP,TXQ) */
      bool qm_rx_on;                      /* qm_irq currently asserted */
@@ -1998,6 +2613,7 @@ index 3f1e418..780bf5a 100644
 +    bool pon_rx_cpu0;           /* PON frames come out of CPU port 0 */
 +    uint32_t l3_ready;          /* what the layer-3 engine was told, by bit */
 +    bool l3_said;
++    struct SaturnL3 *l3;        /* saturn_l3fe.c.inc */
 +    uint32_t epon_bus_stops, epon_restarts;
 +    /* Queue table of the upstream controller: three data words per index. */
 +    uint32_t epon_puc_queues[64][3];
@@ -2037,7 +2653,7 @@ index 3f1e418..780bf5a 100644
  };
  
  static uint32_t *ni_reg(SaturnNiState *s, hwaddr off)
-@@ -191,6 +278,360 @@ static void ni_tx(SaturnNiState *s)
+@@ -191,6 +279,344 @@ static void ni_tx(SaturnNiState *s)
  #define QM_RDPTR        0x1100  /* +4*i: sw read ptr  (0xd0008100) */
  #define QM_PADDR_START  0x1200  /* +4*i: FIFO base    (0xd0008200) */
  
@@ -2179,6 +2795,8 @@ index 3f1e418..780bf5a 100644
 +    return &s->fe_tbl[tb->base + (idx % tb->entries) * tb->words];
 +}
 +
++#include "saturn_l3fe.c.inc"
++
 +static uint64_t fe_read(void *opaque, hwaddr off, unsigned size)
 +{
 +    SaturnNiState *s = opaque;
@@ -2196,11 +2814,6 @@ index 3f1e418..780bf5a 100644
 +                0x14000000u + (unsigned)off + FE_BASE, (uint32_t)val);
 +    }
 +    s->fe[off / 4] = val;
-+    /*
-+     * Layer-3 engine, as far as a driver needs to program it: its indirect
-+     * accesses complete and the ages of its exact match table are kept.
-+     * No frame is looked up.
-+     */
 +    if (ne_off == 0x3e80) {             /* exact match table: clear memories */
 +        if (val & 3) {
 +            memset(s->hl_age, 0, sizeof(s->hl_age));
@@ -2212,35 +2825,16 @@ index 3f1e418..780bf5a 100644
 +        return;
 +    }
 +    if (ne_off == 0x3e64) {             /* exact match table: memories */
-+        /* Default action 0, both halves: where goes what nothing matches. */
-+        if ((val & 0x7000) == 0x5000 && (val & 0x40000000u) && !(val & 0x3ff)) {
-+            uint32_t any = 0;
-+
-+            for (k = 0; k < 6; k++) {
-+                any |= *fe_reg(s, 0x3e7c - 4 * k);
-+            }
-+            if (any) {
-+                s->l3_ready |= val & 0x400 ? 2 : 1;
-+            }
-+        }
-+        if (((val >> 12) & 7) == 6) {   /* ages of a bucket, two words */
-+            uint32_t *age = s->hl_age[val & 0x7f];
-+
-+            if (val & 0x40000000u) {
-+                age[0] = *fe_reg(s, 0x3e7c);
-+                age[1] = *fe_reg(s, 0x3e78);
-+            } else {
-+                *fe_reg(s, 0x3e7c) = age[0];
-+                *fe_reg(s, 0x3e78) = age[1];
-+            }
-+        }
++        l3_memory(s, val);
 +        s->fe[off / 4] = val & ~0x80000000u;
 +        return;
 +    }
-+    if (ne_off == 0x3000 || ne_off == 0x3200 || ne_off == 0x3300 ||
-+        ne_off == 0x3330 ||
-+        ne_off == 0x33b8 || ne_off == 0x3594 || ne_off == 0x35c0 ||
-+        ne_off == 0x35cc || ne_off == 0x35d8 || ne_off == 0x35fc) {
++    if (l3_table(s, ne_off, val)) {
++        s->fe[off / 4] = val & ~0x80000000u;
++        return;
++    }
++    if (ne_off == 0x3200 || ne_off == 0x35c0 || ne_off == 0x35cc ||
++        ne_off == 0x35d8) {
 +        s->fe[off / 4] = val & ~0x80000000u;
 +        return;
 +    }
@@ -2345,6 +2939,9 @@ index 3f1e418..780bf5a 100644
 +        return;
 +    }
 +    if (lspid >= 0x20 && s->pon_rx_cpu0) {
++        if (l3_route(s, lspid, data, len)) {
++            return;
++        }
 +        /* Measured on the board: a frame of a logical PON port is not
 +         * flooded; it comes out of the FIFOs of CPU port 0 with an 8-byte
 +         * CPU header, its source port kept. */
@@ -2382,8 +2979,11 @@ index 3f1e418..780bf5a 100644
 +        }
 +        pd = *fe_entry(s, T_PDPID, ldpid) & 0xf;
 +        if (ldpid == 0x19 && pd == 0xd && (*fe_reg(s, 0x3e88) & 3)) {
-+            /* Through the layer-3 engine: no entry is looked up, so its
-+             * default action, CPU port 0 with the source port kept. */
++            /* Through the layer-3 engine. A frame no entry matches takes its
++             * default action: CPU port 0, the source port kept. */
++            if (l3_route(s, lspid, data, len)) {
++                continue;
++            }
 +            qm_rx(s, data, len, 0, (fib[3] >> 1) & 7, lspid);
 +            continue;
 +        }
@@ -2398,7 +2998,7 @@ index 3f1e418..780bf5a 100644
  static bool qm_epp_enabled(SaturnNiState *s, unsigned p)
  {
      uint32_t r = p < 4 ? s->qm[QM_R(QM_EPP_IE_03)] : s->qm[QM_R(QM_EPP_IE_47)];
-@@ -199,65 +640,106 @@ static bool qm_epp_enabled(SaturnNiState *s, unsigned p)
+@@ -199,65 +625,106 @@ static bool qm_epp_enabled(SaturnNiState *s, unsigned p)
  
  static void qm_update_irq(SaturnNiState *s)
  {
@@ -2482,12 +3082,12 @@ index 3f1e418..780bf5a 100644
 -    if (len > 1536) {
 +    if (len > FRAME_MAX || room + 8 + ch + len > 2048 ||
 +        !(s->qm[QM_R(QM_ES_CTRL)] & (1u << cpu))) {
-         return;
-     }
-+    if (e < 0) {
-+        s->qm[QM_R(0x78c)]++;
 +        return;
 +    }
++    if (e < 0) {
++        s->qm[QM_R(0x78c)]++;
+         return;
+     }
 +    paddr = s->eq_paddr[e][s->eq_head[e]];
      s->eq_head[e] = (s->eq_head[e] + 1) % EQ_CPU_CAP;
      s->eq_count[e]--;
@@ -2534,7 +3134,7 @@ index 3f1e418..780bf5a 100644
      }
      s->rx_frames++;
      qm_update_irq(s);
-@@ -286,19 +768,8 @@ static uint64_t qm_read(void *opaque, hwaddr off, unsigned size)
+@@ -286,19 +753,8 @@ static uint64_t qm_read(void *opaque, hwaddr off, unsigned size)
      }
      if (off >= QM_INACTIVE && off < QM_INACTIVE + 4 * 16) {
          unsigned e = (off - QM_INACTIVE) / 4;
@@ -2556,7 +3156,7 @@ index 3f1e418..780bf5a 100644
      }
      if (off == QM_FIFO_STS0 || off == QM_FIFO_STS1) {
          unsigned p0 = off == QM_FIFO_STS0 ? 0 : 4;
-@@ -350,49 +821,6 @@ static void qm_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+@@ -350,49 +806,6 @@ static void qm_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
      }
  }
  
@@ -2606,7 +3206,7 @@ index 3f1e418..780bf5a 100644
  static const MemoryRegionOps qm_ops = {
      .read = qm_read,
      .write = qm_write,
-@@ -401,6 +829,8 @@ static const MemoryRegionOps qm_ops = {
+@@ -401,6 +814,8 @@ static const MemoryRegionOps qm_ops = {
      .valid.max_access_size = 4,
  };
  
@@ -2615,7 +3215,7 @@ index 3f1e418..780bf5a 100644
  /* DMA LSO: VP 0 at offset 0x100, VP 1 at 0x1a0 (stride 0xa0). */
  static bool dma_vp_off(hwaddr off, unsigned *vp, hwaddr *voff)
  {
-@@ -417,13 +847,12 @@ static bool dma_vp_off(hwaddr off, unsigned *vp, hwaddr *voff)
+@@ -417,13 +832,12 @@ static bool dma_vp_off(hwaddr off, unsigned *vp, hwaddr *voff)
  static void dma_tx(SaturnNiState *s, unsigned vp, unsigned q, uint32_t new_wr)
  {
      uint32_t base = s->tx_ring_base[vp][q];
@@ -2631,7 +3231,7 @@ index 3f1e418..780bf5a 100644
  
      new_wr &= 0x1fff;
      while (idx != new_wr) {
-@@ -437,6 +866,12 @@ static void dma_tx(SaturnNiState *s, unsigned vp, unsigned q, uint32_t new_wr)
+@@ -437,6 +851,12 @@ static void dma_tx(SaturnNiState *s, unsigned vp, unsigned q, uint32_t new_wr)
          idx = (idx + 1) & 0x3ff;
  
          if (w1 & 0x40000000u) {         /* header-block descriptor: new packet */
@@ -2644,7 +3244,7 @@ index 3f1e418..780bf5a 100644
              in_pkt = true;
              flen = 0;
              continue;
-@@ -452,11 +887,45 @@ static void dma_tx(SaturnNiState *s, unsigned vp, unsigned q, uint32_t new_wr)
+@@ -452,11 +872,45 @@ static void dma_tx(SaturnNiState *s, unsigned vp, unsigned q, uint32_t new_wr)
          }
          if (w1 & 0x20000000u) {         /* last segment: send */
              if (flen >= 14) {
@@ -2693,7 +3293,7 @@ index 3f1e418..780bf5a 100644
                  s->tx_frames++;
              }
              in_pkt = false;
-@@ -488,16 +957,12 @@ static void dma_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+@@ -488,16 +942,12 @@ static void dma_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
  
      if (dma_vp_off(off, &vp, &voff)) {
          if (voff == 0x04) {
@@ -2714,7 +3314,7 @@ index 3f1e418..780bf5a 100644
          } else if (voff >= 0x18 && voff < 0x58 && ((voff - 0x18) % 8) == 0) {
              dma_tx(s, vp, (voff - 0x18) / 8, val);
          }
-@@ -545,7 +1010,14 @@ static ssize_t ni_receive(NetClientState *nc, const uint8_t *data, size_t len)
+@@ -545,7 +995,14 @@ static ssize_t ni_receive(NetClientState *nc, const uint8_t *data, size_t len)
  
      /* Vendor Linux CPU datapath (QM) takes priority when it is up. */
      if (qm_rx_ready(s)) {
@@ -2730,7 +3330,7 @@ index 3f1e418..780bf5a 100644
          return len;
      }
      unsigned base = *ni_reg(s, XRAM_ADRCFG_RX) & 0x3ff;
-@@ -646,12 +1118,17 @@ static void ni_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+@@ -646,12 +1103,17 @@ static void ni_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
      *ni_reg(s, off) = val;
  
      switch (off) {
@@ -2754,7 +3354,7 @@ index 3f1e418..780bf5a 100644
          break;
      case XRAM_ADRCFG_RX:
          s->rx_wr = val & 0x3ff;
-@@ -800,18 +1277,6 @@ static void ni_reset(DeviceState *dev)
+@@ -800,18 +1262,9 @@ static void ni_reset(DeviceState *dev)
      memset(s->regs, 0, sizeof(s->regs));
      memset(s->phy, 0, sizeof(s->phy));
      memset(s->mdio, 0, sizeof(s->mdio));
@@ -2770,10 +3370,13 @@ index 3f1e418..780bf5a 100644
 -     * releases them. Not acted upon here; seeded so that a driver that relies
 -     * on a released interface without releasing it reads the truth. */
 -    *ni_reg(s, 0x008) = 0x000f6318;
++    memset(s->hl_age, 0, sizeof(s->hl_age));
++    memset(s->l3, 0, sizeof(*s->l3));
++    s->l3_ready = 0;
      s->phy[0] = 0x1140;
      s->phy[4] = 0x01e1;
      s->phy[9] = 0x0200;
-@@ -821,15 +1286,36 @@ static void ni_reset(DeviceState *dev)
+@@ -821,15 +1274,36 @@ static void ni_reset(DeviceState *dev)
      *ni_reg(s, XRAM_CFG) = 1 | (1 << 9);
  
      memset(s->qm, 0, sizeof(s->qm));
@@ -2813,7 +3416,7 @@ index 3f1e418..780bf5a 100644
  }
  
  static void ni_realize(DeviceState *dev, Error **errp)
-@@ -855,11 +1341,29 @@ static void ni_realize(DeviceState *dev, Error **errp)
+@@ -855,11 +1329,30 @@ static void ni_realize(DeviceState *dev, Error **errp)
      sysbus_init_mmio(sbd, &s->mdio_mr);
      sysbus_init_mmio(sbd, &s->qm_mr);
      sysbus_init_mmio(sbd, &s->dma_mr);
@@ -2835,6 +3438,7 @@ index 3f1e418..780bf5a 100644
 +    sysbus_init_irq(sbd, &s->qm_irq[1]);
 +    sysbus_init_irq(sbd, &s->qm_irq[2]);
 +    sysbus_init_irq(sbd, &s->qm_irq[3]);
++    s->l3 = g_new0(struct SaturnL3, 1);
 +    epon_realize(s, dev);
 +    /* The far end and the lane, changed while the machine runs. */
 +    object_property_add_uint32_ptr(OBJECT(dev), "far-rate", &s->uni_rate,
@@ -2844,7 +3448,7 @@ index 3f1e418..780bf5a 100644
  
      qemu_macaddr_default_if_unset(&s->conf.macaddr);
      s->nic = qemu_new_nic(&ni_net_info, &s->conf,
-@@ -870,6 +1374,26 @@ static void ni_realize(DeviceState *dev, Error **errp)
+@@ -870,6 +1363,26 @@ static void ni_realize(DeviceState *dev, Error **errp)
  
  static const Property ni_properties[] = {
      DEFINE_NIC_PROPERTIES(SaturnNiState, conf),
